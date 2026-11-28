@@ -37,13 +37,11 @@ SetupIconFile={#StageDir}\assets\nova.ico
 LicenseFile={#StageDir}\LICENSE.txt
 UninstallDisplayIcon={app}\assets\nova.ico
 UninstallDisplayName=Nova Player
-UninstallDisplayVersion={#AppVersion}
 VersionInfoCompany=mheci
 VersionInfoDescription=Nova Player Windows installer
 VersionInfoProductName=Nova Player
 VersionInfoProductVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}
-VersionInfoComments=Bundled tools: FFmpeg {#FFmpegVersion} (GPL), mpv {#MpvVersion} (GPL), yt-dlp {#YtdlpVersion} (Unlicense)
 WizardStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -72,11 +70,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "main"; Description: "Nova Player"; Flags: fixed
 
 [Tasks]
-Name: "startmenu"; Description: "Create a &Start Menu shortcut"; GroupDescription: "Shortcuts"; Components: main; Flags: checked
+Name: "startmenu"; Description: "Create a &Start Menu shortcut"; GroupDescription: "Shortcuts"; Components: main
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts"; Components: main; Flags: unchecked
 Name: "associate"; Description: "&Associate media files with Nova Player"; GroupDescription: "Shell integration"; Components: main; Flags: unchecked
 Name: "contextmenu"; Description: "Add ""Play with Nova Player"" to supported files"; GroupDescription: "Shell integration"; Components: main; Flags: unchecked
-Name: "bundledtools"; Description: "Install bundled &playback tools"; GroupDescription: "Runtime tools"; Components: main; Flags: checked
+Name: "bundledtools"; Description: "Install bundled &playback tools"; GroupDescription: "Runtime tools"; Components: main
 
 [Files]
 Source: "nova-player.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: main

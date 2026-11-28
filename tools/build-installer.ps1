@@ -46,7 +46,8 @@ function Find-Iscc {
         return $command.Source
     }
 
-    $bases = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $bases = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs')) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     foreach ($base in $bases) {
         $candidate = Join-Path $base 'Inno Setup 6\ISCC.exe'
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
@@ -76,7 +77,7 @@ try {
     Write-Step 'Locating Inno Setup 6 compiler'
     $iscc = Find-Iscc
     if ($null -eq $iscc) {
-        throw "ISCC.exe was not found on PATH or in Program Files\Inno Setup 6. Install it manually, then rerun this script: winget install JRSoftware.InnoSetup"
+        throw "ISCC.exe was not found on PATH or in a standard Inno Setup 6 location. Install it manually, then rerun this script: winget install JRSoftware.InnoSetup"
     }
     Write-Host "  ISCC: $iscc"
 
