@@ -103,6 +103,7 @@ try {
         throw "LICENSE file is missing at $licensePath"
     }
     Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stage 'LICENSE.txt')
+    Copy-Item -LiteralPath (Join-Path $root 'NOTICE') -Destination (Join-Path $stage 'NOTICE')
     Add-Content -LiteralPath (Join-Path $stage 'LICENSE.txt') -Value "`r`nThird-party components and external tools keep their own licenses; see THIRD-PARTY.md.`r`nThis archive is unsigned and has no installer." -Encoding UTF8
 
     if (Test-Path -LiteralPath (Join-Path $root 'docs\THIRD-PARTY.md')) {

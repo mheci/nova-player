@@ -32,12 +32,15 @@ See [Known limitations](#known-limitations) and
 - Windows 10 or 11, x64. Mica requires Windows 11 22H2+; on older versions the
   dark fallback is used.
 - Rust 1.95+ and Cargo to build (the toolchain used here reports 1.100).
-- **FFmpeg + ffprobe** on `PATH` for the native backend and the smoke tests.
-  `ffmpeg-sidecar` is used to locate the binaries; nothing is downloaded by the
-  build script.
-- **mpv** is optional but recommended. Install it with
+- **FFmpeg + ffprobe** for the native backend and the smoke tests. Source and
+  portable runs need them on `PATH`. The Windows Setup can bundle Gyan's full
+  build under `tools\`; Nova prepends that folder to its process `PATH`.
+  `ffmpeg-sidecar` locates the binaries, and build scripts download nothing for
+  the portable archive.
+- **mpv** is optional but recommended. The Setup can bundle shinchiro's x64
+  build. For source or portable runs, install it with
   `winget install shinchiro.mpv`, or set an explicit path in Settings → Backend.
-  Auto-detection checks `NOVA_MPV`, the EXE's folder, Program Files,
+  Auto-detection checks `NOVA_MPV`, the EXE's folder, `tools\`, Program Files,
   LocalAppData and `PATH`.
 
 ## Build & run
@@ -63,10 +66,19 @@ The script checks `cargo`, `rustc`, `ffmpeg`, `ffprobe` (required) and `mpv`
 (optional), builds release, optionally runs `cargo test`, stages
 `dist\NovaPlayer-<version>\`, creates `dist\NovaPlayer-<version>.zip` and prints
 SHA256 hashes. It needs no administrator rights and makes no network calls.
-It produces an **unsigned archive, not an installer**; signing, an installer and
-publishing are out of scope. The app icon is shipped in `assets/` but is not yet
-embedded in the EXE — the one-line integration is documented in
-[docs/BRAND.md](docs/BRAND.md).
+It produces an **unsigned portable archive, not an installer**.
+
+To build the Inno Setup installer:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1
+```
+
+The installer build verifies and caches third-party tools under ignored
+`vendor/`, then creates `dist\NovaPlayer-Setup-<version>.exe`. Setup can bundle
+FFmpeg, mpv and yt-dlp, with exact versions, licenses and source offers under
+`licenses\`. See [docs/INSTALLER.md](docs/INSTALLER.md) for cache, offline build,
+licensing and default-app details. Signing and publishing remain out of scope.
 
 ## Controls
 
@@ -115,7 +127,7 @@ Stored in `%APPDATA%\nova-player\settings.json`.
   file plays does not restart mpv.
 - Not implemented: mpv console/IPC UI, EDL, chapters, disc menus, advanced
   caption styling, key remapping, screen-reader labels, high-contrast theme,
-  installer, code signing, auto-update, and binary app-icon embedding.
+  code signing, auto-update, and binary app-icon embedding.
 - See [docs/DESIGN.md](docs/DESIGN.md) for the accessibility checklist and the
   full list of unimplemented items.
 
@@ -149,10 +161,14 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - `src/win32.rs` — Mica and overlay HWND; `src/theme.rs` — Fluent visuals/fonts
 - `tests/smoke.rs` — headless native decode tests
 - `assets/make_icon.ps1` — reproducible icon generator
-- `docs/BRAND.md`, `docs/DESIGN.md`, `docs/THIRD-PARTY.md` — brand, UI spec and dependency notes
+- `installer/nova.iss`, `tools/build-installer.ps1` — Windows Setup and verified vendor staging
+- `docs/INSTALLER.md`, `docs/BRAND.md`, `docs/DESIGN.md`, `docs/THIRD-PARTY.md` — installer, brand, UI and dependency notes
 
 ## License
 
-MIT. The full text is in [LICENSE](LICENSE). Third-party components and
-externally installed tools keep their own licenses - see
-[docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).
+MIT. The full text is in [LICENSE](LICENSE). Third-party components and tools
+keep their own licenses. The portable archive does not bundle runtime tools;
+the Setup can bundle GPL FFmpeg/mpv and Unlicense yt-dlp. The complete installer
+is not MIT-licensed. See [NOTICE](NOTICE),
+[docs/THIRD-PARTY.md](docs/THIRD-PARTY.md) and the installed
+`licenses\SOURCE-OFFER.txt`. GPL/LGPL distribution needs legal review.

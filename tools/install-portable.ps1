@@ -395,7 +395,7 @@ try {
     # ---------------------------------------------------------------- copy
 
     if ($null -ne $stageDir -and (Test-Step -Target $targetDir -Action 'Copy release files')) {
-        foreach ($name in @('nova-player.exe', 'README.md', 'LICENSE.txt', 'THIRD-PARTY.md', 'assets', 'docs')) {
+        foreach ($name in @('nova-player.exe', 'README.md', 'LICENSE.txt', 'NOTICE', 'THIRD-PARTY.md', 'assets', 'docs')) {
             $from = Join-Path $stageDir $name
             if (Test-Path -LiteralPath $from) {
                 Copy-Item -LiteralPath $from -Destination $targetDir -Recurse -Force

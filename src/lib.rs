@@ -11,6 +11,7 @@ pub mod mpv_scripts;
 pub mod playback;
 pub mod player;
 pub mod probe;
+pub mod runtime;
 pub mod settings;
 pub mod subs;
 pub mod theme;
