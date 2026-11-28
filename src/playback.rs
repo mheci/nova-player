@@ -87,6 +87,23 @@ impl Playback {
                 let hwnd = hwnd.ok_or_else(|| {
                     "mpv backend needs the video window (not ready yet)".to_string()
                 })?;
+                // URL playback supplies a script-opts argument for the yt-dlp hook.
+                // Merge it with user entries so mpv sees exactly one --script-opts=
+                // (two would make the last one silently drop the other).
+                let mut extra_options = Vec::new();
+                let mut filtered_args = Vec::with_capacity(extra_args.len());
+                for arg in extra_args {
+                    match arg.strip_prefix("--script-opts=") {
+                        Some(body) => extra_options.extend(
+                            crate::mpv_scripts::parse_script_options(body)
+                                .map_err(|e| format!("Lua script configuration: {e}"))?,
+                        ),
+                        None => filtered_args.push(arg),
+                    }
+                }
+                let script_args =
+                    crate::mpv_scripts::build_launch_args_with(&settings.scripts, &extra_options)
+                        .map_err(|e| format!("Lua script configuration: {e}"))?;
                 let opts = MpvOptions {
                     options: settings.mpv.clone(),
                     hwdec: settings.hwdec,
@@ -95,7 +112,8 @@ impl Playback {
                     speed: settings.speed,
                     loop_file: settings.loop_file,
                     start_at: start_at.unwrap_or(0.0),
-                    extra_args,
+                    script_args,
+                    extra_args: filtered_args,
                     info_override,
                 };
                 let mut b = MpvBackend::open(&exe, path, hwnd, &opts)?;
@@ -193,6 +211,13 @@ impl Playback {
     pub fn set_subtitles(&mut self, visible: bool) {
         if let Playback::Mpv(m) = self {
             m.set_subtitles(visible);
+        }
+    }
+
+    /// Forward a key to an mpv script binding. No-op on the native backend.
+    pub fn keypress(&mut self, name: &str) {
+        if let Playback::Mpv(m) = self {
+            m.keypress(name);
         }
     }
 
