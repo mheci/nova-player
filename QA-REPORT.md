@@ -197,3 +197,37 @@ No GUI testing was run after this final recovery, so the responsive settings
 rows and side-panel HUD clamp are **code-complete but not visually verified**
 in the final tree; the earlier screenshots remain evidence for the prior
 state. `app.rs` and `settings.rs` are free for the mpv-scripts workstream.
+
+## UI overhaul — worktree branch `agent/feat-ui-popout` (2026-11-29)
+
+Branch-tip commit on `agent/feat-ui-popout` (reported in the handoff message).
+Worktree-only; no GUI was launched and no screenshots were captured, so
+**every visual claim below is unverified**.
+
+Implemented:
+
+| Defect | Change | Static evidence |
+|---|---|---|
+| Tiny/ugly titlebar, cut-off icon, wrong corners | 40 px bar; real 20×20 `nova.rgba` texture with rounded corners; 14 pt Segoe UI Semibold ellipsizing title + subdued 13 pt app name; 36×30 framed buttons with tooltips/red close hover; 7 px top / 8 px right padding; DWM `DWMWCP_ROUND` | `theme::{TITLEBAR_H, TITLEBAR_BUTTON_*, TITLEBAR_PAD_*}`; `win32::apply_window_chrome`; `titlebar_geometry_leaves_room_for_edge_grips` test |
+| Settings was a side panel | Full-window modal pop-out sheet with dim backdrop, fixed header/close, scrollable body (Backend, Playback, Appearance, mpv Lua scripts, 754 mpv options, Save); mpv overlay hidden while open | `NovaPlayer::draw_settings_popout`, `settings::header`; no `Panel::right("settings")` remains |
+| Blur broken | Native: 48 px area downsample + two separable 7-tap box passes, 220/255 tint over 112/255 fill, invalidated on seek/open. mpv: honest acrylic approximation, **not** true backdrop blur (no Lua `screenshot-raw` bridge — needs unverified Z-order flip) | `blurred_hud_image` + `native_hud_blur_is_heavy_and_opaque` test; `docs/DESIGN.md` "Honest blur boundary" |
+| Resizing broken | Restore `WS_THICKFRAME` each non-fullscreen frame (winit strips it for frameless windows); eight 7 px edge/corner grips send `ViewportCommand::BeginResize` with resize cursors; min 640×400, no grips in fullscreen or over the pop-out | `win32::{apply_window_chrome, ensure_resizable}`, `NovaPlayer::draw_resize_handles` |
+
+Headless results in this worktree:
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --all-targets` | PASS |
+| `cargo test` run 1 and run 2 | PASS — 91 lib + 0 bin + 14 mpv_scripts + 1 runtime_tools + 17 smoke + 32 ytdlp = **155 passed** each |
+| `cargo clippy --all-targets -- -D warnings` | PASS, 0 warnings |
+| `cargo build --release` | PASS |
+
+Not verified (no GUI, no DISPLAY2 capture, no mpv playback): actual font
+rendering/ellipsis, DWM corner appearance, button hover colours, real mouse
+drag resize (including after maximize/fullscreen transitions), mpv overlay
+hide/restore timing, 640×400 and maximized pop-out layout, and perceived blur
+strength on bright/dark frames. The `screenshot-raw` bridge remains an
+unimplemented idea in `docs/MICA-BLUR-RESEARCH.md`; mpv blur is explicitly not
+true backdrop blur. No new dependencies were added; no processes/windows were
+launched, so none needed killing.
