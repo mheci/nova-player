@@ -43,6 +43,9 @@ const RESERVED: &[&str] = &[
     "sub-visibility",
     "loop-file",
     "start",
+    // Nova owns script loading; user option values must not add or replace it.
+    "script",
+    "script-opts",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +58,9 @@ pub struct MpvOptions {
     pub speed: f32,
     pub loop_file: bool,
     pub start_at: f64,
+    /// Explicit `--script=` and merged `--script-opts=` arguments, appended
+    /// after user options and before trusted extra args / `-- <media>`.
+    pub script_args: Vec<String>,
     /// Extra trusted launch options (yt-dlp) appended after user options and
     /// before the `--` URL separator.
     pub extra_args: Vec<String>,
@@ -123,6 +129,9 @@ impl MpvBackend {
                 continue;
             }
             cmd.arg(format!("--{name}={value}"));
+        }
+        for arg in &opts.script_args {
+            cmd.arg(arg);
         }
         for arg in &opts.extra_args {
             cmd.arg(arg);
@@ -264,6 +273,12 @@ impl MpvBackend {
 
     fn set_property(&self, name: &str, value: Value) {
         self.ipc.send(json!(["set_property", name, value]));
+    }
+
+    /// Send an mpv `keypress` through the same bounded, non-blocking IPC queue
+    /// used by volume/seek. Invalid names are rejected by the caller's mapping.
+    pub fn keypress(&self, name: &str) {
+        self.ipc.send(json!(["keypress", name]));
     }
 
     /// Ask mpv to quit and reap it on a helper thread. Never blocks the UI thread.
