@@ -1062,8 +1062,9 @@ impl eframe::App for NovaPlayer {
         }
 
         // ================= playlist side panel =================
+        let mut right_panel_width = 0.0f32;
         if self.show_playlist && !self.fullscreen {
-            egui::Panel::right("playlist")
+            right_panel_width = egui::Panel::right("playlist")
                 .resizable(true)
                 .default_size(220.0)
                 .min_size(160.0)
@@ -1135,12 +1136,15 @@ impl eframe::App for NovaPlayer {
                             }
                         }
                     });
-                });
+                })
+                .response
+                .rect
+                .width();
         }
 
         // ================= settings side panel =================
         if self.show_settings {
-            egui::Panel::right("settings")
+            right_panel_width = egui::Panel::right("settings")
                 .resizable(true)
                 .default_size(380.0)
                 .min_size(300.0)
@@ -1161,19 +1165,13 @@ impl eframe::App for NovaPlayer {
                         self.settings.muted,
                         self.settings.subtitles,
                     );
-                    // Align::Min keeps the close row from expanding the parent cursor
-                    // to the panel bottom (egui fills the cross axis when centred).
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        if ui
-                            .small_button(theme::icons::CLOSE)
-                            .on_hover_text("Close settings")
-                            .clicked()
-                        {
-                            self.show_settings = false;
-                        }
-                    });
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    settings::show(ui, &mut self.settings, &mut self.settings_ui);
+                    settings::show(
+                        ui,
+                        &mut self.settings,
+                        &mut self.settings_ui,
+                        &mut self.show_settings,
+                    );
                     if self.settings_ui.dirty {
                         self.settings_ui.dirty = false;
                         self.settings_changed(); // debounced disk write
