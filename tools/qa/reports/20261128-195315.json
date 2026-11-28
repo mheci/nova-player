@@ -1,0 +1,154 @@
+{
+  "run_stamp": "20261128-195315",
+  "command": "Run",
+  "suite": "Calibration",
+  "backend": "Native",
+  "configuration": "Debug",
+  "executable": "C:\\Users\\ash\\Vibes\\nova-player\\target\\debug\\nova-player.exe",
+  "executable_sha256": "486A8B7B1BE85067B9AF189BA648DB272AEDE1E6DAA001C18E9A91BCDC596AB7",
+  "media": "C:\\Users\\ash\\AppData\\Local\\Temp\\nova-long.mp4",
+  "virtual_desktop": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+  "monitor": "\\\\.\\DISPLAY2",
+  "monitor_bounds": {
+    "X": 2560,
+    "Y": 217,
+    "Width": 1920,
+    "Height": 1080,
+    "Right": 4480,
+    "Bottom": 1297
+  },
+  "monitor_work_area": {
+    "X": 2560,
+    "Y": 217,
+    "Width": 1920,
+    "Height": 1048,
+    "Right": 4480,
+    "Bottom": 1265
+  },
+  "display_policy": "DISPLAY2 only; no PRIMARY fallback; bounds-checked input and screenshots",
+  "config_original_existed": true,
+  "config_restored": true,
+  "config_original_sha256": "9F8AA20B6D29A908E5F2B5B8F10F00F76101B954D480838AE121611AAFC1A8CB",
+  "config_restored_sha256": "9F8AA20B6D29A908E5F2B5B8F10F00F76101B954D480838AE121611AAFC1A8CB",
+  "build": "Build skipped by -SkipBuild.",
+  "cleanup": " Launched owned nova-player PID 19928 on \\\\.\\DISPLAY2. Focus handed back to the pre-run foreground window. Owned process trees closed; no nova-player/mpv strays detected.",
+  "summary": {
+    "skip": 0,
+    "fail": 0,
+    "manual": 0,
+    "blocked": 0,
+    "pass": 7
+  },
+  "results": [
+    {
+      "id": "Native.CAL.BASELINE",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:18.7467669+02:00",
+      "duration_ms": 247,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Window launches, is responsive, and has a recorded rect.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195318-499-DISPLAY2-Native-baseline.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195318-634-DISPLAY2-Native-osc.png"
+      ]
+    },
+    {
+      "id": "Native.CAL.MENU",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:19.9470605+02:00",
+      "duration_ms": 1195,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Playback menu opens without hanging.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195319-411-DISPLAY2-Native-playback-menu.png"
+      ]
+    },
+    {
+      "id": "Native.CAL.MENU-PROBE",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:25.9172379+02:00",
+      "duration_ms": 5969,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Calibration maps menu hit targets by captured popup.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195320-758-DISPLAY2-Native-menu-probe-40.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195321-678-DISPLAY2-Native-menu-probe-70.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195322-597-DISPLAY2-Native-menu-probe-100.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195323-521-DISPLAY2-Native-menu-probe-130.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195324-452-DISPLAY2-Native-menu-probe-160.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195325-388-DISPLAY2-Native-menu-probe-200.png"
+      ]
+    },
+    {
+      "id": "Native.CAL.OSC-PLAY",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:26.5137605+02:00",
+      "duration_ms": 595,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "A left click on the OSC play button toggles pause/play.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195325-921-DISPLAY2-Native-transport-icon.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195326-401-DISPLAY2-Native-transport-icon.png"
+      ]
+    },
+    {
+      "id": "Native.CAL.PLAYLIST",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:27.4631795+02:00",
+      "duration_ms": 948,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Playlist panel opens with two command-line items.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195326-930-DISPLAY2-Native-playlist.png"
+      ]
+    },
+    {
+      "id": "Native.CAL.SETTINGS",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:28.6037348+02:00",
+      "duration_ms": 1139,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC settings button opens the settings panel.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-195315\\195328-457-DISPLAY2-Native-settings.png"
+      ]
+    },
+    {
+      "id": "Native.CAL.CLOSE",
+      "status": "PASS",
+      "suite": "Calibration",
+      "backend": "Native",
+      "timestamp": "2026-11-28T19:53:29.1504655+02:00",
+      "duration_ms": 538,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "",
+      "expected": "Titlebar close exits promptly and leaves no child process.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": []
+    }
+  ]
+}

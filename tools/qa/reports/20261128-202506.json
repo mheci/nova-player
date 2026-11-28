@@ -1,0 +1,214 @@
+{
+  "run_stamp": "20261128-202506",
+  "command": "Run",
+  "suite": "Osc",
+  "backend": "Native",
+  "configuration": "Debug",
+  "executable": "C:\\Users\\ash\\Vibes\\nova-player\\target\\debug\\nova-player.exe",
+  "executable_sha256": "486A8B7B1BE85067B9AF189BA648DB272AEDE1E6DAA001C18E9A91BCDC596AB7",
+  "media": "C:\\Users\\ash\\AppData\\Local\\Temp\\nova-long.mp4",
+  "virtual_desktop": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+  "monitor": "\\\\.\\DISPLAY2",
+  "monitor_bounds": {
+    "X": 2560,
+    "Y": 217,
+    "Width": 1920,
+    "Height": 1080,
+    "Right": 4480,
+    "Bottom": 1297
+  },
+  "monitor_work_area": {
+    "X": 2560,
+    "Y": 217,
+    "Width": 1920,
+    "Height": 1048,
+    "Right": 4480,
+    "Bottom": 1265
+  },
+  "display_policy": "DISPLAY2 only; no PRIMARY fallback; bounds-checked input and screenshots",
+  "config_original_existed": true,
+  "config_restored": true,
+  "config_original_sha256": "9F8AA20B6D29A908E5F2B5B8F10F00F76101B954D480838AE121611AAFC1A8CB",
+  "config_restored_sha256": "9F8AA20B6D29A908E5F2B5B8F10F00F76101B954D480838AE121611AAFC1A8CB",
+  "build": "Build skipped by -SkipBuild.",
+  "cleanup": " Launched owned nova-player PID 15196 on \\\\.\\DISPLAY2. Focus handed back to the pre-run foreground window. Owned process trees closed; no nova-player/mpv strays detected.",
+  "summary": {
+    "skip": 0,
+    "blocked": 0,
+    "pass": 10,
+    "fail": 1,
+    "manual": 0
+  },
+  "results": [
+    {
+      "id": "Native.OSC.PREV-NEXT",
+      "status": "FAIL",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:11.8339895+02:00",
+      "duration_ms": 1732,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC Previous/Next select the other playlist item.",
+      "evidence": "OSC Next did not change title. Changed ratio was 0.000104166666666667.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202510-527-DISPLAY2-Native-title-osc-before.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202511-075-DISPLAY2-Native-title-osc-prev.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202511-587-DISPLAY2-Native-title-osc-next.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202511-711-DISPLAY2-Native-failure-Native.OSC.PREV-NEXT.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.PLAY-PAUSE",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:12.9030060+02:00",
+      "duration_ms": 1063,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC play/pause changes transport icon twice.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202511-842-DISPLAY2-Native-transport-icon.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202512-317-DISPLAY2-Native-transport-icon.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202512-799-DISPLAY2-Native-transport-icon.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.STOP",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:13.9375851+02:00",
+      "duration_ms": 1033,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC Stop pauses/resets and changes OSC time/transport.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202513-330-DISPLAY2-Native-osc-stop-before.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202513-814-DISPLAY2-Native-osc-stop-after.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.MUTE",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:15.0803113+02:00",
+      "duration_ms": 1141,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Wide: mute toggles flag; narrow: mute icon opens volume popup.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202514-579-DISPLAY2-Native-volume-popup-from-mute.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.VOLUME-SLIDER",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:16.2402234+02:00",
+      "duration_ms": 1159,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Wide: slider drag persists volume; narrow: mute icon opens volume popup.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202515-737-DISPLAY2-Native-volume-popup.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.SPEED-DROPDOWN",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:17.5452214+02:00",
+      "duration_ms": 1304,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC speed dropdown selects 2x and persists speed=2.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202516-639-DISPLAY2-Native-speed-dropdown-open.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202517-437-DISPLAY2-Native-speed-dropdown-2x.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.FULLSCREEN",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:19.4430264+02:00",
+      "duration_ms": 1896,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC fullscreen button changes rect; Escape restores.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202518-463-DISPLAY2-Native-osc-fullscreen.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.CC",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:20.2374933+02:00",
+      "duration_ms": 793,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "CC button toggles persisted subtitle visibility.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": []
+    },
+    {
+      "id": "Native.OSC.PLAYLIST-SETTINGS",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:22.0474333+02:00",
+      "duration_ms": 1809,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "OSC playlist/settings buttons open their panels.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202520-625-DISPLAY2-Native-osc-playlist.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202521-514-DISPLAY2-Native-osc-settings.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.SEEK-SLIDER",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:24.0225061+02:00",
+      "duration_ms": 1974,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "3200,541,640,400",
+      "expected": "Dragging seek bar changes the displayed position and stays responsive.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202522-049-DISPLAY2-Native-seek-time-before.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-202506\\202523-918-DISPLAY2-Native-seek-time-after.png"
+      ]
+    },
+    {
+      "id": "Native.OSC.CLOSE",
+      "status": "PASS",
+      "suite": "Osc",
+      "backend": "Native",
+      "timestamp": "2026-11-28T20:25:24.5768312+02:00",
+      "duration_ms": 552,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "",
+      "expected": "App still closes cleanly after OSC interactions.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": []
+    }
+  ]
+}

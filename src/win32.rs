@@ -1,0 +1,138 @@
+//! Windows 11 native chrome: Mica backdrop, dark mode, rounded corners.
+//! All calls are best-effort; older Windows builds simply ignore them.
+
+#![cfg(windows)]
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
+};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+};
+
+/// Apply Mica (DWMSBT_MAINWINDOW) + immersive dark mode + sheet-of-glass frame.
+pub fn apply_mica(hwnd: HWND) {
+    unsafe {
+        // Windows 11 22H2+; harmless no-op (HRESULT error) elsewhere.
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            4,
+        );
+
+        let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW; // Mica
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const core::ffi::c_void,
+            4,
+        );
+
+        // Extend the frame into the whole client area so Mica shows everywhere
+        // not painted opaquely.
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins as *const MARGINS);
+    }
+}
+
+/// Overlay hit-testing: HTTRANSPARENT is what actually makes mouse input pass
+/// through to Nova (WS_EX_TRANSPARENT alone only affects paint order). All mouse
+/// and right-click input therefore reaches egui, never mpv's VO window.
+unsafe extern "system" fn overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Create the owned overlay HWND mpv renders into. A layered/transparent eframe
+/// window hides child HWNDs, so mpv gets its own top-level window owned by Nova;
+/// WS_EX_TRANSPARENT + WS_EX_NOACTIVATE keep it click-through and unfocusable.
+pub fn create_video_overlay(owner: HWND) -> Option<HWND> {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("nova-video"),
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            16,
+            16,
+            Some(owner),
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            overlay_proc as *const () as usize as isize,
+        );
+        Some(hwnd)
+    }
+}
+
+/// Position the overlay in *screen* pixels (canvas rect is relative to the parent).
+pub fn place_video_overlay(
+    hwnd: HWND,
+    parent: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+) {
+    unsafe {
+        if w <= 0 || h <= 0 || !visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(parent, &mut origin);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            origin.x + x,
+            origin.y + y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+pub fn hide_video_overlay(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn destroy_video_overlay(hwnd: HWND) {
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
