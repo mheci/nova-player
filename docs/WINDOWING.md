@@ -30,40 +30,49 @@ app behavior. Fullscreen targets whichever monitor the window is currently on
 
 ## Custom titlebar
 
-`app.rs:898-981` draws a 28 px (`theme::TITLEBAR_H`) top panel, hidden when
-`self.fullscreen`. Left: video glyph + `<title> — Nova Player`. Right, laid out
-right-to-left: **Close, Maximize/Restore, Minimize**, each a frameless icon button
-of `26×26` (`OSC_BUTTON_H`), icons from Segoe Fluent Icons.
+`NovaPlayer::ui` draws a 40 px (`theme::TITLEBAR_H`) top panel, hidden in
+fullscreen. The panel reserves 7 px top / 8 px right so the north/east resize
+grips cannot cover the controls. Left: a real 20×20 Nova texture loaded from
+`assets/nova.rgba` (rounded corners; the taskbar/window icon is still the 256×256
+`IconData` in `main.rs`), then one truncating label containing a 14 pt Segoe UI
+Semibold media title and a subdued 13 pt `— Nova Player` suffix. Right, laid out
+right-to-left: **Close, Maximize/Restore, Minimize**, each a framed
+`36×30` button with hover/pressed backgrounds and tooltips; close turns red on
+hover.
 
-- **Drag:** the region is measured from the button cluster, not guessed —
-  `Rect::from_min_max(bar.min, (controls_right - 2.0, bar.max.y))` where
-  `controls_right` is the cluster's `min.x`. `ui.interact` with
-  `Sense::click_and_drag()`; `drag_started()` → `ViewportCommand::StartDrag`.
-  The 2 px inset between drag region and buttons is a dead zone.
-- **Maximize/Restore:** reads `i.viewport().maximized.unwrap_or(false)` (egui's
-  tracked state, not a direct `IsZoomed` call); icon swaps between `MAXIMIZE`
-  and `RESTORE_WINDOW`; sends `ViewportCommand::Maximized(!maxed)`.
-- **Double-click** on the drag region toggles maximize the same way.
-- **Minimize:** `ViewportCommand::Minimized(true)`. There is no custom restore
-  button — restore is OS-driven (taskbar / Alt-Tab / harness).
-- **Close:** `save_resume()` + `save_settings_now()` +
-  `ViewportCommand::Close` (identical to `Q` and Media ▸ Quit).
-- Buttons are icon-only with **no text labels or tooltips**; if `SegoeIcons.ttf`
-  is missing, fallback fonts may show tofu (`AUDIT.md` finding 20).
+- **Drag:** measured from the button cluster, with an 8 px inset;
+  `Sense::click_and_drag()` + `ViewportCommand::StartDrag`.
+- **Maximize/Restore / Double-click / Minimize / Close:** unchanged commands;
+  the maximize icon follows `i.viewport().maximized` and close still saves resume
+  and settings first.
 
-A 26 px menu bar sits below the titlebar, also hidden in fullscreen.
+A 28 px menu bar sits below, aligned to the titlebar's 12 px left padding, and is
+also hidden in fullscreen.
 
-## DWM Mica and transparency
+## DWM Mica, corners and resize
 
-`apply_mica()` (`src/win32.rs:22-51`), called from `app.rs:753-765` on the first
-frame the HWND is available, guarded by `!mica_applied && settings.mica`:
+`apply_window_chrome(hwnd, mica)` (`src/win32.rs`), called once on the first frame
+the HWND is available, and `ensure_resizable(hwnd)` called every non-fullscreen
+frame:
 
 - `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE, 1)`.
-- `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)` — Mica,
-  Windows 11 22H2+; no-op on older builds.
-- `DwmExtendFrameIntoClientArea` with margins `-1` on all sides ("sheet of glass")
-  so Mica shows wherever egui does not paint opaquely.
-- All HRESULTs are ignored; best-effort only.
+- `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)` — rounded
+  DWM corners (attribute 33). The transparent titlebar top lets the rounded mask
+  show through.
+- Add `WS_THICKFRAME` to `GWL_STYLE` (winit strips it for undecorated windows).
+  Because winit rewrites the style on maximize/fullscreen/visibility changes,
+  `ensure_resizable` re-adds it each frame; it is skipped while fullscreen.
+- When `settings.mica`: `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE,
+  DWMSBT_MAINWINDOW)` and `DwmExtendFrameIntoClientArea(-1…)`. All HRESULTs are
+  ignored; best-effort only.
+
+Eight invisible 7 px `egui::Area` grips (N/S/E/W/NE/NW/SE/SW) call
+`ViewportCommand::BeginResize(dir)` on `drag_started()`, set matching resize
+cursors on hover, and are created after the OSC but before the settings sheet.
+They do not overlap the titlebar buttons (7 px top gap), menu bar (12 px left),
+or OSC pill (12 px bottom gap). Right-edge grips are suppressed while the
+playlist is open so its own resize grip/scrollbar keeps those pixels. Min-size
+is winit's `640×400`.
 
 Asymmetry: enabling Mica later in the same session applies it (the flag stays
 false while the setting is off), but **disabling** it never removes the backdrop —
@@ -112,12 +121,24 @@ overlay. This keeps mpv's topmost video surface from covering the docked OSC;
 errors are drawn inside that same docked bar because anything painted over the
 canvas would be hidden by the native overlay.
 
+## Settings pop-out (not a side panel)
+
+`NovaPlayer::draw_settings_popout` runs last in `ui()`: a full-window dim Area
+(`Sense::hover`, so it blocks player input) plus a 24 px-inset rounded sheet with
+its own fixed header/close (`settings::header`) and a vertically scrollable body
+(`settings::show`: Backend, Playback, Appearance, mpv Lua scripts, all 754 mpv
+options, Save). The body is sized from `ctx.viewport_rect()`, so it fills 640×400
+and maximized windows without a blank or clipped panel. Live volume/mute/speed
+application and the 400 ms debounced disk save are unchanged. No second eframe
+viewport is used; see `docs/DESIGN.md` for the rationale.
+
 ## Fullscreen, always-on-top, minimize/restore
 
 - **Fullscreen:** `toggle_fullscreen()` flips `self.fullscreen` and sends
   `ViewportCommand::Fullscreen(bool)`; reachable via `F`, `F11`, `Esc` (exit),
   View menu, OSC button, and video double-click. Titlebar, menubar and playlist
-  panel are hidden; the settings panel is not. Native-mode OSC auto-hides after
+  panel are hidden; the settings pop-out (if open) stays on top and its resize
+  grips are suppressed. Native-mode OSC auto-hides after
   `osc_autohide_secs` (default 2.5 s). **Code/doc mismatch:** `osc_visible`
   includes `|| mpv_mode` (`app.rs:893`), so the OSC is permanently visible in mpv
   mode even in fullscreen, and the 60/84 px band is always reserved. `DESIGN.md`

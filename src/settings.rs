@@ -341,8 +341,9 @@ fn field_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, s: &mut Settings, st: &mut SettingsUi, close: &mut bool) {
-    let before = s.clone();
+/// Pop-out header: title, close control and a separator. Kept separate from
+/// `show` so the header can stay fixed while the settings content scrolls.
+pub fn header(ui: &mut egui::Ui, close: &mut bool) {
     ui.horizontal(|ui| {
         ui.heading("Settings");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -356,7 +357,10 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, st: &mut SettingsUi, close: &mu
         });
     });
     ui.separator();
+}
 
+pub fn show(ui: &mut egui::Ui, s: &mut Settings, st: &mut SettingsUi, _close: &mut bool) {
+    let before = s.clone();
     section(ui, "Backend", |ui| {
         field_row(ui, "Engine", |ui| {
             egui::ComboBox::from_id_salt("backend")

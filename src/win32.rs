@@ -7,19 +7,24 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_HWNDPARENT, GWLP_WNDPROC, HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_STYLE, HTTRANSPARENT,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
-/// Apply Mica (DWMSBT_MAINWINDOW) + immersive dark mode + sheet-of-glass frame.
-pub fn apply_mica(hwnd: HWND) {
+/// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
+/// sizing border (so `ViewportCommand::BeginResize` can resize a frameless
+/// window) and, when enabled, Mica + a sheet-of-glass frame. All calls are
+/// best-effort; older Windows builds simply ignore the unsupported attributes.
+pub fn apply_window_chrome(hwnd: HWND, mica: bool) {
     unsafe {
         // Windows 11 22H2+; harmless no-op (HRESULT error) elsewhere.
         let dark: i32 = 1;
@@ -30,23 +35,51 @@ pub fn apply_mica(hwnd: HWND) {
             4,
         );
 
-        let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW; // Mica
+        // Rounded window corners. The custom titlebar is transparent at the top,
+        // so DWM's rounded mask is not painted over by square egui fills.
+        let round: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const core::ffi::c_void,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round as *const DWM_WINDOW_CORNER_PREFERENCE as *const core::ffi::c_void,
             4,
         );
 
-        // Extend the frame into the whole client area so Mica shows everywhere
-        // not painted opaquely.
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins as *const MARGINS);
+        // winit strips WS_THICKFRAME from undecorated windows, which disables
+        // OS-driven edge resize. Restore it while keeping our own titlebar.
+        ensure_resizable(hwnd);
+
+        if mica {
+            let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW; // Mica
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const core::ffi::c_void,
+                4,
+            );
+
+            // Extend the frame into the whole client area so Mica shows
+            // everywhere not painted opaquely.
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins as *const MARGINS);
+        }
+    }
+}
+
+/// winit rewrites GWL_STYLE whenever a window flag changes (maximize,
+/// fullscreen, minimize...), stripping the sizing border we added. Re-apply it
+/// cheaply each frame so edge resizing keeps working after those transitions.
+pub fn ensure_resizable(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if style & WS_THICKFRAME.0 as isize == 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME.0 as isize);
+        }
     }
 }
 
