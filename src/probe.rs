@@ -1,0 +1,992 @@
+//! Media inspection via ffprobe (ships with FFmpeg; mpv uses libavformat for the same job).
+//! Probe calls are synchronous; UI callers should offload them to a worker.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{mpsc::sync_channel, Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const URL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TOOL_OUTPUT: usize = 4 * 1024 * 1024;
+const MAX_HTTP_HEADERS: usize = 32;
+const MAX_HEADER_NAME: usize = 64;
+const MAX_HEADER_VALUE: usize = 4096;
+const MAX_HEADER_BLOCK: usize = 32 * 1024;
+static FFMPEG_STATUS: OnceLock<Result<(), Arc<ProbeError>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaInfo {
+    pub duration: f64, // seconds; 0 if unknown
+    pub width: u32,
+    pub height: u32,
+    pub rotation: i32, // stream rotation metadata, degrees
+    pub fps: f64,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub has_audio: bool,
+    pub has_video: bool,
+    pub title: Option<String>,
+    pub audio_tracks: Vec<TrackInfo>,
+    pub subtitle_tracks: Vec<TrackInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrackInfo {
+    pub index: u32,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeErrorKind {
+    Dependency,
+    Spawn,
+    Io,
+    Timeout,
+    InvalidMedia,
+    NoStreams,
+    Unsupported,
+    InvalidMetadata,
+    VideoGeometry,
+    HttpForbidden,
+    HttpNotFound,
+    Network,
+    Tls,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeError {
+    pub kind: ProbeErrorKind,
+    pub message: String,
+}
+
+impl ProbeError {
+    fn new(kind: ProbeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+/// True when a path is actually an HTTP(S) URL rather than a local filename.
+pub fn is_http_url(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        let Some((scheme, _)) = text.split_once("://") else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// Local paths are shown verbatim; URLs never expose userinfo or query tokens.
+pub(crate) fn source_display(path: &Path) -> String {
+    match path.to_str() {
+        Some(url) if is_http_url(path) => redact_url(url),
+        _ => path.display().to_string(),
+    }
+}
+
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<invalid media URL>".to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let suffix = &rest[authority_end..];
+    let mut redacted = format!("{scheme}://{host}/…");
+    if suffix.contains('?') || suffix.contains('#') {
+        redacted.push_str("?<redacted>");
+    }
+    redacted
+}
+
+/// Scrub URLs from third-party diagnostics before they reach logs or `Engine::error`.
+/// Borrows untouched text so the common no-URL case allocates nothing.
+pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
+    if next_url_offset(text).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut cursor = 0;
+    let mut output = String::with_capacity(text.len());
+    while let Some(relative) = next_url_offset(&text[cursor..]) {
+        let start = cursor + relative;
+        output.push_str(&text[cursor..start]);
+        let rest = &text[start..];
+        let end = rest
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ']' | ')' | '}')
+            })
+            .unwrap_or(rest.len());
+        output.push_str(&redact_url(&rest[..end]));
+        cursor = start + end;
+    }
+    output.push_str(&text[cursor..]);
+    Cow::Owned(output)
+}
+
+fn next_url_offset(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let http = bytes
+        .windows(7)
+        .position(|window| window.eq_ignore_ascii_case(b"http://"));
+    let https = bytes
+        .windows(8)
+        .position(|window| window.eq_ignore_ascii_case(b"https://"));
+    match (http, https) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn validate_http_url(url: &str) -> Result<(), ProbeError> {
+    if url.is_empty()
+        || url.len() > 16 * 1024
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ProbeError::new(
+            ProbeErrorKind::InvalidMedia,
+            "invalid HTTP media URL: use one http(s) URL without whitespace or control characters",
+        ));
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(ProbeError::new(
+            ProbeErrorKind::InvalidMedia,
+            "invalid media URL: expected http:// or https://",
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(ProbeError::new(
+            ProbeErrorKind::InvalidMedia,
+            "unsupported media URL: only http:// and https:// are supported",
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if host.is_empty() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::InvalidMedia,
+            "invalid HTTP media URL: the host is missing",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_http_headers(headers: &[(String, String)]) -> Result<(), ProbeError> {
+    if headers.len() > MAX_HTTP_HEADERS {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Unsupported,
+            format!("at most {MAX_HTTP_HEADERS} HTTP headers are supported"),
+        ));
+    }
+    let mut total = 0usize;
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.len() > MAX_HEADER_NAME
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Unsupported,
+                "invalid HTTP header name: use a short HTTP token without spaces or control characters",
+            ));
+        }
+        if value.len() > MAX_HEADER_VALUE
+            || value
+                .bytes()
+                .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+        {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Unsupported,
+                "invalid HTTP header value: remove CR/LF and other control characters",
+            ));
+        }
+        total = total.saturating_add(name.len() + value.len() + 4);
+    }
+    if total > MAX_HEADER_BLOCK {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Unsupported,
+            format!("HTTP headers exceed the {MAX_HEADER_BLOCK}-byte limit"),
+        ));
+    }
+    Ok(())
+}
+
+/// Build FFmpeg's single `-headers` argument. Call `validate_http_headers` first.
+pub(crate) fn ffmpeg_headers_arg(headers: &[(String, String)]) -> Option<String> {
+    if headers.is_empty() {
+        return None;
+    }
+    let mut block = String::new();
+    for (name, value) in headers {
+        block.push_str(name);
+        block.push_str(": ");
+        block.push_str(value);
+        block.push_str("\r\n");
+    }
+    Some(block)
+}
+
+pub fn probe(path: &Path) -> MediaInfo {
+    probe_checked(path).unwrap_or_default()
+}
+
+pub(crate) fn probe_checked(path: &Path) -> Result<MediaInfo, ProbeError> {
+    probe_checked_with_headers(path, &[])
+}
+
+pub(crate) fn probe_checked_with_headers(
+    path: &Path,
+    http_headers: &[(String, String)],
+) -> Result<MediaInfo, ProbeError> {
+    let remote = is_http_url(path);
+    if remote {
+        let url = path.to_str().ok_or_else(|| {
+            ProbeError::new(
+                ProbeErrorKind::InvalidMedia,
+                "HTTP media URL is not valid UTF-8",
+            )
+        })?;
+        validate_http_url(url)?;
+        validate_http_headers(http_headers)?;
+    } else {
+        let metadata = fs::metadata(path).map_err(|e| {
+            ProbeError::new(
+                ProbeErrorKind::Io,
+                format!("ffprobe cannot access media file {}: {e}", path.display()),
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Io,
+                format!("media path {} is not a regular file", path.display()),
+            ));
+        }
+    }
+
+    let description = format!("ffprobe for {}", source_display(path));
+    let mut command = Command::new(ffprobe_path());
+    command.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ]);
+    if remote {
+        command.args(["-rw_timeout", "15000000"]);
+        if let Some(headers) = ffmpeg_headers_arg(http_headers) {
+            command.args(["-headers", &headers]);
+        }
+    }
+    command.arg(path);
+    let out = run_output(
+        command,
+        &description,
+        if remote {
+            URL_PROBE_TIMEOUT
+        } else {
+            PROBE_TIMEOUT
+        },
+    )?;
+    if !out.status.success() {
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        let diagnostic = redact_urls_in_text(&stderr_text);
+        let detail = brief_detail(&diagnostic);
+        let kind = if remote {
+            classify_remote_failure(detail)
+        } else {
+            classify_local_failure(detail)
+        };
+        let hint = remote_error_hint(kind);
+        return Err(ProbeError::new(
+            kind,
+            if detail.is_empty() {
+                format!(
+                    "ffprobe could not read {} (exit status {}). {hint}",
+                    source_display(path),
+                    out.status
+                )
+            } else {
+                format!(
+                    "ffprobe could not read {}: {detail}. {hint}",
+                    source_display(path)
+                )
+            },
+        ));
+    }
+    let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).map_err(|e| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMetadata,
+            format!(
+                "ffprobe returned invalid metadata for {}: {e}",
+                source_display(path)
+            ),
+        )
+    })?;
+    let info = parse_probe(json);
+    validate_streams(&info, path)?;
+    Ok(info)
+}
+
+fn classify_local_failure(detail: &str) -> ProbeErrorKind {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("access is denied") {
+        ProbeErrorKind::Io
+    } else if lower.contains("unknown decoder") || lower.contains("unsupported codec") {
+        ProbeErrorKind::Unsupported
+    } else {
+        ProbeErrorKind::InvalidMedia
+    }
+}
+
+fn classify_remote_failure(detail: &str) -> ProbeErrorKind {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("forbidden") {
+        ProbeErrorKind::HttpForbidden
+    } else if lower.contains("404") || lower.contains("not found") {
+        ProbeErrorKind::HttpNotFound
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        ProbeErrorKind::Tls
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        ProbeErrorKind::Timeout
+    } else if lower.contains("could not resolve")
+        || lower.contains("failed to resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("server returned 401")
+        || lower.contains("http error 401")
+    {
+        ProbeErrorKind::Network
+    } else {
+        ProbeErrorKind::InvalidMedia
+    }
+}
+
+fn remote_error_hint(kind: ProbeErrorKind) -> &'static str {
+    match kind {
+        ProbeErrorKind::HttpForbidden => {
+            "the resolved URL expired or access was denied; re-resolve the URL/quality and retry"
+        }
+        ProbeErrorKind::HttpNotFound => {
+            "the media URL no longer exists; re-resolve the URL/quality and retry"
+        }
+        ProbeErrorKind::Network => "check DNS, network access, and any required HTTP headers",
+        ProbeErrorKind::Tls => "check the system clock and TLS certificate/trust store",
+        ProbeErrorKind::Timeout => "check the network/media server and retry",
+        _ => "check the media URL and try again",
+    }
+}
+
+fn validate_streams(info: &MediaInfo, path: &Path) -> Result<(), ProbeError> {
+    if !info.has_audio && !info.has_video {
+        return Err(ProbeError::new(
+            ProbeErrorKind::NoStreams,
+            format!(
+                "no audio or video streams found in {}; the file may be corrupt or contain only subtitles/data",
+                source_display(path)
+            ),
+        ));
+    }
+    if info.has_video {
+        if info.width == 0 || info.height == 0 {
+            return Err(ProbeError::new(
+                ProbeErrorKind::VideoGeometry,
+                format!(
+                    "ffprobe did not report valid video dimensions for {} (got {}x{})",
+                    source_display(path),
+                    info.width,
+                    info.height
+                ),
+            ));
+        }
+        if info.video_codec.is_empty() {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Unsupported,
+                format!(
+                    "ffprobe did not report a video codec for {}",
+                    source_display(path)
+                ),
+            ));
+        }
+        if !matches!(info.rotation.rem_euclid(360), 0 | 90 | 180 | 270) {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Unsupported,
+                format!(
+                    "unsupported video rotation {}° in {}; rotate the file in quarters or re-encode it",
+                    info.rotation,
+                    source_display(path)
+                ),
+            ));
+        }
+    }
+    if info.has_audio && info.audio_codec.is_empty() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Unsupported,
+            format!(
+                "ffprobe did not report an audio codec for {}",
+                source_display(path)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_probe(json: serde_json::Value) -> MediaInfo {
+    let mut info = MediaInfo::default();
+    let mut stream_duration: f64 = 0.0;
+
+    if let Some(fmt) = json.get("format") {
+        info.duration = parse_duration(fmt.get("duration")).unwrap_or(0.0);
+        info.title = fmt
+            .get("tags")
+            .and_then(|t| t.get("title").or_else(|| t.get("TITLE")))
+            .and_then(|t| t.as_str())
+            .map(str::to_owned);
+    }
+
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let kind = s.get("codec_type").and_then(|k| k.as_str()).unwrap_or("");
+            let track = TrackInfo {
+                index: s
+                    .get("index")
+                    .and_then(|i| i.as_u64())
+                    .and_then(|i| u32::try_from(i).ok())
+                    .unwrap_or(0),
+                codec: s
+                    .get("codec_name")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                language: s
+                    .get("tags")
+                    .and_then(|t| t.get("language").or_else(|| t.get("LANGUAGE")))
+                    .and_then(|l| l.as_str())
+                    .map(str::to_owned),
+                title: s
+                    .get("tags")
+                    .and_then(|t| t.get("title"))
+                    .and_then(|t| t.as_str())
+                    .map(str::to_owned),
+            };
+            match kind {
+                "video" if !info.has_video => {
+                    info.has_video = true;
+                    info.width = s
+                        .get("width")
+                        .and_then(|w| w.as_u64())
+                        .and_then(|w| u32::try_from(w).ok())
+                        .unwrap_or(0);
+                    info.height = s
+                        .get("height")
+                        .and_then(|h| h.as_u64())
+                        .and_then(|h| u32::try_from(h).ok())
+                        .unwrap_or(0);
+                    info.video_codec = track.codec.clone();
+                    info.rotation = stream_rotation(s);
+                    // FFmpeg autorotates decoded frames; account for swapped dimensions.
+                    if info.rotation.rem_euclid(180) == 90 {
+                        std::mem::swap(&mut info.width, &mut info.height);
+                    }
+                    info.fps = parse_fps(
+                        s.get("avg_frame_rate")
+                            .and_then(|f| f.as_str())
+                            .unwrap_or("0/0"),
+                    )
+                    .or_else(|| {
+                        parse_fps(
+                            s.get("r_frame_rate")
+                                .and_then(|f| f.as_str())
+                                .unwrap_or("0/0"),
+                        )
+                    })
+                    .unwrap_or(0.0);
+                    stream_duration =
+                        stream_duration.max(parse_duration(s.get("duration")).unwrap_or(0.0));
+                }
+                "audio" => {
+                    info.has_audio = true;
+                    if info.audio_codec.is_empty() {
+                        info.audio_codec = track.codec.clone();
+                    }
+                    info.audio_tracks.push(track);
+                    stream_duration =
+                        stream_duration.max(parse_duration(s.get("duration")).unwrap_or(0.0));
+                }
+                "subtitle" => info.subtitle_tracks.push(track),
+                _ => {}
+            }
+        }
+    }
+    if info.duration == 0.0 {
+        info.duration = stream_duration;
+    }
+    info
+}
+
+fn stream_rotation(stream: &serde_json::Value) -> i32 {
+    stream
+        .get("side_data_list")
+        .and_then(|l| l.as_array())
+        .and_then(|l| l.iter().find_map(|d| d.get("rotation")))
+        .and_then(parse_rotation)
+        .unwrap_or(0)
+}
+
+fn parse_rotation(value: &serde_json::Value) -> Option<i32> {
+    value
+        .as_i64()
+        .and_then(|v| i32::try_from(v).ok())
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= i32::MIN as f64 && *v <= i32::MAX as f64)
+                .map(|v| v as i32)
+        })
+}
+
+fn parse_duration(value: Option<&serde_json::Value>) -> Option<f64> {
+    let duration = value?
+        .as_f64()
+        .or_else(|| value?.as_str().and_then(|s| s.parse().ok()))?;
+    (duration.is_finite() && duration >= 0.0).then_some(duration)
+}
+
+fn parse_fps(s: &str) -> Option<f64> {
+    let (n, d) = s.split_once('/')?;
+    let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
+    if d == 0.0 || !d.is_finite() || !n.is_finite() {
+        return None;
+    }
+    let fps = n / d;
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+pub(crate) fn ffprobe_path() -> PathBuf {
+    let ffmpeg = ffmpeg_path();
+    let sibling = ffmpeg.with_file_name(if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    });
+    if ffmpeg.is_file() && sibling.is_file() {
+        return sibling;
+    }
+    PathBuf::from("ffprobe")
+}
+
+pub(crate) fn ffmpeg_path() -> PathBuf {
+    ffmpeg_sidecar::paths::ffmpeg_path()
+}
+
+pub(crate) fn check_ffmpeg() -> Result<(), ProbeError> {
+    match ffmpeg_status() {
+        Ok(()) => Ok(()),
+        Err(error) => Err((**error).clone()),
+    }
+}
+
+pub(crate) fn ffmpeg_available() -> bool {
+    ffmpeg_status().is_ok()
+}
+
+fn ffmpeg_status() -> &'static Result<(), Arc<ProbeError>> {
+    FFMPEG_STATUS.get_or_init(|| check_ffmpeg_uncached().map_err(Arc::new))
+}
+
+fn check_ffmpeg_uncached() -> Result<(), ProbeError> {
+    for (label, path) in [("FFmpeg", ffmpeg_path()), ("ffprobe", ffprobe_path())] {
+        let description = format!("{label} executable '{}' during -version", path.display());
+        let mut command = Command::new(&path);
+        command.arg("-version");
+        let out = run_output(command, &description, VERSION_TIMEOUT)?;
+        if !out.status.success() {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Dependency,
+                format!(
+                    "{label} executable '{}' failed its -version check (exit status {}); reinstall FFmpeg or use the mpv backend",
+                    source_display(&path), out.status
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_output(
+    mut command: Command,
+    description: &str,
+    timeout: Duration,
+) -> Result<Output, ProbeError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().map_err(|e| spawn_error(description, e))?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate(child);
+        return Err(ProbeError::new(
+            ProbeErrorKind::Io,
+            format!("could not capture stdout from {description}"),
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        terminate(child);
+        return Err(ProbeError::new(
+            ProbeErrorKind::Io,
+            format!("could not capture stderr from {description}"),
+        ));
+    };
+
+    let (stdout_tx, stdout_rx) = sync_channel(1);
+    let stdout_worker = thread::Builder::new()
+        .name("nova-tool-stdout".into())
+        .spawn(move || {
+            let (data, truncated) = read_capped(stdout, MAX_TOOL_OUTPUT);
+            let _ = stdout_tx.send((data, truncated));
+        });
+    if let Err(e) = stdout_worker {
+        drop(stderr);
+        terminate(child);
+        return Err(ProbeError::new(
+            ProbeErrorKind::Io,
+            format!("could not monitor {description}: {e}"),
+        ));
+    }
+
+    let (stderr_tx, stderr_rx) = sync_channel(1);
+    let stderr_worker = thread::Builder::new()
+        .name("nova-tool-stderr".into())
+        .spawn(move || {
+            let (data, truncated) = read_capped(stderr, MAX_TOOL_OUTPUT);
+            let _ = stderr_tx.send((data, truncated));
+        });
+    if let Err(e) = stderr_worker {
+        terminate(child);
+        let _ = stdout_rx.recv_timeout(Duration::from_secs(1));
+        return Err(ProbeError::new(
+            ProbeErrorKind::Io,
+            format!("could not monitor {description}: {e}"),
+        ));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate(child);
+                    let _ = stdout_rx.recv_timeout(Duration::from_secs(1));
+                    let _ = stderr_rx.recv_timeout(Duration::from_secs(1));
+                    return Err(ProbeError::new(
+                        ProbeErrorKind::Timeout,
+                        format!("{description} timed out after {:.1}s; check the FFmpeg installation or media source", timeout.as_secs_f64()),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                terminate(child);
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Io,
+                    format!("could not wait for {description}: {e}"),
+                ));
+            }
+        }
+    };
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(|_| {
+            ProbeError::new(
+                ProbeErrorKind::Timeout,
+                format!("stdout from {description} did not close"),
+            )
+        })?;
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(|_| {
+            ProbeError::new(
+                ProbeErrorKind::Timeout,
+                format!("stderr from {description} did not close"),
+            )
+        })?;
+    Ok(Output {
+        status,
+        stdout: stdout.0,
+        stderr: stderr.0,
+    })
+}
+
+fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut data = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if data.len() < limit {
+                    let take = n.min(limit - data.len());
+                    data.extend_from_slice(&chunk[..take]);
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    (data, truncated)
+}
+
+fn spawn_error(description: &str, error: io::Error) -> ProbeError {
+    let lower = error.to_string().to_ascii_lowercase();
+    let not_executable = error.raw_os_error() == Some(193)
+        || lower.contains("not executable")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied");
+    let kind = if error.kind() == io::ErrorKind::NotFound || not_executable {
+        ProbeErrorKind::Dependency
+    } else {
+        ProbeErrorKind::Spawn
+    };
+    let hint = if error.kind() == io::ErrorKind::NotFound {
+        "install FFmpeg (including ffprobe) or use the mpv backend"
+    } else if not_executable {
+        "check that the file is a valid executable and that Nova has permission to run it"
+    } else {
+        "check the FFmpeg installation and file permissions"
+    };
+    ProbeError::new(
+        kind,
+        format!("could not start {description}: {error}; {hint}"),
+    )
+}
+
+fn brief_detail(detail: &str) -> &str {
+    let detail = detail.trim();
+    let end = detail.floor_char_boundary(detail.len().min(4096));
+    &detail[..end]
+}
+
+fn terminate(mut child: std::process::Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => {
+                // Reap off the UI thread if a broken platform/process ignores kill.
+                let _ = thread::Builder::new()
+                    .name("nova-tool-reaper".into())
+                    .spawn(move || {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    });
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        classify_remote_failure, parse_probe, redact_urls_in_text, run_output,
+        validate_http_headers, validate_streams, ProbeErrorKind,
+    };
+    use serde_json::json;
+    use std::process::Command;
+
+    #[test]
+    fn rotation_swaps_dimensions() {
+        let info = parse_probe(json!({
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "avg_frame_rate": "30000/1001",
+                "side_data_list": [{ "rotation": -90 }]
+            }]
+        }));
+        assert_eq!((info.width, info.height), (1080, 1920));
+        assert_eq!(info.rotation, -90);
+        assert!(info.fps > 29.9 && info.fps < 30.0);
+    }
+
+    #[test]
+    fn multiple_streams_keep_first_video_and_all_audio_tracks() {
+        let info = parse_probe(json!({
+            "format": { "duration": "N/A" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "width": 640, "height": 360, "duration": "2.5" },
+                { "index": 1, "codec_type": "audio", "codec_name": "aac", "tags": { "language": "eng" } },
+                { "index": 2, "codec_type": "audio", "codec_name": "ac3", "duration": "3.0" },
+                { "index": 3, "codec_type": "subtitle", "codec_name": "subrip" }
+            ]
+        }));
+        assert_eq!(info.duration, 3.0);
+        assert_eq!(info.video_codec, "h264");
+        assert_eq!(info.audio_codec, "aac");
+        assert_eq!(info.audio_tracks.len(), 2);
+        assert_eq!(info.audio_tracks[1].index, 2);
+        assert_eq!(info.subtitle_tracks.len(), 1);
+    }
+
+    #[test]
+    fn invalid_duration_and_average_fps_fall_back_safely() {
+        let info = parse_probe(json!({
+            "format": { "duration": "NaN" },
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "width": 32,
+                "height": 24,
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "25/1"
+            }]
+        }));
+        assert_eq!(info.duration, 0.0);
+        assert_eq!(info.fps, 25.0);
+    }
+
+    #[test]
+    fn subtitle_only_and_invalid_geometry_are_rejected() {
+        let subtitles = parse_probe(json!({
+            "streams": [{ "index": 0, "codec_type": "subtitle", "codec_name": "subrip" }]
+        }));
+        let error =
+            validate_streams(&subtitles, std::path::Path::new("only.srt")).expect_err("no streams");
+        assert_eq!(error.kind, ProbeErrorKind::NoStreams);
+
+        let video = parse_probe(json!({
+            "streams": [{ "index": 0, "codec_type": "video", "codec_name": "h264", "width": 0, "height": 24 }]
+        }));
+        let error =
+            validate_streams(&video, std::path::Path::new("broken.mp4")).expect_err("bad geometry");
+        assert_eq!(error.kind, ProbeErrorKind::VideoGeometry);
+    }
+
+    #[test]
+    fn tool_timeout_kills_and_reaps_the_child() {
+        if std::env::var_os("NOVA_TEST_HANGING_TOOL").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command.args([
+            "--exact",
+            "probe::tests::tool_timeout_kills_and_reaps_the_child",
+            "--nocapture",
+        ]);
+        command.env("NOVA_TEST_HANGING_TOOL", "1");
+        let error = run_output(
+            command,
+            "hanging test tool",
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("hanging tool must time out");
+        assert_eq!(error.kind, ProbeErrorKind::Timeout);
+        assert!(error.message.contains("0.1s"));
+    }
+
+    #[test]
+    fn remote_failures_are_classified_with_actionable_categories() {
+        assert_eq!(
+            classify_remote_failure("HTTP error 403 Forbidden"),
+            ProbeErrorKind::HttpForbidden
+        );
+        assert_eq!(
+            classify_remote_failure("Server returned 404 Not Found"),
+            ProbeErrorKind::HttpNotFound
+        );
+        assert_eq!(
+            classify_remote_failure("Could not resolve hostname media.invalid"),
+            ProbeErrorKind::Network
+        );
+        assert_eq!(
+            classify_remote_failure("Connection timed out"),
+            ProbeErrorKind::Timeout
+        );
+        assert_eq!(
+            classify_remote_failure("TLS certificate verify failed"),
+            ProbeErrorKind::Tls
+        );
+    }
+
+    #[test]
+    fn diagnostics_redact_userinfo_and_query_tokens() {
+        let redacted = redact_urls_in_text(
+            "GET https://user:password@example.test/media.mp4?token=top-secret failed",
+        );
+        assert!(!redacted.contains("user:password"));
+        assert!(!redacted.contains("top-secret"));
+        assert!(redacted.contains("https://example.test/…?<redacted>"));
+
+        // Uppercase schemes are redacted too, and ordinary lines allocate nothing.
+        assert!(redact_urls_in_text("HTTP://example.test/x").contains("example.test/…"));
+        assert!(matches!(
+            redact_urls_in_text("plain ffmpeg diagnostic"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn http_headers_reject_crlf_injection() {
+        let valid = vec![("X-Test".to_owned(), "yes".to_owned())];
+        assert!(validate_http_headers(&valid).is_ok());
+        let invalid = vec![("X-Test".to_owned(), "yes\r\nX-Evil: no".to_owned())];
+        assert!(validate_http_headers(&invalid).is_err());
+    }
+
+    #[test]
+    fn missing_executable_error_explains_the_fix() {
+        let error = super::spawn_error(
+            "FFmpeg executable 'ffmpeg'",
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert_eq!(error.kind, ProbeErrorKind::Dependency);
+        assert!(error.message.contains("install FFmpeg"));
+    }
+}

@@ -1,0 +1,283 @@
+//! Backend selection and a uniform playback facade for the two engines:
+//! the native Rust/FFmpeg engine and the mpv process backend.
+
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::HWND;
+
+use crate::engine::{self, Engine, EngineConfig, VideoFrame};
+use crate::mpv::{self, MpvBackend, MpvOptions};
+use crate::probe::MediaInfo;
+use crate::settings::{BackendKind, Settings};
+
+pub use crate::probe::is_http_url;
+
+// Boxing Native would change the public pattern used by app/tests; keep the facade stable.
+#[allow(clippy::large_enum_variant)]
+pub enum Playback {
+    Native(Engine),
+    Mpv(MpvBackend),
+}
+
+impl Playback {
+    pub fn open(
+        path: &Path,
+        settings: &Settings,
+        hwnd: Option<HWND>,
+        start_at: Option<f64>,
+    ) -> Result<Self, String> {
+        Self::open_with_headers(path, settings, hwnd, start_at, Vec::new())
+    }
+
+    /// Native URL entry point for resolved yt-dlp streams. URL resume positions
+    /// are deliberately ignored. Callers must also skip local subtitle discovery
+    /// for URLs; `local_subtitles_supported()` is provided for that check.
+    pub fn open_with_headers(
+        path: &Path,
+        settings: &Settings,
+        hwnd: Option<HWND>,
+        start_at: Option<f64>,
+        http_headers: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        Self::open_with_headers_and_args(
+            path,
+            settings,
+            hwnd,
+            start_at,
+            http_headers,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// URL-aware entry point. `extra_args` go to mpv after user options and
+    /// before `--`; `info_override` supplies metadata already resolved by the UI.
+    pub fn open_with_headers_and_args(
+        path: &Path,
+        settings: &Settings,
+        hwnd: Option<HWND>,
+        start_at: Option<f64>,
+        http_headers: Vec<(String, String)>,
+        extra_args: Vec<String>,
+        info_override: Option<MediaInfo>,
+    ) -> Result<Self, String> {
+        let start_at = if is_http_url(path) { None } else { start_at };
+        match resolve_backend(settings)? {
+            Resolved::Native => {
+                let cfg = EngineConfig {
+                    hwdec: settings.hwdec,
+                    video: !settings.video_disabled(),
+                    audio: !settings.audio_disabled(),
+                };
+                let mut e = Engine::open_with_headers(path, cfg, http_headers)?;
+                settings.apply_to_engine(&mut e);
+                if let Some(t) = start_at.filter(|t| t.is_finite()) {
+                    let at = if e.info.duration > 0.0 {
+                        t.clamp(0.0, e.info.duration)
+                    } else {
+                        t.max(0.0)
+                    };
+                    if at > 0.0 {
+                        e.seek(at);
+                    }
+                }
+                Ok(Playback::Native(e))
+            }
+            Resolved::Mpv(exe) => {
+                let hwnd = hwnd.ok_or_else(|| {
+                    "mpv backend needs the video window (not ready yet)".to_string()
+                })?;
+                let opts = MpvOptions {
+                    options: settings.mpv.clone(),
+                    hwdec: settings.hwdec,
+                    volume: settings.volume,
+                    muted: settings.muted,
+                    speed: settings.speed,
+                    loop_file: settings.loop_file,
+                    start_at: start_at.unwrap_or(0.0),
+                    extra_args,
+                    info_override,
+                };
+                let mut b = MpvBackend::open(&exe, path, hwnd, &opts)?;
+                b.set_volume(settings.volume);
+                b.set_muted(settings.muted);
+                b.set_speed(settings.speed);
+                b.set_subtitles(settings.subtitles);
+                Ok(Playback::Mpv(b))
+            }
+        }
+    }
+
+    pub fn is_mpv(&self) -> bool {
+        matches!(self, Playback::Mpv(_))
+    }
+
+    pub fn info(&self) -> &MediaInfo {
+        match self {
+            Playback::Native(e) => &e.info,
+            Playback::Mpv(m) => &m.info,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Playback::Native(e) => &e.path,
+            Playback::Mpv(m) => &m.path,
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        match self {
+            Playback::Native(e) => e.info.duration,
+            Playback::Mpv(m) => m.duration(),
+        }
+    }
+
+    pub fn position(&self) -> f64 {
+        match self {
+            Playback::Native(e) => e.position(),
+            Playback::Mpv(m) => m.position(),
+        }
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.info().has_video
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.info().has_audio
+    }
+
+    pub fn eof_reached(&self) -> bool {
+        match self {
+            Playback::Native(e) => e.eof_reached(),
+            Playback::Mpv(m) => m.eof_reached(),
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        match self {
+            Playback::Native(e) => e.set_paused(paused),
+            Playback::Mpv(m) => m.set_paused(paused),
+        }
+    }
+
+    pub fn seek(&mut self, to: f64) {
+        match self {
+            Playback::Native(e) => e.seek(to),
+            Playback::Mpv(m) => m.seek(to),
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        match self {
+            Playback::Native(e) => e.set_speed(speed),
+            Playback::Mpv(m) => m.set_speed(speed),
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        match self {
+            Playback::Native(e) => e.set_volume(volume),
+            Playback::Mpv(m) => m.set_volume(volume),
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        match self {
+            Playback::Native(e) => e.set_muted(muted),
+            Playback::Mpv(m) => m.set_muted(muted),
+        }
+    }
+
+    pub fn set_subtitles(&mut self, visible: bool) {
+        if let Playback::Mpv(m) = self {
+            m.set_subtitles(visible);
+        }
+    }
+
+    pub fn set_loop_file(&mut self, on: bool) {
+        match self {
+            Playback::Native(e) => e.loop_file = on,
+            Playback::Mpv(m) => m.set_loop_file(on),
+        }
+    }
+
+    pub fn loop_file(&self) -> bool {
+        match self {
+            Playback::Native(e) => e.loop_file,
+            Playback::Mpv(m) => m.loop_file,
+        }
+    }
+
+    pub fn try_recv_frame(&self) -> Option<VideoFrame> {
+        match self {
+            Playback::Native(e) => e.try_recv_frame(),
+            Playback::Mpv(_) => None,
+        }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        match self {
+            Playback::Native(_) => true, // native pipeline end is detected via eof
+            Playback::Mpv(m) => m.is_alive(),
+        }
+    }
+}
+
+/// URL sources must not trigger filesystem sidecar discovery.
+pub fn local_subtitles_supported(path: &Path) -> bool {
+    !is_http_url(path)
+}
+
+#[derive(Debug, Clone)]
+pub enum Resolved {
+    Native,
+    Mpv(PathBuf),
+}
+
+/// Decide which engine to launch for the current settings.
+pub fn resolve_backend(settings: &Settings) -> Result<Resolved, String> {
+    if settings.backend == BackendKind::Native {
+        return Ok(Resolved::Native);
+    }
+    let explicit = settings.mpv_path.trim();
+    let found = if explicit.is_empty() {
+        mpv::find_mpv()
+    } else {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            Some(p)
+        } else {
+            return Err(format!("mpv.exe not found at {}", p.display()));
+        }
+    };
+    match settings.backend {
+        BackendKind::Native => Ok(Resolved::Native),
+        BackendKind::Auto => Ok(match found {
+            Some(p) => Resolved::Mpv(p),
+            None => Resolved::Native,
+        }),
+        BackendKind::Mpv => match found {
+            Some(p) => Ok(Resolved::Mpv(p)),
+            None => Err(
+                "mpv backend selected but mpv.exe was not found (install mpv or set its path in Settings)"
+                    .into(),
+            ),
+        },
+    }
+}
+
+/// Human-readable backend status for the UI.
+pub fn backend_label(settings: &Settings) -> String {
+    match resolve_backend(settings) {
+        Ok(Resolved::Native) => "native (FFmpeg)".into(),
+        Ok(Resolved::Mpv(p)) => format!("mpv ({})", p.display()),
+        Err(_) => "mpv missing".into(),
+    }
+}
+
+/// Verify the ffmpeg-based native engine is usable.
+pub fn native_available() -> bool {
+    engine::ffmpeg_available()
+}

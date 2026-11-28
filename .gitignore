@@ -1,0 +1,18 @@
+/target
+/dist
+
+# Generated QA artifacts (large screenshots/logs)
+/tools/qa/shots/
+/tools/qa/headless/logs/
+/tools/qa/report.md
+/tools/qa/run.json
+*.log
+
+# GPL reference manual used only to regenerate factual option metadata
+/mpv-options.rst
+
+# Local settings / crash data
+settings.json
+settings.json.bad*
+nova.log*
+*.tmp-*

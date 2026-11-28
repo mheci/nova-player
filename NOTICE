@@ -1,0 +1,13 @@
+Nova Player is licensed under the MIT license (see LICENSE).
+
+Runtime dependencies are not bundled and keep their own licenses:
+
+- FFmpeg / ffprobe (optional native backend, installed by the user)
+- mpv (optional mpv backend, installed by the user; GPL-2.0-or-later)
+- yt-dlp (optional URL resolver, installed by the user; Unlicense)
+- Segoe UI / Segoe Fluent Icons (provided by Windows, never redistributed)
+
+src/mpv_options.rs contains factual mpv option names, argument forms and choice
+tokens extracted from mpv's public documentation. Manual prose is deliberately
+not copied. mpv itself is an optional external program and is not part of this
+repository or its release archive.

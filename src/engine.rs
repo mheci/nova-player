@@ -1,0 +1,2216 @@
+//! Native playback engine: Rust player logic on top of FFmpeg (as mpv itself does).
+//! Video frames are decoded to RGBA and streamed over a channel; audio is decoded
+//! to f32 PCM and fed to a rodio sink. Playlist, seeking, speed, pause, volume,
+//! loop and option mapping are reimplemented here in Rust.
+//!
+//! Limitation: frame pacing is wall-clock based; there is no PTS-driven A/V sync.
+
+use std::io::{self, BufRead, BufReader, Read};
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ffmpeg_sidecar::child::FfmpegChild;
+use ffmpeg_sidecar::command::FfmpegCommand;
+
+use crate::probe::{
+    check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, ffmpeg_headers_arg, is_http_url,
+    probe_checked_with_headers, redact_urls_in_text, source_display, MediaInfo, ProbeError,
+    ProbeErrorKind,
+};
+
+pub const AUDIO_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u16 = 2;
+/// Keep at most this many decoded audio chunks queued (~0.34 s): low latency, still
+/// immune to scheduling hitches.
+const AUDIO_QUEUE_LIMIT: usize = 8;
+const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
+const PIPELINE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const PIPELINE_EXIT_GRACE: Duration = Duration::from_secs(5);
+const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_TERMINATE_TIMEOUT: Duration = Duration::from_millis(500);
+const READER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_ERROR_BYTES: usize = 8192;
+
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decoder-affecting options. Settings re-applies them and relies on the next
+/// speed call to respawn ffmpeg; snapshot them so only real changes restart.
+#[derive(PartialEq)]
+struct SpawnConfig {
+    hwdec: bool,
+    video: bool,
+    audio: bool,
+    audio_track: Option<u32>,
+    video_filters: Vec<String>,
+    audio_filters: Vec<String>,
+    extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EngineConfig {
+    pub hwdec: bool,
+    pub video: bool,
+    pub audio: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            hwdec: true,
+            video: true,
+            audio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineErrorSeverity {
+    Fatal,
+    Recoverable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineErrorKind {
+    Dependency,
+    Io,
+    Unsupported,
+    NoStreams,
+    Corrupt,
+    AudioOutput,
+    Decode,
+    Read,
+    SeekRestart,
+    Duration,
+    VideoGeometry,
+    Timeout,
+    Pipeline,
+    UrlExpired,
+    HttpNotFound,
+    Network,
+    Tls,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineError {
+    pub severity: EngineErrorSeverity,
+    pub kind: EngineErrorKind,
+    pub message: Arc<str>,
+}
+
+impl EngineError {
+    fn new(
+        severity: EngineErrorSeverity,
+        kind: EngineErrorKind,
+        message: impl Into<Arc<str>>,
+    ) -> Self {
+        Self {
+            severity,
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn fatal(kind: EngineErrorKind, message: impl Into<Arc<str>>) -> Self {
+        Self::new(EngineErrorSeverity::Fatal, kind, message)
+    }
+
+    fn recoverable(kind: EngineErrorKind, message: impl Into<Arc<str>>) -> Self {
+        Self::new(EngineErrorSeverity::Recoverable, kind, message)
+    }
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<ProbeError> for EngineError {
+    fn from(error: ProbeError) -> Self {
+        let kind = match error.kind {
+            ProbeErrorKind::Dependency => EngineErrorKind::Dependency,
+            ProbeErrorKind::Spawn | ProbeErrorKind::Io => EngineErrorKind::Io,
+            ProbeErrorKind::Timeout => EngineErrorKind::Timeout,
+            ProbeErrorKind::InvalidMedia | ProbeErrorKind::InvalidMetadata => {
+                EngineErrorKind::Corrupt
+            }
+            ProbeErrorKind::NoStreams => EngineErrorKind::NoStreams,
+            ProbeErrorKind::Unsupported => EngineErrorKind::Unsupported,
+            ProbeErrorKind::VideoGeometry => EngineErrorKind::VideoGeometry,
+            ProbeErrorKind::HttpForbidden => EngineErrorKind::UrlExpired,
+            ProbeErrorKind::HttpNotFound => EngineErrorKind::HttpNotFound,
+            ProbeErrorKind::Network => EngineErrorKind::Network,
+            ProbeErrorKind::Tls => EngineErrorKind::Tls,
+        };
+        Self::fatal(kind, error.message)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pipeline {
+    Video,
+    Audio,
+}
+
+impl Pipeline {
+    fn index(self) -> usize {
+        match self {
+            Self::Video => 0,
+            Self::Audio => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+struct Shared {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    speed_bits: AtomicU64,  // f32 speed
+    volume_bits: AtomicU64, // f32 volume 0..1
+    muted: AtomicBool,
+    pending: AtomicUsize,
+    ended: AtomicBool,
+    ended_position: AtomicU64, // f64 bits
+    stderr: Mutex<Option<EngineError>>,
+    readers_done: Mutex<Vec<Receiver<()>>>,
+    progress: [AtomicU64; 2],
+    pipeline_stop: [AtomicBool; 2],
+    finished: [AtomicBool; 2],
+}
+
+impl Shared {
+    fn new(paused: bool, speed: f32, volume: f32, muted: bool, pending: usize) -> Self {
+        Shared {
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(paused),
+            speed_bits: AtomicU64::new(speed.to_bits() as u64),
+            volume_bits: AtomicU64::new(volume.to_bits() as u64),
+            muted: AtomicBool::new(muted),
+            pending: AtomicUsize::new(pending),
+            ended: AtomicBool::new(false),
+            ended_position: AtomicU64::new(0.0f64.to_bits()),
+            stderr: Mutex::new(None),
+            readers_done: Mutex::new(Vec::new()),
+            progress: std::array::from_fn(|_| AtomicU64::new(0)),
+            pipeline_stop: std::array::from_fn(|_| AtomicBool::new(false)),
+            finished: std::array::from_fn(|_| AtomicBool::new(false)),
+        }
+    }
+}
+
+type ChildSlot = Arc<Mutex<Option<Box<FfmpegChild>>>>;
+
+pub struct Engine {
+    pub info: MediaInfo,
+    pub path: PathBuf,
+    frame_rx: Receiver<VideoFrame>,
+    frame_tx: SyncSender<VideoFrame>,
+    video_child: ChildSlot,
+    audio_child: ChildSlot,
+    shared: Arc<Shared>,
+    audio: Option<Box<AudioOut>>,
+    audio_volume: Option<AudioVolume>,
+    audio_issue: Option<String>,
+    http_headers: Box<[(String, String)]>,
+    spawn_config: SpawnConfig,
+    started_at: Instant,
+    paused_accum: f64,  // seconds accumulated before the current pause
+    position_base: f64, // seconds at last (re)start
+    pub speed: f32,
+    pub volume: f32,
+    pub muted: bool,
+    pub paused: bool,
+    pub video_enabled: bool,
+    pub audio_enabled: bool,
+    // knobs mapped from mpv options where supported
+    pub hwdec: bool,
+    pub audio_track: Option<u32>,    // absolute stream index
+    pub subtitle_track: Option<u32>, // kept for parity; native sub rendering not implemented
+    pub video_filters: Vec<String>,  // ffmpeg -vf chain entries
+    pub audio_filters: Vec<String>,  // ffmpeg -af chain entries
+    pub extra_args: Vec<String>,     // raw extra ffmpeg args (currently unused by Settings)
+    pub loop_file: bool,
+    pub native_fps: f64,
+}
+
+struct AudioOut {
+    _stream: rodio::MixerDeviceSink,
+    player: Arc<rodio::Player>,
+}
+
+struct VolumeState {
+    bits: u64,
+    stop: bool,
+}
+
+/// Keeps rodio's short-lived volume mutex off the UI thread. If rodio panics
+/// (for example after an audio-thread failure poisons that mutex), only this
+/// worker is affected; volume/mute controls remain responsive.
+struct AudioVolume {
+    state: Arc<(Mutex<VolumeState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AudioVolume {
+    fn start(player: Arc<rodio::Player>, volume: f32) -> Self {
+        let state = Arc::new((
+            Mutex::new(VolumeState {
+                bits: volume.to_bits() as u64,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        let worker = std::thread::Builder::new()
+            .name("nova-audio-volume".into())
+            .spawn(move || {
+                let mut applied = u64::MAX;
+                loop {
+                    let mut guard = worker_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.stop {
+                        break;
+                    }
+                    let bits = guard.bits;
+                    if bits == applied {
+                        guard = worker_state
+                            .1
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    // Drop our lock before calling rodio: the audio callback must
+                    // not wait on it while the device mutex is held.
+                    drop(guard);
+                    // rodio 0.23 only copies a float under this mutex; its audio
+                    // callback does not hold the lock across device I/O.
+                    player.set_volume(f32::from_bits(bits as u32));
+                    applied = bits;
+                }
+            })
+            .ok();
+        if worker.is_none() {
+            eprintln!("nova: could not start audio volume worker; updates will apply on the next decoded chunk");
+        }
+        Self { state, worker }
+    }
+
+    fn set(&self, volume: f32) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bits = volume.to_bits() as u64;
+        self.state.1.notify_all();
+    }
+
+    fn stop(&mut self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        self.state.1.notify_all();
+        // Detach: the worker wakes immediately and owns only Arcs. Joining here
+        // could turn an audio-thread mutex problem into a UI shutdown stall.
+        self.worker.take();
+    }
+}
+
+impl Engine {
+    /// Opens media synchronously, including probe and decoder startup.
+    /// Call this from a worker thread rather than directly from the UI paint loop.
+    pub fn open(path: &Path, cfg: EngineConfig) -> Result<Engine, String> {
+        Self::open_with_headers(path, cfg, Vec::new())
+    }
+
+    /// URL-aware entry point. Headers are reused for every decoder restart and
+    /// are never included in diagnostics. Local paths ignore the header list.
+    pub fn open_with_headers(
+        path: &Path,
+        cfg: EngineConfig,
+        http_headers: Vec<(String, String)>,
+    ) -> Result<Engine, String> {
+        Self::open_inner(path, cfg, http_headers).map_err(|error| error.message.to_string())
+    }
+
+    fn open_inner(
+        path: &Path,
+        cfg: EngineConfig,
+        http_headers: Vec<(String, String)>,
+    ) -> Result<Engine, EngineError> {
+        check_ffmpeg()?;
+        let http_headers = if is_http_url(path) {
+            http_headers.into_boxed_slice()
+        } else {
+            Vec::new().into_boxed_slice()
+        };
+        let info = probe_checked_with_headers(path, &http_headers)?;
+        let video = cfg.video && info.has_video;
+        let audio = cfg.audio && info.has_audio;
+        if !video && !audio {
+            return Err(EngineError::fatal(
+                EngineErrorKind::NoStreams,
+                format!(
+                    "no playable streams enabled in {} (audio/video may be disabled in Settings)",
+                    source_display(path)
+                ),
+            ));
+        }
+        if video {
+            video_frame_size(info.width, info.height)?;
+        }
+
+        let mut audio_issue = None;
+        let audio_out = if audio {
+            match spawn_audio_output() {
+                Ok(output) => Some(output),
+                Err(error) if video => {
+                    audio_issue = Some(format!(
+                        "audio output unavailable for {}: {error}; continuing with video only",
+                        source_display(path)
+                    ));
+                    None
+                }
+                Err(error) => {
+                    return Err(EngineError::fatal(
+                        EngineErrorKind::AudioOutput,
+                        format!(
+                            "cannot play audio-only file {}: {error}",
+                            source_display(path)
+                        ),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let (frame_tx, frame_rx) = sync_channel::<VideoFrame>(2);
+        let native_fps = if info.fps.is_finite() && info.fps > 1.0 {
+            info.fps
+        } else {
+            30.0
+        };
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 0));
+        let audio_volume = audio_out
+            .as_ref()
+            .map(|output| AudioVolume::start(output.player.clone(), 1.0));
+
+        let mut engine = Engine {
+            info,
+            path: path.to_owned(),
+            frame_rx,
+            frame_tx,
+            video_child: Arc::new(Mutex::new(None)),
+            audio_child: Arc::new(Mutex::new(None)),
+            shared,
+            audio: audio_out,
+            audio_volume,
+            audio_issue,
+            http_headers,
+            spawn_config: SpawnConfig {
+                hwdec: cfg.hwdec,
+                video: cfg.video,
+                audio: cfg.audio,
+                audio_track: None,
+                video_filters: Vec::new(),
+                audio_filters: Vec::new(),
+                extra_args: Vec::new(),
+            },
+            started_at: Instant::now(),
+            paused_accum: 0.0,
+            position_base: 0.0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            paused: false,
+            video_enabled: cfg.video,
+            audio_enabled: cfg.audio,
+            hwdec: cfg.hwdec,
+            audio_track: None,
+            subtitle_track: None,
+            video_filters: Vec::new(),
+            audio_filters: Vec::new(),
+            extra_args: Vec::new(),
+            loop_file: false,
+            native_fps,
+        };
+        engine.spawn_pipelines(0.0)?;
+        Ok(engine)
+    }
+
+    fn spawn_pipelines(&mut self, at: f64) -> Result<(), EngineError> {
+        let want_video = self.info.has_video && self.video_enabled;
+        let audio_player = self.audio.as_ref().map(|output| output.player.clone());
+        let want_audio = self.info.has_audio
+            && self.audio_enabled
+            && self.audio_track != Some(u32::MAX)
+            && audio_player.is_some();
+        if !want_video && !want_audio {
+            return Err(EngineError::fatal(
+                EngineErrorKind::NoStreams,
+                "no playable pipelines remain (check audio/video track settings)",
+            ));
+        }
+
+        // A fresh generation prevents an old reader from observing stop=false after a seek.
+        let speed = if self.speed.is_finite() {
+            self.speed.clamp(0.05, 16.0)
+        } else {
+            1.0
+        };
+        let pending = usize::from(want_video) + usize::from(want_audio);
+        let shared = Arc::new(Shared::new(
+            self.paused,
+            speed,
+            self.volume,
+            self.muted,
+            pending,
+        ));
+        self.shared = shared.clone();
+        if !self.info.duration.is_finite() || self.info.duration <= 0.0 {
+            set_error(
+                &shared,
+                &EngineError::recoverable(
+                    EngineErrorKind::Duration,
+                    format!(
+                        "duration is unknown for {}; seek limits and end-of-file position estimates are unavailable",
+                        source_display(&self.path)
+                    ),
+                ),
+            );
+        }
+        let audio_issue = self.audio_issue.as_ref().filter(|_| {
+            want_video
+                && self.info.has_audio
+                && self.audio_enabled
+                && self.audio_track != Some(u32::MAX)
+                && self.audio.is_none()
+        });
+        if let Some(issue) = audio_issue {
+            set_error(
+                &shared,
+                &EngineError::recoverable(EngineErrorKind::AudioOutput, issue.clone()),
+            );
+        }
+        let seek = format!("{at:.3}");
+        let mut failures = Vec::new();
+        let mut video_running = false;
+        let mut audio_running = false;
+
+        if want_video {
+            let result = match video_frame_size(self.info.width, self.info.height) {
+                Ok(frame_size) => self.spawn_video_pipeline(&seek, frame_size, shared.clone()),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => video_running = true,
+                Err(error) => {
+                    finish_pipeline(&shared, Pipeline::Video);
+                    failures.push(error.message.clone());
+                    if want_audio {
+                        set_error(
+                            &shared,
+                            &EngineError::recoverable(
+                                error.kind,
+                                format!("{}; continuing with audio only", error.message),
+                            ),
+                        );
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        if want_audio {
+            let player = match audio_player {
+                Some(player) => player,
+                None => {
+                    return Err(EngineError::fatal(
+                        EngineErrorKind::AudioOutput,
+                        "audio output disappeared while starting playback",
+                    ));
+                }
+            };
+            let manage_volume = !self
+                .audio_volume
+                .as_ref()
+                .is_some_and(|volume| volume.worker.is_some());
+            match self.spawn_audio_pipeline(&seek, speed, player, shared.clone(), manage_volume) {
+                Ok(()) => audio_running = true,
+                Err(error) => {
+                    finish_pipeline(&shared, Pipeline::Audio);
+                    failures.push(error.message.clone());
+                    if video_running {
+                        set_error(
+                            &shared,
+                            &EngineError::recoverable(
+                                error.kind,
+                                format!("{}; continuing with video only", error.message),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if !video_running && !audio_running {
+            self.kill_children();
+            return Err(EngineError::fatal(
+                EngineErrorKind::Pipeline,
+                format!(
+                    "could not start any playable pipeline for {}: {}",
+                    source_display(&self.path),
+                    failures.join("; ")
+                ),
+            ));
+        }
+
+        self.finish_spawn(at);
+        self.spawn_config = self.current_spawn_config();
+        Ok(())
+    }
+
+    fn current_spawn_config(&self) -> SpawnConfig {
+        SpawnConfig {
+            hwdec: self.hwdec,
+            video: self.video_enabled,
+            audio: self.audio_enabled,
+            audio_track: self.audio_track,
+            video_filters: self.video_filters.clone(),
+            audio_filters: self.audio_filters.clone(),
+            extra_args: self.extra_args.clone(),
+        }
+    }
+
+    fn spawn_video_pipeline(
+        &mut self,
+        seek: &str,
+        frame_size: usize,
+        shared: Arc<Shared>,
+    ) -> Result<(), EngineError> {
+        let w = self.info.width.max(1);
+        let h = self.info.height.max(1);
+        let mut cmd = FfmpegCommand::new();
+        cmd.args(["-v", "error", "-nostdin", "-hide_banner"]);
+        if let Some(headers) = ffmpeg_headers_arg(&self.http_headers) {
+            cmd.args(["-headers", &headers]);
+        }
+        if is_http_url(&self.path) {
+            cmd.args(["-rw_timeout", "15000000"]);
+        }
+        if self.hwdec {
+            cmd.args(["-hwaccel", "auto"]); // ffmpeg falls back to software automatically
+        }
+        cmd.args(["-ss", seek]);
+        cmd.arg("-i").arg(&self.path);
+        cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+        // rawvideo carries no timestamps or dimensions. Autorotation plus this
+        // final scale guarantees the probed (possibly swapped) canvas size.
+        let mut filters = self.video_filters.clone();
+        filters.push(format!("scale={w}:{h}"));
+        for a in &self.extra_args {
+            cmd.arg(a);
+        }
+        cmd.args(["-vf", &filters.join(",")]);
+        cmd.args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-fps_mode",
+            "passthrough",
+            "pipe:1",
+        ]);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ffmpeg_spawn_error("video decoding", &self.path, e))?;
+        let Some(stdout) = child.take_stdout() else {
+            terminate_handle(Box::new(child));
+            return Err(EngineError::fatal(
+                EngineErrorKind::Pipeline,
+                format!(
+                    "ffmpeg did not pipe video output for {}",
+                    source_display(&self.path)
+                ),
+            ));
+        };
+        if let Some(stderr) = child.take_stderr() {
+            spawn_stderr_reader(stderr, shared.clone(), Pipeline::Video, &self.path);
+        }
+
+        let slot = Arc::new(Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(child));
+        self.video_child = slot.clone();
+        spawn_watchdog(slot.clone(), shared.clone(), Pipeline::Video, &self.path);
+
+        let fps = self.native_fps;
+        let tx = self.frame_tx.clone();
+        let reader_shared = shared.clone();
+        let path = self.path.clone();
+        let (done_tx, done_rx) = sync_channel(1);
+        shared
+            .readers_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(done_rx);
+        let worker = std::thread::Builder::new()
+            .name("nova-video-reader".into())
+            .spawn(move || {
+                video_reader(
+                    stdout,
+                    VideoFormat {
+                        width: w,
+                        height: h,
+                        frame_size,
+                        fps,
+                    },
+                    reader_shared,
+                    tx,
+                    path,
+                );
+                let _ = done_tx.send(());
+            });
+        if let Err(e) = worker {
+            terminate_child(&slot);
+            finish_pipeline(&shared, Pipeline::Video);
+            return Err(EngineError::fatal(
+                EngineErrorKind::Io,
+                format!(
+                    "could not start video reader for {}: {e}",
+                    source_display(&self.path)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn spawn_audio_pipeline(
+        &mut self,
+        seek: &str,
+        speed: f32,
+        player: Arc<rodio::Player>,
+        shared: Arc<Shared>,
+        manage_volume: bool,
+    ) -> Result<(), EngineError> {
+        let mut cmd = FfmpegCommand::new();
+        cmd.args(["-v", "error", "-nostdin", "-hide_banner"]);
+        if let Some(headers) = ffmpeg_headers_arg(&self.http_headers) {
+            cmd.args(["-headers", &headers]);
+        }
+        if is_http_url(&self.path) {
+            cmd.args(["-rw_timeout", "15000000"]);
+        }
+        cmd.args(["-ss", seek]);
+        cmd.arg("-i").arg(&self.path);
+        cmd.args(["-vn", "-sn", "-dn"]);
+        if let Some(track) = self.audio_track {
+            cmd.args(["-map", &format!("0:{track}")]);
+        } else {
+            cmd.args(["-map", "0:a:0"]);
+        }
+        let mut af = atempo_filters(speed);
+        af.extend(self.audio_filters.iter().cloned());
+        if !af.is_empty() {
+            cmd.args(["-af", &af.join(",")]);
+        }
+        let rate = AUDIO_RATE.to_string();
+        let channels = AUDIO_CHANNELS.to_string();
+        cmd.args([
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ar",
+            &rate,
+            "-ac",
+            &channels,
+            "pipe:1",
+        ]);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ffmpeg_spawn_error("audio decoding", &self.path, e))?;
+        let Some(stdout) = child.take_stdout() else {
+            terminate_handle(Box::new(child));
+            return Err(EngineError::fatal(
+                EngineErrorKind::Pipeline,
+                format!(
+                    "ffmpeg did not pipe audio output for {}",
+                    source_display(&self.path)
+                ),
+            ));
+        };
+        if let Some(stderr) = child.take_stderr() {
+            spawn_stderr_reader(stderr, shared.clone(), Pipeline::Audio, &self.path);
+        }
+
+        let slot = Arc::new(Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(child));
+        self.audio_child = slot.clone();
+        spawn_watchdog(slot.clone(), shared.clone(), Pipeline::Audio, &self.path);
+
+        let reader_shared = shared.clone();
+        let path = self.path.clone();
+        let (done_tx, done_rx) = sync_channel(1);
+        shared
+            .readers_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(done_rx);
+        let worker = std::thread::Builder::new()
+            .name("nova-audio-reader".into())
+            .spawn(move || {
+                audio_reader(stdout, player, reader_shared, path, manage_volume);
+                let _ = done_tx.send(());
+            });
+        if let Err(e) = worker {
+            terminate_child(&slot);
+            finish_pipeline(&shared, Pipeline::Audio);
+            return Err(EngineError::fatal(
+                EngineErrorKind::Io,
+                format!(
+                    "could not start audio reader for {}: {e}",
+                    source_display(&self.path)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish_spawn(&mut self, at: f64) {
+        self.position_base = at;
+        self.paused_accum = 0.0;
+        self.started_at = Instant::now();
+        if let Some(audio) = &self.audio {
+            if self.paused {
+                audio.player.pause();
+            } else {
+                // Queue reset pauses; a running seek/speed change must resume it.
+                audio.player.play();
+            }
+        }
+    }
+
+    pub fn seek(&mut self, to: f64) {
+        if let Err(e) = self.restart_at(to, "seek") {
+            eprintln!("nova: {e}");
+        }
+    }
+
+    fn restart_at(&mut self, to: f64, operation: &str) -> Result<(), EngineError> {
+        if !to.is_finite() {
+            let error = EngineError::recoverable(
+                EngineErrorKind::SeekRestart,
+                format!("{operation} failed: position must be a finite number of seconds"),
+            );
+            set_error(&self.shared, &error);
+            return Err(error);
+        }
+        let previous = self.position();
+        self.kill_children();
+        while let Ok(frame) = self.frame_rx.try_recv() {
+            drop(frame);
+        }
+        if let Some(audio) = &self.audio {
+            if let Err(error) = clear_audio_queue(&audio.player) {
+                let error = EngineError::new(
+                    EngineErrorSeverity::Fatal,
+                    EngineErrorKind::AudioOutput,
+                    format!("{operation} failed: could not reset the audio queue: {error}"),
+                );
+                set_error(&self.shared, &error);
+                self.mark_ended(previous);
+                return Err(error);
+            }
+        }
+        let at = if self.info.duration > 0.0 {
+            to.clamp(0.0, self.info.duration)
+        } else {
+            to.max(0.0)
+        };
+        if let Err(error) = self.spawn_pipelines(at) {
+            self.kill_children();
+            let error = EngineError::new(
+                error.severity,
+                error.kind,
+                format!("{operation} failed at {at:.3}s: {}", error.message),
+            );
+            set_error(&self.shared, &error);
+            self.mark_ended(previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        if !speed.is_finite() {
+            set_error(
+                &self.shared,
+                &EngineError::recoverable(
+                    EngineErrorKind::SeekRestart,
+                    "speed change ignored: speed must be a finite number",
+                ),
+            );
+            return;
+        }
+        let clamped = speed.clamp(0.05, 16.0);
+        // Skip only truly redundant restarts: settings callers rely on set_speed
+        // to apply changed decoder options even when the speed value is unchanged.
+        if clamped == self.speed && self.spawn_config == self.current_spawn_config() {
+            return;
+        }
+        let previous_speed = self.speed;
+        let at = self.position();
+        self.speed = clamped;
+        if let Err(e) = self.restart_at(at, "speed change") {
+            self.speed = previous_speed;
+            eprintln!("nova: {e}");
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        if paused {
+            self.paused_accum = self.position() - self.position_base;
+            self.shared.paused.store(true, Ordering::SeqCst);
+            if let Some(audio) = &self.audio {
+                audio.player.pause();
+            }
+        } else {
+            self.position_base += self.paused_accum; // fold paused time back in
+            self.paused_accum = 0.0;
+            self.started_at = Instant::now();
+            self.shared.paused.store(false, Ordering::SeqCst);
+            if let Some(audio) = &self.audio {
+                audio.player.play();
+            }
+        }
+        self.paused = paused;
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        self.volume = volume.clamp(0.0, 1.0);
+        self.shared
+            .volume_bits
+            .store(self.volume.to_bits() as u64, Ordering::SeqCst);
+        self.update_audio_volume();
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.shared.muted.store(muted, Ordering::SeqCst);
+        self.update_audio_volume();
+    }
+
+    fn update_audio_volume(&self) {
+        if let Some(volume) = &self.audio_volume {
+            volume.set(if self.muted { 0.0 } else { self.volume });
+        }
+    }
+
+    /// Current playback position in seconds (wall-clock estimate).
+    pub fn position(&self) -> f64 {
+        self.reap_children();
+        if self.shared.ended.load(Ordering::SeqCst) {
+            return f64::from_bits(self.shared.ended_position.load(Ordering::SeqCst));
+        }
+        let speed = if self.speed.is_finite() {
+            self.speed.clamp(0.05, 16.0) as f64
+        } else {
+            1.0
+        };
+        let raw = if self.shared.paused.load(Ordering::SeqCst) {
+            self.position_base + self.paused_accum
+        } else {
+            self.position_base + self.started_at.elapsed().as_secs_f64() * speed + self.paused_accum
+        };
+        let position = self.clamp_position(raw);
+        let pending = self.shared.pending.load(Ordering::SeqCst);
+        if pending == 0
+            && !self.shared.stop.load(Ordering::SeqCst)
+            && self.info.duration > 0.0
+            && raw < self.info.duration - 1.0
+        {
+            set_error(
+                &self.shared,
+                &EngineError::recoverable(
+                    EngineErrorKind::Corrupt,
+                    format!(
+                        "decoded streams for {} ended at {raw:.3}s before the reported {:.3}s duration; the file may be truncated",
+                        source_display(&self.path),
+                        self.info.duration
+                    ),
+                ),
+            );
+        }
+        if pending == 0 || (self.info.duration > 0.0 && raw >= self.info.duration) {
+            self.shared.ended.store(true, Ordering::SeqCst);
+            self.shared
+                .ended_position
+                .store(position.to_bits(), Ordering::SeqCst);
+            self.stop_children();
+        }
+        position
+    }
+
+    pub fn eof_reached(&self) -> bool {
+        let position = self.position();
+        self.shared.ended.load(Ordering::SeqCst)
+            || (self.info.duration > 0.0 && position >= self.info.duration)
+    }
+
+    /// Allocation-free error snapshot for per-frame polling.
+    pub fn error_snapshot(&self) -> Option<Arc<str>> {
+        self.shared
+            .stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|error| Arc::clone(&error.message))
+    }
+
+    /// Last FFmpeg/runtime error, if any. This compatibility accessor allocates;
+    /// prefer `error_snapshot()` or `error_detail()` in per-frame code.
+    /// Spawn failures that abort opening are returned directly.
+    pub fn error(&self) -> Option<String> {
+        self.error_snapshot().as_deref().map(ToString::to_string)
+    }
+
+    /// Owned-string compatibility alias for `error()`.
+    pub fn error_string(&self) -> Option<String> {
+        self.error()
+    }
+
+    /// Structured form of the first error; fatal errors take precedence over fallback warnings.
+    /// Cloning is allocation-free because the message is `Arc`-backed.
+    pub fn error_detail(&self) -> Option<EngineError> {
+        self.shared
+            .stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn try_recv_frame(&self) -> Option<VideoFrame> {
+        let mut latest = self.frame_rx.try_recv().ok()?;
+        for _ in 0..8 {
+            let Ok(frame) = self.frame_rx.try_recv() else {
+                break;
+            };
+            latest = frame; // keep only the newest frame; drop stale ones
+        }
+        Some(latest)
+    }
+
+    fn clamp_position(&self, at: f64) -> f64 {
+        if self.info.duration > 0.0 {
+            at.clamp(0.0, self.info.duration)
+        } else {
+            at.max(0.0)
+        }
+    }
+
+    fn mark_ended(&self, at: f64) {
+        let at = self.clamp_position(at);
+        self.shared.ended.store(true, Ordering::SeqCst);
+        self.shared
+            .ended_position
+            .store(at.to_bits(), Ordering::SeqCst);
+        self.stop_children();
+    }
+
+    fn reap_child(slot: &ChildSlot, shared: &Shared, pipeline: Pipeline, path: &Path) {
+        let status = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_mut() {
+                Some(child) => match child.as_inner_mut().try_wait() {
+                    Ok(status) => status,
+                    Err(error) => {
+                        set_error(
+                            shared,
+                            &pipeline_error(
+                                shared,
+                                pipeline,
+                                path,
+                                EngineErrorKind::Io,
+                                format!("could not check decoder status: {error}"),
+                            ),
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        if let Some(status) = status {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if !status.success() {
+                set_error(
+                    shared,
+                    &pipeline_error(
+                        shared,
+                        pipeline,
+                        path,
+                        EngineErrorKind::Corrupt,
+                        format!(
+                            "decoder exited with {status}; the media may be corrupt or unsupported"
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+
+    fn reap_children(&self) {
+        Self::reap_child(&self.video_child, &self.shared, Pipeline::Video, &self.path);
+        Self::reap_child(&self.audio_child, &self.shared, Pipeline::Audio, &self.path);
+    }
+
+    fn stop_children(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        for slot in [&self.video_child, &self.audio_child] {
+            terminate_child(slot);
+        }
+        let readers = {
+            let mut slots = self
+                .shared
+                .readers_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *slots)
+        };
+        for reader in readers {
+            // shortcut: std pipe reads are not cancellable; killing the direct child normally closes them, and the timeout prevents an indefinite UI wait.
+            if reader.recv_timeout(READER_SHUTDOWN_TIMEOUT).is_err() {
+                set_error(
+                    &self.shared,
+                    &EngineError::fatal(
+                        EngineErrorKind::Timeout,
+                        "a decoder reader did not shut down with its pipeline generation",
+                    ),
+                );
+            }
+        }
+    }
+
+    pub fn kill_children(&mut self) {
+        self.stop_children();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(volume) = &mut self.audio_volume {
+            volume.stop();
+        }
+        self.kill_children();
+    }
+}
+
+struct ReadChunk {
+    filled: usize,
+    eof: bool,
+    error: Option<String>,
+}
+
+struct VideoFormat {
+    width: u32,
+    height: u32,
+    frame_size: usize,
+    fps: f64,
+}
+
+fn video_reader(
+    mut stdout: impl Read,
+    format: VideoFormat,
+    shared: Arc<Shared>,
+    tx: SyncSender<VideoFrame>,
+    path: PathBuf,
+) {
+    let VideoFormat {
+        width: w,
+        height: h,
+        frame_size,
+        fps: native_fps,
+    } = format;
+    let mut last = Instant::now();
+
+    while !shared.stop.load(Ordering::SeqCst) && !shared.pipeline_stop[0].load(Ordering::SeqCst) {
+        if shared.paused.load(Ordering::SeqCst) {
+            // while paused ffmpeg blocks on a full pipe anyway; sleep instead of spinning
+            std::thread::sleep(Duration::from_millis(10));
+            last = Instant::now();
+            continue;
+        }
+        // Read straight into the buffer we hand to the UI: no second allocation
+        // and no full-frame copy per frame.
+        let mut rgba = Vec::new();
+        if rgba.try_reserve_exact(frame_size).is_err() {
+            set_error(
+                &shared,
+                &pipeline_error(
+                    &shared,
+                    Pipeline::Video,
+                    &path,
+                    EngineErrorKind::VideoGeometry,
+                    format!("could not allocate a {frame_size}-byte decoded frame"),
+                ),
+            );
+            finish_pipeline(&shared, Pipeline::Video);
+            return;
+        }
+        rgba.resize(frame_size, 0);
+        let chunk = read_chunk(&mut stdout, &mut rgba);
+        if chunk.filled > 0 {
+            shared.progress[0].fetch_add(1, Ordering::SeqCst);
+        }
+        if chunk.eof || chunk.error.is_some() {
+            if let Some(error) = chunk.error {
+                set_error(
+                    &shared,
+                    &pipeline_error(
+                        &shared,
+                        Pipeline::Video,
+                        &path,
+                        EngineErrorKind::Read,
+                        format!("could not read decoded video: {error}"),
+                    ),
+                );
+            }
+            if chunk.filled > 0 {
+                set_error(
+                    &shared,
+                    &pipeline_error(
+                        &shared,
+                        Pipeline::Video,
+                        &path,
+                        EngineErrorKind::Corrupt,
+                        format!(
+                            "decoder ended with a partial video frame ({} of {} bytes); trailing frame skipped",
+                            chunk.filled, frame_size
+                        ),
+                    ),
+                );
+            }
+            break;
+        }
+
+        // pace frames to real time at native fps / speed
+        let raw_speed = f32::from_bits(shared.speed_bits.load(Ordering::SeqCst) as u32) as f64;
+        let speed = if raw_speed.is_finite() {
+            raw_speed.clamp(0.05, 16.0)
+        } else {
+            1.0
+        };
+        let fps = if native_fps.is_finite() {
+            native_fps.max(1.0)
+        } else {
+            30.0
+        };
+        let frame_dt = 1.0 / fps / speed;
+        let elapsed = last.elapsed().as_secs_f64();
+        if elapsed < frame_dt {
+            std::thread::sleep(Duration::from_secs_f64(frame_dt - elapsed));
+        }
+        last = Instant::now();
+        let mut frame = VideoFrame {
+            width: w,
+            height: h,
+            rgba,
+        };
+        loop {
+            match tx.try_send(frame) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => frame = returned,
+                Err(TrySendError::Disconnected(_)) => {
+                    finish_pipeline(&shared, Pipeline::Video);
+                    return;
+                }
+            }
+            if shared.stop.load(Ordering::SeqCst) || shared.pipeline_stop[0].load(Ordering::SeqCst)
+            {
+                finish_pipeline(&shared, Pipeline::Video);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    finish_pipeline(&shared, Pipeline::Video);
+}
+
+fn audio_reader(
+    mut stdout: impl Read,
+    player: Arc<rodio::Player>,
+    shared: Arc<Shared>,
+    path: PathBuf,
+    manage_volume: bool,
+) {
+    let chunk_samples = 2048usize;
+    let mut byte_buf = vec![0u8; chunk_samples * AUDIO_CHANNELS as usize * 4];
+    let volume = |shared: &Shared| {
+        if shared.muted.load(Ordering::SeqCst) {
+            0.0
+        } else {
+            let value = f32::from_bits(shared.volume_bits.load(Ordering::SeqCst) as u32);
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+    };
+    loop {
+        if shared.stop.load(Ordering::SeqCst) || shared.pipeline_stop[1].load(Ordering::SeqCst) {
+            break;
+        }
+        let chunk = read_chunk(&mut stdout, &mut byte_buf);
+        if chunk.filled > 0 {
+            shared.progress[1].fetch_add(1, Ordering::SeqCst);
+        }
+        let (samples, trailing, invalid) = decode_pcm(&byte_buf[..chunk.filled]);
+        if !samples.is_empty() {
+            let (Some(channels), Some(rate)) =
+                (NonZero::new(AUDIO_CHANNELS), NonZero::new(AUDIO_RATE))
+            else {
+                set_error(
+                    &shared,
+                    &EngineError::fatal(
+                        EngineErrorKind::AudioOutput,
+                        "invalid audio output format constants",
+                    ),
+                );
+                break;
+            };
+            if manage_volume
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    player.set_volume(volume(&shared));
+                }))
+                .is_err()
+            {
+                set_error(
+                    &shared,
+                    &EngineError::recoverable(
+                        EngineErrorKind::AudioOutput,
+                        format!(
+                            "volume control is unavailable for {}; check the audio device",
+                            source_display(&path)
+                        ),
+                    ),
+                );
+            }
+            let source = rodio::buffer::SamplesBuffer::new(channels, rate, samples);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.append(source)))
+                .is_err()
+            {
+                set_error(
+                    &shared,
+                    &pipeline_error(
+                        &shared,
+                        Pipeline::Audio,
+                        &path,
+                        EngineErrorKind::AudioOutput,
+                        "audio output rejected PCM data; check the audio device",
+                    ),
+                );
+                break;
+            }
+        }
+        if trailing > 0 {
+            set_error(
+                &shared,
+                &pipeline_error(
+                    &shared,
+                    Pipeline::Audio,
+                    &path,
+                    EngineErrorKind::Corrupt,
+                    format!("decoder ended with {trailing} incomplete PCM byte(s); trailing partial sample skipped"),
+                ),
+            );
+        }
+        if invalid > 0 {
+            set_error(
+                &shared,
+                &EngineError::recoverable(
+                    EngineErrorKind::Decode,
+                    format!(
+                        "decoder produced {invalid} non-finite audio sample(s) for {}; replaced them with silence",
+                        source_display(&path)
+                    ),
+                ),
+            );
+        }
+        if let Some(error) = &chunk.error {
+            set_error(
+                &shared,
+                &pipeline_error(
+                    &shared,
+                    Pipeline::Audio,
+                    &path,
+                    EngineErrorKind::Read,
+                    format!("could not read decoded audio: {error}"),
+                ),
+            );
+        }
+        if chunk.eof || chunk.error.is_some() {
+            break;
+        }
+        // backpressure: cap queued audio so pause/seek stay responsive
+        while player.len() > AUDIO_QUEUE_LIMIT
+            && !shared.stop.load(Ordering::SeqCst)
+            && !shared.pipeline_stop[1].load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // Do not report EOF while the final ~0.34 s is still queued in rodio. A
+    // paused player may legitimately hold that queue, so timeout only while running.
+    let mut drain_started = None;
+    while !shared.stop.load(Ordering::SeqCst)
+        && !shared.pipeline_stop[1].load(Ordering::SeqCst)
+        && !player.empty()
+    {
+        if shared.paused.load(Ordering::SeqCst) {
+            drain_started = None;
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let started = drain_started.get_or_insert_with(Instant::now);
+        if started.elapsed() >= AUDIO_DRAIN_TIMEOUT {
+            set_error(
+                &shared,
+                &pipeline_error(
+                    &shared,
+                    Pipeline::Audio,
+                    &path,
+                    EngineErrorKind::Timeout,
+                    "audio output did not drain the final PCM buffer; check the audio device",
+                ),
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    finish_pipeline(&shared, Pipeline::Audio);
+}
+
+fn clear_audio_queue(player: &rodio::Player) -> Result<(), String> {
+    // rodio's clear() waits for the audio thread and can hang on a failed device.
+    // pause() is atomic and skip_one() only updates short-lived queue controls.
+    player.pause();
+    for _ in 0..player.len() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.skip_one())).is_err() {
+            return Err(
+                "audio queue controls are unavailable after an audio-thread failure".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn decode_pcm(bytes: &[u8]) -> (Vec<f32>, usize, usize) {
+    let channels = AUDIO_CHANNELS as usize;
+    let samples = bytes.len() / 4;
+    let complete_samples = samples - samples % channels;
+    let used_bytes = complete_samples * 4;
+    let mut decoded = Vec::with_capacity(complete_samples);
+    let mut invalid = 0;
+    for bytes in bytes[..used_bytes].as_chunks::<4>().0 {
+        let sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if sample.is_finite() {
+            decoded.push(sample);
+        } else {
+            decoded.push(0.0);
+            invalid += 1;
+        }
+    }
+    (decoded, bytes.len() - used_bytes, invalid)
+}
+
+fn finish_pipeline(shared: &Shared, pipeline: Pipeline) {
+    let index = pipeline.index();
+    if shared.finished[index].swap(true, Ordering::SeqCst) {
+        return;
+    }
+    shared.pipeline_stop[index].store(true, Ordering::SeqCst);
+    let _ = shared
+        .pending
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+            Some(pending.saturating_sub(1))
+        });
+}
+
+fn read_chunk(r: &mut impl Read, buf: &mut [u8]) -> ReadChunk {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return ReadChunk {
+                    filled,
+                    eof: true,
+                    error: None,
+                }
+            }
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return ReadChunk {
+                    filled,
+                    eof: false,
+                    error: Some(e.to_string()),
+                }
+            }
+        }
+    }
+    ReadChunk {
+        filled,
+        eof: false,
+        error: None,
+    }
+}
+
+fn spawn_stderr_reader(
+    stderr: impl Read + Send + 'static,
+    shared: Arc<Shared>,
+    pipeline: Pipeline,
+    path: &Path,
+) {
+    let role = pipeline.label();
+    let path = path.to_owned();
+    if std::thread::Builder::new()
+        .name(format!("nova-{role}-stderr"))
+        .spawn(move || stderr_reader(stderr, shared, role, &path))
+        .is_err()
+    {
+        eprintln!("nova: could not start {role} stderr reader; diagnostics will be unavailable");
+    }
+}
+
+fn stderr_reader(stderr: impl Read, shared: Arc<Shared>, role: &str, path: &Path) {
+    // ffmpeg-sidecar enables level-prefixed info logs; `-v error` normally
+    // removes them, but ignore any that still appear and retain all error-level lines.
+    let mut stderr = BufReader::new(stderr);
+    let mut error = String::new();
+    let mut line = String::new();
+    loop {
+        match read_bounded_line(&mut stderr, &mut line, MAX_ERROR_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("nova: could not read {role} ffmpeg diagnostics: {e}");
+                break;
+            }
+        }
+        let line = redact_urls_in_text(&line);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with("[info]")
+            || trimmed.starts_with("[debug]")
+            || trimmed.starts_with("[warning]")
+            || error.len() >= MAX_ERROR_BYTES
+        {
+            continue;
+        }
+        let remaining = MAX_ERROR_BYTES - error.len();
+        let end = line.floor_char_boundary(remaining.min(line.len()));
+        error.push_str(&line[..end]);
+    }
+    if error.is_empty() {
+        return;
+    }
+    let kind = classify_ffmpeg_error(&error);
+    let pipeline = match role {
+        "video" => Pipeline::Video,
+        _ => Pipeline::Audio,
+    };
+    let mut detail = error.trim_end().to_owned();
+    if kind == EngineErrorKind::UrlExpired {
+        detail.push_str(
+            "; the resolved URL expired or access was denied; re-resolve the URL/quality and retry",
+        );
+    } else if kind == EngineErrorKind::HttpNotFound {
+        detail.push_str("; the media URL no longer exists; re-resolve the URL/quality and retry");
+    }
+    let error = pipeline_error(&shared, pipeline, path, kind, detail);
+    set_error(&shared, &error);
+    eprintln!("nova: {role}: {}", error.message);
+}
+
+/// Reads one diagnostic line with a hard memory cap, discarding the tail of an
+/// overlong line so a noisy decoder cannot stall on a full stderr pipe.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    cap: usize,
+) -> io::Result<usize> {
+    line.clear();
+    let read = {
+        let mut limited = reader.take((cap + 1) as u64);
+        limited.read_line(line)?
+    };
+    if read <= cap || line.ends_with('\n') {
+        return Ok(read);
+    }
+    // Consume exactly through the newline: discarding a whole buffered chunk
+    // here would also swallow the next diagnostic line.
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(read),
+        };
+        if available.is_empty() {
+            return Ok(read);
+        }
+        let ended = available.contains(&b'\n');
+        let advance = available
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(available.len(), |position| position + 1);
+        reader.consume(advance);
+        if ended {
+            return Ok(read);
+        }
+    }
+}
+
+fn classify_ffmpeg_error(message: &str) -> EngineErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("forbidden") {
+        EngineErrorKind::UrlExpired
+    } else if lower.contains("404") || lower.contains("not found") {
+        EngineErrorKind::HttpNotFound
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        EngineErrorKind::Tls
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        EngineErrorKind::Timeout
+    } else if lower.contains("could not resolve")
+        || lower.contains("failed to resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+    {
+        EngineErrorKind::Network
+    } else if lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("no such file")
+    {
+        EngineErrorKind::Io
+    } else if lower.contains("unknown decoder")
+        || lower.contains("unsupported codec")
+        || lower.contains("decoder not found")
+    {
+        EngineErrorKind::Unsupported
+    } else if lower.contains("invalid data")
+        || lower.contains("corrupt")
+        || lower.contains("error while decoding")
+    {
+        EngineErrorKind::Corrupt
+    } else {
+        EngineErrorKind::Decode
+    }
+}
+
+fn pipeline_error(
+    shared: &Shared,
+    pipeline: Pipeline,
+    path: &Path,
+    kind: EngineErrorKind,
+    detail: impl Into<String>,
+) -> EngineError {
+    let detail = detail.into();
+    if shared.pending.load(Ordering::SeqCst) > 1 {
+        EngineError::recoverable(
+            kind,
+            format!(
+                "{} decoder for {}: {detail}; continuing with the other pipeline",
+                pipeline.label(),
+                source_display(path)
+            ),
+        )
+    } else {
+        EngineError::fatal(
+            kind,
+            format!(
+                "{} decoder for {}: {detail}; playback stopped",
+                pipeline.label(),
+                source_display(path)
+            ),
+        )
+    }
+}
+
+fn spawn_watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Path) {
+    let path = path.to_owned();
+    if std::thread::Builder::new()
+        .name(format!("nova-{}-watchdog", pipeline.label()))
+        .spawn({
+            let shared = shared.clone();
+            move || watchdog(slot, shared, pipeline, &path)
+        })
+        .is_err()
+    {
+        set_error(
+            &shared,
+            &EngineError::recoverable(
+                EngineErrorKind::Timeout,
+                format!(
+                    "could not start {} decoder watchdog; stall detection is unavailable",
+                    pipeline.label()
+                ),
+            ),
+        );
+    }
+}
+
+fn watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Path) {
+    let index = pipeline.index();
+    let mut last_count = 0;
+    let mut last_progress = Instant::now();
+    let mut exited_at = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        if shared.stop.load(Ordering::SeqCst) || shared.pipeline_stop[index].load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if shared.paused.load(Ordering::SeqCst) {
+            last_count = shared.progress[index].load(Ordering::SeqCst);
+            last_progress = Instant::now();
+            continue;
+        }
+        let count = shared.progress[index].load(Ordering::SeqCst);
+        if count != last_count {
+            last_count = count;
+            last_progress = Instant::now();
+        }
+        let status = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_mut() {
+                Some(child) => match child.as_inner_mut().try_wait() {
+                    Ok(status) => status,
+                    Err(error) => {
+                        set_error(
+                            &shared,
+                            &pipeline_error(
+                                &shared,
+                                pipeline,
+                                path,
+                                EngineErrorKind::Io,
+                                format!("could not check decoder status: {error}"),
+                            ),
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        if let Some(status) = status {
+            if !status.success() {
+                set_error(
+                    &shared,
+                    &pipeline_error(
+                        &shared,
+                        pipeline,
+                        path,
+                        EngineErrorKind::Corrupt,
+                        format!(
+                            "decoder exited with {status}; the media may be corrupt or unsupported"
+                        ),
+                    ),
+                );
+            }
+            exited_at.get_or_insert_with(Instant::now);
+        } else {
+            exited_at = None;
+        }
+        let stuck_after_exit = exited_at.is_some_and(|at| at.elapsed() >= PIPELINE_EXIT_GRACE);
+        let idle = status.is_none() && last_progress.elapsed() >= PIPELINE_IDLE_TIMEOUT;
+        if stuck_after_exit || idle {
+            set_error(
+                &shared,
+                &pipeline_error(
+                    &shared,
+                    pipeline,
+                    path,
+                    EngineErrorKind::Timeout,
+                    if idle {
+                        format!(
+                            "no decoded output for {:.0}s",
+                            PIPELINE_IDLE_TIMEOUT.as_secs_f64()
+                        )
+                    } else {
+                        "decoder exited but its output reader did not finish".to_owned()
+                    },
+                ),
+            );
+            shared.pipeline_stop[index].store(true, Ordering::SeqCst);
+            terminate_child(&slot);
+            finish_pipeline(&shared, pipeline);
+            return;
+        }
+    }
+}
+
+fn set_error(shared: &Shared, error: &EngineError) {
+    let mut slot = shared.stderr.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some(existing) if existing.severity == EngineErrorSeverity::Fatal => {}
+        Some(existing) if error.severity == EngineErrorSeverity::Recoverable => {
+            if !existing.message.contains(&*error.message) {
+                let separator = if existing.message.is_empty() {
+                    ""
+                } else {
+                    "\n"
+                };
+                if existing.message.len() + separator.len() + error.message.len() <= MAX_ERROR_BYTES
+                {
+                    let mut message = String::with_capacity(
+                        existing.message.len() + separator.len() + error.message.len(),
+                    );
+                    message.push_str(&existing.message);
+                    message.push_str(separator);
+                    message.push_str(&error.message);
+                    existing.message = Arc::from(message);
+                }
+            }
+        }
+        Some(existing) => *existing = error.clone(),
+        None => *slot = Some(error.clone()),
+    }
+}
+
+fn atempo_filters(speed: f32) -> Vec<String> {
+    let mut speed = if speed.is_finite() {
+        speed.clamp(0.05, 16.0)
+    } else {
+        1.0
+    };
+    if (speed - 1.0).abs() <= f32::EPSILON {
+        return Vec::new();
+    }
+    let mut filters = Vec::new();
+    while speed > 2.0 {
+        filters.push("atempo=2".into());
+        speed /= 2.0;
+    }
+    while speed < 0.5 {
+        filters.push("atempo=0.5".into());
+        speed *= 2.0;
+    }
+    filters.push(format!("atempo={speed}"));
+    filters
+}
+
+fn spawn_audio_output() -> Result<Box<AudioOut>, String> {
+    let stream = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| {
+        format!("no audio output device is available ({e}); check Windows audio output or disable audio")
+    })?;
+    let mixer = stream.mixer().clone();
+    let player = Arc::new(rodio::Player::connect_new(&mixer));
+    Ok(Box::new(AudioOut {
+        _stream: stream,
+        player,
+    }))
+}
+
+fn ffmpeg_spawn_error(role: &str, path: &Path, error: io::Error) -> EngineError {
+    let lower = error.to_string().to_ascii_lowercase();
+    let (kind, hint) = if error.kind() == io::ErrorKind::NotFound {
+        (
+            EngineErrorKind::Dependency,
+            "FFmpeg was not found; install FFmpeg (including ffprobe) or use the mpv backend",
+        )
+    } else if error.raw_os_error() == Some(193)
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("not executable")
+    {
+        (
+            EngineErrorKind::Dependency,
+            "check that FFmpeg is a valid executable and Nova has permission to run it",
+        )
+    } else {
+        (
+            EngineErrorKind::Io,
+            "check the FFmpeg installation and media permissions",
+        )
+    };
+    EngineError::fatal(
+        kind,
+        format!(
+            "could not start FFmpeg {role} for {}: {error}; {hint}",
+            source_display(path)
+        ),
+    )
+}
+
+fn video_frame_size(width: u32, height: u32) -> Result<usize, EngineError> {
+    if width == 0 || height == 0 {
+        return Err(EngineError::fatal(
+            EngineErrorKind::VideoGeometry,
+            format!("invalid video dimensions {width}x{height}"),
+        ));
+    }
+    let size = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| {
+            EngineError::fatal(
+                EngineErrorKind::VideoGeometry,
+                format!("video dimensions {width}x{height} overflow the RGBA frame size"),
+            )
+        })?;
+    if size > MAX_FRAME_BYTES {
+        return Err(EngineError::fatal(
+            EngineErrorKind::VideoGeometry,
+            format!(
+                "video dimensions {width}x{height} need {size} bytes per frame, above the {MAX_FRAME_BYTES}-byte safety limit"
+            ),
+        ));
+    }
+    Ok(size)
+}
+
+fn terminate_handle(mut child: Box<FfmpegChild>) {
+    // shortcut: local-file ffmpeg is one process; use a Windows Job Object if protocol handlers later spawn descendants.
+    let _ = child.kill();
+    let deadline = Instant::now() + CHILD_TERMINATE_TIMEOUT;
+    loop {
+        match child.as_inner_mut().try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => {
+                // Never hold the UI thread on a platform/process that ignores kill.
+                let _ = std::thread::Builder::new()
+                    .name("nova-ffmpeg-reaper".into())
+                    .spawn(move || {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    });
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn terminate_child(slot: &ChildSlot) {
+    let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(child) = child {
+        terminate_handle(child);
+    }
+}
+
+/// True when ffmpeg + ffprobe can be executed.
+pub fn ffmpeg_available() -> bool {
+    ffmpeg_tools_available()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        atempo_filters, decode_pcm, read_bounded_line, read_chunk, set_error, stderr_reader,
+        video_frame_size, video_reader, EngineError, EngineErrorKind, EngineErrorSeverity, Shared,
+        VideoFormat,
+    };
+    use std::io::{self, Cursor, Read};
+    use std::path::PathBuf;
+    use std::sync::mpsc::sync_channel;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn stderr_ignores_sidecar_info_but_keeps_errors() {
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        let output = b"[info] ffmpeg banner\n[error] invalid filter\n";
+        stderr_reader(
+            std::io::Cursor::new(output),
+            shared.clone(),
+            "video",
+            std::path::Path::new("video.mp4"),
+        );
+        let stored = shared.stderr.lock().unwrap().clone();
+        assert_eq!(
+            stored.as_ref().map(|error| &*error.message),
+            Some("video decoder for video.mp4: [error] invalid filter; playback stopped")
+        );
+    }
+
+    #[test]
+    fn remote_403_is_redacted_and_requests_re_resolution() {
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        let output = b"[error] HTTP error 403 Forbidden for https://user:password@example.test/media.mp4?token=top-secret\r\n";
+        stderr_reader(
+            std::io::Cursor::new(output),
+            shared.clone(),
+            "video",
+            std::path::Path::new("https://user:password@example.test/media.mp4?token=top-secret"),
+        );
+        let stored = shared.stderr.lock().unwrap().clone().expect("403 error");
+        assert_eq!(stored.kind, EngineErrorKind::UrlExpired);
+        assert!(stored.message.contains("re-resolve"));
+        assert!(!stored.message.contains("password"));
+        assert!(!stored.message.contains("top-secret"));
+    }
+
+    #[test]
+    fn partial_reads_keep_the_final_bytes() {
+        let mut input = Cursor::new([1u8, 2, 3, 4, 5]);
+        let mut buffer = [0u8; 8];
+        let chunk = read_chunk(&mut input, &mut buffer);
+        assert_eq!(chunk.filled, 5);
+        assert!(chunk.eof);
+        assert!(chunk.error.is_none());
+        assert_eq!(&buffer[..5], &[1, 2, 3, 4, 5]);
+    }
+
+    struct ErrorAfter(Cursor<Vec<u8>>);
+
+    impl Read for ErrorAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.0.read(buf)?;
+            if read == 0 {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe failed"))
+            } else {
+                Ok(read)
+            }
+        }
+    }
+
+    #[test]
+    fn read_errors_keep_partial_bytes_for_error_reporting() {
+        let mut input = ErrorAfter(Cursor::new(vec![1, 2, 3, 4, 5]));
+        let mut buffer = [0u8; 8];
+        let chunk = read_chunk(&mut input, &mut buffer);
+        assert_eq!(chunk.filled, 5);
+        assert!(!chunk.eof);
+        assert!(chunk
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("pipe failed")));
+    }
+
+    #[test]
+    fn final_partial_pcm_is_truncated_to_complete_stereo_frames() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.extend_from_slice(&2.0f32.to_le_bytes());
+        bytes.extend_from_slice(&3.0f32.to_le_bytes());
+        bytes.push(0xff);
+        let (samples, trailing, invalid) = decode_pcm(&bytes);
+        assert_eq!(samples, [1.0, 2.0]);
+        assert_eq!(trailing, 5);
+        assert_eq!(invalid, 0);
+
+        // A lone f32 is half a stereo frame and cannot be queued.
+        let (samples, trailing, invalid) = decode_pcm(&f32::NAN.to_le_bytes());
+        assert!(samples.is_empty());
+        assert_eq!(trailing, 4);
+        assert_eq!(invalid, 0);
+
+        let mut non_finite = f32::NAN.to_le_bytes().to_vec();
+        non_finite.extend_from_slice(&f32::NAN.to_le_bytes());
+        let (samples, trailing, invalid) = decode_pcm(&non_finite);
+        assert_eq!(samples, [0.0, 0.0]);
+        assert_eq!(trailing, 0);
+        assert_eq!(invalid, 2);
+    }
+
+    #[test]
+    fn bounded_line_read_caps_memory_and_keeps_the_stream_position() {
+        let mut reader = Cursor::new(b"aaaaaaaaaaaaaaaaaaaaaaaa\nnext\n".as_slice());
+        let mut line = String::new();
+        let first = read_bounded_line(&mut reader, &mut line, 8).expect("read bounded line");
+        assert_eq!(first, 9);
+        assert_eq!(line.len(), 9);
+        read_bounded_line(&mut reader, &mut line, 8).expect("read next line");
+        assert_eq!(line, "next\n");
+    }
+
+    #[test]
+    fn video_geometry_rejects_zero_overflow_and_excessive_frames() {
+        assert!(video_frame_size(0, 24).is_err());
+        assert!(video_frame_size(u32::MAX, u32::MAX).is_err());
+        assert!(video_frame_size(32_768, 32_768).is_err());
+        assert_eq!(video_frame_size(64, 48).ok(), Some(64 * 48 * 4));
+    }
+
+    #[test]
+    fn fatal_errors_replace_fallback_warnings() {
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        set_error(
+            &shared,
+            &EngineError::recoverable(EngineErrorKind::Duration, "duration unknown"),
+        );
+        set_error(
+            &shared,
+            &EngineError::fatal(EngineErrorKind::Decode, "decoder failed"),
+        );
+        let stored = shared.stderr.lock().unwrap().clone().expect("error stored");
+        assert_eq!(stored.severity, EngineErrorSeverity::Fatal);
+        assert_eq!(stored.kind, EngineErrorKind::Decode);
+        assert_eq!(stored.message.as_ref(), "decoder failed");
+    }
+
+    fn chained_speed(filters: &[String]) -> f32 {
+        filters
+            .iter()
+            .map(|filter| {
+                filter
+                    .strip_prefix("atempo=")
+                    .unwrap()
+                    .parse::<f32>()
+                    .unwrap()
+            })
+            .product()
+    }
+
+    #[test]
+    fn atempo_stays_in_supported_range() {
+        for requested in [0.05, 0.1, 0.5, 1.0, 2.0, 3.0, 16.0] {
+            let filters = atempo_filters(requested);
+            if requested == 1.0 {
+                assert!(filters.is_empty());
+                continue;
+            }
+            assert!(!filters.is_empty());
+            for filter in &filters {
+                let stage = filter
+                    .strip_prefix("atempo=")
+                    .unwrap()
+                    .parse::<f32>()
+                    .unwrap();
+                assert!((0.5..=2.0).contains(&stage));
+            }
+            assert!((chained_speed(&filters) - requested).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn frame_path_delivers_each_frame_without_stale_bytes() {
+        const FRAMES: usize = 240;
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frame_size = (W * H * 4) as usize;
+        let mut bytes = vec![0x5a_u8; frame_size * FRAMES];
+        for (index, frame) in bytes.chunks_exact_mut(frame_size).enumerate() {
+            frame[0] = (index % 251) as u8;
+        }
+        let (tx, rx) = sync_channel(2);
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        let started = Instant::now();
+        let worker = thread::Builder::new()
+            .name("nova-frame-path-test".into())
+            .spawn(move || {
+                video_reader(
+                    Cursor::new(bytes),
+                    VideoFormat {
+                        width: W,
+                        height: H,
+                        frame_size,
+                        // Effectively no pacing: this exercises the buffer path only.
+                        fps: 60_000.0,
+                    },
+                    shared,
+                    tx,
+                    PathBuf::from("frame-path-test"),
+                );
+            })
+            .expect("spawn frame path reader");
+
+        let mut received = 0;
+        while let Ok(frame) = rx.recv() {
+            assert_eq!((frame.width, frame.height), (W, H));
+            assert_eq!(frame.rgba.len(), frame_size);
+            assert_eq!(frame.rgba[0], (received % 251) as u8);
+            assert!(frame.rgba[1..].iter().all(|&byte| byte == 0x5a));
+            received += 1;
+        }
+        worker.join().expect("frame path reader");
+        assert_eq!(received, FRAMES);
+        let elapsed = started.elapsed();
+        eprintln!("nova engine: {FRAMES} frames through the frame path in {elapsed:?}");
+        if let Ok(budget) = std::env::var("NOVA_FRAME_PATH_BUDGET_MS") {
+            let budget: u128 = budget.parse().expect("NOVA_FRAME_PATH_BUDGET_MS");
+            assert!(
+                elapsed.as_millis() <= budget,
+                "frame path took {elapsed:?}, budget {budget} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn large_frame_path_timing() {
+        const FRAMES: u64 = 30;
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        let frame_size = (W * H * 4) as usize;
+        let (tx, rx) = sync_channel(1);
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        let started = Instant::now();
+        let worker = thread::Builder::new()
+            .name("nova-large-frame-test".into())
+            .spawn(move || {
+                video_reader(
+                    io::repeat(0x5a).take(frame_size as u64 * FRAMES),
+                    VideoFormat {
+                        width: W,
+                        height: H,
+                        frame_size,
+                        fps: 60_000.0,
+                    },
+                    shared,
+                    tx,
+                    PathBuf::from("large-frame-test"),
+                );
+            })
+            .expect("spawn large frame reader");
+
+        let mut received = 0;
+        while let Ok(frame) = rx.recv() {
+            assert_eq!(frame.rgba.len(), frame_size);
+            assert_eq!(frame.rgba[0], 0x5a);
+            received += 1;
+        }
+        worker.join().expect("large frame reader");
+        assert_eq!(received, FRAMES as usize);
+        let elapsed = started.elapsed();
+        eprintln!("nova engine: {FRAMES} {W}x{H} frames in {elapsed:?}");
+        if let Ok(budget) = std::env::var("NOVA_LARGE_FRAME_BUDGET_MS") {
+            let budget: u128 = budget.parse().expect("NOVA_LARGE_FRAME_BUDGET_MS");
+            assert!(
+                elapsed.as_millis() <= budget,
+                "large frame path took {elapsed:?}, budget {budget} ms"
+            );
+        }
+    }
+}

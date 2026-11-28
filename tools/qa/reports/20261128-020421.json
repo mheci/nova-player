@@ -1,0 +1,221 @@
+{
+  "run_stamp": "20261128-020421",
+  "command": "Run",
+  "suite": "Settings",
+  "backend": "Native",
+  "configuration": "Debug",
+  "executable": "C:\\Users\\ash\\Vibes\\nova-player\\target\\debug\\nova-player.exe",
+  "executable_sha256": "9B1B524CA26E5D6DB30408A232689B52D4BD672A2ACC0E3529CC03AFE07E7673",
+  "media": "C:\\Users\\ash\\AppData\\Local\\Temp\\nova-long.mp4",
+  "virtual_desktop": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+  "monitor": "\\\\.\\DISPLAY2",
+  "monitor_bounds": {
+    "X": 2560,
+    "Y": 217,
+    "Width": 1920,
+    "Height": 1080,
+    "Right": 4480,
+    "Bottom": 1297
+  },
+  "monitor_work_area": {
+    "X": 2560,
+    "Y": 217,
+    "Width": 1920,
+    "Height": 1048,
+    "Right": 4480,
+    "Bottom": 1265
+  },
+  "display_policy": "DISPLAY2 only; no PRIMARY fallback; bounds-checked input and screenshots",
+  "config_original_existed": true,
+  "config_restored": true,
+  "config_original_sha256": "9F8AA20B6D29A908E5F2B5B8F10F00F76101B954D480838AE121611AAFC1A8CB",
+  "config_restored_sha256": "9F8AA20B6D29A908E5F2B5B8F10F00F76101B954D480838AE121611AAFC1A8CB",
+  "build": "Build skipped by -SkipBuild.",
+  "cleanup": " Launched owned nova-player PID 8580 on \\\\.\\DISPLAY2. Focus handed back to the pre-run foreground window. Owned process trees closed; no nova-player/mpv strays detected.",
+  "summary": {
+    "manual": 0,
+    "blocked": 0,
+    "fail": 0,
+    "skip": 0,
+    "pass": 12
+  },
+  "results": [
+    {
+      "id": "Native.SET.OPEN-SECTIONS",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:26.0151727+02:00",
+      "duration_ms": 1113,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "OSC settings opens Backend, Playback and Appearance sections.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020425-826-DISPLAY2-Native-settings-sections.png"
+      ]
+    },
+    {
+      "id": "Native.SET.ENGINE-CHOICE",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:26.9448651+02:00",
+      "duration_ms": 923,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "Engine combo opens and another backend can be selected.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020426-415-DISPLAY2-Native-engine-dropdown.png"
+      ]
+    },
+    {
+      "id": "Native.SET.MPV-PATH-TEXT",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:28.4717698+02:00",
+      "duration_ms": 1525,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "mpv path text field accepts the known mpv executable path.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": []
+    },
+    {
+      "id": "Native.SET.PLAYBACK-SLIDERS-FLAGS",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:34.4161242+02:00",
+      "duration_ms": 5943,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "Volume/speed/subtitle sliders and playback flags are interactive.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020434-264-DISPLAY2-Native-settings-playback-controls.png"
+      ]
+    },
+    {
+      "id": "Native.SET.LANGUAGE-TEXT",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:37.4897411+02:00",
+      "duration_ms": 3072,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "Preferred audio/subtitle text fields accept input.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": []
+    },
+    {
+      "id": "Native.SET.APPEARANCE",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:40.4903964+02:00",
+      "duration_ms": 2999,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "Appearance flags and OSC auto-hide slider are interactive.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020440-354-DISPLAY2-Native-settings-appearance.png"
+      ]
+    },
+    {
+      "id": "Native.SET.SAVE",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:41.0154593+02:00",
+      "duration_ms": 524,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "Save settings persists native text/slider/flag edits.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020440-491-DISPLAY2-Native-settings-before-save.png"
+      ]
+    },
+    {
+      "id": "Native.SET.SEARCH-NOMATCH",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:43.4820410+02:00",
+      "duration_ms": 2465,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "mpv option search filters to no matches without hanging.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020441-711-DISPLAY2-Native-settings-advanced-open.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020443-348-DISPLAY2-Native-settings-search-empty.png"
+      ]
+    },
+    {
+      "id": "Native.SET.MPV-FLAG-RESET",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:47.0517316+02:00",
+      "duration_ms": 3568,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "A flag option toggles, auto-saves, and its reset removes the value.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020445-011-DISPLAY2-Native-mpv-flag-row.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020445-823-DISPLAY2-Native-mpv-flag-after-toggle.png"
+      ]
+    },
+    {
+      "id": "Native.SET.MPV-TEXT-RESET",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:51.3437240+02:00",
+      "duration_ms": 4291,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "A text option accepts input, auto-saves, and reset removes it.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020450-110-DISPLAY2-Native-mpv-text-after-type.png"
+      ]
+    },
+    {
+      "id": "Native.SET.MPV-CHOICE",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:54.6521643+02:00",
+      "duration_ms": 3307,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "2720,291,1600,900",
+      "expected": "A choice option changes and auto-saves.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": [
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020453-274-DISPLAY2-Native-settings-mpv-choice-open.png",
+        "C:\\Users\\ash\\Vibes\\nova-player\\tools\\qa\\shots\\20261128-020421\\020453-800-DISPLAY2-Native-settings-mpv-choice.png"
+      ]
+    },
+    {
+      "id": "Native.SET.CLOSE",
+      "status": "PASS",
+      "suite": "Settings",
+      "backend": "Native",
+      "timestamp": "2026-11-28T02:04:55.6186970+02:00",
+      "duration_ms": 959,
+      "resolution": "\\\\.\\DISPLAY2 1920x1080 at 2560,217",
+      "window_rect": "",
+      "expected": "Settings close button/Escape and app close remain responsive.",
+      "evidence": "Observed expected result; see screenshots/settings evidence.",
+      "screenshots": []
+    }
+  ]
+}
