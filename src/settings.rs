@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use egui::RichText;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Engine;
 use crate::mpv_options::MPV_OPTIONS;
+use crate::mpv_scripts::ScriptConfig;
 use crate::ytdlp::{Quality, YtdlpConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -63,6 +65,11 @@ pub struct Settings {
     pub screenshot_dir: Option<PathBuf>,
     // ---- complete mpv option surface; key = mpv option name without `--`, value = raw string
     pub mpv: BTreeMap<String, String>,
+    /// User-selected Lua scripts and script-opts. Loaded by the mpv backend only.
+    pub scripts: ScriptConfig,
+    /// Forward keys Nova did not consume to mpv scripts. Off by default: script
+    /// bindings can collide with Nova's own shortcuts.
+    pub forward_unmatched_keys: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +97,8 @@ impl Default for Settings {
             subtitle_scale: 1.0,
             screenshot_dir: None,
             mpv: BTreeMap::new(),
+            scripts: ScriptConfig::default(),
+            forward_unmatched_keys: false,
         }
     }
 }
@@ -312,6 +321,8 @@ pub struct SettingsUi {
     pub show_advanced_mpv: bool,
     /// Set when any control changed; the app debounces the disk write.
     pub dirty: bool,
+    /// Last rejected script file or option, shown until the next successful edit.
+    pub script_error: Option<String>,
 }
 
 /// Label above the field in narrow panels; side-by-side when there is room.
@@ -464,6 +475,174 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, st: &mut SettingsUi, close: &mu
             ui.add(egui::Slider::new(&mut s.osc_autohide_secs, 0.5..=10.0));
         });
     });
+
+    // Collapsed by default: the virtualised option table must stay reachable in
+    // a narrow panel. Nothing here writes to disk; the app debounces `dirty`.
+    egui::CollapsingHeader::new(format!("mpv Lua scripts ({})", s.scripts.files.len()))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mpv_backend = matches!(
+                crate::playback::resolve_backend(s),
+                Ok(crate::playback::Resolved::Mpv(_))
+            );
+            if !mpv_backend {
+                ui.label(
+                    RichText::new("Lua scripts need the mpv backend (select mpv, or Auto with mpv installed).")
+                        .small()
+                        .color(crate::theme::ACCENT),
+                );
+            }
+            ui.label(
+                RichText::new("Scripts run arbitrary code with Nova's privileges. Add only files you trust; Nova never downloads scripts.")
+                    .small()
+                    .color(crate::theme::DIM),
+            );
+            ui.add_enabled(
+                mpv_backend,
+                egui::Checkbox::new(
+                    &mut s.forward_unmatched_keys,
+                    "Forward unmatched keys to mpv scripts",
+                ),
+            )
+            .on_hover_text(
+                "Off by default. Script bindings can collide with Nova shortcuts; text fields, menus and panels never forward.",
+            );
+            if let Some(error) = &st.script_error {
+                ui.label(RichText::new(error).small().color(crate::theme::ACCENT));
+            }
+
+            let entries = crate::mpv_scripts::script_entries(&s.scripts);
+            let mut toggle: Option<(PathBuf, bool)> = None;
+            let mut remove: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("lua-scripts")
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    if entries.is_empty() {
+                        ui.label(RichText::new("No scripts added.").small().color(crate::theme::DIM));
+                    }
+                    for (index, entry) in entries.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let mut enabled = entry.enabled;
+                            if ui
+                                .add_enabled(mpv_backend, egui::Checkbox::new(&mut enabled, ""))
+                                .changed()
+                            {
+                                toggle = Some((entry.path.clone(), enabled));
+                            }
+                            let name = entry
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| entry.path.to_string_lossy().into_owned());
+                            let mut hover = entry.path.to_string_lossy().into_owned();
+                            if let Some(error) = &entry.error {
+                                hover.push('\n');
+                                hover.push_str(error);
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(name).monospace().small()).truncate(),
+                            )
+                            .on_hover_text(hover);
+                            if entry.missing {
+                                ui.label(RichText::new("missing").small().color(crate::theme::ACCENT));
+                            } else if entry.error.is_some() {
+                                ui.label(RichText::new("invalid").small().color(crate::theme::ACCENT));
+                            } else if !entry.enabled {
+                                ui.label(RichText::new("off").small().color(crate::theme::DIM));
+                            }
+                            if ui
+                                .small_button(crate::theme::icons::CLOSE)
+                                .on_hover_text("Remove script")
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                        });
+                    }
+                });
+            if let Some((path, enabled)) = toggle {
+                crate::mpv_scripts::set_enabled(&mut s.scripts, &path, enabled);
+            }
+            if let Some(index) = remove {
+                let path = s.scripts.files.remove(index);
+                crate::mpv_scripts::set_enabled(&mut s.scripts, &path, true);
+                st.script_error = None;
+            }
+            if ui
+                .add_enabled(mpv_backend, egui::Button::new("Add .lua file…"))
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Lua script", &["lua"])
+                    .set_title("Add mpv Lua script")
+                    .pick_file()
+                {
+                    match crate::mpv_scripts::add_script_file(&mut s.scripts, &path) {
+                        Ok(_) => st.script_error = None,
+                        Err(e) => st.script_error = Some(e.to_string()),
+                    }
+                }
+            }
+
+            ui.separator();
+            ui.label(RichText::new("script-opts (prefix keys with the script name)").small());
+            ui.label(
+                RichText::new("keys: letters, digits, -, _, . · values: no control characters")
+                    .small()
+                    .color(crate::theme::DIM),
+            );
+            let mut remove_option = None;
+            egui::ScrollArea::vertical()
+                .id_salt("lua-script-options")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    if s.scripts.script_options.is_empty() {
+                        ui.label(RichText::new("No options.").small().color(crate::theme::DIM));
+                    }
+                    for (index, option) in s.scripts.script_options.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut option.key)
+                                    .desired_width(ui.available_width() * 0.38)
+                                    .hint_text("key"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut option.value)
+                                    .desired_width(ui.available_width())
+                                    .hint_text("value"),
+                            );
+                            if ui.small_button("×").on_hover_text("Remove option").clicked() {
+                                remove_option = Some(index);
+                            }
+                        });
+                    }
+                });
+            if let Some(index) = remove_option {
+                s.scripts.script_options.remove(index);
+            }
+            if ui.small_button("Add option").clicked() {
+                let mut n = s.scripts.script_options.len() + 1;
+                while s
+                    .scripts
+                    .script_options
+                    .iter()
+                    .any(|o| o.key == format!("option{n}"))
+                {
+                    n += 1;
+                }
+                s.scripts.script_options.push(crate::mpv_scripts::ScriptOption {
+                    key: format!("option{n}"),
+                    value: String::new(),
+                });
+            }
+            if let Err(e) = crate::mpv_scripts::encode_script_options(&s.scripts.script_options) {
+                ui.label(RichText::new(e.to_string()).small().color(crate::theme::ACCENT));
+            }
+        });
 
     // ---------------- complete mpv surface (virtualised) ----------------
     egui::CollapsingHeader::new(format!("mpv options ({} documented)", MPV_OPTIONS.len()))
@@ -774,6 +953,56 @@ mod tests {
         settings.volume = 0.7;
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).volume, 0.7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lua_script_settings_round_trip_and_default_to_off() {
+        let defaults = Settings::default();
+        assert!(!defaults.forward_unmatched_keys);
+        assert!(defaults.scripts.files.is_empty());
+
+        let mut settings = Settings {
+            forward_unmatched_keys: true,
+            ..Settings::default()
+        };
+        settings
+            .scripts
+            .files
+            .push(PathBuf::from(r"C:\Scripts\a.lua"));
+        settings
+            .scripts
+            .disabled_scripts
+            .insert(PathBuf::from(r"C:\Scripts\b.lua"));
+        settings
+            .scripts
+            .script_options
+            .push(crate::mpv_scripts::ScriptOption {
+                key: "a-label".into(),
+                value: "x,y".into(),
+            });
+        let dir = temp_dir("lua");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(
+            loaded.forward_unmatched_keys,
+            settings.forward_unmatched_keys
+        );
+        assert_eq!(loaded.scripts, settings.scripts);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_without_script_fields_load_as_empty_and_off() {
+        let dir = temp_dir("legacy");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"volume":0.5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5);
+        assert!(!loaded.forward_unmatched_keys);
+        assert!(loaded.scripts.files.is_empty());
+        assert!(loaded.scripts.script_options.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

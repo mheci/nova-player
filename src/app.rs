@@ -12,6 +12,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::diag;
 use crate::engine;
+use crate::mpv_scripts::KeyForwardingPolicy;
 use crate::playback::{self, Playback};
 use crate::player::{self, Playlist};
 use crate::settings::{self, BackendKind, Settings, SettingsUi};
@@ -587,11 +588,13 @@ impl NovaPlayer {
             return;
         }
         let mut actions: Vec<Action> = Vec::new();
+        let mut consumed: Vec<(egui::Key, egui::Modifiers)> = Vec::new();
         let fullscreen = self.fullscreen;
         let show_settings = self.show_settings;
         ctx.input_mut(|i| {
             let mut push = |a: Action, key: egui::Key, mods: egui::Modifiers| {
                 if i.key_pressed(key) && i.modifiers == mods {
+                    consumed.push((key, mods));
                     actions.push(a);
                 }
             };
@@ -641,19 +644,66 @@ impl NovaPlayer {
             ];
             for (n, key) in pct_keys.iter().enumerate() {
                 if i.key_pressed(*key) && i.modifiers == none {
+                    consumed.push((*key, none));
                     actions.push(Action::SeekPercent((n as f64 + 1.0) * 0.1));
                 }
             }
             if i.key_pressed(egui::Key::Escape) {
                 if fullscreen {
+                    consumed.push((egui::Key::Escape, i.modifiers));
                     actions.push(Action::Fullscreen);
                 } else if show_settings {
+                    consumed.push((egui::Key::Escape, i.modifiers));
                     actions.push(Action::ToggleSettings);
                 }
             }
         });
         for a in actions {
             self.run_action(a, ctx);
+        }
+        self.forward_unconsumed_keys(ctx, &consumed);
+    }
+
+    /// Only after Nova's own shortcuts have claimed their keys. A key press is
+    /// forwarded once, never on repeat, and never while UI owns keyboard input.
+    fn forward_unconsumed_keys(
+        &mut self,
+        ctx: &egui::Context,
+        consumed: &[(egui::Key, egui::Modifiers)],
+    ) {
+        if !forwarding_guard(
+            self.settings.forward_unmatched_keys,
+            self.playback.as_ref().is_some_and(Playback::is_mpv),
+            ctx.egui_wants_keyboard_input()
+                || self.show_settings
+                || self.show_playlist
+                || self.volume_popup
+                || self.url_ui.is_active()
+                || egui::Popup::is_any_open(ctx),
+        ) {
+            return;
+        }
+        let policy = KeyForwardingPolicy {
+            enabled: true,
+            mpv_active: true,
+            video_focused: true,
+        };
+        let names: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| {
+                    let egui::Event::Key { key, modifiers, .. } = event else {
+                        return None;
+                    };
+                    let used = consumed.iter().any(|(k, m)| k == key && m == modifiers);
+                    policy.map_unconsumed_egui_event(event, used).ok().flatten()
+                })
+                .collect()
+        });
+        for name in names {
+            if let Some(p) = &mut self.playback {
+                p.keypress(&name);
+            }
         }
     }
 
@@ -691,6 +741,12 @@ impl NovaPlayer {
             Action::ToggleSettings => self.show_settings = !self.show_settings,
         }
     }
+}
+
+/// Cheap, testable gate: scripts never receive keys unless forwarding is on,
+/// mpv owns playback, and no text field, modal, panel or menu owns input.
+fn forwarding_guard(enabled: bool, mpv_active: bool, ui_blocked: bool) -> bool {
+    enabled && mpv_active && !ui_blocked
 }
 
 enum Action {
@@ -1897,6 +1953,14 @@ mod tests {
         assert_eq!(&args[args.len() - 2..], ["--ytdl-format=720", "--vid=no"]);
         assert!(!args.iter().any(|arg| arg.contains("example.com")));
         assert!(!args.iter().any(|arg| arg == "--"));
+    }
+
+    #[test]
+    fn key_forwarding_requires_opt_in_mpv_and_unblocked_ui() {
+        assert!(!forwarding_guard(false, true, false));
+        assert!(!forwarding_guard(true, false, false));
+        assert!(!forwarding_guard(true, true, true));
+        assert!(forwarding_guard(true, true, false));
     }
 
     #[test]
