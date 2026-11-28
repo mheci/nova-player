@@ -1,10 +1,19 @@
 # Backdrop blur for the floating HUD — research notes
 
-Read-only research, 2026-11-28. No source changes were made. Findings are from the
-current tree (`src/app.rs`, `src/theme.rs`, `src/win32.rs`, `src/main.rs`,
-`src/playback.rs`, `src/mpv.rs`, `Cargo.toml`) plus the linked vendor docs.
-Items marked **[unverified]** were not exercised in this session (no GUI/launch
-was allowed) and need a small spike before commitment.
+Research, 2026-11-28. Findings are from the tree at that time (`src/app.rs`,
+`src/theme.rs`, `src/win32.rs`, `src/main.rs`, `src/playback.rs`, `src/mpv.rs`,
+`Cargo.toml`) plus the linked vendor docs. Items marked **[unverified]** were
+not exercised in that session (no GUI/launch was allowed).
+
+**Implementation status (branch `agent/feat-ui-popout`, 2026-11-29):** option B
+was implemented for native — `blurred_hud_image` now area-downsamples to 48 px
+and applies two separable 7-tap box passes, painted at 220/255 opacity over a
+112/255 dark fill, invalidated on seek/open. Option A (GPU Gaussian) was not
+needed. For mpv, option C (Lua `screenshot-raw`) was **not** implemented: it
+requires the independent, unverified Z-order flip of step 2 before any blurred
+frame could be seen above mpv's topmost HWND. mpv therefore keeps the honest
+acrylic approximation described in §1/§3. All GUI appearance remains
+**unverified** on this branch (headless/static verification only).
 
 ## 1. What the app does today
 

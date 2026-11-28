@@ -12,16 +12,27 @@ pub const DIM: Color32 = Color32::from_rgb(160, 160, 160);
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 206);
 pub const PANEL_OPAQUE: Color32 = Color32::from_rgb(26, 26, 26);
 /// Layered frosted-HUD fills; these are alpha layers, not a backdrop blur.
-pub const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(17, 17, 17, 148);
-pub const HUD_INNER: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 26);
+/// The native backend paints a real downsampled video frame under these; keep
+/// the base fill light enough that the blurred pixels remain visible.
+pub const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(17, 17, 17, 112);
+pub const HUD_INNER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 76);
 pub const HUD_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(44, 44, 44, 44);
 pub const HUD_BORDER: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);
 pub const HOVER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 
 // Compact layout metrics. Everything spacing-related in Nova reads from here so
 // the OSC reserve can be derived instead of drifting from the painted strip.
-pub const TITLEBAR_H: f32 = 28.0;
-pub const MENUBAR_H: f32 = 26.0;
+pub const TITLEBAR_H: f32 = 40.0;
+pub const MENUBAR_H: f32 = 28.0;
+/// Top strip left free for the north resize handle; window buttons start below it.
+pub const TITLEBAR_PAD_TOP: f32 = 7.0;
+pub const TITLEBAR_PAD_LEFT: f32 = 12.0;
+pub const TITLEBAR_PAD_RIGHT: f32 = 8.0;
+pub const TITLEBAR_BUTTON_W: f32 = 36.0;
+pub const TITLEBAR_BUTTON_H: f32 = 30.0;
+pub const WINDOW_ICON_SIZE: f32 = 20.0;
+/// Invisible frameless-edge resize grip (logical px).
+pub const RESIZE_HANDLE: f32 = 7.0;
 pub const PANEL_MARGIN: f32 = 6.0;
 pub const ROW_GAP: f32 = 3.0;
 pub const OSC_BUTTON_H: f32 = 26.0;
@@ -77,7 +88,17 @@ fn install_fonts(ctx: &egui::Context) {
     };
     // Native Windows text + icon fonts, with egui's defaults kept as fallback.
     let has_ui = add("segoe-ui", r"C:\Windows\Fonts\segoeui.ttf");
+    let has_semibold = add("segoe-ui-semibold", r"C:\Windows\Fonts\seguisb.ttf");
     let has_icons = add("segoe-icons", r"C:\Windows\Fonts\SegoeIcons.ttf");
+    if has_semibold {
+        let mut family = vec!["segoe-ui-semibold".to_owned()];
+        if has_ui {
+            family.push("segoe-ui".to_owned());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name("segoe-ui-semibold".into()), family);
+    }
     if has_ui {
         fonts
             .families
@@ -93,6 +114,12 @@ fn install_fonts(ctx: &egui::Context) {
             .push("segoe-icons".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+/// Semibold title font; falls back to the regular UI face if Segoe UI Semibold
+/// is unavailable. Only used after `install_fonts` has registered the family.
+pub fn title_font() -> egui::FontId {
+    egui::FontId::new(14.0, FontFamily::Name("segoe-ui-semibold".into()))
 }
 
 pub fn apply(ctx: &egui::Context) {

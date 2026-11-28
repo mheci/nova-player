@@ -59,6 +59,8 @@ pub struct NovaPlayer {
     pending_open: Option<PathBuf>,
     playlist: Playlist,
     texture: Option<egui::TextureHandle>,
+    /// 20x20 Nova icon for the custom titlebar (the taskbar icon is set in main.rs).
+    icon: Option<egui::TextureHandle>,
     /// Real (downsampled) video-frame backdrop for the native HUD; never used for mpv.
     hud_blur: Option<egui::TextureHandle>,
     last_hud_blur: Instant,
@@ -99,7 +101,16 @@ pub struct NovaPlayer {
 }
 
 impl NovaPlayer {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let icon_img = egui::ColorImage::from_rgba_unmultiplied(
+            [256, 256],
+            include_bytes!("../assets/nova.rgba"),
+        );
+        let icon = Some(cc.egui_ctx.load_texture(
+            "nova-window-icon",
+            icon_img,
+            egui::TextureOptions::LINEAR,
+        ));
         let settings = Settings::load();
         let backup_notice = settings_backup_notice();
         let had_notice = backup_notice.is_some();
@@ -114,6 +125,7 @@ impl NovaPlayer {
             pending_open: None,
             playlist: Playlist::default(),
             texture: None,
+            icon,
             hud_blur: None,
             last_hud_blur: Instant::now(),
             paused: false,
@@ -524,6 +536,8 @@ impl NovaPlayer {
 
     fn seek_to(&mut self, at: f64) {
         self.eof_handled = false;
+        // Drop the old blurred backdrop so the HUD cannot show a stale frame.
+        self.hud_blur = None;
         if let Some(p) = &mut self.playback {
             let at = at.clamp(0.0, p.duration().max(0.0));
             p.seek(at);
@@ -811,8 +825,8 @@ impl eframe::App for NovaPlayer {
                 if let RawWindowHandle::Win32(w) = handle.as_raw() {
                     let hwnd = HWND(w.hwnd.get() as *mut core::ffi::c_void);
                     self.parent_hwnd = Some(hwnd);
-                    if !self.mica_applied && self.settings.mica {
-                        crate::win32::apply_mica(hwnd);
+                    if !self.mica_applied {
+                        crate::win32::apply_window_chrome(hwnd, self.settings.mica);
                         self.mica_applied = true;
                     }
                 }
@@ -829,6 +843,9 @@ impl eframe::App for NovaPlayer {
                     self.pending_url_play = None;
                     self.play_url(request);
                 }
+            }
+            if let (Some(hwnd), false) = (self.parent_hwnd, self.fullscreen) {
+                crate::win32::ensure_resizable(hwnd);
             }
         }
 
@@ -955,32 +972,73 @@ impl eframe::App for NovaPlayer {
         if !self.fullscreen {
             egui::Panel::top("titlebar")
                 .exact_size(theme::TITLEBAR_H)
-                .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin {
+                            left: theme::TITLEBAR_PAD_LEFT as i8,
+                            right: theme::TITLEBAR_PAD_RIGHT as i8,
+                            top: theme::TITLEBAR_PAD_TOP as i8,
+                            bottom: 0,
+                        }),
+                )
                 .show(root, |ui| {
                     let bar = ui.max_rect();
-                    let mut controls_right = bar.max.x;
-                    ui.horizontal_centered(|ui| {
-                        ui.label(
-                            RichText::new(theme::icons::VIDEO)
-                                .small()
-                                .color(theme::ACCENT),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} — Nova Player", self.title))
-                                .small()
-                                .color(theme::TEXT),
-                        );
-                        controls_right = ui
-                            .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let icon = |s: &str| RichText::new(s).size(12.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(icon(theme::icons::CLOSE))
-                                            .frame(false)
-                                            .min_size(Vec2::splat(theme::OSC_BUTTON_H)),
-                                    )
-                                    .clicked()
-                                {
+                    let icon = |s: &str| RichText::new(s).size(15.0);
+                    let button_size = Vec2::new(theme::TITLEBAR_BUTTON_W, theme::TITLEBAR_BUTTON_H);
+                    // One horizontal row: a real icon texture, an ellipsizing
+                    // title/subtitle, then the window controls. The truncating
+                    // label yields space to the right-hand cluster instead of
+                    // clipping long media titles.
+                    let controls_right = ui
+                        .horizontal_centered(|ui| {
+                            if let Some(tex) = &self.icon {
+                                ui.add(
+                                    egui::Image::from_texture((
+                                        tex.id(),
+                                        Vec2::splat(theme::WINDOW_ICON_SIZE),
+                                    ))
+                                    .corner_radius(5),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &self.title,
+                                0.0,
+                                egui::text::TextFormat {
+                                    font_id: theme::title_font(),
+                                    color: theme::TEXT,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                "  — Nova Player",
+                                0.0,
+                                egui::text::TextFormat {
+                                    font_id: egui::FontId::proportional(13.0),
+                                    color: theme::DIM,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(egui::Label::new(job).truncate());
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let close_clicked = ui
+                                    .scope(|ui| {
+                                        ui.visuals_mut().widgets.hovered.fg_stroke.color =
+                                            theme::ERROR;
+                                        ui.visuals_mut().widgets.active.fg_stroke.color =
+                                            theme::ERROR;
+                                        ui.add(
+                                            egui::Button::new(icon(theme::icons::CLOSE))
+                                                .min_size(button_size),
+                                        )
+                                        .on_hover_text("Close")
+                                        .clicked()
+                                    })
+                                    .inner;
+                                if close_clicked {
                                     self.save_resume();
                                     self.save_settings_now();
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -992,11 +1050,8 @@ impl eframe::App for NovaPlayer {
                                     theme::icons::MAXIMIZE
                                 };
                                 if ui
-                                    .add(
-                                        egui::Button::new(icon(max_icon))
-                                            .frame(false)
-                                            .min_size(Vec2::splat(theme::OSC_BUTTON_H)),
-                                    )
+                                    .add(egui::Button::new(icon(max_icon)).min_size(button_size))
+                                    .on_hover_text(if maxed { "Restore" } else { "Maximize" })
                                     .clicked()
                                 {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
@@ -1004,26 +1059,26 @@ impl eframe::App for NovaPlayer {
                                 if ui
                                     .add(
                                         egui::Button::new(icon(theme::icons::MINIMIZE))
-                                            .frame(false)
-                                            .min_size(Vec2::splat(theme::OSC_BUTTON_H)),
+                                            .min_size(button_size),
                                     )
+                                    .on_hover_text("Minimize")
                                     .clicked()
                                 {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                                 }
-                                ui.min_rect()
+                                ui.min_rect().min.x
                             })
                             .inner
-                            .min
-                            .x;
-                    });
-                    // The drag region is measured from the buttons, not a guessed width.
-                    let drag_rect = Rect::from_min_max(
+                        })
+                        .inner;
+                    let title_rect = Rect::from_min_max(
                         bar.min,
-                        Pos2::new((controls_right - 2.0).max(bar.min.x), bar.max.y),
+                        Pos2::new((controls_right - 8.0).max(bar.min.x), bar.max.y),
                     );
+                    // Drag region is measured from the button cluster; the buttons
+                    // themselves stay interactive.
                     let resp = ui.interact(
-                        drag_rect,
+                        title_rect,
                         egui::Id::unique("titlebar-drag"),
                         Sense::click_and_drag(),
                     );
@@ -1042,7 +1097,12 @@ impl eframe::App for NovaPlayer {
                 .frame(
                     egui::Frame::NONE
                         .fill(theme::PANEL)
-                        .inner_margin(egui::Margin::symmetric(theme::PANEL_MARGIN as i8, 1)),
+                        .inner_margin(egui::Margin {
+                            left: theme::TITLEBAR_PAD_LEFT as i8,
+                            right: theme::TITLEBAR_PAD_RIGHT as i8,
+                            top: 1,
+                            bottom: 1,
+                        }),
                 )
                 .show(root, |ui| {
                     egui::MenuBar::new().ui(ui, |ui| {
@@ -1194,64 +1254,8 @@ impl eframe::App for NovaPlayer {
                 });
         }
 
-        // ================= settings side panel =================
-        if self.show_settings {
-            egui::Panel::right("settings")
-                .resizable(true)
-                .default_size(380.0)
-                .min_size(300.0)
-                // Bottom margin keeps option rows above the docked OSC strip.
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme::PANEL_OPAQUE)
-                        .inner_margin(egui::Margin {
-                            left: theme::PANEL_MARGIN as i8,
-                            right: theme::PANEL_MARGIN as i8,
-                            top: theme::PANEL_MARGIN as i8,
-                            bottom: 64,
-                        }),
-                )
-                .show(root, |ui| {
-                    let before = (
-                        self.settings.volume,
-                        self.settings.muted,
-                        self.settings.subtitles,
-                    );
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    settings::show(
-                        ui,
-                        &mut self.settings,
-                        &mut self.settings_ui,
-                        &mut self.show_settings,
-                    );
-                    if self.settings_ui.dirty {
-                        self.settings_ui.dirty = false;
-                        self.settings_changed(); // debounced disk write
-                    }
-                    // native controls apply live; mpv option-table edits load on next file
-                    self.volume = self.settings.volume;
-                    self.muted = self.settings.muted;
-                    let changed = before
-                        != (
-                            self.settings.volume,
-                            self.settings.muted,
-                            self.settings.subtitles,
-                        );
-                    if changed {
-                        self.volume_pending = Some(self.volume);
-                        if let Some(p) = &mut self.playback {
-                            p.set_muted(self.muted);
-                            p.set_subtitles(self.settings.subtitles);
-                        }
-                    }
-                    if self.speed != self.settings.speed {
-                        self.speed = self.settings.speed.clamp(0.05, 16.0);
-                        if let Some(p) = &mut self.playback {
-                            p.set_speed(self.speed);
-                        }
-                    }
-                });
-        }
+        // Settings is an entire pop-out sheet, drawn last in `ui()`; the old
+        // right-hand panel is gone, so the video canvas owns the full width.
 
         // ================= video canvas =================
         // Keep the mpv overlay out of the OSC's footprint (and out of its way in
@@ -1377,9 +1381,11 @@ impl eframe::App for NovaPlayer {
                 }
             });
 
-        // place mpv's video overlay exactly over the canvas
+        // Place mpv's video overlay exactly over the canvas. While the settings
+        // pop-out is open the overlay is hidden so its topmost HWND cannot cover
+        // or steal input from the pop-out; it is restored automatically next frame.
         if let (Some(child), Some(parent)) = (self.video_child, self.parent_hwnd) {
-            if mpv_mode {
+            if mpv_mode && !self.show_settings {
                 let r = central.response.rect;
                 let canvas = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - hud_band));
                 let ppp = ctx.pixels_per_point();
@@ -1398,22 +1404,29 @@ impl eframe::App for NovaPlayer {
         }
 
         // ================= on-screen controls (OSC) =================
-        // Side panels reserve space from the right; keep the pill inside the
-        // unobstructed video area instead of drawing across the panels.
-        let right_panel_width = if self.show_settings {
-            380.0
-        } else if self.show_playlist && !self.fullscreen {
+        // The playlist reserves space from the right; the settings pop-out is a
+        // full-window sheet instead, so no width is reserved for it. The HUD is
+        // suppressed entirely while the pop-out is open so it cannot overlap it.
+        let right_panel_width = if self.show_playlist && !self.fullscreen {
             220.0
         } else {
             0.0
         };
-        if osc_visible {
+        if osc_visible && !self.show_settings {
             self.draw_osc(&ctx, right_panel_width);
         }
 
         // Exactly one URL modal poll/render per frame; it draws above the OSC.
         if let Some(action) = self.url_ui.show(&ctx) {
             self.handle_url_action(action);
+        }
+
+        // Invisible frameless-edge grips, then the topmost settings sheet.
+        if !self.fullscreen && !self.show_settings {
+            self.draw_resize_handles(&ctx);
+        }
+        if self.show_settings {
+            self.draw_settings_popout(&ctx);
         }
 
         // repaint fast only while something is actually moving
@@ -1447,6 +1460,180 @@ impl eframe::App for NovaPlayer {
 }
 
 impl NovaPlayer {
+    /// Full-window settings pop-out. This is a modal sheet over the whole app
+    /// (not a second eframe viewport): eframe 0.37's secondary viewports need a
+    /// separate renderer/App and z-order sync with the topmost mpv HWND, while
+    /// a sheet keeps one renderer, preserves `SettingsUi` state across close,
+    /// and can hide the mpv overlay deterministically. See docs/DESIGN.md.
+    fn draw_settings_popout(&mut self, ctx: &egui::Context) {
+        let screen = ctx.viewport_rect();
+        // Neutral dim backdrop; blocks input to the player behind the sheet.
+        egui::Area::new(egui::Id::unique("settings-dim"))
+            .anchor(egui::Align2::LEFT_TOP, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_rect(screen, Sense::hover());
+                ui.painter().rect_filled(
+                    resp.rect,
+                    egui::CornerRadius::ZERO,
+                    Color32::from_black_alpha(150),
+                );
+            });
+
+        let inset = 24.0;
+        let size = Vec2::new(
+            (screen.width() - inset * 2.0).max(280.0),
+            (screen.height() - inset * 2.0).max(240.0),
+        );
+        egui::Area::new(egui::Id::unique("settings-popout"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_width(size.x);
+                ui.set_height(size.y);
+                egui::Frame::NONE
+                    .fill(theme::PANEL_OPAQUE)
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                    ))
+                    .shadow(egui::Shadow {
+                        offset: [0, 16],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_black_alpha(200),
+                    })
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            settings::header(ui, &mut self.show_settings);
+                            let before = (
+                                self.settings.volume,
+                                self.settings.muted,
+                                self.settings.subtitles,
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings-popout-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    settings::show(
+                                        ui,
+                                        &mut self.settings,
+                                        &mut self.settings_ui,
+                                        &mut self.show_settings,
+                                    );
+                                });
+                            if self.settings_ui.dirty {
+                                self.settings_ui.dirty = false;
+                                self.settings_changed(); // debounced disk write
+                            }
+                            // Native controls apply live; mpv option edits load on next file.
+                            self.volume = self.settings.volume;
+                            self.muted = self.settings.muted;
+                            if before
+                                != (
+                                    self.settings.volume,
+                                    self.settings.muted,
+                                    self.settings.subtitles,
+                                )
+                            {
+                                self.volume_pending = Some(self.volume);
+                                if let Some(p) = &mut self.playback {
+                                    p.set_muted(self.muted);
+                                    p.set_subtitles(self.settings.subtitles);
+                                }
+                            }
+                            if self.speed != self.settings.speed {
+                                self.speed = self.settings.speed.clamp(0.05, 16.0);
+                                if let Some(p) = &mut self.playback {
+                                    p.set_speed(self.speed);
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Invisible 7 px edge/corner grips for a frameless window. `BeginResize`
+    /// maps to winit's OS drag-resize, so min-size and fullscreen rules are kept
+    /// by the OS. Grips are skipped in fullscreen and while the pop-out is open.
+    fn draw_resize_handles(&mut self, ctx: &egui::Context) {
+        use egui::viewport::ResizeDirection as Dir;
+        let screen = ctx.viewport_rect();
+        let h = theme::RESIZE_HANDLE;
+        let rects: [(Dir, Rect, egui::CursorIcon); 8] = [
+            (
+                Dir::North,
+                Rect::from_min_max(screen.min, Pos2::new(screen.max.x, screen.min.y + h)),
+                egui::CursorIcon::ResizeNorth,
+            ),
+            (
+                Dir::South,
+                Rect::from_min_max(Pos2::new(screen.min.x, screen.max.y - h), screen.max),
+                egui::CursorIcon::ResizeSouth,
+            ),
+            (
+                Dir::West,
+                Rect::from_min_max(screen.min, Pos2::new(screen.min.x + h, screen.max.y)),
+                egui::CursorIcon::ResizeWest,
+            ),
+            (
+                Dir::East,
+                Rect::from_min_max(Pos2::new(screen.max.x - h, screen.min.y), screen.max),
+                egui::CursorIcon::ResizeEast,
+            ),
+            (
+                Dir::NorthWest,
+                Rect::from_min_max(screen.min, Pos2::new(screen.min.x + h, screen.min.y + h)),
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (
+                Dir::NorthEast,
+                Rect::from_min_max(
+                    Pos2::new(screen.max.x - h, screen.min.y),
+                    Pos2::new(screen.max.x, screen.min.y + h),
+                ),
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (
+                Dir::SouthWest,
+                Rect::from_min_max(
+                    Pos2::new(screen.min.x, screen.max.y - h),
+                    Pos2::new(screen.min.x + h, screen.max.y),
+                ),
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (
+                Dir::SouthEast,
+                Rect::from_min_max(Pos2::new(screen.max.x - h, screen.max.y - h), screen.max),
+                egui::CursorIcon::ResizeNwSe,
+            ),
+        ];
+        // Edges first, corners later so a corner wins where they overlap. The
+        // right-edge grips are dropped while the playlist is open: that panel
+        // owns its own resize/scrollbar at the same pixels.
+        for (dir, rect, cursor) in rects {
+            if self.show_playlist && matches!(dir, Dir::East | Dir::NorthEast | Dir::SouthEast) {
+                continue;
+            }
+            let id = egui::Id::unique("nova-resize").with(dir as u8);
+            egui::Area::new(id)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_rect(rect, Sense::drag());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(cursor);
+                    }
+                    if resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                    }
+                });
+        }
+    }
+
     fn draw_osc(&mut self, ctx: &egui::Context, right_panel_width: f32) {
         let osc_h = osc_body_h(self.error.is_some());
         let error_msg = self.error.clone();
@@ -1484,7 +1671,7 @@ impl NovaPlayer {
                         ui.set_height(osc_h);
                         let pill = ui.max_rect();
                         let painter = ui.painter();
-                        // Native only: a real heavily-downsampled video frame,
+                        // Native only: a real two-pass-blurred video frame,
                         // linearly upscaled behind the controls. mpv's topmost
                         // overlay cannot supply pixels; it gets alpha layers only.
                         if let Some(tex) = &self.hud_blur {
@@ -1492,7 +1679,7 @@ impl NovaPlayer {
                                 tex.id(),
                                 pill,
                                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::from_white_alpha(128),
+                                Color32::from_white_alpha(220),
                             );
                         }
                         painter.rect_filled(
@@ -1868,14 +2055,15 @@ fn settings_backup_notice() -> Option<String> {
 }
 
 /// Genuine (not alpha-only) backdrop for the native HUD: a heavily downsampled
-/// copy of the current decoded frame, linearly upscaled by egui when painted.
-/// Kept tiny and rate-limited so the UI thread stays responsive.
+/// copy of the current decoded frame, then a separable box blur in both
+/// directions so it reads as frosted glass rather than blocky averages. Kept
+/// tiny (48 px wide) and rate-limited so the UI thread stays responsive.
 fn blurred_hud_image(frame: &engine::VideoFrame) -> egui::ColorImage {
     let w = frame.width.max(1) as usize;
     let h = frame.height.max(1) as usize;
-    let tw = 32usize.min(w);
-    let th = ((h as f32 / w as f32) * tw as f32).round().clamp(1.0, 48.0) as usize;
-    let mut pixels = vec![0u8; tw * th * 4];
+    let tw = 48usize.min(w);
+    let th = ((h as f32 / w as f32) * tw as f32).round().clamp(1.0, 36.0) as usize;
+    let mut small = vec![[0u8; 4]; tw * th];
     for y in 0..th {
         let y0 = y * h / th;
         let y1 = ((y + 1) * h / th).max(y0 + 1);
@@ -1896,13 +2084,53 @@ fn blurred_hud_image(frame: &engine::VideoFrame) -> egui::ColorImage {
                     count += 1;
                 }
             }
-            let out = (y * tw + x) * 4;
+            let out = &mut small[y * tw + x];
             for c in 0..4 {
-                pixels[out + c] = sum[c].checked_div(count).unwrap_or(0) as u8;
+                out[c] = sum[c].checked_div(count).unwrap_or(0) as u8;
+            }
+            out[3] = 255;
+        }
+    }
+
+    // Two separable passes at the reduced resolution = heavy blur for ~0.2 ms.
+    let radius = 3isize;
+    let span = 2 * radius as u32 + 1;
+    let mut horiz = vec![[0u8; 4]; tw * th];
+    for y in 0..th {
+        for x in 0..tw {
+            let mut sum = [0u32; 4];
+            for dx in -radius..=radius {
+                let xx = (x as isize + dx).clamp(0, tw as isize - 1) as usize;
+                let p = small[y * tw + xx];
+                for c in 0..4 {
+                    sum[c] += p[c] as u32;
+                }
+            }
+            for c in 0..4 {
+                horiz[y * tw + x][c] = (sum[c] / span) as u8;
             }
         }
     }
-    egui::ColorImage::from_rgba_unmultiplied([tw, th], &pixels)
+    let mut pixels = vec![[0u8; 4]; tw * th];
+    for y in 0..th {
+        for x in 0..tw {
+            let mut sum = [0u32; 4];
+            for dy in -radius..=radius {
+                let yy = (y as isize + dy).clamp(0, th as isize - 1) as usize;
+                let p = horiz[yy * tw + x];
+                for c in 0..4 {
+                    sum[c] += p[c] as u32;
+                }
+            }
+            let out = &mut pixels[y * tw + x];
+            for c in 0..4 {
+                out[c] = (sum[c] / span) as u8;
+            }
+            out[3] = 255;
+        }
+    }
+    let rgba: Vec<u8> = pixels.iter().flat_map(|p| p.iter().copied()).collect();
+    egui::ColorImage::from_rgba_unmultiplied([tw, th], &rgba)
 }
 
 fn fit_rect(area: Rect, content: Vec2) -> Rect {
@@ -1961,6 +2189,46 @@ mod tests {
         assert!(!forwarding_guard(true, false, false));
         assert!(!forwarding_guard(true, true, true));
         assert!(forwarding_guard(true, true, false));
+    }
+
+    #[test]
+    fn native_hud_blur_is_heavy_and_opaque() {
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if x < w / 2 { 0 } else { 255 };
+                rgba[i] = v;
+                rgba[i + 1] = v;
+                rgba[i + 2] = v;
+                rgba[i + 3] = 255;
+            }
+        }
+        let frame = engine::VideoFrame {
+            width: w,
+            height: h,
+            rgba,
+        };
+        let img = blurred_hud_image(&frame);
+        assert_eq!(img.width(), 48);
+        assert!(img.pixels.iter().all(|p| p.a() == 255));
+        // A hard black/white edge must become a gradient of intermediate values.
+        let row = img.height() / 2;
+        let values: Vec<u8> = (0..img.width())
+            .map(|x| img.pixels[row * img.width() + x].r())
+            .collect();
+        assert!(values.iter().any(|&v| v > 10 && v < 245));
+    }
+
+    #[test]
+    fn titlebar_geometry_leaves_room_for_edge_grips() {
+        const {
+            assert!(theme::TITLEBAR_H >= 35.0 && theme::TITLEBAR_H <= 42.0);
+            assert!(theme::TITLEBAR_BUTTON_W >= 34.0 && theme::TITLEBAR_BUTTON_H >= 28.0);
+            assert!(theme::TITLEBAR_PAD_TOP >= theme::RESIZE_HANDLE);
+            assert!(theme::RESIZE_HANDLE >= 6.0 && theme::RESIZE_HANDLE <= 8.0);
+        }
     }
 
     #[test]
