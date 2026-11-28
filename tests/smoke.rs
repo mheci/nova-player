@@ -1144,9 +1144,7 @@ fn release_timing_open_and_frame_drain() {
     }
     let elapsed = started.elapsed();
     assert!(frames > 0, "no frames decoded");
-    eprintln!(
-        "nova smoke: open {opened:?}, {frames} frames ({frame_bytes} bytes) in {elapsed:?}"
-    );
+    eprintln!("nova smoke: open {opened:?}, {frames} frames ({frame_bytes} bytes) in {elapsed:?}");
     if let Ok(budget) = std::env::var("NOVA_SMOKE_OPEN_BUDGET_MS") {
         let budget: u64 = budget.parse().expect("NOVA_SMOKE_OPEN_BUDGET_MS");
         assert!(

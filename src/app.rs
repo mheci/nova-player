@@ -307,9 +307,7 @@ impl NovaPlayer {
         let result = match request.backend {
             BackendKind::Native => {
                 if request.audio_only {
-                    self.settings
-                        .mpv
-                        .insert("vid".to_owned(), "no".to_owned());
+                    self.settings.mpv.insert("vid".to_owned(), "no".to_owned());
                 }
                 let result = Playback::open_with_headers(
                     &url,
@@ -847,9 +845,11 @@ impl eframe::App for NovaPlayer {
                     match &mut self.hud_blur {
                         Some(t) => t.set(blurred, egui::TextureOptions::LINEAR),
                         None => {
-                            self.hud_blur = Some(
-                                ctx.load_texture("hud-blurred-video", blurred, egui::TextureOptions::LINEAR),
-                            )
+                            self.hud_blur = Some(ctx.load_texture(
+                                "hud-blurred-video",
+                                blurred,
+                                egui::TextureOptions::LINEAR,
+                            ))
                         }
                     }
                 }
@@ -1062,9 +1062,8 @@ impl eframe::App for NovaPlayer {
         }
 
         // ================= playlist side panel =================
-        let mut right_panel_width = 0.0f32;
         if self.show_playlist && !self.fullscreen {
-            right_panel_width = egui::Panel::right("playlist")
+            egui::Panel::right("playlist")
                 .resizable(true)
                 .default_size(220.0)
                 .min_size(160.0)
@@ -1136,15 +1135,12 @@ impl eframe::App for NovaPlayer {
                             }
                         }
                     });
-                })
-                .response
-                .rect
-                .width();
+                });
         }
 
         // ================= settings side panel =================
         if self.show_settings {
-            right_panel_width = egui::Panel::right("settings")
+            egui::Panel::right("settings")
                 .resizable(true)
                 .default_size(380.0)
                 .min_size(300.0)
@@ -1346,8 +1342,17 @@ impl eframe::App for NovaPlayer {
         }
 
         // ================= on-screen controls (OSC) =================
+        // Side panels reserve space from the right; keep the pill inside the
+        // unobstructed video area instead of drawing across the panels.
+        let right_panel_width = if self.show_settings {
+            380.0
+        } else if self.show_playlist && !self.fullscreen {
+            220.0
+        } else {
+            0.0
+        };
         if osc_visible {
-            self.draw_osc(&ctx);
+            self.draw_osc(&ctx, right_panel_width);
         }
 
         // Exactly one URL modal poll/render per frame; it draws above the OSC.
@@ -1386,18 +1391,23 @@ impl eframe::App for NovaPlayer {
 }
 
 impl NovaPlayer {
-    fn draw_osc(&mut self, ctx: &egui::Context) {
+    fn draw_osc(&mut self, ctx: &egui::Context, right_panel_width: f32) {
         let osc_h = osc_body_h(self.error.is_some());
         let error_msg = self.error.clone();
+        let content = ctx.content_rect();
+        let hud_rect = Rect::from_min_max(
+            content.min,
+            Pos2::new(content.max.x - right_panel_width.max(0.0), content.max.y),
+        );
+        let width = (hud_rect.width() - theme::PANEL_MARGIN * 4.0).clamp(240.0, 1100.0);
+        let offset_x = hud_rect.center().x - content.center().x;
         egui::Area::new(egui::Id::unique("osc"))
             .anchor(
                 egui::Align2::CENTER_BOTTOM,
-                Vec2::new(0.0, -theme::OSC_BOTTOM_GAP),
+                Vec2::new(offset_x, -theme::OSC_BOTTOM_GAP),
             )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let width =
-                    (ctx.content_rect().width() - theme::PANEL_MARGIN * 4.0).clamp(320.0, 1100.0);
                 egui::Frame::NONE
                     // Layered monochrome frosted fill: readable over bright video.
                     .fill(theme::HUD_FILL)
@@ -1429,7 +1439,11 @@ impl NovaPlayer {
                                 Color32::from_white_alpha(128),
                             );
                         }
-                        painter.rect_filled(pill.shrink(2.0), egui::CornerRadius::same(10), theme::HUD_INNER);
+                        painter.rect_filled(
+                            pill.shrink(2.0),
+                            egui::CornerRadius::same(10),
+                            theme::HUD_INNER,
+                        );
                         let top = pill.top() + 2.0;
                         painter.line_segment(
                             [
@@ -1475,7 +1489,8 @@ impl NovaPlayer {
                                     {
                                         if let Some(url) = self.retry_url.clone() {
                                             self.open_url_arg(&url);
-                                        } else if let Some(path) = self.playlist.current().cloned() {
+                                        } else if let Some(path) = self.playlist.current().cloned()
+                                        {
                                             self.open_file(&path);
                                         }
                                     }
@@ -1596,11 +1611,17 @@ impl NovaPlayer {
                                     // Circular primary control, monochrome.
                                     let play_clicked = ui.scope(|ui| {
                                         ui.visuals_mut().widgets.inactive.corner_radius =
-                                            egui::CornerRadius::same((theme::OSC_BUTTON_H / 2.0) as u8);
+                                            egui::CornerRadius::same(
+                                                (theme::OSC_BUTTON_H / 2.0) as u8,
+                                            );
                                         ui.visuals_mut().widgets.hovered.corner_radius =
-                                            egui::CornerRadius::same((theme::OSC_BUTTON_H / 2.0) as u8);
+                                            egui::CornerRadius::same(
+                                                (theme::OSC_BUTTON_H / 2.0) as u8,
+                                            );
                                         ui.visuals_mut().widgets.active.corner_radius =
-                                            egui::CornerRadius::same((theme::OSC_BUTTON_H / 2.0) as u8);
+                                            egui::CornerRadius::same(
+                                                (theme::OSC_BUTTON_H / 2.0) as u8,
+                                            );
                                         icon_button(ui, pp, "Play / pause (Space)")
                                     });
                                     if play_clicked.inner {
@@ -1615,9 +1636,9 @@ impl NovaPlayer {
                                 },
                             );
                             ui.add_space(theme::OSC_GROUP_GAP);
-                            let right_cell_w = (content - left_w - transport_w
-                                - theme::OSC_GROUP_GAP * 2.0)
-                                .max(right_w);
+                            let right_cell_w =
+                                (content - left_w - transport_w - theme::OSC_GROUP_GAP * 2.0)
+                                    .max(right_w);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(right_cell_w, theme::OSC_CONTROL_H),
                                 Layout::right_to_left(Align::Center),
@@ -1676,8 +1697,8 @@ impl NovaPlayer {
                                         .width(theme::OSC_SPEED_W)
                                         .show_ui(ui, |ui| {
                                             for s in [
-                                                0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0,
-                                                3.0, 4.0,
+                                                0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0,
+                                                4.0,
                                             ] {
                                                 if ui
                                                     .selectable_value(&mut sp, s, format!("{s}×"))
@@ -1843,7 +1864,10 @@ mod tests {
     #[test]
     fn url_mpv_args_partition_keeps_exact_selection_last_and_url_free() {
         let settings = Settings {
-            ytdlp_path: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+            ytdlp_path: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             ytdlp_cookies_from_browser: "firefox".into(),
             ..Settings::default()
         };
@@ -1861,9 +1885,15 @@ mod tests {
         };
         let args = NovaPlayer::url_mpv_args_from(&settings, &request).unwrap();
         assert_eq!(args.first().map(String::as_str), Some("--ytdl=yes"));
-        assert!(args.iter().any(|arg| arg.starts_with("--script-opts=ytdl_hook-ytdl_path=")));
-        assert!(args.iter().any(|arg| arg.contains("cookies-from-browser=firefox")));
-        assert!(args.iter().any(|arg| arg == "--ytdl-raw-options-append=no-playlist="));
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with("--script-opts=ytdl_hook-ytdl_path=")));
+        assert!(args
+            .iter()
+            .any(|arg| arg.contains("cookies-from-browser=firefox")));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "--ytdl-raw-options-append=no-playlist="));
         assert_eq!(&args[args.len() - 2..], ["--ytdl-format=720", "--vid=no"]);
         assert!(!args.iter().any(|arg| arg.contains("example.com")));
         assert!(!args.iter().any(|arg| arg == "--"));
@@ -1880,9 +1910,9 @@ mod tests {
         assert_eq!(osc_right_width(), 274.0);
         let content = 640.0 - theme::PANEL_MARGIN * 4.0;
         let min_left = theme::OSC_TIME_W * 2.0 + theme::OSC_ITEM_GAP * 2.0 + 56.0;
-        let max_left = (content - osc_right_width() - osc_transport_width()
-            - theme::OSC_GROUP_GAP * 2.0)
-            .max(min_left);
+        let max_left =
+            (content - osc_right_width() - osc_transport_width() - theme::OSC_GROUP_GAP * 2.0)
+                .max(min_left);
         let left_w = (content * 0.5 - (osc_transport_width() + theme::OSC_GROUP_GAP) * 0.5)
             .clamp(min_left, max_left);
         assert!(left_w - theme::OSC_TIME_W * 2.0 - theme::OSC_ITEM_GAP * 2.0 >= 56.0);

@@ -198,7 +198,7 @@ The test skips with a clear message when mpv or ffmpeg is missing. It creates a 
 --input-ipc-server=<unique pipe> --log-file=<temporary log>
 ```
 
-It also disables mpv's terminal, OSC, default input bindings, and Windows console window. No display, window interaction, network stream, or high-bandwidth media is used.
+It also disables mpv's terminal, OSC, and Windows console window. No display, window interaction, network stream, or high-bandwidth media is used.
 
 Seven scripts write seven unique marker files:
 
@@ -207,14 +207,16 @@ Seven scripts write seven unique marker files:
 | `01_event.lua` | `mp.register_event("file-loaded")` | Event callback ran. |
 | `02_commands.lua` | `mp.command` sets pause and volume | Readback is pause yes and volume 37. |
 | `03_observer.lua` | `mp.observe_property("time-pos")` | Numeric property callback ran. |
-| `04_key.lua` | `mp.add_key_binding("F9", ...)` | IPC `keypress F9` ran the binding. |
+| `04_key.lua` | `mp.add_key_binding("F9", ...)` and mpv's `keypress` command | The scripted `keypress F9` ran the binding. |
 | `05_options.lua` | `require("mp.options").read_options` | Comma, backslash, quote, empty, and percent values survived encoding. |
 | `06_utils_osd.lua` | `mp.utils` file access, `mp.set_osd_ass`, `osd-overlay` | Marker write and both OSD calls succeeded. |
 | `99_broken.lua` | Lua error isolation | Marker was written, mpv logged the intentional error, playback continued, and mpv exited successfully. |
 
 The installed mpv 0.42 runtime no longer exposes `mp.utils.write_file`. The marker helper uses it when available. On mpv 0.42 it falls back to Lua's `io.open` and verifies the file with `mp.utils.file_info`. This still proves real Lua file writes and the `mp.utils` module without shelling out. The OSD check uses the legacy `mp.set_osd_ass(res_x, res_y, data)` signature exposed by this runtime.
 
-The test checks marker contents and modification times, including that the F9 marker follows the IPC command. It captures `--log-file`, redacts option values before reporting, and requires the intentional error to appear without crashing mpv. Internal deadlines bound ffmpeg, IPC connection, marker waits, command replies, and shutdown. The test process guard kills and reaps children on failure.
+The committed proof starts a unique IPC server and checks the log for it, but it does not claim an IPC round trip. Synchronous named-pipe writes blocked on the installed Windows mpv runtime during development. The F9 check therefore calls mpv's `keypress` command from Lua. Nova's production IPC key forwarding still needs an end-to-end check during app integration.
+
+The test checks marker contents and modification times, including that the F9 marker follows the pause marker. It captures `--log-file`, redacts option values before reporting, and requires the intentional error to appear without crashing mpv. Internal deadlines bound ffmpeg, marker waits, and shutdown. The test process guard kills and reaps children on failure.
 
 ## Exact app integration checklist
 
@@ -228,6 +230,6 @@ The test checks marker contents and modification times, including that the F9 ma
 8. Preserve mpv child cleanup. A script startup or IPC failure must kill and reap the child. A Lua error should be reported from the log without terminating unrelated playback by itself.
 9. Route mpv logs through `redact_script_log()` before displaying or persisting them. Never log the raw `--script-opts` argument.
 10. Create a `KeyForwardingPolicy` from backend state, real video focus, and a user setting. Call its egui event method only after Nova's own input handling marks an event unconsumed.
-11. Send mapped names through the existing mpv IPC as `["keypress", name]`. Clear forwarding on backend changes, focus loss, menus, text entry, and IPC failure.
+11. Send mapped names through the existing mpv IPC as `["keypress", name]`. Verify a real IPC round trip, since the committed headless proof exercises mpv's input command but not pipe writes. Clear forwarding on backend changes, focus loss, menus, text entry, and IPC failure.
 12. Check overlay stacking and layout-sensitive key bindings on the desktop. Keep the headless tests as API evidence, not visual evidence.
 13. Run `cargo test --test mpv_scripts`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` without launching the GUI.

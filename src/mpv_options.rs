@@ -1299,7 +1299,9 @@ pub static MPV_OPTIONS: &[MpvOption] = &[
         section: "GPU renderer options",
         arg: "<12_1|12_0|11_1|11_0|10_1|10_0|9_3|9_2|9_1>",
         doc: "",
-        choices: &["12_1", "12_0", "11_1", "11_0", "10_1", "10_0", "9_3", "9_2", "9_1"],
+        choices: &[
+            "12_1", "12_0", "11_1", "11_0", "10_1", "10_0", "9_3", "9_2", "9_1",
+        ],
         takes_value: true,
     },
     MpvOption {
@@ -1443,7 +1445,10 @@ pub static MPV_OPTIONS: &[MpvOption] = &[
         section: "GPU renderer options",
         arg: "<auto|rgb8|rgba8|rgb10|rgb10_a2|rgb16|rgba16|rgb16f|rgba16f|rgb32f|rgba32f>",
         doc: "",
-        choices: &["auto", "rgb8", "rgba8", "rgb10", "rgb10_a2", "rgb16", "rgba16", "rgb16f", "rgba16f", "rgb32f", "rgba32f"],
+        choices: &[
+            "auto", "rgb8", "rgba8", "rgb10", "rgb10_a2", "rgb16", "rgba16", "rgb16f", "rgba16f",
+            "rgb32f", "rgba32f",
+        ],
         takes_value: true,
     },
     MpvOption {
@@ -3027,7 +3032,16 @@ pub static MPV_OPTIONS: &[MpvOption] = &[
         section: "Network backend (libcurl)",
         arg: "<auto|1.0|1.1|2|2tls|2-prior-knowledge|3|3only>",
         doc: "",
-        choices: &["auto", "1.0", "1.1", "2", "2tls", "2-prior-knowledge", "3", "3only"],
+        choices: &[
+            "auto",
+            "1.0",
+            "1.1",
+            "2",
+            "2tls",
+            "2-prior-knowledge",
+            "3",
+            "3only",
+        ],
         takes_value: true,
     },
     MpvOption {
@@ -4195,7 +4209,9 @@ pub static MPV_OPTIONS: &[MpvOption] = &[
         section: "Software Scaler",
         arg: "<point|bilinear|bicubic|spline16|spline36|lanczos>",
         doc: "",
-        choices: &["point", "bilinear", "bicubic", "spline16", "spline36", "lanczos"],
+        choices: &[
+            "point", "bilinear", "bicubic", "spline16", "spline36", "lanczos",
+        ],
         takes_value: true,
     },
     MpvOption {

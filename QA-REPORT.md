@@ -26,9 +26,9 @@ smoke test, not internet streaming.
 | fresh `tools/build.ps1` | PASS — new EXE and ZIP, hashes below |
 
 Package: `dist\NovaPlayer-0.1.0.zip` SHA256
-`91C121085E95BE0162D79C62A32AFEA3CECB9C6AAE56D08B8E4E5528C75C481B`;
+`5287BD44682E62624D945DA600804860539BBEA503248F8117C4AA3F7CEE80DE`;
 `dist\NovaPlayer-0.1.0\nova-player.exe` SHA256
-`CC2FEDAA03DA084B1E7918749F9AB72DA976A8367C31B06A704D7B904E1D87EE`.
+`4A4A7A845EACE4B52E383149C62BDC1EF0D92AD3CE5FCF1CD330134105367104`.
 The stale EXE was replaced by the fresh release build.
 
 ## Live matrix (harness `tools/qa/nova-qa.ps1 -UserAuthorizesLiveGui`)
@@ -175,5 +175,25 @@ re-verified because Edge held foreground; native low-bitrate URL Confirm,
 Cancel/Retry while fetching/resolving, and native audio-only playback also stay
 UNVERIFIED from the earlier pass. mpv has no true backdrop blur.
 
-`app.rs`, `settings.rs`, `theme.rs`, `url_ui.rs`, `mpv.rs`, `playback.rs`,
-`main.rs`, docs and the QA harness are saved, idle, and free for further work.
+## Final main-tree recovery (current push state)
+
+A CI gate found an in-flight signature break (`settings::show` 4 args vs a
+3-arg call) and formatting drift. Fixed: the settings panel now renders its
+heading and close button together via `settings::show(ui, &mut settings,
+&mut settings_ui, &mut show_settings)`; the floating HUD takes the reserved
+side-panel width and is clamped/centred inside the unobstructed video area.
+`cargo fmt --all` was run to clear the gate; formatting-only changes also
+landed in `src/mpv_options.rs` and `tests/smoke.rs` (no semantic edits to
+mpv-scripts/test logic).
+
+- `cargo fmt --all -- --check`: PASS
+- `cargo check --all-targets`: PASS
+- `cargo test` ×2: PASS — 86 lib + 9 bin + 17 smoke + 32 other = **144 passed** each
+- `cargo clippy --all-targets -- -D warnings`: PASS
+- `cargo build --release`: PASS
+- fresh `tools/build.ps1`: PASS; hashes at the top of this report
+
+No GUI testing was run after this final recovery, so the responsive settings
+rows and side-panel HUD clamp are **code-complete but not visually verified**
+in the final tree; the earlier screenshots remain evidence for the prior
+state. `app.rs` and `settings.rs` are free for the mpv-scripts workstream.
