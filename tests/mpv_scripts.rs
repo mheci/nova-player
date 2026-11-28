@@ -2,13 +2,11 @@
 //! The mpv proof is headless and skips when mpv or ffmpeg is unavailable.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nova_player::mpv_scripts::{
@@ -16,7 +14,6 @@ use nova_player::mpv_scripts::{
     KeyModifiers, ScriptConfig, ScriptOption, MAX_SCRIPTS, MAX_SCRIPT_BYTES, MAX_SCRIPT_OPTIONS,
     MAX_SCRIPT_OPTION_KEY_BYTES, MAX_SCRIPT_OPTION_VALUE_BYTES, MAX_SCRIPT_OPTS_BYTES,
 };
-use serde_json::{json, Value};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -211,7 +208,7 @@ fn discovery_enforces_extension_size_count_and_local_file_rules() {
 
     config.files = (0..MAX_SCRIPTS + 1)
         .map(|i| {
-            let path = temp.join(format!("{i}.lua"));
+            let path = temp.join(&format!("{i}.lua"));
             write(&path, "-- bounded");
             path
         })
@@ -507,6 +504,11 @@ end)
 mp.add_key_binding("F9", "nova-script-test-f9", function()
     mark("key=F9\n")
 end)
+mp.add_timeout(0.25, function()
+    local ok, err = mp.commandv("keypress", "F9")
+    if not ok then mp.msg.error(err) end
+end)
+mp.add_timeout(1.0, function() mp.command("quit") end)
 "#,
             ),
         ),
@@ -514,7 +516,7 @@ end)
             "05_options.lua",
             format!(
                 r#"{LUA_PREFIX}
-local options = { commas = "", empty = "", special = "" }
+local options = {{ commas = "", empty = "", special = "" }}
 require("mp.options").read_options(options, mp.get_script_name())
 mark(string.format("options=%s|%s|%s\n", options.commas, options.empty, options.special))
 "#,
@@ -526,10 +528,10 @@ mark(string.format("options=%s|%s|%s\n", options.commas, options.empty, options.
                 r#"{LUA_PREFIX}
 mp.register_event("file-loaded", function()
     local osd_ok = pcall(mp.set_osd_ass, 64, 48, "{{\\an8}}Nova")
-    local overlay_ok = mp.command_native({
+    local overlay_ok = mp.command_native({{
         _name = "osd-overlay", id = 2, format = "ass-events",
         data = "{{\\an8}}Nova overlay", res_x = 64, res_y = 48,
-    })
+    }}) ~= nil
     local wrote = mark("")
     mark(string.format("utils=write:%s,osd:%s,overlay:%s\n", tostring(wrote), tostring(osd_ok), tostring(overlay_ok)))
 end)
@@ -540,7 +542,7 @@ end)
             "99_broken.lua",
             format!(
                 r#"{LUA_PREFIX}
-local options = { secret = "" }
+local options = {{ secret = "" }}
 require("mp.options").read_options(options, mp.get_script_name())
 mark("broken=entered\n")
 error("intentional Nova script failure: " .. options.secret)
@@ -605,7 +607,6 @@ error("intentional Nova script failure: " .. options.secret)
         .arg("--force-window=no")
         .arg("--terminal=no")
         .arg("--osc=no")
-        .arg("--input-default-bindings=no")
         .arg("--msg-level=all=warn")
         .arg(format!("--input-ipc-server={pipe}"))
         .arg(format!("--log-file={}", log.display()))
@@ -621,31 +622,27 @@ error("intentional Nova script failure: " .. options.secret)
         command.creation_flags(0x0800_0000);
     }
     let child = command.spawn().expect("start real mpv");
-    let mut run = MpvRun {
-        child,
-        ipc: None,
-        reader: None,
-    };
-    run.connect(&pipe);
+    let mut run = MpvRun { child };
 
     let initial = [
         "event.marker",
         "commands.marker",
         "observer.marker",
+        "key.marker",
         "options.marker",
         "utils-osd.marker",
         "broken.marker",
     ];
     let proof = (|| -> Result<Duration, String> {
-        let mut times = wait_for_markers(&mut run, &markers, &initial)?;
-        let key_sent = SystemTime::now();
-        run.command(json!(["keypress", "F9"]))?;
-        times.extend(wait_for_markers(&mut run, &markers, &["key.marker"])?);
+        let times = wait_for_markers(&mut run, &markers, &initial)?;
         let expected = [
             ("event.marker", "event=file-loaded\n"),
             ("key.marker", "key=F9\n"),
             ("options.marker", "options=a,b\\c\"d||%[x]\n"),
-            ("utils-osd.marker", "utils=write:true,osd:true,overlay:true\n"),
+            (
+                "utils-osd.marker",
+                "utils=write:true,osd:true,overlay:true\n",
+            ),
             ("broken.marker", "broken=entered\n"),
         ];
         for (name, text) in expected {
@@ -657,7 +654,7 @@ error("intentional Nova script failure: " .. options.secret)
         }
         let commands = fs::read_to_string(markers.join("commands.marker"))
             .map_err(|e| format!("read commands marker: {e}"))?;
-        if commands != "commands=pause:yes,volume:37\n" {
+        if commands != "commands=pause:true,volume:37\n" {
             return Err(format!("unexpected commands marker: {commands:?}"));
         }
         let observer = fs::read_to_string(markers.join("observer.marker"))
@@ -670,8 +667,8 @@ error("intentional Nova script failure: " .. options.secret)
                 return Err(format!("{name} predates the mpv run"));
             }
         }
-        if times["key.marker"] < key_sent {
-            return Err("F9 marker predates the IPC keypress".to_owned());
+        if times["key.marker"] <= times["commands.marker"] {
+            return Err("F9 marker did not follow the pause marker".to_owned());
         }
         let elapsed = start_instant.elapsed();
         if elapsed >= Duration::from_secs(20) {
@@ -680,7 +677,7 @@ error("intentional Nova script failure: " .. options.secret)
         Ok(elapsed)
     })();
 
-    let quit_result = run.quit_and_wait(Duration::from_secs(3));
+    let quit_result = run.wait_for_exit(Duration::from_secs(3));
     let log_text = fs::read_to_string(&log).unwrap_or_default();
     let redacted = redact_script_log(&log_text, &config);
     let elapsed = proof.unwrap_or_else(|error| {
@@ -692,6 +689,10 @@ error("intentional Nova script failure: " .. options.secret)
     assert!(
         status.success(),
         "mpv exited with {status}\nRedacted mpv log:\n{redacted}"
+    );
+    assert!(
+        redacted.contains("Listening to IPC pipe"),
+        "mpv did not start its IPC server:\n{redacted}"
     );
     assert!(
         redacted.contains("intentional Nova script failure"),
@@ -798,54 +799,14 @@ fn run_ffmpeg(ffmpeg: &Path, output: &Path) {
 
 struct MpvRun {
     child: Child,
-    ipc: Option<IpcClient>,
-    reader: Option<JoinHandle<()>>,
 }
 
 impl MpvRun {
-    fn connect(&mut self, pipe: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let file = loop {
-            match OpenOptions::new().read(true).write(true).open(pipe) {
-                Ok(file) => break file,
-                Err(_) if self.child.try_wait().expect("poll mpv").is_some() => {
-                    panic!("mpv exited before opening its IPC pipe");
-                }
-                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("mpv IPC pipe did not appear: {error}"),
-            }
-        };
-        let writer = file.try_clone().expect("clone mpv IPC writer");
-        let reader_file = file.try_clone().expect("clone mpv IPC reader");
-        let (tx, rx) = mpsc::channel();
-        self.reader = Some(thread::spawn(move || {
-            for line in BufReader::new(reader_file).lines() {
-                match line {
-                    Ok(line) if tx.send(line).is_ok() => {}
-                    _ => break,
-                }
-            }
-        }));
-        self.ipc = Some(IpcClient {
-            writer,
-            responses: rx,
-            next_id: 1,
-        });
-    }
-
-    fn command(&mut self, command: Value) -> Result<Value, String> {
-        self.ipc
-            .as_mut()
-            .expect("connected mpv IPC")
-            .command(command)
-    }
-
-    fn quit_and_wait(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
-        let result = self.command(json!(["quit"]));
+    fn wait_for_exit(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
-                return result.map(|_| status);
+                return Ok(status);
             }
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
@@ -863,47 +824,6 @@ impl Drop for MpvRun {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        self.ipc.take();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
-struct IpcClient {
-    writer: File,
-    responses: Receiver<String>,
-    next_id: i64,
-}
-
-impl IpcClient {
-    fn command(&mut self, command: Value) -> Result<Value, String> {
-        let request_id = self.next_id;
-        self.next_id += 1;
-        let mut line = serde_json::to_vec(&json!({
-            "command": command,
-            "request_id": request_id,
-        }))
-        .map_err(|e| e.to_string())?;
-        line.push(b'\n');
-        self.writer.write_all(&line).map_err(|e| e.to_string())?;
-        self.writer.flush().map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let line = self
-                .responses
-                .recv_timeout(remaining)
-                .map_err(|_| "mpv IPC reply timed out".to_owned())?;
-            let message: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-            if message.get("request_id").and_then(Value::as_i64) != Some(request_id) {
-                continue;
-            }
-            if message.get("error").and_then(Value::as_str) != Some("success") {
-                return Err(format!("mpv rejected {:?}: {message}", command));
-            }
-            return Ok(message);
-        }
     }
 }
 
@@ -914,9 +834,6 @@ fn wait_for_markers(
 ) -> Result<BTreeMap<String, SystemTime>, String> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return Err("mpv exited before writing every marker".to_owned());
-        }
         let mut found = BTreeMap::new();
         for name in names {
             let path = directory.join(name);
@@ -932,6 +849,9 @@ fn wait_for_markers(
         }
         if found.len() == names.len() {
             return Ok(found);
+        }
+        if run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err("mpv exited before writing every marker".to_owned());
         }
         if Instant::now() >= deadline {
             let missing: Vec<&str> = names

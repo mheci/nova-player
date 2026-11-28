@@ -234,12 +234,11 @@ fn reject_url_and_network_path(path: &Path) -> Result<(), ScriptError> {
 }
 
 fn validate_path_text(path: &Path) -> Result<(), ScriptError> {
-    if path
+    let text = path
         .as_os_str()
-        .to_string_lossy()
-        .chars()
-        .any(char::is_control)
-    {
+        .to_str()
+        .ok_or_else(|| ScriptError::new("script path is not valid UTF-8".to_owned()))?;
+    if text.chars().any(char::is_control) {
         return Err(ScriptError::new(format!(
             "script path contains a control character: {}",
             path.display()
@@ -465,7 +464,8 @@ fn normalize_key_name(key: &str) -> Result<String, KeyMappingError> {
             _ => Err(invalid()),
         };
     }
-    match key.to_ascii_lowercase().as_str() {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
         "arrowup" | "up" => Ok("UP".to_owned()),
         "arrowdown" | "down" => Ok("DOWN".to_owned()),
         "arrowleft" | "left" => Ok("LEFT".to_owned()),
@@ -500,17 +500,17 @@ fn normalize_key_name(key: &str) -> Result<String, KeyMappingError> {
         "semicolon" => Ok(";".to_owned()),
         "quote" => Ok("'".to_owned()),
         _ => {
-            if let Some(number) = key.strip_prefix('f') {
+            if let Some(number) = lower.strip_prefix('f') {
                 if matches!(number.parse::<u8>(), Ok(1..=12)) {
                     return Ok(format!("F{number}"));
                 }
             }
-            if let Some(letter) = key.strip_prefix("key") {
+            if let Some(letter) = lower.strip_prefix("key") {
                 if letter.len() == 1 && letter.as_bytes()[0].is_ascii_lowercase() {
                     return Ok(letter.to_owned());
                 }
             }
-            if let Some(digit) = key.strip_prefix("digit") {
+            if let Some(digit) = lower.strip_prefix("digit") {
                 if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() {
                     return Ok(digit.to_owned());
                 }

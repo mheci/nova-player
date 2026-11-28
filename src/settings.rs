@@ -316,11 +316,7 @@ pub struct SettingsUi {
 
 /// Label above the field in narrow panels; side-by-side when there is room.
 /// Every widget gets the remaining width, so no fixed-width control can overflow.
-fn field_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    add: impl FnOnce(&mut egui::Ui),
-) {
+fn field_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     if ui.available_width() >= 260.0 {
         ui.horizontal(|ui| {
             ui.label(label);
