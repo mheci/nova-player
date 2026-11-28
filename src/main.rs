@@ -10,6 +10,7 @@ use nova_player::app::NovaPlayer;
 use nova_player::settings::Settings;
 
 fn main() -> eframe::Result {
+    nova_player::runtime::prepend_bundled_tools_to_path();
     nova_player::diag::init();
     let transparent =
         std::env::var_os("NOVA_OPAQUE").is_none() && Settings::load().window_transparent;
