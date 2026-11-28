@@ -589,6 +589,9 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("yt-dlp.exe"));
+            if let Some(path) = crate::runtime::bundled_tool(&exe, "yt-dlp.exe") {
+                candidates.push(path);
+            }
         }
     }
     if let Some(path) = std::env::var_os("PATH") {

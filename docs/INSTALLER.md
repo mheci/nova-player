@@ -1,0 +1,330 @@
+# Windows installer
+
+`installer/nova.iss` builds Nova Player with an original Inno Setup 6 script. The
+Setup installs the executable, license, docs and assets. By default it also
+installs verified FFmpeg, mpv and yt-dlp binaries under `tools\`. The portable
+archive does not contain these tools.
+
+The installer supports Windows 10 and 11 on x64-compatible systems. Mica still
+requires Windows 11 22H2 or newer. Inno Setup 6.3 or newer is required because the
+script uses the `x64compatible` architecture identifier.
+
+## Build
+
+Prerequisites are the normal Rust build prerequisites, Inno Setup 6 and network
+access for the first vendor fetch. Building does not need administrator rights.
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\fetch-vendor-tools.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1
+```
+
+`build-installer.ps1` also calls the fetch script, so the first command is only
+needed when validating or pre-warming the cache. The installer build runs
+`tools\build.ps1`, including `cargo test`, stages the files, compiles the Setup
+and prints its SHA256. Use `-SkipTests` or `-SkipBuild` when appropriate:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipTests
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipBuild
+```
+
+`-Version <version>` overrides the package version read from `Cargo.toml`. The
+installer version must be numeric, such as `0.1.0` or `0.1.0.1`. Prerelease and
+build suffixes are not accepted.
+
+The script looks for `ISCC.exe` on `PATH`, then in `Program Files\Inno Setup 6`
+and `Program Files (x86)\Inno Setup 6`. If it is missing, the script stops with
+this manual installation hint and does not install anything:
+
+```powershell
+winget install JRSoftware.InnoSetup
+```
+
+Outputs:
+
+| Artifact | Path |
+| --- | --- |
+| Verified vendor cache | `vendor\` |
+| Installer source tree | `dist\NovaPlayer-Setup-<version>\` |
+| Setup executable | `dist\NovaPlayer-Setup-<version>.exe` |
+
+The portable archive remains `dist\NovaPlayer-<version>.zip`. The Setup uses
+`lzma2/ultra64` compression, which can need roughly 750 MB of compiler memory.
+Expect a large installer because Gyan's static FFmpeg full build dominates the
+payload. Use the actual output file size when planning release hosting.
+
+## Vendor tools and cache
+
+`tools/fetch-vendor-tools.ps1` resolves current upstream releases and records
+exact versions, archive URLs, SHA256 hashes, installed file hashes, licenses and
+source URLs in `vendor/tools-manifest.json`.
+
+| Tool | Official source | Verification |
+| --- | --- | --- |
+| FFmpeg / ffprobe | Gyan `ffmpeg-release-full.7z` | Gyan `.ver` and `.sha256`, plus matching Gyan release metadata |
+| mpv x64 | shinchiro/mpv-winbuild-cmake latest non-prerelease asset | GitHub release asset SHA256 digest and x64 PE check |
+| yt-dlp.exe | yt-dlp latest release | Official `SHA2-256SUMS`, GitHub asset digest and x64 PE check |
+| 7zr build extractor | 7-Zip latest `7zr.exe` | GitHub release asset SHA256 digest |
+
+Gyan currently has no release-full ZIP, so the script uses its smaller official
+7z archive. mpv also publishes 7z archives. A verified standalone 7zr is cached
+for build-time extraction. It is not installed or bundled. No FFmpeg, mpv or
+yt-dlp binary is executed during staging.
+
+Validated on 2026-11-28:
+
+| Tool | Version | Archive bytes | Archive SHA256 |
+| --- | --- | --- | --- |
+| FFmpeg | `9.1` | 75,452,955 | `1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16` |
+| mpv | `20261111-bcde6b93cc` | 34,181,485 | `f259b5fd4b5c395617c948a4fadcdf55bba1c5282fb7c13e88626b3f71072baf` |
+| yt-dlp | `2026.11.23` | 23,627,865 | `622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c` |
+
+The staged runtime files total 611,849,249 bytes (583.50 MiB). License and
+source-offer files add 379,615 bytes (0.36 MiB). The verified archive cache,
+including 7zr and yt-dlp's checksum list, totals 133,863,964 bytes (127.66 MiB).
+These are snapshot measurements, not promises about future "latest" releases.
+
+A valid cache is reused without network access. To resolve upstream again and
+download only changed archives:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\fetch-vendor-tools.ps1 -RefreshVendor
+```
+
+Use another cache location, including a pre-populated offline cache:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\fetch-vendor-tools.ps1 -VendorDir D:\nova-vendor-cache
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -VendorDir D:\nova-vendor-cache
+```
+
+`vendor/` is ignored by Git. No third-party binary belongs in the source repo.
+If a download, checksum, version, archive layout or x64 PE check fails, staging
+stops. It never substitutes a stale or unverified file.
+
+"Latest" is resolved at fetch time, not pinned in source. Two builds on different
+days can produce different installers. For a reproducible release, preserve the
+entire verified `vendor/` cache and `tools-manifest.json`, then rebuild with that
+`-VendorDir` without `-RefreshVendor`. Review upstream changes before publishing.
+
+## Install
+
+Run `dist\NovaPlayer-Setup-<version>.exe`. Setup offers per-user and per-machine
+installation. Per-user is the default and does not require elevation.
+Per-machine requires administrator approval through UAC.
+
+| Scope | Default install folder | Shortcut locations | Association registry |
+| --- | --- | --- | --- |
+| Current user | `%LOCALAPPDATA%\Programs\Nova Player` | User Start Menu and, if selected, user desktop | `HKCU\Software\Classes`, `HKCU\Software\NovaPlayer`, `HKCU\Software\RegisteredApplications` |
+| All users | `%ProgramFiles%\Nova Player` | Common Start Menu and, if selected, common desktop | `HKLM\Software\Classes`, `HKLM\Software\NovaPlayer`, `HKLM\Software\RegisteredApplications` |
+
+The `HKA` registry root follows the selected scope. A per-machine install does
+not prevent a later per-user install, but both use the same stable application
+ID and install under different directories. Uninstall the copy you intend to
+remove.
+
+The main application component is required. Tasks are:
+
+| Task | Internal name | Default |
+| --- | --- | --- |
+| Start Menu shortcut | `startmenu` | Selected |
+| Desktop shortcut | `desktopicon` | Not selected |
+| Associate media files with Nova Player | `associate` | Not selected |
+| Add "Play with Nova Player" to supported files | `contextmenu` | Not selected |
+| Install bundled playback tools | `bundledtools` | Selected |
+
+Setup remembers task choices from an earlier install of the same application.
+Command-line callers can select an exact task list:
+
+```powershell
+.\dist\NovaPlayer-Setup-0.1.0.exe /CURRENTUSER /TASKS="startmenu,bundledtools"
+.\dist\NovaPlayer-Setup-0.1.0.exe /ALLUSERS /TASKS="startmenu,desktopicon,associate,contextmenu,bundledtools"
+```
+
+`/ALLUSERS` still requires elevation. There is no UAC bypass. Setup adds no
+services, scheduled tasks or persistent PATH entries.
+
+## Bundled tools and licenses
+
+The `bundledtools` task installs:
+
+```text
+tools\ffmpeg.exe
+tools\ffprobe.exe
+tools\mpv.exe
+tools\mpv.com
+tools\*.dll
+tools\yt-dlp.exe
+licenses\FFmpeg-*.txt
+licenses\mpv-*.txt
+licenses\yt-dlp-*.txt
+licenses\tools-manifest.json
+licenses\SOURCE-OFFER.txt
+```
+
+mpv's required DLLs and any runtime `shaders` or `fonts` directories come from
+the official archive. FFmpeg's `ffplay.exe`, mpv documentation and locales are
+not included. Nova's own MIT license remains in the install root.
+
+At startup, Nova prepends its `tools\` folder to its own process `PATH` once,
+before settings and playback initialization. Child FFmpeg, mpv and yt-dlp
+processes inherit it. The mpv and yt-dlp discovery functions also check
+`tools\` directly. This does not modify machine or user PATH, and explicit
+`NOVA_MPV`, `NOVA_YTDLP` or Settings paths still take priority.
+
+The finish page and Add/Remove Programs comments show the exact bundled
+versions. The finish page points to `licenses\`. FFmpeg and mpv are GPL;
+yt-dlp is Unlicense, with additional PyInstaller component licenses. Nova's MIT
+license does not relicense them or make the complete installer MIT-licensed.
+
+### Distribution warning
+
+Bundling GPL/LGPL binaries creates source-availability and distribution
+obligations. `SOURCE-OFFER.txt` records exact upstream source and binary URLs,
+but the distributor must verify source availability for FFmpeg, mpv and every
+bundled dependency. A URL list alone may not satisfy every written-offer or
+corresponding-source requirement. Obtain counsel review before publishing.
+
+## File associations and the context menu
+
+The `associate` task registers two program IDs:
+
+- `NovaPlayer.Video` for video extensions.
+- `NovaPlayer.Audio` for audio extensions.
+
+Each program ID has an icon, a friendly type name and an open command that passes
+the selected file as `"%1"`. Setup also:
+
+- Adds the matching program ID to `OpenWithProgids` for every extension below.
+- Registers `Software\NovaPlayer\Capabilities` and its `FileAssociations` values.
+- Adds Nova Player to `RegisteredApplications` so Windows can list it in Default
+  apps.
+
+The list matches `MEDIA_EXTS` in `src/player.rs`:
+
+| Type | Extensions |
+| --- | --- |
+| Video | `.3gp`, `.asf`, `.avi`, `.divx`, `.f4v`, `.flv`, `.gif`, `.mkv`, `.m2ts`, `.m4v`, `.mov`, `.mp4`, `.mpeg`, `.mpg`, `.mts`, `.mxf`, `.nut`, `.ogv`, `.rm`, `.rmvb`, `.ts`, `.vob`, `.webm`, `.wmv` |
+| Audio | `.aac`, `.aif`, `.aiff`, `.amr`, `.ape`, `.au`, `.ac3`, `.dts`, `.flac`, `.m4a`, `.mka`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.tta`, `.wav`, `.wma`, `.wv` |
+
+The `contextmenu` task adds **Play with Nova Player** under each listed
+extension's `SystemFileAssociations` key. It can be selected independently of
+`associate`. Unsupported extensions do not receive a Nova context-menu entry.
+
+### Windows 10/11 default-app behavior
+
+Selecting `associate` does not replace an existing default application. It makes
+Nova available in **Open with** and in **Settings > Apps > Default apps**. Windows
+10 and 11 may require the user to confirm Nova for each file type in that Settings
+page. Windows protects the resulting default choice, commonly called
+`UserChoice`, and installers must not overwrite it silently.
+
+If you want Nova to open a type by default, open **Settings > Apps > Default
+apps**, choose the extension and select Nova Player. The Setup finish page repeats
+this caveat when the association task is selected.
+
+Uninstall removes Nova's `OpenWithProgids` values, program IDs, capabilities,
+RegisteredApplications value and context-menu keys. It does not change another
+application's default handler or edit Windows `UserChoice` records. If Nova was a
+default, check Default apps afterward.
+
+## Runtime dependencies
+
+With `bundledtools` selected, no runtime dependency download is needed. If the
+task is cleared, Nova can use external tools found through `NOVA_MPV`,
+`NOVA_YTDLP`, Settings, the install folder or `PATH`.
+
+| Tool | Needed for | External installation |
+| --- | --- | --- |
+| `ffmpeg.exe` and `ffprobe.exe` | Native playback and metadata probing | `winget install --id Gyan.FFmpeg` |
+| `mpv.exe` | Optional mpv backend | `winget install --id shinchiro.mpv`, or set `NOVA_MPV` / Settings > Backend |
+| `yt-dlp.exe` | Optional URL playback | `winget install --id yt-dlp`, or set `NOVA_YTDLP` / Settings > Backend |
+
+Local files can play without mpv or yt-dlp, but the native backend needs FFmpeg
+and ffprobe. Close and reopen Nova after changing an external `PATH` so it
+inherits the new environment.
+
+## Update and uninstall
+
+Run a newer Setup over the existing install. Setup uses Restart Manager through
+`CloseApplications=yes` to detect running Nova, FFmpeg, mpv or yt-dlp processes,
+asks before closing them, and replaces files only after the executables are no
+longer locked.
+
+Uninstall from **Settings > Apps > Installed apps**, or run the generated
+`unins000.exe` in the install folder. The uninstaller has the Nova name, version
+and icon. It removes installed files, bundled tools, licenses and owned
+shortcuts/registry entries. It does not remove unrelated files a user added to
+the install folder.
+
+Settings and logs stay in `%APPDATA%\nova-player` and are preserved by default.
+Delete that folder manually only if you also want to remove settings, resume
+positions and logs. Per-machine uninstall affects machine-wide files and registry
+entries; it does not delete any user's roaming settings.
+
+Setup has no `-Uninstall` switch. The portable helper has a separate uninstall
+path:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\install-portable.ps1 -Uninstall -WhatIf
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\install-portable.ps1 -Uninstall
+```
+
+Add `-RemoveSettings` to the portable command only if you want to delete
+`%APPDATA%\nova-player` too. See [INSTALL.md](INSTALL.md) for the portable
+workflow.
+
+## Signing and limitations
+
+The Setup and application executable are unsigned. SmartScreen or Defender may
+show a warning on first run. Verify the SHA256 printed by the build or supplied
+by the publisher before running a downloaded copy. Code signing, dependency
+pinning in source and automatic updates are not implemented.
+
+The installer supports x64-compatible Windows only. Numeric `-Version` overrides
+must match the release being packaged. Default-app selection remains a Windows
+Settings workflow and cannot be made invisible to the user. "Latest" vendor
+resolution makes builds time-dependent unless the verified cache is preserved.
+
+## Testing checklist
+
+Static and headless checks:
+
+- Parse `tools\fetch-vendor-tools.ps1` and `tools\build-installer.ps1` with Windows
+  PowerShell 5.1 and PowerShell 7.
+- Verify official archive hashes, yt-dlp `SHA2-256SUMS`, x64 PE headers, required
+  files and the generated manifest.
+- Re-run the fetch script against the cache and confirm it makes no network
+  requests. Test `-VendorDir` with a copied offline cache.
+- Compare all three installer extension sets against `MEDIA_EXTS`: OpenWithProgids,
+  Capabilities and context-menu keys.
+- Run `cargo test --test runtime_tools` with dummy files and PATH. It must not
+  open a window or execute a media tool.
+- Review every registry entry for the correct `Tasks` value and uninstall flag.
+- Compile with Inno Setup 6.3 or newer on the release builder. Do not treat a
+  successful script review as an ISCC compile.
+
+Manual checks on disposable Windows 10 and 11 accounts or VMs:
+
+- Per-user install as a standard user, with no elevation prompt.
+- Per-machine install as administrator, with correct common shortcuts and HKLM
+  registrations.
+- Bundled tools install by default, launch from `tools\`, and do not alter the
+  persistent PATH.
+- Clearing `bundledtools` omits tools and licenses and leaves external discovery
+  available.
+- Default task selection leaves associations and the context menu untouched.
+- `associate` adds all 43 extensions without changing a pre-existing default.
+- Nova appears in Default apps, and the user can select it through Windows
+  Settings.
+- `contextmenu` appears for a supported extension and not for an unsupported one.
+- Opening from **Open with**, the context menu and a double-click after setting a
+  default passes filenames and install paths containing spaces correctly.
+- Finish-page notes show exact tool versions and the license folder.
+- Updating and uninstalling while Nova or a bundled tool is running does not
+  leave a locked EXE.
+- Uninstall removes bundled files and Nova's owned registry values but keeps
+  another application's defaults and `%APPDATA%\nova-player`.
+- Portable `-Uninstall` remains separate from Setup uninstall and preserves
+  settings unless `-RemoveSettings` is passed.

@@ -1,13 +1,28 @@
 Nova Player is licensed under the MIT license (see LICENSE).
 
-Runtime dependencies are not bundled and keep their own licenses:
+The portable archive does not bundle FFmpeg, mpv or yt-dlp. The Windows Setup
+can install separate third-party tools under tools\:
 
-- FFmpeg / ffprobe (optional native backend, installed by the user)
-- mpv (optional mpv backend, installed by the user; GPL-2.0-or-later)
-- yt-dlp (optional URL resolver, installed by the user; Unlicense)
-- Segoe UI / Segoe Fluent Icons (provided by Windows, never redistributed)
+- FFmpeg / ffprobe from Gyan Doshi's release-full build (GPL-3.0-or-later).
+- mpv from shinchiro/mpv-winbuild-cmake (GPL-2.0-or-later, with bundled
+  dependencies keeping their own licenses).
+- yt-dlp (Unlicense). The official Windows executable is PyInstaller-based and
+  includes components under additional licenses listed in its third-party
+  license file.
+
+When bundled tools are installed, their exact versions, archive URLs, SHA256
+hashes, license texts and upstream source URLs are under licenses\. See
+licenses\tools-manifest.json and licenses\SOURCE-OFFER.txt. Nova Player's MIT
+license does not relicense these binaries or make the complete installer
+MIT-licensed.
+
+Bundling GPL/LGPL binaries creates source-availability and distribution
+obligations. The complete dependency source set and written-offer requirements
+need legal review before publication.
 
 src/mpv_options.rs contains factual mpv option names, argument forms and choice
 tokens extracted from mpv's public documentation. Manual prose is deliberately
-not copied. mpv itself is an optional external program and is not part of this
-repository or its release archive.
+not copied. mpv itself is a separate external program.
+
+Segoe UI / Segoe Fluent Icons are provided by Windows and are never
+redistributed.
