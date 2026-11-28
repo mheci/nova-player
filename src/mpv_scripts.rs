@@ -42,6 +42,16 @@ pub struct Script {
     pub enabled: bool,
 }
 
+/// One configured file as the settings list shows it. `error` is the reason a
+/// file would be rejected at launch; `missing` marks a file that no longer exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptEntry {
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub missing: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptError(String);
 
@@ -124,6 +134,56 @@ impl ScriptConfig {
     }
 }
 
+/// Validate and add one user-picked script, storing its absolute canonical path.
+pub fn add_script_file(config: &mut ScriptConfig, path: &Path) -> Result<PathBuf, ScriptError> {
+    let path = checked_script_file(path, None)?;
+    if !config.files.contains(&path) {
+        if config.files.len() >= MAX_SCRIPTS {
+            return Err(ScriptError::new(format!(
+                "too many Lua scripts: maximum is {MAX_SCRIPTS}"
+            )));
+        }
+        config.files.push(path.clone());
+    }
+    Ok(path)
+}
+
+/// Toggle a configured file, including a missing or invalid one. Both the raw
+/// and canonical forms are stored so the setting survives a file reappearing.
+pub fn set_enabled(config: &mut ScriptConfig, path: &Path, enabled: bool) {
+    let mut paths = vec![path.to_path_buf()];
+    if let Ok(canonical) = canonical_script_file(path) {
+        paths.push(canonical);
+    }
+    for path in paths {
+        if enabled {
+            config.disabled_scripts.remove(&path);
+        } else {
+            config.disabled_scripts.insert(path);
+        }
+    }
+}
+
+/// Status of each configured file, in config order, for the settings list.
+pub fn script_entries(config: &ScriptConfig) -> Vec<ScriptEntry> {
+    config
+        .files
+        .iter()
+        .map(|path| {
+            let canonical = canonical_script_file(path).ok();
+            ScriptEntry {
+                enabled: !config.disabled_scripts.contains(path)
+                    && canonical
+                        .as_ref()
+                        .is_none_or(|p| !config.disabled_scripts.contains(p)),
+                missing: fs::symlink_metadata(path).is_err(),
+                error: checked_script_file(path, None).err().map(|e| e.to_string()),
+                path: path.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Build only explicit `--script=` arguments followed by one sanitized
 /// `--script-opts=` argument. No shell, URL, download, or config-directory load
 /// is involved.
@@ -142,6 +202,21 @@ pub fn build_launch_args(config: &ScriptConfig) -> Result<Vec<String>, ScriptErr
         args.push(opts);
     }
     Ok(args)
+}
+
+/// Same as [`build_launch_args`], but merges Nova-owned options (for example
+/// the yt-dlp hook path) into the user's entries. Extra keys win, so exactly
+/// one `--script-opts=` argument is emitted and no key is duplicated.
+pub fn build_launch_args_with(
+    config: &ScriptConfig,
+    extra: &[ScriptOption],
+) -> Result<Vec<String>, ScriptError> {
+    let mut effective = config.clone();
+    for option in extra {
+        effective.script_options.retain(|o| o.key != option.key);
+        effective.script_options.push(option.clone());
+    }
+    build_launch_args(&effective)
 }
 
 /// Append script arguments directly to a mpv `Command`. Nova still owns all
@@ -247,7 +322,20 @@ fn validate_path_text(path: &Path) -> Result<(), ScriptError> {
     Ok(())
 }
 
-fn encode_script_options(options: &[ScriptOption]) -> Result<Option<String>, ScriptError> {
+fn is_valid_option_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_SCRIPT_OPTION_KEY_BYTES
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_option_value(value: &str) -> bool {
+    value.len() <= MAX_SCRIPT_OPTION_VALUE_BYTES && !value.chars().any(char::is_control)
+}
+
+/// Public for settings validation: rejects the same entries the launch path rejects.
+pub fn encode_script_options(options: &[ScriptOption]) -> Result<Option<String>, ScriptError> {
     if options.len() > MAX_SCRIPT_OPTIONS {
         return Err(ScriptError::new(format!(
             "too many script options: maximum is {MAX_SCRIPT_OPTIONS}"
@@ -256,20 +344,12 @@ fn encode_script_options(options: &[ScriptOption]) -> Result<Option<String>, Scr
     let mut seen = BTreeSet::new();
     let mut encoded = Vec::with_capacity(options.len());
     for (index, option) in options.iter().enumerate() {
-        if option.key.is_empty()
-            || option.key.len() > MAX_SCRIPT_OPTION_KEY_BYTES
-            || !option
-                .key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !is_valid_option_key(&option.key) {
             return Err(ScriptError::new(format!(
                 "invalid script option key at index {index}"
             )));
         }
-        if option.value.len() > MAX_SCRIPT_OPTION_VALUE_BYTES
-            || option.value.chars().any(char::is_control)
-        {
+        if !is_valid_option_value(&option.value) {
             return Err(ScriptError::new(format!(
                 "invalid script option value for {}",
                 option.key
@@ -297,6 +377,64 @@ fn encode_script_options(options: &[ScriptOption]) -> Result<Option<String>, Scr
         )));
     }
     Ok(Some(argument))
+}
+
+/// Decode an encoded `--script-opts=` argument (or its body) back into rows.
+/// mpv's fixed-length quoting makes commas inside values unambiguous, so an
+/// option produced elsewhere (e.g. the yt-dlp hook path) can be merged into
+/// Nova's own list instead of emitting a second, conflicting argument.
+pub fn parse_script_options(arg: &str) -> Result<Vec<ScriptOption>, ScriptError> {
+    let body = arg.strip_prefix("--script-opts=").unwrap_or(arg);
+    if body.len() > MAX_SCRIPT_OPTS_BYTES {
+        return Err(ScriptError::new(format!(
+            "encoded script options exceed {MAX_SCRIPT_OPTS_BYTES} bytes"
+        )));
+    }
+    let mut options = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (key, after_key) = rest
+            .split_once('=')
+            .ok_or_else(|| ScriptError::new("malformed script option"))?;
+        if !is_valid_option_key(key) {
+            return Err(ScriptError::new("invalid script option key"));
+        }
+        let (value, tail) = parse_option_value(after_key)?;
+        options.push(ScriptOption {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        });
+        rest = tail;
+    }
+    Ok(options)
+}
+
+fn parse_option_value(input: &str) -> Result<(&str, &str), ScriptError> {
+    let (value, tail) = if let Some(quoted) = input.strip_prefix('%') {
+        let (length, after_length) = quoted
+            .split_once('%')
+            .ok_or_else(|| ScriptError::new("malformed quoted script option"))?;
+        let length = length
+            .parse::<usize>()
+            .map_err(|_| ScriptError::new("malformed quoted script option length"))?;
+        if after_length.len() < length {
+            return Err(ScriptError::new("truncated quoted script option"));
+        }
+        let (value, tail) = after_length.split_at(length);
+        let tail = if tail.is_empty() {
+            ""
+        } else {
+            tail.strip_prefix(',')
+                .ok_or_else(|| ScriptError::new("malformed script option separator"))?
+        };
+        (value, tail)
+    } else {
+        input.split_once(',').unwrap_or((input, ""))
+    };
+    if !is_valid_option_value(value) {
+        return Err(ScriptError::new("invalid script option value"));
+    }
+    Ok((value, tail))
 }
 
 /// mpv key/value suboptions use `%<UTF-8 byte length>%<value>` quoting. Unlike

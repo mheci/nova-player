@@ -2,7 +2,8 @@
 //! The mpv proof is headless and skips when mpv or ffmpeg is unavailable.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,9 +11,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nova_player::mpv_scripts::{
-    build_launch_args, mpv_key_name, mpv_key_name_egui, redact_script_log, KeyForwardingPolicy,
-    KeyModifiers, ScriptConfig, ScriptOption, MAX_SCRIPTS, MAX_SCRIPT_BYTES, MAX_SCRIPT_OPTIONS,
-    MAX_SCRIPT_OPTION_KEY_BYTES, MAX_SCRIPT_OPTION_VALUE_BYTES, MAX_SCRIPT_OPTS_BYTES,
+    add_script_file, append_script_args, build_launch_args, build_launch_args_with, mpv_key_name,
+    mpv_key_name_egui, parse_script_options, redact_script_log, script_entries, set_enabled,
+    KeyForwardingPolicy, KeyModifiers, ScriptConfig, ScriptOption, MAX_SCRIPTS, MAX_SCRIPT_BYTES,
+    MAX_SCRIPT_OPTIONS, MAX_SCRIPT_OPTION_KEY_BYTES, MAX_SCRIPT_OPTION_VALUE_BYTES,
+    MAX_SCRIPT_OPTS_BYTES,
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -128,6 +131,50 @@ fn launch_options_use_mpv_fixed_length_quoting_and_preserve_order() {
             )
             .to_owned(),
         ]
+    );
+}
+
+#[test]
+fn script_arguments_land_after_user_options_and_before_media_separator() {
+    let temp = TempDir::new("order");
+    let script = temp.join("order.lua");
+    write(&script, "-- order");
+    let config = ScriptConfig {
+        files: vec![script.clone()],
+        script_options: vec![option("order-label", "yes")],
+        ..ScriptConfig::default()
+    };
+    // Same shape as MpvBackend::open: fixed/user args, scripts, trusted extras,
+    // then the `--` media separator.
+    let mut command = Command::new("mpv");
+    command.arg("--no-config").arg("--custom=yes");
+    append_script_args(&mut command, &config).unwrap();
+    command.arg("--ytdl=yes").arg("--").arg("video.mkv");
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "--no-config".to_owned(),
+            "--custom=yes".to_owned(),
+            format!("--script={}", canonical(&script).display()),
+            "--script-opts=order-label=yes".to_owned(),
+            "--ytdl=yes".to_owned(),
+            "--".to_owned(),
+            "video.mkv".to_owned(),
+        ]
+    );
+    assert_eq!(
+        args.iter().filter(|a| a.starts_with("--script=")).count(),
+        1
+    );
+    assert_eq!(
+        args.iter()
+            .filter(|a| a.starts_with("--script-opts="))
+            .count(),
+        1
     );
 }
 
@@ -436,6 +483,251 @@ fn egui_mapping_and_forwarding_policy_are_safe_by_default() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn configured_files_report_enabled_missing_and_invalid_states() {
+    let temp = TempDir::new("states");
+    let good = temp.join("good.lua");
+    let gone = temp.join("gone.lua");
+    let wrong = temp.join("wrong.txt");
+    write(&good, "-- good");
+    write(&wrong, "-- wrong");
+
+    let mut config = ScriptConfig::default();
+    assert_eq!(
+        add_script_file(&mut config, &good).unwrap(),
+        canonical(&good)
+    );
+    // Adding the same file twice keeps one absolute path.
+    add_script_file(&mut config, &good).unwrap();
+    assert_eq!(config.files, vec![canonical(&good)]);
+    assert!(add_script_file(&mut config, &wrong).is_err());
+
+    config.files.push(gone.clone());
+    config.files.push(wrong.clone());
+    set_enabled(&mut config, &good, false);
+
+    let entries = script_entries(&config);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].path, canonical(&good));
+    assert!(!entries[0].enabled);
+    assert!(!entries[0].missing);
+    assert_eq!(entries[0].error, None);
+    assert!(entries[1].missing);
+    assert!(entries[1].enabled);
+    assert!(entries[1].error.is_some());
+    assert!(!entries[2].missing);
+    assert!(entries[2]
+        .error
+        .as_ref()
+        .is_some_and(|e| e.contains(".lua")));
+
+    set_enabled(&mut config, &good, true);
+    assert!(script_entries(&config)[0].enabled);
+}
+
+#[test]
+fn merged_launch_args_have_one_ordered_script_opts_argument() {
+    let temp = TempDir::new("merge");
+    let script = temp.join("merge.lua");
+    write(&script, "-- merge");
+    let config = ScriptConfig {
+        files: vec![script.clone()],
+        script_options: vec![
+            option("user-label", "plain"),
+            option("ytdl_hook-ytdl_path", "stale-path"),
+        ],
+        ..ScriptConfig::default()
+    };
+    let extra = vec![
+        option("ytdl_hook-ytdl_path", r"C:\tools\yt-dlp.exe"),
+        option("extra-notes", "a,b"),
+    ];
+    let args = build_launch_args_with(&config, &extra).unwrap();
+    assert_eq!(args.len(), 2);
+    assert!(args[0].starts_with("--script="));
+    assert!(args[1].starts_with("--script-opts="));
+    let expected = concat!(
+        "--script-opts=user-label=plain,",
+        r"ytdl_hook-ytdl_path=C:\tools\yt-dlp.exe,",
+        "extra-notes=%3%a,b"
+    );
+    assert_eq!(args[1], expected);
+    assert_eq!(
+        args[1].matches("ytdl_hook-ytdl_path=").count(),
+        1,
+        "the yt-dlp key must not be duplicated"
+    );
+
+    let parsed = parse_script_options(&args[1]).unwrap();
+    assert_eq!(
+        parsed,
+        vec![
+            option("user-label", "plain"),
+            option("ytdl_hook-ytdl_path", r"C:\tools\yt-dlp.exe"),
+            option("extra-notes", "a,b"),
+        ]
+    );
+    assert_eq!(
+        build_launch_args_with(&config, &parsed).unwrap()[1],
+        args[1],
+        "encode then parse then encode must be stable"
+    );
+    assert!(build_launch_args(&config).unwrap()[1].contains("stale-path"));
+}
+
+#[test]
+fn script_option_parsing_rejects_malformed_input() {
+    for arg in [
+        "--script-opts=no-equals",
+        "--script-opts=bad,key=1",
+        "--script-opts=%3x=a",
+        "--script-opts=%9%short",
+        "--script-opts=key=line\nfeed",
+    ] {
+        assert!(
+            parse_script_options(arg).is_err(),
+            "accepted malformed argument: {arg:?}"
+        );
+    }
+}
+
+/// Fire-and-forget like Nova's own IPC writer: a blocked pipe must never hang
+/// the test runner, so the script's marker is the pass/fail evidence.
+fn ipc_send(file: &std::fs::File, command: serde_json::Value) {
+    let mut writer = match file.try_clone() {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    thread::spawn(move || {
+        let mut line = command.to_string();
+        line.push('\n');
+        let _ = writer
+            .write_all(line.as_bytes())
+            .and_then(|_| writer.flush());
+    });
+}
+
+#[test]
+fn real_mpv_ipc_keypress_reaches_a_script_binding() {
+    let Some(mpv) = nova_player::mpv::find_mpv() else {
+        eprintln!("SKIP real mpv IPC keypress: mpv.exe is unavailable");
+        return;
+    };
+    let Some(ffmpeg) = find_ffmpeg() else {
+        eprintln!("SKIP real mpv IPC keypress: ffmpeg is unavailable on PATH");
+        return;
+    };
+
+    let temp = TempDir::new("ipc-keypress");
+    let video = temp.join("one-second.mp4");
+    let script = temp.join("ipc-keypress.lua");
+    let markers = temp.join("markers");
+    let log = temp.join("mpv.log");
+    fs::create_dir(&markers).unwrap();
+    run_ffmpeg(&ffmpeg, &video);
+    let source = r#"
+local utils = require("mp.utils")
+local dir = MARKER_DIR
+local function mark(name, text)
+    local file = io.open(utils.join_path(dir, name), "wb")
+    if file then file:write(text); file:close() end
+end
+mp.register_event("file-loaded", function() mark("ready.marker", "ready\n") end)
+mp.add_key_binding("F9", "nova-ipc-f9", function() mark("ipc.marker", "ipc=F9\n") end)
+"#
+    .to_string()
+    .replacen("MARKER_DIR", &lua_string(&markers), 1);
+    write(&script, &source);
+
+    let config = ScriptConfig {
+        files: vec![script],
+        ..ScriptConfig::default()
+    };
+    let script_args = build_launch_args(&config).unwrap();
+    let pipe_name = format!(
+        "nova-mpv-ipc-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let pipe = format!(r"\\.\pipe\{pipe_name}");
+    let mut command = Command::new(&mpv);
+    command
+        .arg("--vo=null")
+        .arg("--ao=null")
+        .arg("--no-config")
+        .arg("--idle=no")
+        .arg("--keep-open=yes")
+        .arg("--force-window=no")
+        .arg("--terminal=no")
+        .arg("--osc=no")
+        .arg("--msg-level=all=warn")
+        .arg(format!("--input-ipc-server={pipe}"))
+        .arg(format!("--log-file={}", log.display()))
+        .args(&script_args)
+        .arg("--")
+        .arg(&video)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut run = MpvRun {
+        child: command.spawn().expect("start real mpv"),
+    };
+
+    let proof = (|| -> Result<(), String> {
+        let ready = markers.join("ready.marker");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready.is_file() {
+            if run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err("mpv exited before the script reported file-loaded".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for file-loaded".to_owned());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let file = loop {
+            match OpenOptions::new().read(true).write(true).open(&pipe) {
+                Ok(file) => break file,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(format!("could not open mpv IPC pipe: {e}")),
+            }
+        };
+        ipc_send(&file, serde_json::json!({ "command": ["keypress", "F9"] }));
+        let marker = markers.join("ipc.marker");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !marker.is_file() {
+            if run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err("mpv exited before the IPC keypress landed".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for the IPC keypress marker".to_owned());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let text = fs::read_to_string(&marker).map_err(|e| e.to_string())?;
+        if text != "ipc=F9\n" {
+            return Err(format!("unexpected IPC marker: {text:?}"));
+        }
+        ipc_send(&file, serde_json::json!({ "command": ["quit"] }));
+        Ok(())
+    })();
+
+    let status = run.wait_for_exit(Duration::from_secs(3));
+    let redacted = redact_script_log(&fs::read_to_string(&log).unwrap_or_default(), &config);
+    proof.unwrap_or_else(|e| panic!("mpv IPC keypress proof failed: {e}\n{redacted}"));
+    let status = status.unwrap_or_else(|e| panic!("mpv shutdown failed: {e}\n{redacted}"));
+    assert!(status.success(), "mpv exited with {status}\n{redacted}");
+    println!("real mpv IPC keypress proof: {} passed", mpv.display());
 }
 
 #[test]

@@ -115,6 +115,11 @@ Stored in `%APPDATA%\nova-player\settings.json`.
   searchable and persisted. Values are passed to mpv as launch arguments; the
   native backend applies only `hwdec`, `loop-file`, `aid`, `vid`/`audio`,
   `vf`/`af`, volume, mute and speed. Everything else is stored verbatim.
+- **mpv Lua scripts** (collapsed section): add local `.lua` files, enable/disable
+  or remove them, see missing/invalid states, edit `script-opts` key/value rows,
+  and optionally forward unmatched keys to scripts. **Scripts run arbitrary code
+  with Nova's privileges — add only files you trust; Nova never downloads scripts.**
+  See [docs/MPV-SCRIPTS.md](docs/MPV-SCRIPTS.md).
 
 ## Known limitations
 
@@ -125,6 +130,10 @@ Stored in `%APPDATA%\nova-player\settings.json`.
   frame but have only been verified on limited setups.
 - mpv option edits take effect on the next opened file. Editing options while a
   file plays does not restart mpv.
+- mpv Lua scripts need the mpv backend; the native FFmpeg engine has no Lua
+  runtime. Script OSD is drawn on mpv's embedded video surface, not Nova's UI.
+  Script bindings conflict with Nova's shortcuts (Nova wins); key forwarding is
+  off by default and suppressed while typing or in menus/panels.
 - Not implemented: mpv console/IPC UI, EDL, chapters, disc menus, advanced
   caption styling, key remapping, screen-reader labels, high-contrast theme,
   code signing, auto-update, and binary app-icon embedding.
@@ -136,8 +145,10 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - `cargo test` runs unit tests plus headless native-backend smoke tests that
   generate short media with FFmpeg and exercise decode, seek, speed, probing,
   settings and error paths. The smoke tests skip silently if FFmpeg is absent.
-- The mpv backend is not covered by automated tests; it needs a real `mpv.exe`
-  and visual inspection. The GUI and Mica path are likewise manual-check only.
+- Two headless tests exercise a real `mpv.exe` with 1-second local media and
+  `--vo=null --ao=null`: one checks seven Lua API markers, the other sends a
+  `keypress F9` over IPC and checks a script binding ran. Both skip when mpv or
+  ffmpeg is missing. GUI/Mica rendering and OSD stacking remain manual-check.
 - The compact UI uses a floating, rounded OSC pill. Native video does not resize
   when it shows or hides; mpv keeps a constant slim bottom band so its topmost
   overlay never covers the controls.
