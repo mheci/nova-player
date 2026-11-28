@@ -320,6 +320,9 @@ pub fn find_mpv() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("mpv.exe"));
+            if let Some(path) = crate::runtime::bundled_tool(&exe, "mpv.exe") {
+                candidates.push(path);
+            }
         }
     }
     for base in [

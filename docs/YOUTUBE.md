@@ -20,14 +20,19 @@ Close and reopen Nova Player after installation so it inherits the updated
 yt-dlp --version
 ```
 
+The Windows Setup can install yt-dlp under `tools\` next to Nova. At startup,
+Nova prepends that folder to its own process `PATH`; it does not change the
+system or user PATH. Portable and source runs can still use an external install.
+
 Nova searches for `yt-dlp.exe` in this order:
 
 1. `NOVA_YTDLP` (a path only, not a command line).
 2. The directory containing `nova-player.exe`.
-3. Every executable directory on `PATH`.
-4. `%LOCALAPPDATA%\Programs\yt-dlp\yt-dlp.exe`.
-5. `%APPDATA%\yt-dlp\yt-dlp.exe`.
-6. `yt-dlp\yt-dlp.exe` under `%ProgramFiles%`,
+3. `tools\yt-dlp.exe` next to `nova-player.exe`.
+4. Every executable directory on `PATH`, including the prepended `tools\` folder.
+5. `%LOCALAPPDATA%\Programs\yt-dlp\yt-dlp.exe`.
+6. `%APPDATA%\yt-dlp\yt-dlp.exe`.
+7. `yt-dlp\yt-dlp.exe` under `%ProgramFiles%`,
    `%ProgramFiles(x86)%`, and `%ProgramW6432%`.
 
 Settings → Backend has **yt-dlp.exe** (empty = auto-discovery) and

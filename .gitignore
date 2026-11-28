@@ -1,5 +1,6 @@
 /target
 /dist
+/vendor
 
 # Generated QA artifacts (large screenshots/logs)
 /tools/qa/shots/

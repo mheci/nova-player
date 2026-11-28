@@ -1,10 +1,11 @@
 # Third-party components
 
 Nova Player is licensed under the MIT license (see `LICENSE`). This file lists
-what the release archive depends on; each component keeps its own license.
-Verify the license of the exact versions in `Cargo.lock` and of any FFmpeg/mpv
-build you ship before redistributing. The build script downloads nothing and
-vendors no external binaries.
+what the portable archive and Windows Setup depend on; each component keeps its
+own license. Verify the license of the exact versions in `Cargo.lock` and of any
+FFmpeg/mpv build you ship before redistributing. The portable build downloads
+nothing. The installer vendor fetch caches verified external binaries under
+ignored `vendor/`; they are not committed to the repository.
 
 ## Build-time (Rust crates from `Cargo.toml`)
 
@@ -21,13 +22,25 @@ vendors no external binaries.
 Transitive dependencies are pinned in `Cargo.lock`; use
 `cargo tree` / `cargo metadata` for the complete list.
 
-## Runtime (not bundled)
+## Runtime tools
 
-- **FFmpeg + ffprobe** — required for the native backend and the headless smoke
-  tests; builds are commonly GPL- or LGPL-licensed depending on configuration.
-- **mpv** — optional; drives the preferred backend over JSON IPC. mpv is GPL.
-- **Segoe UI / Segoe Fluent Icons** — loaded from `C:\Windows\Fonts`; provided
+The portable archive does not bundle runtime tools. The Windows Setup can
+install these separate programs under `tools\`:
+
+- **FFmpeg + ffprobe** from Gyan Doshi's release-full build. Required for the
+  native backend and the headless smoke tests. This static full build is
+  GPL-3.0-or-later and includes additional GPL components.
+- **mpv** from shinchiro/mpv-winbuild-cmake. Drives the preferred backend over
+  JSON IPC. mpv is GPL-2.0-or-later, and its bundled dependencies keep their own
+  licenses.
+- **yt-dlp**. Resolves supported URLs. yt-dlp is Unlicense; the official Windows
+  executable is PyInstaller-based and includes additional licensed components.
+- **Segoe UI / Segoe Fluent Icons** are loaded from `C:\Windows\Fonts`; provided
   by Windows and never redistributed by Nova.
+
+The Setup writes exact versions, archive URLs, SHA256 hashes, license texts and
+source links under `licenses\`. Read `licenses\tools-manifest.json` and
+`licenses\SOURCE-OFFER.txt` before redistributing an installer.
 
 ## Artwork
 
@@ -38,6 +51,8 @@ artwork, icons or fonts are embedded.
 ## Distribution notes
 
 `tools/build.ps1` produces an **unsigned, un-installed** archive: an EXE plus
-README, license notice, this file, docs and assets. Code signing, an installer
-and publishing are out of scope, and the archive should not be presented as a
-supported release until those steps and a full license review are done.
+README, license notice, this file, docs and assets. `tools/build-installer.ps1`
+produces a separate unsigned Setup and can bundle the runtime tools listed
+above. Code signing and publishing are out of scope. GPL/LGPL source
+availability, the complete dependency source set and written-offer requirements
+need counsel review before an installer is presented as a supported release.

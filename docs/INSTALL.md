@@ -1,13 +1,20 @@
-# Portable install (Windows, no admin)
+# Install on Windows
 
-Nova Player ships as an **unsigned zip**, not an installer or MSIX. Nothing
-needs administrator rights: unzip it and run `nova-player.exe`, or use
-`tools\install-portable.ps1` for a repeatable per-user install with shortcuts.
-The script makes no network calls, writes no registry keys by default, and never
-touches media files or `%APPDATA%\nova-player` except on an explicit uninstall
-with `-RemoveSettings`.
+Nova Player has two distribution paths:
 
-## What the release contains
+- **Setup** installs per-user or per-machine, creates shortcuts, can register
+  media associations and can bundle FFmpeg, mpv and yt-dlp. Build and behavior
+  are documented in [INSTALLER.md](INSTALLER.md).
+- **Portable** uses an **unsigned zip**. Nothing needs administrator rights:
+  unzip it and run `nova-player.exe`, or use `tools\install-portable.ps1` for a
+  repeatable per-user install with shortcuts. The portable archive does not
+  bundle runtime tools.
+
+The portable script makes no network calls, writes no registry keys by default,
+and never touches media files or `%APPDATA%\nova-player` except on an explicit
+uninstall with `-RemoveSettings`.
+
+## What the portable release contains
 
 `tools\build.ps1` stages `dist\NovaPlayer-<version>\` and zips it to
 `dist\NovaPlayer-<version>.zip`. The archive is flat and contains:
@@ -16,9 +23,10 @@ with `-RemoveSettings`.
 nova-player.exe
 README.md
 LICENSE.txt          # full MIT license + third-party notice
+NOTICE               # portable vs Setup bundling and license boundaries
 THIRD-PARTY.md
 assets\              # icon sources (make_icon.ps1, nova.ico, nova.png, nova.rgba)
-docs\                # BRAND.md, DESIGN.md, THIRD-PARTY.md, YOUTUBE.md
+docs\                # INSTALL.md, INSTALLER.md, BRAND.md, DESIGN.md, THIRD-PARTY.md, YOUTUBE.md
 ```
 
 The build script prints the SHA256 of both the zip and `nova-player.exe`. The
@@ -115,8 +123,9 @@ and uninstall unless you explicitly delete them.
 
 ## Optional dependencies
 
-None are bundled by the build script. The installer only reports what it finds
-on `PATH` and in common per-user/system locations; it never installs anything.
+None are bundled by the portable build or install script. The Windows Setup can
+bundle verified copies under `tools\`; see [INSTALLER.md](INSTALLER.md). Both
+paths report missing tools, and neither downloads anything during installation.
 
 | Tool | Needed for | If missing |
 | --- | --- | --- |
@@ -125,8 +134,8 @@ on `PATH` and in common per-user/system locations; it never installs anything.
 | `yt-dlp.exe` | Optional Media ▸ Open URL… (`Ctrl+U`) | `winget install --id yt-dlp`, or set `NOVA_YTDLP` / Settings → Backend |
 
 Local-file playback works without mpv and yt-dlp. Nova auto-detects `mpv.exe`
-and `yt-dlp.exe` next to the EXE, on `PATH`, and in common Program Files /
-LocalAppData locations; see [YOUTUBE.md](YOUTUBE.md) for the full yt-dlp search
+and `yt-dlp.exe` next to the EXE, in `tools\`, on `PATH`, and in common Program
+Files / LocalAppData locations; see [YOUTUBE.md](YOUTUBE.md) for the full yt-dlp search
 order and privacy notes. After installing a tool, close and reopen Nova Player
 so it inherits the updated `PATH`.
 
@@ -138,7 +147,11 @@ backup before copying; settings in `%APPDATA%\nova-player` are untouched. For a
 manual update, close Nova Player, unpack the new archive over the old folder,
 and keep `%APPDATA%\nova-player`.
 
-## Uninstalling
+Setup updates use `NovaPlayer-Setup-<version>.exe` instead. Setup and portable
+installs use different default folders and uninstallers. See
+[INSTALLER.md](INSTALLER.md#update-and-uninstall).
+
+## Portable uninstalling
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools\install-portable.ps1 -Uninstall -WhatIf
@@ -157,7 +170,11 @@ Settings and logs are kept. To delete them too, add `-RemoveSettings`:
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools\install-portable.ps1 -Uninstall -RemoveSettings
 ```
 
-Manual uninstall: close Nova Player, delete
+For Setup, use **Settings > Apps > Installed apps > Nova Player > Uninstall**,
+or run `unins000.exe` from the install folder. Setup preserves
+`%APPDATA%\nova-player` by default and removes its bundled tools and licenses.
+
+Manual portable uninstall: close Nova Player, delete
 `%LOCALAPPDATA%\Programs\NovaPlayer`, both `Nova Player.lnk` shortcuts, and (if
 you no longer need them) `%APPDATA%\nova-player`.
 
@@ -165,9 +182,10 @@ you no longer need them) `%APPDATA%\nova-player`.
 
 - Windows 10 x64 and Windows 11 x64 are supported. Mica requires Windows 11
   22H2+; on Windows 10 the app uses the dark fallback theme.
-- The archive and EXE are **unsigned**, so SmartScreen/Defender may warn on
-  first run and Windows may show "more info" before allowing launch. Verify the
-  SHA256 against the output of your own `tools\build.ps1` run before trusting a
+- The portable archive, application EXE and Setup are **unsigned**, so
+  SmartScreen/Defender may warn on first run and Windows may show "more info"
+  before allowing launch. Verify the SHA256 against your own
+  `tools\build.ps1` or `tools\build-installer.ps1` output before trusting a
   downloaded copy. Code signing, MSIX and auto-update are not implemented.
 - Running the helper scripts may require `-ExecutionPolicy Bypass` on a machine
   whose policy blocks local scripts; this changes only that one process.
