@@ -33,8 +33,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipBui
 installer version must be numeric, such as `0.1.0` or `0.1.0.1`. Prerelease and
 build suffixes are not accepted.
 
-The script looks for `ISCC.exe` on `PATH`, then in `Program Files\Inno Setup 6`
-and `Program Files (x86)\Inno Setup 6`. If it is missing, the script stops with
+The script looks for `ISCC.exe` on `PATH`, then in `Program Files\Inno Setup 6`,
+`Program Files (x86)\Inno Setup 6`, and the per-user
+`%LOCALAPPDATA%\Programs\Inno Setup 6`. If it is missing, the script stops with
 this manual installation hint and does not install anything:
 
 ```powershell
@@ -53,6 +54,17 @@ The portable archive remains `dist\NovaPlayer-<version>.zip`. The Setup uses
 `lzma2/ultra64` compression, which can need roughly 750 MB of compiler memory.
 Expect a large installer because Gyan's static FFmpeg full build dominates the
 payload. Use the actual output file size when planning release hosting.
+
+Built on 2026-11-28 with Inno Setup 6.7.4 and the verified vendor snapshot:
+
+| Artifact | Size | SHA256 |
+| --- | ---: | --- |
+| `dist\NovaPlayer-Setup-0.1.0.exe` | 188,226,276 bytes (179.5 MiB) | `A8A5A5A0383C46B454DE3FB774377C7F677A0B8FF86FE469D65C6220B8B5B83A` |
+
+The Setup compiled successfully, but it has **not** been installed or
+uninstalled on a test machine/VM. Per-user/per-machine install, bundled-tool
+launch, default-app confirmation, context-menu cleanup and uninstall
+preservation remain runtime-unverified.
 
 ## Vendor tools and cache
 
