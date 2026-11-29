@@ -79,6 +79,8 @@ pub struct NovaPlayer {
     volume_popup: bool,
     osc_last_active: Instant,
     osc_hover: bool,
+    /// Manual titlebar drag: (cursor start, window start) in physical pixels.
+    window_drag: Option<((f32, f32), (f32, f32))>,
     error: Option<String>,
     mica_applied: bool,
     title: String,
@@ -141,6 +143,7 @@ impl NovaPlayer {
             volume_popup: false,
             osc_last_active: Instant::now(),
             osc_hover: false,
+            window_drag: None,
             error: backup_notice,
             mica_applied: false,
             title: "Nova Player".into(),
@@ -1083,7 +1086,28 @@ impl eframe::App for NovaPlayer {
                         Sense::click_and_drag(),
                     );
                     if resp.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        if let (Some(cursor), Some(window_pos)) = (
+                            crate::win32::cursor_screen_pos(),
+                            self.parent_hwnd.and_then(crate::win32::window_outer_pos),
+                        ) {
+                            self.window_drag = Some((cursor, window_pos));
+                        }
+                    }
+                    if resp.dragged() {
+                        if let (Some(hwnd), Some((cursor_start, window_start)), Some(cursor)) = (
+                            self.parent_hwnd,
+                            self.window_drag,
+                            crate::win32::cursor_screen_pos(),
+                        ) {
+                            crate::win32::move_window_to(
+                                hwnd,
+                                window_start.0 + (cursor.0 - cursor_start.0),
+                                window_start.1 + (cursor.1 - cursor_start.1),
+                            );
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.window_drag = None;
                     }
                     if resp.double_clicked() {
                         let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -1669,16 +1693,6 @@ impl NovaPlayer {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.set_height(osc_h);
-                        let pill = ui.max_rect();
-                        let painter = ui.painter();
-                        let top = pill.top() + 2.0;
-                        painter.line_segment(
-                            [
-                                Pos2::new(pill.left() + 10.0, top),
-                                Pos2::new(pill.right() - 10.0, top),
-                            ],
-                            Stroke::new(1.0, theme::HUD_HIGHLIGHT),
-                        );
                         ui.spacing_mut().item_spacing = Vec2::new(theme::OSC_ITEM_GAP, 0.0);
                         let resp =
                             ui.interact(ui.max_rect(), egui::Id::unique("osc-bg"), Sense::hover());
