@@ -1,0 +1,98 @@
+name: Installer (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  setup:
+    name: Build signed-off Setup candidate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-installer-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-installer-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache verified vendor tools
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('tools/fetch-vendor-tools.ps1') }}
+          restore-keys: |
+            vendor-${{ runner.os }}-
+
+      - name: Ensure FFmpeg tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $missing = @('ffmpeg', 'ffprobe') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install ffmpeg failed ($LASTEXITCODE)." }
+            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          }
+          ffmpeg -version | Out-Null
+          ffprobe -version | Out-Null
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+          )
+          if (-not ($candidates | Where-Object { Test-Path -LiteralPath $_ })) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)." }
+          }
+          if (-not ($candidates | Where-Object { Test-Path -LiteralPath $_ })) {
+            throw 'ISCC.exe is still unavailable after installing Inno Setup.'
+          }
+
+      - name: Build Setup with bundled verified tools
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipTests
+
+      - name: Record artifact hashes
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\NovaPlayer-Setup-*.exe, dist\NovaPlayer-*.zip | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+            "{0}  {1}  {2}" -f $hash, $_.Length, $_.Name | Tee-Object -FilePath dist\SHA256SUMS.txt -Append
+          }
+
+      - name: Upload Setup and portable archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-player-setup-${{ github.sha }}
+          path: |
+            dist/NovaPlayer-Setup-*.exe
+            dist/NovaPlayer-*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
