@@ -4,28 +4,37 @@ A Windows-only video/audio player with a Windows 11 (Mica) UI, written in Rust.
 It has two playback engines: an optional **mpv** backend and a built-in **native
 FFmpeg** backend, so it can run with or without mpv installed.
 
-This is an early, actively developed project — not a production-ready release.
+This is an early, actively developed project - not a production-ready release.
 See [Known limitations](#known-limitations) and
 [Verification status](#verification-status) before relying on it.
 
+**GPUI migration status:** the eframe/egui front-end has been removed. The GPUI
+binary currently provides native Windows chrome, native-FFmpeg playback, video
+output, core transport/volume/speed controls, sidecar subtitles and a basic
+settings sheet. The mpv backend integration, playlist, full mpv-option editor
+and yt-dlp URL flow still need to be ported from the former egui UI.
+
 ## What it is
 
-- Native eframe/egui window with Mica, dark Fluent styling, Segoe UI and Segoe
-  Fluent Icons, custom titlebar, menus, playlist and settings panels.
+- Native **GPUI 0.2** window with the real Windows 11 titlebar, controls and
+  resizing (no custom caption/overlay). Video is GPU-rendered through GPUI;
+  the egui/eframe front-end has been removed.
 - mpv backend: launches `mpv.exe`, drives it over JSON IPC, and embeds its video
   output in a Nova-owned window. Uses mpv's decoding, hardware decoding and
   subtitle rendering.
 - Native backend: Rust playback logic over FFmpeg subprocesses. Video is decoded
-  to RGBA and drawn by egui; audio is decoded to PCM and played through rodio.
+  to RGBA and drawn by GPUI; audio is decoded to PCM and played through rodio.
   Sidecar SRT/VTT subtitles are parsed and drawn by Nova.
 - Drag & drop files or folders, command-line file arguments, resume positions,
   loop, speed, volume, keyboard shortcuts and a searchable mpv options table.
 - Optional yt-dlp URL playback (Media ▸ Open URL… / `Ctrl+U`, or one HTTP(S) URL
   on the command line) with a mandatory quality prompt built from the link's
   real metadata. See [docs/YOUTUBE.md](docs/YOUTUBE.md).
-- Monochrome/Mica styling with a floating frosted control pill. Native draws a
-  real downsampled-video blur behind the HUD; mpv uses layered translucency
-  only (no true backdrop blur). See [docs/DESIGN.md](docs/DESIGN.md).
+- Monochrome styling with a solid floating control HUD over the video.
+  The GPUI migration is in progress: the current GPUI view covers playback,
+  native window chrome, core controls, subtitles and basic settings; the
+  settings/URL/playlist panels are being ported from the removed egui UI.
+  See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Requirements
 
@@ -163,13 +172,14 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 
 ## Project layout
 
-- `src/app.rs` — UI, layout, OSC, keyboard, window chrome
-- `src/playback.rs` — backend selection and uniform playback facade
-- `src/mpv.rs` — mpv process, JSON IPC, discovery (optional backend)
-- `src/engine.rs` — native FFmpeg engine
-- `src/probe.rs` — ffprobe metadata; `src/subs.rs` — SRT/VTT parsing
-- `src/settings.rs` — settings model and panel; `src/mpv_options.rs` — generated option table
-- `src/win32.rs` — Mica and overlay HWND; `src/theme.rs` — Fluent visuals/fonts
+- `src/gpui_app.rs` - GPUI player view, native window, HUD, settings sheet
+- `src/bin/nova-player-gpui.rs` - GPUI application entry point
+- `src/playback.rs` - backend selection and uniform playback facade
+- `src/mpv.rs` - mpv process, JSON IPC, discovery (optional backend)
+- `src/engine.rs` - native FFmpeg engine
+- `src/probe.rs` - ffprobe metadata; `src/subs.rs` - SRT/VTT parsing
+- `src/settings.rs` - settings model; `src/mpv_options.rs` - generated option table
+- `src/win32.rs` - native HWND/chrome helpers and mpv overlay support
 - `tests/smoke.rs` — headless native decode tests
 - `assets/make_icon.ps1` — reproducible icon generator
 - `installer/nova.iss`, `tools/build-installer.ps1` — Windows Setup and verified vendor staging

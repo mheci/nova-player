@@ -488,7 +488,7 @@ impl fmt::Display for KeyMappingError {
 
 impl std::error::Error for KeyMappingError {}
 
-/// Map an egui or native logical key name to the name accepted by mpv's IPC
+/// Map a native logical key name to the name accepted by mpv's IPC
 /// `keypress` command. Text keys use mpv's layout-translated names, not scan
 /// codes. Unsupported keys return an error instead of being guessed.
 pub fn mpv_key_name(key: &str, modifiers: KeyModifiers) -> Result<String, KeyMappingError> {
@@ -510,21 +510,6 @@ pub fn mpv_key_name(key: &str, modifiers: KeyModifiers) -> Result<String, KeyMap
         return Ok(key);
     }
     Ok(format!("{}+{key}", prefixes.join("+")))
-}
-
-pub fn mpv_key_name_egui(
-    key: egui::Key,
-    modifiers: egui::Modifiers,
-) -> Result<String, KeyMappingError> {
-    mpv_key_name(
-        key.name(),
-        KeyModifiers {
-            ctrl: modifiers.ctrl || modifiers.command,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
-            meta: modifiers.mac_cmd,
-        },
-    )
 }
 
 /// Nova consumes its own shortcuts first. Forwarding is opt-in at the call
@@ -557,36 +542,6 @@ impl KeyForwardingPolicy {
             return Ok(None);
         }
         mpv_key_name(key, modifiers).map(Some)
-    }
-
-    pub fn map_unconsumed_egui_event(
-        &self,
-        event: &egui::Event,
-        consumed: bool,
-    ) -> Result<Option<String>, KeyMappingError> {
-        let egui::Event::Key {
-            key,
-            pressed,
-            repeat,
-            modifiers,
-            ..
-        } = event
-        else {
-            return Ok(None);
-        };
-        if !pressed || *repeat {
-            return Ok(None);
-        }
-        self.map_unconsumed_key(key.name(), egui_modifiers(*modifiers), consumed)
-    }
-}
-
-fn egui_modifiers(modifiers: egui::Modifiers) -> KeyModifiers {
-    KeyModifiers {
-        ctrl: modifiers.ctrl || modifiers.command,
-        alt: modifiers.alt,
-        shift: modifiers.shift,
-        meta: modifiers.mac_cmd,
     }
 }
 

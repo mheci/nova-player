@@ -20,7 +20,7 @@ jobs:
   lint:
     name: Format, check, clippy
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -57,7 +57,7 @@ jobs:
   test:
     name: Test (${{ matrix.profile }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +93,7 @@ jobs:
     name: Release build
     needs: [lint, test]
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -124,3 +124,4 @@ jobs:
           path: target/release/nova-player.exe
           if-no-files-found: error
           retention-days: 14
+

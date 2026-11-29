@@ -192,7 +192,8 @@ unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let mut class = [0u16; 64];
     let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
-    if class_len <= 0 || String::from_utf16_lossy(&class[..class_len as usize]) != "Window Class" {
+    let class = String::from_utf16_lossy(&class[..class_len.max(0) as usize]);
+    if class != "Window Class" && class != "Zed::Window" {
         return BOOL(1);
     }
     let mut title = [0u16; 256];
@@ -281,6 +282,20 @@ pub fn window_outer_pos(hwnd: HWND) -> Option<(f32, f32)> {
 /// Move the frameless window manually. Unlike `ViewportCommand::StartDrag`,
 /// this does not depend on WS_CAPTION semantics and keeps working alongside
 /// the WS_THICKFRAME sizing border.
+pub fn set_window_geometry(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
 pub fn move_window_to(hwnd: HWND, x: f32, y: f32) {
     unsafe {
         let _ = SetWindowPos(
