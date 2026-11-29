@@ -63,6 +63,8 @@ pub struct Settings {
     pub subtitles: bool,
     pub subtitle_scale: f32,
     pub screenshot_dir: Option<PathBuf>,
+    /// Last normal window outer rect: [x, y, width, height] in physical pixels.
+    pub window_geometry: Option<[i32; 4]>,
     // ---- complete mpv option surface; key = mpv option name without `--`, value = raw string
     pub mpv: BTreeMap<String, String>,
     /// User-selected Lua scripts and script-opts. Loaded by the mpv backend only.
@@ -96,6 +98,7 @@ impl Default for Settings {
             subtitles: true,
             subtitle_scale: 1.0,
             screenshot_dir: None,
+            window_geometry: None,
             mpv: BTreeMap::new(),
             scripts: ScriptConfig::default(),
             forward_unmatched_keys: false,
@@ -1041,5 +1044,17 @@ mod tests {
             "{names:?}"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_geometry_round_trips_and_defaults_off() {
+        assert_eq!(Settings::default().window_geometry, None);
+        let settings = Settings {
+            window_geometry: Some([2880, 361, 1280, 760]),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.window_geometry, Some([2880, 361, 1280, 760]));
     }
 }
