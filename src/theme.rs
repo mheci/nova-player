@@ -11,11 +11,10 @@ pub const TEXT: Color32 = Color32::from_rgb(240, 240, 240);
 pub const DIM: Color32 = Color32::from_rgb(160, 160, 160);
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 206);
 pub const PANEL_OPAQUE: Color32 = Color32::from_rgb(26, 26, 26);
-/// Layered frosted-HUD fills; these are alpha layers, not a backdrop blur.
-/// The native backend paints a real downsampled video frame under these; keep
-/// the base fill light enough that the blurred pixels remain visible.
-pub const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(17, 17, 17, 112);
-pub const HUD_INNER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 76);
+/// Solid HUD surface requested by the user: no video/backdrop show-through.
+pub const HUD_FILL: Color32 = Color32::from_rgb(18, 18, 18);
+/// Kept transparent; the solid base is the finished surface.
+pub const HUD_INNER: Color32 = Color32::TRANSPARENT;
 pub const HUD_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(44, 44, 44, 44);
 pub const HUD_BORDER: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);
 pub const HOVER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
