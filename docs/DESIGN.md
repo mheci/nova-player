@@ -22,7 +22,9 @@ application with native Windows decorations.
 - A native-style menu bar sits below the caption: **Media**, **Playback**,
   **View**, **Help**, with dropdown items, shortcut hints, check marks and the
   current title/queue position on the right. GPUI paints the bar after the
-  video so dropdowns always appear above the player.
+  video so dropdowns always appear above the player. As in a native menu bar,
+  hovering a sibling while a menu is open switches to that menu; hovering with
+  no menu open does nothing.
 - The video is an explicitly aspect-fit GPUI `RenderImage` (decoded FFmpeg RGBA
   converted to BGRA) centred in the black stage, so letterboxing is exact and
   video is never cropped by the chrome.
