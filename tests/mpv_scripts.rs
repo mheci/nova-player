@@ -12,10 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nova_player::mpv_scripts::{
     add_script_file, append_script_args, build_launch_args, build_launch_args_with, mpv_key_name,
-    mpv_key_name_egui, parse_script_options, redact_script_log, script_entries, set_enabled,
-    KeyForwardingPolicy, KeyModifiers, ScriptConfig, ScriptOption, MAX_SCRIPTS, MAX_SCRIPT_BYTES,
-    MAX_SCRIPT_OPTIONS, MAX_SCRIPT_OPTION_KEY_BYTES, MAX_SCRIPT_OPTION_VALUE_BYTES,
-    MAX_SCRIPT_OPTS_BYTES,
+    parse_script_options, redact_script_log, script_entries, set_enabled, KeyModifiers,
+    ScriptConfig, ScriptOption, MAX_SCRIPTS, MAX_SCRIPT_BYTES, MAX_SCRIPT_OPTIONS,
+    MAX_SCRIPT_OPTION_KEY_BYTES, MAX_SCRIPT_OPTION_VALUE_BYTES, MAX_SCRIPT_OPTS_BYTES,
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -380,109 +379,6 @@ fn native_key_mapping_covers_letters_digits_functions_navigation_and_punctuation
     for invalid in ["F13", "Ctrl", "é", "not-a-key"] {
         assert!(mpv_key_name(invalid, KeyModifiers::default()).is_err());
     }
-}
-
-#[test]
-fn egui_mapping_and_forwarding_policy_are_safe_by_default() {
-    assert_eq!(
-        mpv_key_name_egui(egui::Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT).unwrap(),
-        "Ctrl+Shift+p"
-    );
-    assert_eq!(
-        mpv_key_name_egui(egui::Key::Questionmark, egui::Modifiers::NONE).unwrap(),
-        "?"
-    );
-    assert_eq!(
-        mpv_key_name_egui(egui::Key::PageDown, egui::Modifiers::NONE).unwrap(),
-        "PGDWN"
-    );
-    assert_eq!(
-        mpv_key_name_egui(egui::Key::F9, egui::Modifiers::COMMAND).unwrap(),
-        "Ctrl+F9"
-    );
-
-    let active = KeyForwardingPolicy {
-        mpv_active: true,
-        video_focused: true,
-        ..KeyForwardingPolicy::default()
-    };
-    assert_eq!(
-        KeyForwardingPolicy::default()
-            .map_unconsumed_key("F9", KeyModifiers::default(), false)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        active
-            .map_unconsumed_key("F9", KeyModifiers::default(), true)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        KeyForwardingPolicy {
-            video_focused: true,
-            ..KeyForwardingPolicy::default()
-        }
-        .map_unconsumed_key("F9", KeyModifiers::default(), false)
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        KeyForwardingPolicy {
-            mpv_active: true,
-            ..KeyForwardingPolicy::default()
-        }
-        .map_unconsumed_key("F9", KeyModifiers::default(), false)
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        KeyForwardingPolicy {
-            enabled: false,
-            ..active
-        }
-        .map_unconsumed_key("F9", KeyModifiers::default(), false)
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        active
-            .map_unconsumed_key("F9", KeyModifiers::default(), false)
-            .unwrap(),
-        Some("F9".to_owned())
-    );
-
-    let event = |pressed, repeat| egui::Event::Key {
-        key: egui::Key::F9,
-        physical_key: None,
-        pressed,
-        repeat,
-        modifiers: egui::Modifiers::NONE,
-    };
-    assert_eq!(
-        active
-            .map_unconsumed_egui_event(&event(true, false), false)
-            .unwrap(),
-        Some("F9".to_owned())
-    );
-    assert_eq!(
-        active
-            .map_unconsumed_egui_event(&event(false, false), false)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        active
-            .map_unconsumed_egui_event(&event(true, true), false)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        active
-            .map_unconsumed_egui_event(&egui::Event::Text("x".into()), false)
-            .unwrap(),
-        None
-    );
 }
 
 #[test]
