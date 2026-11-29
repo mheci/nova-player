@@ -2,7 +2,7 @@
 
 `installer/nova.iss` builds Nova Player with an original Inno Setup 6 script. The
 Setup installs the executable, license, docs and assets. By default it also
-installs verified FFmpeg, mpv and yt-dlp binaries under `tools\`. The portable
+installs verified FFmpeg, mpv, yt-dlp and rqbit binaries under `tools\`. The portable
 archive does not contain these tools.
 
 The installer supports Windows 10 and 11 on x64-compatible systems. Mica still
@@ -55,7 +55,7 @@ The portable archive remains `dist\NovaPlayer-<version>.zip`. The Setup uses
 Expect a large installer because Gyan's static FFmpeg full build dominates the
 payload. Use the actual output file size when planning release hosting.
 
-Built on 2026-11-28 with Inno Setup 6.7.4 and the verified vendor snapshot:
+Last fully measured Setup (2026-11-28, before the GPUI rewrite and rqbit addition):
 
 | Artifact | Size | SHA256 |
 | --- | ---: | --- |
@@ -79,25 +79,30 @@ source URLs in `vendor/tools-manifest.json`.
 | FFmpeg / ffprobe | Gyan `ffmpeg-release-full.7z` | Gyan `.ver` and `.sha256`, plus matching Gyan release metadata |
 | mpv x64 | shinchiro/mpv-winbuild-cmake latest non-prerelease asset | GitHub release asset SHA256 digest and x64 PE check |
 | yt-dlp.exe | yt-dlp latest release | Official `SHA2-256SUMS`, GitHub asset digest and x64 PE check |
+| rqbit.exe | rqbit latest release | GitHub release asset SHA256 digest and x64 PE check |
 | 7zr build extractor | 7-Zip latest `7zr.exe` | GitHub release asset SHA256 digest |
 
 Gyan currently has no release-full ZIP, so the script uses its smaller official
 7z archive. mpv also publishes 7z archives. A verified standalone 7zr is cached
-for build-time extraction. It is not installed or bundled. No FFmpeg, mpv or
-yt-dlp binary is executed during staging.
+for build-time extraction. It is not installed or bundled. No FFmpeg, mpv, yt-dlp or
+rqbit binary is executed during staging.
 
-Validated on 2026-11-28:
+Validated on 2026-11-28/29:
 
 | Tool | Version | Archive bytes | Archive SHA256 |
 | --- | --- | --- | --- |
 | FFmpeg | `9.1` | 75,452,955 | `1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16` |
 | mpv | `20261111-bcde6b93cc` | 34,181,485 | `f259b5fd4b5c395617c948a4fadcdf55bba1c5282fb7c13e88626b3f71072baf` |
 | yt-dlp | `2026.11.23` | 23,627,865 | `622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c` |
+| rqbit | `9.1.0` | 12,760,064 | `9fb0c0dbe63ea7ca04611039e0244e570d115e79d3a0d4ac2bba22b9d80f3cbc` |
 
-The staged runtime files total 611,849,249 bytes (583.50 MiB). License and
-source-offer files add 379,615 bytes (0.36 MiB). The verified archive cache,
-including 7zr and yt-dlp's checksum list, totals 133,863,964 bytes (127.66 MiB).
+The original three-tool staged runtime files total 611,849,249 bytes (583.50 MiB);
+rqbit.exe adds 12,760,064 bytes, so a four-tool stage is about 624.6 MB plus the
+rqbit license text. The original archive cache, including 7zr and yt-dlp's
+checksum list, totals 133,863,964 bytes (127.66 MiB) before the rqbit archive.
 These are snapshot measurements, not promises about future "latest" releases.
+The Setup hash and install-file counts above predate these additions; the
+installer workflow must publish fresh values for each release.
 
 A valid cache is reused without network access. To resolve upstream again and
 download only changed archives:
@@ -170,9 +175,11 @@ tools\mpv.exe
 tools\mpv.com
 tools\*.dll
 tools\yt-dlp.exe
+tools\rqbit.exe
 licenses\FFmpeg-*.txt
 licenses\mpv-*.txt
 licenses\yt-dlp-*.txt
+licenses\rqbit-LICENSE.txt
 licenses\tools-manifest.json
 licenses\SOURCE-OFFER.txt
 ```
@@ -182,21 +189,22 @@ the official archive. FFmpeg's `ffplay.exe`, mpv documentation and locales are
 not included. Nova's own MIT license remains in the install root.
 
 At startup, Nova prepends its `tools\` folder to its own process `PATH` once,
-before settings and playback initialization. Child FFmpeg, mpv and yt-dlp
-processes inherit it. The mpv and yt-dlp discovery functions also check
+before settings and playback initialization. Child FFmpeg, mpv, yt-dlp and rqbit
+processes inherit it. The mpv, yt-dlp and rqbit discovery functions also check
 `tools\` directly. This does not modify machine or user PATH, and explicit
-`NOVA_MPV`, `NOVA_YTDLP` or Settings paths still take priority.
+`NOVA_MPV`, `NOVA_YTDLP`, `NOVA_RQBIT` or Settings paths still take priority.
 
 The finish page and Add/Remove Programs comments show the exact bundled
 versions. The finish page points to `licenses\`. FFmpeg and mpv are GPL;
-yt-dlp is Unlicense, with additional PyInstaller component licenses. Nova's MIT
-license does not relicense them or make the complete installer MIT-licensed.
+yt-dlp is Unlicense, with additional PyInstaller component licenses; rqbit is
+Apache-2.0. Nova's MIT license does not relicense them or make the complete
+installer MIT-licensed.
 
 ### Distribution warning
 
-Bundling GPL/LGPL binaries creates source-availability and distribution
+Bundling GPL/LGPL/Apache binaries creates source-availability and distribution
 obligations. `SOURCE-OFFER.txt` records exact upstream source and binary URLs,
-but the distributor must verify source availability for FFmpeg, mpv and every
+but the distributor must verify source availability for FFmpeg, mpv, rqbit and every
 bundled dependency. A URL list alone may not satisfy every written-offer or
 corresponding-source requirement. Obtain counsel review before publishing.
 
@@ -247,22 +255,23 @@ default, check Default apps afterward.
 
 With `bundledtools` selected, no runtime dependency download is needed. If the
 task is cleared, Nova can use external tools found through `NOVA_MPV`,
-`NOVA_YTDLP`, Settings, the install folder or `PATH`.
+`NOVA_YTDLP`, `NOVA_RQBIT`, Settings, the install folder or `PATH`.
 
 | Tool | Needed for | External installation |
 | --- | --- | --- |
 | `ffmpeg.exe` and `ffprobe.exe` | Native playback and metadata probing | `winget install --id Gyan.FFmpeg` |
 | `mpv.exe` | Optional mpv backend | `winget install --id shinchiro.mpv`, or set `NOVA_MPV` / Settings > Backend |
-| `yt-dlp.exe` | Optional URL playback | `winget install --id yt-dlp`, or set `NOVA_YTDLP` / Settings > Backend |
+| `yt-dlp.exe` | Optional URL resolution (GPUI prompt not ported) | `winget install --id yt-dlp`, or set `NOVA_YTDLP` / Settings > Backend |
+| `rqbit.exe` | Magnet-link streaming | Download the official rqbit release, or set `NOVA_RQBIT` |
 
-Local files can play without mpv or yt-dlp, but the native backend needs FFmpeg
-and ffprobe. Close and reopen Nova after changing an external `PATH` so it
+Local files and M3U playlists can play without mpv, yt-dlp or rqbit, but the
+native backend needs FFmpeg and ffprobe. Close and reopen Nova after changing an external `PATH` so it
 inherits the new environment.
 
 ## Update and uninstall
 
 Run a newer Setup over the existing install. Setup uses Restart Manager through
-`CloseApplications=yes` to detect running Nova, FFmpeg, mpv or yt-dlp processes,
+`CloseApplications=yes` to detect running Nova, FFmpeg, mpv, yt-dlp or rqbit processes,
 asks before closing them, and replaces files only after the executables are no
 longer locked.
 

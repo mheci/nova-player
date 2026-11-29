@@ -11,13 +11,13 @@ ignored `vendor/`; they are not committed to the repository.
 
 | Component | Role |
 | --- | --- |
-| `eframe`, `egui` (0.37) | Window, rendering, UI widgets and fonts fallback |
+| `gpui` (0.2.2) | Native window, GPU rendering and UI layout |
+| `image` (0.25), `smallvec` (1) | Decoded frames handed to GPUI as `RenderImage` |
 | `ffmpeg-sidecar` (2.7) | Locating and spawning FFmpeg/ffprobe subprocesses |
 | `rodio` (0.23) | Audio output for the native backend |
-| `serde`, `serde_json` | Settings persistence and mpv JSON IPC |
-| `rfd` (0.18) | Native open-file / open-folder dialogs |
-| `raw-window-handle` (0.6) | Fetching the Win32 HWND from eframe |
-| `windows` (0.62) | Mica/DWM attributes and the mpv overlay HWND |
+| `serde`, `serde_json` | Settings persistence, mpv JSON IPC and torrent metadata |
+| `rfd` (0.18) | Native open-file dialogs |
+| `windows` (0.62) | Native HWND discovery, geometry, DWM attributes and clipboard |
 
 Transitive dependencies are pinned in `Cargo.lock`; use
 `cargo tree` / `cargo metadata` for the complete list.
@@ -35,6 +35,8 @@ install these separate programs under `tools\`:
   licenses.
 - **yt-dlp**. Resolves supported URLs. yt-dlp is Unlicense; the official Windows
   executable is PyInstaller-based and includes additional licensed components.
+- **rqbit**. Streams magnet links over a loopback HTTP interface. rqbit is
+  Apache-2.0; its statically linked Rust dependencies keep their own licenses.
 - **Segoe UI / Segoe Fluent Icons** are loaded from `C:\Windows\Fonts`; provided
   by Windows and never redistributed by Nova.
 

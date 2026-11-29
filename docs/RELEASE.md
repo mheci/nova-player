@@ -61,7 +61,7 @@ SmartScreen verdict as an integrity check.
 Current staging copies: `nova-player.exe`, `README.md`, `LICENSE.txt`
 (full MIT text plus a third-party notice), the
 root `THIRD-PARTY.md`, all of `docs\` and all of `assets\` (`nova.ico`,
-`nova.png`, `nova.rgba`, `make_icon.ps1`). No FFmpeg, mpv or yt-dlp binaries
+`nova.png`, `nova.rgba`, `make_icon.ps1`). No FFmpeg, mpv, yt-dlp or rqbit binaries
 are bundled, and there is no installer or updater.
 
 The checked-in `dist\NovaPlayer-0.1.0\` ZIP is a 2026-11-28 snapshot and is
@@ -80,7 +80,8 @@ or uninstall step.
 | --- | --- | --- |
 | FFmpeg + ffprobe | Required by `build.ps1` and the native backend | `ffmpeg-sidecar` locates them; app checks `ffmpeg -version` / `ffprobe -version`; smoke tests skip silently when absent |
 | mpv | Optional, recommended | Backend Auto/mpv uses `mpv.exe` over JSON IPC; discovered via `NOVA_MPV`, EXE folder, Program Files, LocalAppData, `PATH`, or an explicit path in Settings → Backend. `winget install shinchiro.mpv` |
-| yt-dlp | Optional | Only for Media ▸ Open URL / `Ctrl+U` or one HTTP(S) URL argument. Discovered via `NOVA_YTDLP`, EXE folder, `PATH`, LocalAppData/APPDATA/Program Files, or Settings → Backend. `winget install yt-dlp`; `.bat`/`.cmd` overrides are rejected |
+| yt-dlp | Optional | URL resolution in the Rust core. The GPUI URL prompt is not ported yet; command-line HTTP(S) URLs go straight to FFmpeg. Discovered via `NOVA_YTDLP`, EXE folder, `PATH`, LocalAppData/APPDATA/Program Files, or Settings → Backend. `winget install yt-dlp` |
+| rqbit | Optional | Magnet streaming behind the **Torrent** button and `magnet:` command-line arguments. Discovered via `NOVA_RQBIT`, `tools\`, the EXE folder or `PATH`; the Setup can bundle the official Apache-2.0 binary. |
 | Segoe UI / Segoe Fluent Icons | Windows-provided | Loaded from `C:\Windows\Fonts`; never redistributed |
 
 The archive is **unsigned** (no Authenticode, no installer/MSIX, no
@@ -88,7 +89,7 @@ notarization). Windows SmartScreen may show "Windows protected your PC" or
 "Unknown publisher"; hash verification does not change that trust decision.
 Users must decide whether to run it, and enterprise policy may block it.
 The archive includes the project MIT license. Review the licenses of the exact
-FFmpeg/mpv/yt-dlp builds you install and the pinned crates before
+FFmpeg/mpv/yt-dlp/rqbit builds you install and the pinned crates before
 redistributing (`docs\THIRD-PARTY.md`, `Cargo.lock`).
 
 ## Rollback
@@ -97,7 +98,7 @@ Close Nova first (the EXE is file-locked). Back up
 `%APPDATA%\nova-player\settings.json` before downgrading: settings are shared
 between versions and there is no downgrade conversion. Restore the previous
 `NovaPlayer-<version>` folder or ZIP, verify its published SHA256, and run its
-EXE. FFmpeg/mpv/yt-dlp installations are unaffected. To remove the app, delete
+EXE. FFmpeg/mpv/yt-dlp/rqbit installations are unaffected. To remove the app, delete
 the extracted folder; optionally remove the settings folder (this discards
 resume positions and preferences).
 

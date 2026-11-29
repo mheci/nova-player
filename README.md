@@ -9,32 +9,43 @@ See [Known limitations](#known-limitations) and
 [Verification status](#verification-status) before relying on it.
 
 **GPUI migration status:** the eframe/egui front-end has been removed. The GPUI
-binary currently provides native Windows chrome, native-FFmpeg playback, video
-output, core transport/volume/speed controls, sidecar subtitles and a basic
-settings sheet. The mpv backend integration, playlist, full mpv-option editor
-and yt-dlp URL flow still need to be ported from the former egui UI.
+binary provides native Windows chrome, native-FFmpeg playback, video output,
+transport/volume/speed controls, sidecar subtitles, M3U playlists, last-session
+restore with per-file watch positions and speeds, magnet streaming through the
+bundled rqbit sidecar, and a basic settings sheet. The mpv backend integration,
+full mpv-option editor and yt-dlp URL flow still need to be ported.
 
 ## What it is
 
 - Native **GPUI 0.2** window with the real Windows 11 titlebar, controls and
-  resizing (no custom caption/overlay). Video is GPU-rendered through GPUI;
-  the egui/eframe front-end has been removed.
+  resizing (no custom caption/overlay). The DWM caption is dark, uses the
+  bundled app icon and is the only titlebar. Video is GPU-rendered through
+  GPUI; the egui/eframe front-end has been removed.
+- A native-style **Media / Playback / View / Help** menu bar, an icon-only
+  transport HUD (no text buttons), a click-and-drag volume track, a
+  right-hand queue panel and centred settings/help dialogs. The video is
+  aspect-fit (never cropped) and the HUD stays solid.
 - mpv backend: launches `mpv.exe`, drives it over JSON IPC, and embeds its video
   output in a Nova-owned window. Uses mpv's decoding, hardware decoding and
   subtitle rendering.
 - Native backend: Rust playback logic over FFmpeg subprocesses. Video is decoded
   to RGBA and drawn by GPUI; audio is decoded to PCM and played through rodio.
   Sidecar SRT/VTT subtitles are parsed and drawn by Nova.
-- Drag & drop files or folders, command-line file arguments, resume positions,
-  loop, speed, volume, keyboard shortcuts and a searchable mpv options table.
-- Optional yt-dlp URL playback (Media ▸ Open URL… / `Ctrl+U`, or one HTTP(S) URL
-  on the command line) with a mandatory quality prompt built from the link's
-  real metadata. See [docs/YOUTUBE.md](docs/YOUTUBE.md).
-- Monochrome styling with a solid floating control HUD over the video.
-  The GPUI migration is in progress: the current GPUI view covers playback,
-  native window chrome, core controls, subtitles and basic settings; the
-  settings/URL/playlist panels are being ported from the removed egui UI.
-  See [docs/DESIGN.md](docs/DESIGN.md).
+- Command-line files, folders and `.m3u`/`.m3u8` playlists. Local HLS media
+  manifests play as streams; list playlists become the queue, advance
+  automatically and survive a restart with their selected index.
+- Watch positions and per-file playback speeds are saved every few seconds and
+  restored on the next launch. Settings ▸ Playback can disable this.
+- Magnet streaming: copy a `magnet:` link and press **Torrent**, or pass the
+  magnet as a command-line argument. Nova runs a loopback-only rqbit sidecar and
+  feeds its HTTP stream to FFmpeg while the torrent downloads.
+- Optional yt-dlp URL playback is implemented in the Rust core, but the GPUI
+  URL prompt is not ported yet; see [docs/YOUTUBE.md](docs/YOUTUBE.md).
+- A restrained charcoal/blue theme with Segoe UI and Segoe Fluent Icons.
+  The GPUI migration is in progress: playback, native window chrome, menus,
+  icon HUD, queue, settings/help, subtitles, playlists, session restore and
+  magnet streaming are ported; the full settings editor and yt-dlp URL prompt
+  are still pending. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Requirements
 
@@ -50,6 +61,12 @@ and yt-dlp URL flow still need to be ported from the former egui UI.
   `winget install shinchiro.mpv`, or set an explicit path in Settings → Backend.
   Auto-detection checks `NOVA_MPV`, the EXE's folder, `tools\`, Program Files,
   LocalAppData and `PATH`.
+- **rqbit** is optional and only needed for magnet streaming. The Setup can
+  bundle `rqbit.exe` under `tools\`; for source runs, download the release
+  binary and set `NOVA_RQBIT` (or put it on `PATH`). Torrents download under
+  `%LOCALAPPDATA%\nova-player\torrents` (override with `NOVA_TORRENT_DIR`).
+  `NOVA_TORRENT_PEERS` accepts comma-separated `ip:port` initial peers for
+  networks where DHT/trackers are blocked.
 
 ## Build & run
 
@@ -84,7 +101,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1
 
 The installer build verifies and caches third-party tools under ignored
 `vendor/`, then creates `dist\NovaPlayer-Setup-<version>.exe`. Setup can bundle
-FFmpeg, mpv and yt-dlp, with exact versions, licenses and source offers under
+FFmpeg, mpv, yt-dlp and rqbit, with exact versions, licenses and source offers under
 `licenses\`. See [docs/INSTALLER.md](docs/INSTALLER.md) for cache, offline build,
 licensing and default-app details. Signing and publishing remain out of scope.
 
@@ -93,19 +110,23 @@ licensing and default-app details. Signing and publishing remain out of scope.
 | Keys | Action |
 | --- | --- |
 | `Space` / `P` / `K` | Play / pause |
-| `←` / `→` | Seek ±5 s (`Shift` ±1 s, `Ctrl` ±60 s) |
-| `1`–`9` | Seek to 10–90 % |
-| `↑` / `↓`, `9` / `0`, `-` / `=` | Volume ±5 % |
+| `Left` / `Right` | Seek -5 s / +5 s (`Shift` = 1 s) |
+| `Up` / `Down` | Volume +5 % / -5 % |
 | `M` | Mute |
-| `F` / `F11`, `Esc` | Fullscreen toggle / exit |
-| `[` / `]`, `\` | Speed ÷1.1 / ×1.1 / reset |
-| `PgUp` / `PgDn` | Previous / next track |
-| `S`, `Q` | Stop, quit (quit saves resume position) |
-| `Ctrl+O`, `Ctrl+U`, `Ctrl+,`, `L` | Open file, open stream URL, settings, playlist |
+| `F` / `F11` | Fullscreen toggle |
+| `N` / `PgDn` | Next playlist item (seeks +5 s for a single item) |
+| `B` / `PgUp` | Previous playlist item (seeks -5 s for a single item) |
+| `T` | Open the `magnet:` link currently on the clipboard |
+| `O` / `Ctrl+O` | Open a media file or M3U playlist |
+| `L` | Toggle the queue panel |
+| `[` / `]` / `\` | Slower / faster / normal speed |
+| `Ctrl+S` / `?` | Settings / keyboard shortcuts |
+| `Esc` | Close a menu, dialog or the queue |
+| `Q` | Quit (session and position are saved) |
 
-Click the video to pause/resume, double-click for fullscreen. Shortcuts are
-ignored while typing in a text field. Note: `9` is currently bound to both
-volume down and seek-to-90 % — a known keybinding overlap.
+Media/Torrent/Settings live in the menu bar. The HUD is icon-only: play/pause,
+previous/next, mute, a click-and-drag volume track, speed, queue, settings and
+fullscreen. The seek bar supports click-and-drag seeking.
 
 ## Settings
 
@@ -116,9 +137,12 @@ Stored in `%APPDATA%\nova-player\settings.json`.
   (empty = auto-detect) and Cookies from browser (empty = off) configure URL
   playback; the last chosen stream height only preselects the next prompt.
 - **Playback**: volume, mute, speed, hardware decoding, loop file, remember
-  position, sidecar subtitles and their scale, preferred audio/subtitle language.
-- **Appearance**: the GPUI window currently uses native opaque chrome; Mica /
-  transparency and the old OSC auto-hide are pending a GPUI-native implementation.
+  position/session, sidecar subtitles and their scale, preferred
+  audio/subtitle language. Speeds are remembered per file, and the resume
+  position is stored under the file path or magnet link.
+- **Appearance**: the GPUI window uses the native opaque Windows caption (dark
+  DWM mode, real app icon, OS resizing/snap); Mica and the old OSC auto-hide
+  are pending a GPUI-native implementation.
 - **mpv options**: the full generated table of 754 documented mpv options,
   searchable and persisted. Values are passed to mpv as launch arguments; the
   native backend applies only `hwdec`, `loop-file`, `aid`, `vid`/`audio`,
@@ -134,18 +158,23 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - The native backend uses wall-clock pacing, not mpv-grade PTS-driven A/V sync.
   It draws sidecar SRT/VTT text only; no embedded or ASS subtitle styling.
 - mpv embedding is temporarily unwired in the GPUI view; the existing overlay
-  implementation is retained for the backend port. The old eframe note:
-  window hides child HWNDs. Window movement and DPI scaling are synced each
-  frame but have only been verified on limited setups.
+  implementation is retained for the backend port. Native GPUI chrome handles
+  movement and DPI; the overlay path has only been verified on limited setups.
 - mpv option edits take effect on the next opened file. Editing options while a
   file plays does not restart mpv.
 - mpv Lua scripts need the mpv backend; the native FFmpeg engine has no Lua
   runtime. Script OSD is drawn on mpv's embedded video surface, not Nova's UI.
   Script bindings conflict with Nova's shortcuts (Nova wins); key forwarding is
   off by default and suppressed while typing or in menus/panels.
+- Playlists support local M3U/M3U8 list files and their HTTP entries; nested
+  playlists are not expanded a second time. Remote HLS playback depends on the
+  FFmpeg build and the stream's codecs.
+- Magnet streaming needs `rqbit.exe` and a reachable swarm. Nova has no torrent
+  search, no `.torrent` file picker and no torrent download manager UI; it
+  streams the largest included media file while the torrent downloads.
 - Not implemented: mpv console/IPC UI, EDL, chapters, disc menus, advanced
-  caption styling, key remapping, screen-reader labels, high-contrast theme,
-  code signing, auto-update, and binary app-icon embedding.
+  caption styling, key remapping, drag & drop, screen-reader labels,
+  high-contrast theme, code signing, auto-update, and binary app-icon embedding.
 - See [docs/DESIGN.md](docs/DESIGN.md) for the accessibility checklist and the
   full list of unimplemented items.
 
@@ -154,21 +183,28 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - `cargo test` runs unit tests plus headless native-backend smoke tests that
   generate short media with FFmpeg and exercise decode, seek, speed, probing,
   settings and error paths. The smoke tests skip silently if FFmpeg is absent.
+- Playlist parsing has unit coverage for BOM, relative and HTTP entries and for
+  rejecting an HLS media manifest as a queue. A headless two-server rqbit test
+  creates a torrent, resolves its magnet from a local peer, streams the bytes
+  back and compares them; it skips when `rqbit.exe` is not found.
+- A GPUI regression test opens media and seeks immediately to a saved resume
+  point, then checks playback keeps advancing.
+- Manual DISPLAY2 checks on the release EXE confirmed: an M3U queue expanded to
+  two files, the window title followed the current item, playback auto-advanced
+  at EOF and stopped at the last item, the selected item and position survived
+  a restart, a per-file 2x speed was restored, and a `magnet:` argument streamed
+  through the rqbit sidecar with the position saved under the magnet key.
+- Live UI checks on DISPLAY2 confirmed the native dark caption and icon, menu
+  dropdowns above the video, icon-only HUD, animated seek/volume tracks, the
+  queue panel with current-item accent, the settings modal and the empty state.
+  The titlebar reads exactly `Nova Player` when no media is loaded.
 - Two headless tests exercise a real `mpv.exe` with 1-second local media and
   `--vo=null --ao=null`: one checks seven Lua API markers, the other sends a
   `keypress F9` over IPC and checks a script binding ran. Both skip when mpv or
-  ffmpeg is missing. GUI/Mica rendering and OSD stacking remain manual-check.
-- The compact UI uses a floating, rounded OSC pill. Native video does not resize
-  when it shows or hides; mpv keeps a constant slim bottom band so its topmost
-  overlay never covers the controls.
-- UI QA evidence is in [QA-REPORT.md](QA-REPORT.md) and
-  `tools/qa/shots/`. Calibration passed for both backends and the settings
-  panel renders; the full matrix, stress and manual drag/drop remain
-  UNVERIFIED after the last repaint. Read the matrix before assuming a pass.
-- URL prompts were observed live on DISPLAY2 for both backends with real yt-dlp
-  metadata; starting playback was confirmed for mpv (title/duration/transport),
-  but a rendered remote video frame and native playback start were not visually
-  confirmed. DRM, playlists and site login are unsupported.
+  ffmpeg is missing.
+- URL prompts were observed live on DISPLAY2 with the former egui front-end;
+  the GPUI URL prompt is not ported yet, so those flows remain unverified in
+  the current UI. DRM and site login are unsupported.
 
 ## Project layout
 
@@ -179,6 +215,8 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - `src/engine.rs` - native FFmpeg engine
 - `src/probe.rs` - ffprobe metadata; `src/subs.rs` - SRT/VTT parsing
 - `src/settings.rs` - settings model; `src/mpv_options.rs` - generated option table
+- `src/player.rs` - media list, M3U parsing, title helpers
+- `src/torrent.rs` - rqbit sidecar, magnet metadata, HTTP stream URL
 - `src/win32.rs` - native HWND/chrome helpers and mpv overlay support
 - `tests/smoke.rs` — headless native decode tests
 - `assets/make_icon.ps1` — reproducible icon generator
@@ -189,7 +227,7 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 
 MIT. The full text is in [LICENSE](LICENSE). Third-party components and tools
 keep their own licenses. The portable archive does not bundle runtime tools;
-the Setup can bundle GPL FFmpeg/mpv and Unlicense yt-dlp. The complete installer
+the Setup can bundle GPL FFmpeg/mpv, Unlicense yt-dlp and Apache-2.0 rqbit. The complete installer
 is not MIT-licensed. See [NOTICE](NOTICE),
 [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md) and the installed
 `licenses\SOURCE-OFFER.txt`. GPL/LGPL distribution needs legal review.

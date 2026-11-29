@@ -605,6 +605,24 @@ fn junk_directories_and_subtitle_only_files_fail_cleanly() {
 }
 
 #[test]
+fn resume_seek_immediately_after_open_keeps_playing() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("resume-seek");
+    let path = tmp.join("video.mp4");
+    make_video(&path, 6.0);
+    let mut engine = Engine::open(&path, EngineConfig::default()).expect("open engine");
+    engine.seek(2.0);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        engine.position() > 2.1,
+        "position did not advance after an immediate resume seek: {}",
+        engine.position()
+    );
+}
+
+#[test]
 fn pause_seek_and_speed_keep_position_accounting_stable() {
     if !ffmpeg_available() {
         return;

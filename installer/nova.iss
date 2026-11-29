@@ -13,6 +13,9 @@
 #ifndef YtdlpVersion
   #error Define YtdlpVersion from vendor/tools-manifest.json.
 #endif
+#ifndef RqbitVersion
+  #error Define RqbitVersion from vendor/tools-manifest.json.
+#endif
 #if SourceRoot == ''
   #error Set NOVA_SOURCE_DIR to the repository root.
 #endif
@@ -27,7 +30,7 @@ AppVerName=Nova Player {#AppVersion}
 AppVersion={#AppVersion}
 AppPublisher=mheci
 AppCopyright=Copyright (c) 2026 mheci
-AppComments=Optional bundled FFmpeg {#FFmpegVersion}, mpv {#MpvVersion}, yt-dlp {#YtdlpVersion}. Licenses when installed: {app}\licenses
+AppComments=Optional bundled FFmpeg {#FFmpegVersion}, mpv {#MpvVersion}, yt-dlp {#YtdlpVersion}, rqbit {#RqbitVersion}. Licenses when installed: {app}\licenses
 DefaultDirName={autopf}\Nova Player
 DefaultGroupName=Nova Player
 SourceDir={#StageDir}
@@ -132,6 +135,8 @@ Root: HKA; Subkey: "Software\Classes\.divx\OpenWithProgids"; ValueType: string; 
 Root: HKA; Subkey: "Software\Classes\.mxf\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.nut\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.m3u\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.m3u8\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 ; Audio OpenWithProgids entries.
 Root: HKA; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Audio"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -179,6 +184,8 @@ Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueTyp
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mxf"; ValueData: "NovaPlayer.Video"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".nut"; ValueData: "NovaPlayer.Video"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".gif"; ValueData: "NovaPlayer.Video"; Tasks: associate
+Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u"; ValueData: "NovaPlayer.Video"; Tasks: associate
+Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "NovaPlayer.Video"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mp3"; ValueData: "NovaPlayer.Audio"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".flac"; ValueData: "NovaPlayer.Audio"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ogg"; ValueData: "NovaPlayer.Audio"; Tasks: associate
@@ -314,8 +321,10 @@ begin
     Notes := Notes + 'The optional mpv backend was not found by Setup. Install shinchiro.mpv or set NOVA_MPV / Settings > Backend.' + #13#10;
   if not ToolAvailable('yt-dlp.exe', 'NOVA_YTDLP') then
     Notes := Notes + 'Optional URL playback needs yt-dlp. Install it separately or set NOVA_YTDLP / Settings > Backend.' + #13#10;
+  if not ToolAvailable('rqbit.exe', 'NOVA_RQBIT') then
+    Notes := Notes + 'Torrent magnet streaming needs rqbit. Install it separately or set NOVA_RQBIT.' + #13#10;
   if WizardIsTaskSelected('bundledtools') then
-    Notes := Notes + 'Bundled tools: FFmpeg {#FFmpegVersion} (GPL), mpv {#MpvVersion} (GPL), yt-dlp {#YtdlpVersion} (Unlicense). Licenses and source offers are in ' + ExpandConstant('{app}\licenses') + '.' + #13#10;
+    Notes := Notes + 'Bundled tools: FFmpeg {#FFmpegVersion} (GPL), mpv {#MpvVersion} (GPL), yt-dlp {#YtdlpVersion} (Unlicense), rqbit {#RqbitVersion} (Apache-2.0). Licenses and source offers are in ' + ExpandConstant('{app}\licenses') + '.' + #13#10;
   if WizardIsTaskSelected('associate') then
     Notes := Notes + 'Windows 10/11 may ask you to confirm Nova Player in Settings > Apps > Default apps. Existing defaults were not changed.' + #13#10;
   Notes := Notes + #13#10 + 'See docs\INSTALLER.md for dependencies and default-app settings.';

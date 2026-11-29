@@ -3,8 +3,8 @@
   Downloads, verifies and stages the third-party tools bundled by the Nova Setup.
 
 .DESCRIPTION
-  Uses official Gyan, shinchiro/mpv-winbuild-cmake, yt-dlp and 7-Zip release
-  metadata. Downloads are cached under vendor\. A valid tools-manifest.json and
+  Uses official Gyan, shinchiro/mpv-winbuild-cmake, yt-dlp, rqbit and 7-Zip
+  release metadata. Downloads are cached under vendor\. A valid tools-manifest.json and
   its files are reused without network access. -RefreshVendor resolves upstream
   again and downloads only changed archives. No bundled runtime binary is executed.
 
@@ -139,8 +139,8 @@ function Test-VendorCache {
         $manifest = Get-Content -LiteralPath $candidate -Raw | ConvertFrom-Json
         if ($manifest.schemaVersion -ne 1) { return $false }
         $tools = @($manifest.tools)
-        if ($tools.Count -ne 3) { return $false }
-        foreach ($requiredTool in @('FFmpeg', 'mpv', 'yt-dlp')) {
+        if ($tools.Count -ne 4) { return $false }
+        foreach ($requiredTool in @('FFmpeg', 'mpv', 'yt-dlp', 'rqbit')) {
             if (@($tools | Where-Object { $_.tool -eq $requiredTool }).Count -ne 1) { return $false }
         }
         foreach ($tool in $tools) {
@@ -407,10 +407,23 @@ try {
     }
     $ytdlpTool = New-ToolManifest -Tool 'yt-dlp' -Version $ytdlpRelease.tag_name -ArchiveUrl $ytdlpAsset.Url -ArchiveHash $ytdlpHash -ArchiveSize $ytdlpAsset.Size -License 'Unlicense; PyInstaller-bundled components retain their own licenses' -SourceUrl "https://github.com/yt-dlp/yt-dlp/tree/$($ytdlpRelease.tag_name)" -RuntimeFiles @($ytdlpRuntime) -LicenseFiles $ytdlpLicenseFiles -WorkRoot $work
 
+    Write-Step 'Fetching rqbit and verifying its release digest'
+    $rqbitRelease = Get-ApiJson 'https://api.github.com/repos/ikatson/rqbit/releases/latest'
+    $rqbitAsset = Get-RequiredAsset -Release $rqbitRelease -Pattern '^rqbit\.exe$'
+    $rqbitArchive = Join-Path $cache "rqbit-$($rqbitRelease.tag_name).exe"
+    Get-CacheFile -Url $rqbitAsset.Url -Path $rqbitArchive -ExpectedHash $rqbitAsset.Hash -ExpectedSize $rqbitAsset.Size | Out-Null
+    $rqbitRuntime = Join-Path $tools 'rqbit.exe'
+    Copy-Item -LiteralPath $rqbitArchive -Destination $rqbitRuntime
+    Assert-X64Executable -Path $rqbitRuntime
+    $rqbitLicenseText = Get-TextUrl "https://raw.githubusercontent.com/ikatson/rqbit/$($rqbitRelease.tag_name)/LICENSE"
+    $rqbitLicense = Join-Path $licenses 'rqbit-LICENSE.txt'
+    [System.IO.File]::WriteAllText($rqbitLicense, $rqbitLicenseText, [System.Text.UTF8Encoding]::new($false))
+    $rqbitTool = New-ToolManifest -Tool 'rqbit' -Version $rqbitRelease.tag_name -ArchiveUrl $rqbitAsset.Url -ArchiveHash $rqbitAsset.Hash -ArchiveSize $rqbitAsset.Size -License 'Apache-2.0; bundled dependencies retain their own licenses' -SourceUrl "https://github.com/ikatson/rqbit/tree/$($rqbitRelease.tag_name)" -RuntimeFiles @($rqbitRuntime) -LicenseFiles @($rqbitLicense) -WorkRoot $work
+
     $manifest = [ordered]@{
         schemaVersion = 1
         generatedUtc = [DateTime]::UtcNow.ToString('o')
-        tools = @($ffmpegTool, $mpvTool, $ytdlpTool)
+        tools = @($ffmpegTool, $mpvTool, $ytdlpTool, $rqbitTool)
         extractor = [pscustomobject]@{
             tool = '7zr'
             version = $sevenZr.Version

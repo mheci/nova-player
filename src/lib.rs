@@ -14,6 +14,7 @@ pub mod probe;
 pub mod runtime;
 pub mod settings;
 pub mod subs;
+pub mod torrent;
 pub mod ytdlp;
 
 #[cfg(windows)]
