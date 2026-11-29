@@ -53,9 +53,24 @@ cargo test --locked
 cargo test --locked --release
 cargo build --locked --release
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -SkipTests
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipTests
 ```
 
-The last command needs `ffmpeg` and `ffprobe` on `PATH`; the first six do not.
+The last two commands need `ffmpeg` and `ffprobe` on `PATH`; the first six do not.
+`build-installer.ps1` also needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`)
+and downloads the verified vendor tools on the first run.
+
+## Workflows
+
+| Workflow | Trigger | Coverage |
+| --- | --- | --- |
+| `CI` | push/PR/manual | fmt, check, Clippy -D warnings, debug+release tests, release EXE artifact |
+| `Package (manual)` | manual | portable ZIP via `tools/build.ps1 -SkipTests` |
+| `Installer (manual)` | manual | downloads/verifies bundled FFmpeg, mpv and yt-dlp; compiles `NovaPlayer-Setup-*.exe`; uploads Setup + portable ZIP + SHA256SUMS |
+
+The installer workflow installs Inno Setup and FFmpeg only on the disposable runner. It
+does not execute the Setup, touch a registry, or perform an install/uninstall test; those
+still require a disposable Windows VM.
 
 ## Secrets and permissions
 
