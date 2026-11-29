@@ -1,8 +1,29 @@
 # Nova Player UI test matrix
 
-> **LIVE GUI AUTOMATION IS SUSPENDED.** A calibration run stole mouse focus and mis-targeted DP1. Do not launch the app, inject input, move windows, test displays, or capture screenshots. The user must explicitly authorize any future live run; the harness now requires `-UserAuthorizesLiveGui` for live commands. Only headless file/syntax work may continue.
+> **Live GUI automation requires explicit authorization.** The 2026-11-27 calibration incident stole focus and mis-targeted DP1. User-authorized attempts on 2026-11-29 were additionally blocked by a topmost Edge Picture-in-Picture window holding foreground; no input was sent outside DISPLAY2.
 
-**Intended display policy (violated in the incident; live testing is suspended):** future explicitly authorized live evidence must come from non-primary `\\.\DISPLAY2` (AOC 27G42E), screen bounds `2560,217,1920x1080`, work area `y=217..1265`. DISPLAY1 must never be captured or clicked. Missing/changed DISPLAY2 or unobtainable Nova foreground is a hard stop.
+**Display policy:** live evidence must come from non-primary `\\.\DISPLAY2` (AOC 27G42E), screen bounds `2560,217,1920x1080`, work area `y=217..1265`. DISPLAY1 must never be captured or clicked. Missing/changed DISPLAY2 or unobtainable Nova foreground is a hard stop.
+
+## 2026-11-29 verification snapshot
+
+| Area | Result | Evidence |
+| --- | --- | --- |
+| CI workflow (fmt/check/clippy/debug+release tests/release build) | **PASS** | GitHub Actions runs on `a9dc205`, `9b3cac3`, `76484b9`; Node 20 deprecation warnings only |
+| Package workflow (portable zip) | **PASS** | GitHub Actions run `46208321114` |
+| Installer workflow (bundled tools + Inno Setup compile) | **PASS** | GitHub Actions run `46209078370` |
+| Local headless audit runner | **PASS** | `tools/qa/headless/logs/20261129-024929-855`: check/test ×2/clippy/release artifact/process leaks |
+| Installer silent install | **PASS** | Per-user temp install, exit 0; 39 files, 631,974,737 bytes; app + FFmpeg/ffprobe/mpv/yt-dlp/licenses present after fixing component gating |
+| Installer silent uninstall | **PASS** | Exit 0; install dir and HKCU uninstall key removed; `%APPDATA%\nova-player` preserved |
+| Window geometry persistence | **PASS** | Real `Window Class` HWND moved to DISPLAY2, app closed, relaunched at `2880,361,4160,1121` |
+| Real main HWND / chrome target | **PASS static + geometry** | Fixed: eframe raw handle exposed the internal 16×16 event window; app now discovers the visible `Window Class` top-level window |
+| Window drag by mouse | **BLOCKED** | Topmost Edge PiP kept foreground; app could not be activated; no false pass |
+| Edge/corner resize by mouse | **BLOCKED** | Same focus blocker |
+| Settings pop-out visual check | **BLOCKED** | Same focus blocker; earlier headless/layout tests only |
+| Solid HUD screenshot | **BLOCKED** | App exited during the focus-gated attempt; solid fill is code-complete and covered by headless constants/release build |
+| URL/yt-dlp real-network playback | **PARTIAL** | Earlier 144p mpv prompt/playback evidence; native post-confirm/audio-only/cancel-retry remain unverified |
+| Per-machine install, default-app dialogs, context menu, installed-EXE launch | **UNVERIFIED** | Requires disposable VM/human interaction |
+
+
 
 **Harness:** `tools/qa/nova-qa.ps1` + `tools/qa/NovaQa.Native.cs`. See `tools/qa/README.md` for commands and safety behavior.
 

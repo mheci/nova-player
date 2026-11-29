@@ -22,11 +22,19 @@ moved, and no monitor was enumerated. Live z-order, DPI and taskbar behavior are
   `BRAND.md`).
 - `renderer: eframe::Renderer::Wgpu`.
 
-There is **no window-position, size, monitor or fullscreen persistence**: `Settings`
-has no fields for a window rect or monitor. Each launch uses the default placement
-and size above. The `DISPLAY2` policy in `tools/qa` is a **QA harness** rule, not
-app behavior. Fullscreen targets whichever monitor the window is currently on
-(egui `ViewportCommand::Fullscreen`); this is unverified.
+The normal window outer rect is persisted in `Settings.window_geometry` on a
+graceful normal (non-maximized, non-fullscreen) exit and restored via the
+viewport builder on the next launch. Without saved geometry, the window is
+centered on the monitor containing the cursor. The `DISPLAY2` policy in
+`tools/qa` is a **QA harness** rule, not app behavior. Fullscreen targets
+whichever monitor the window is currently on (egui
+`ViewportCommand::Fullscreen`); this is unverified. Maximized/fullscreen state
+and monitor selection are not otherwise persisted.
+
+The real top-level HWND is discovered by enumerating the current process's
+visible `Window Class` window. Do **not** use eframe's raw window handle on
+eframe 0.37: it exposes the internal `Winit Thread Event Target` 16x16 window,
+which caused chrome/overlay/drag operations to target the wrong window.
 
 ## Custom titlebar
 
@@ -181,8 +189,9 @@ viewport is used; see `docs/DESIGN.md` for the rationale.
   `DESIGN.md` and `AUDIT.md`.
 - **mpv HUD band** — the reserved strip is permanent in mpv mode (60/84 px) and
   changes with the error state; video never uses the full client area there.
-- **No persistence** — window rect, size, monitor, and fullscreen state are not
-  saved; transparency is startup-only; disabling Mica at runtime has no effect.
+- **Partial persistence** - normal window rect is saved/restored; maximized,
+  fullscreen and monitor selection are not; transparency is startup-only;
+  disabling Mica at runtime has no effect.
 - **mpv option passthrough** — `fullscreen`, `ontop`, `show-in-taskbar`,
   `title-bar`, `include`, `use-filedir-conf` are not in `mpv.rs`'s `RESERVED` list
   and can be set from the options table, potentially conflicting with Nova's

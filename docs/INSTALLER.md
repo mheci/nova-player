@@ -59,7 +59,7 @@ Built on 2026-11-28 with Inno Setup 6.7.4 and the verified vendor snapshot:
 
 | Artifact | Size | SHA256 |
 | --- | ---: | --- |
-| `dist\NovaPlayer-Setup-0.1.0.exe` | 188,263,371 bytes (179.5 MiB) | `51C86D809979D9E0B306E2CB81FA716BA562228C9E4B57CDB7A0B55C38A798E9` |
+| `dist\NovaPlayer-Setup-0.1.0.exe` | 188,287,882 bytes (179.6 MiB) | `3B8F028EBB1E0194020FDA0B889931FDE845CC9D12C8207E2C6A2D63410AC8D3` |
 
 Verified 2026-11-29 on Windows 11 (per-user, `/CURRENTUSER`):
 
