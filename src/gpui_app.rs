@@ -137,6 +137,7 @@ impl GpuiPlayer {
     }
 
     fn seek_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.seek_drag = true;
         if self
             .engine
             .as_ref()
@@ -174,6 +175,10 @@ impl GpuiPlayer {
             window,
             cx,
         );
+    }
+
+    fn seek_end(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.seek_drag = false;
     }
 
     fn set_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -311,6 +316,8 @@ impl GpuiPlayer {
                                     .cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, cx.listener(Self::seek_click))
                                     .on_mouse_move(cx.listener(Self::seek_drag_move))
+                                    .on_mouse_up(MouseButton::Left, cx.listener(Self::seek_end))
+                                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::seek_end))
                                     .child(
                                         div()
                                             .relative()
