@@ -104,8 +104,9 @@ try {
         $ffmpegTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'FFmpeg' })
         $mpvTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'mpv' })
         $ytdlpTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'yt-dlp' })
-        if (($ffmpegTool.Count -ne 1) -or ($mpvTool.Count -ne 1) -or ($ytdlpTool.Count -ne 1)) {
-            throw 'Vendor manifest must contain exactly one FFmpeg, mpv and yt-dlp entry.'
+        $rqbitTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'rqbit' })
+        if (($ffmpegTool.Count -ne 1) -or ($mpvTool.Count -ne 1) -or ($ytdlpTool.Count -ne 1) -or ($rqbitTool.Count -ne 1)) {
+            throw 'Vendor manifest must contain exactly one FFmpeg, mpv, yt-dlp and rqbit entry.'
         }
 
         if ($SkipBuild) {
@@ -171,6 +172,7 @@ try {
                 "/DFFmpegVersion=$($ffmpegTool[0].version)",
                 "/DMpvVersion=$($mpvTool[0].version)",
                 "/DYtdlpVersion=$($ytdlpTool[0].version)",
+                "/DRqbitVersion=$($rqbitTool[0].version)",
                 (Join-Path $root 'installer\nova.iss')
             )
             & $iscc @compilerArgs

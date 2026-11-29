@@ -1,4 +1,4 @@
-//! Settings model + Windows 11-style settings panel.
+//! Settings model.
 //!
 //! Two layers:
 //!  * Nova-native options (applied to the Rust engine directly), and
@@ -55,6 +55,10 @@ pub struct Settings {
     pub preferred_subtitle_language: String,
     pub remember_position: bool,
     pub resume_positions: BTreeMap<String, f64>, // per-file resume points (seconds)
+    pub resume_speeds: BTreeMap<String, f32>,    // per-file playback speed
+    /// Last local playlist/session, as file or URL strings.
+    pub last_playlist: Vec<String>,
+    pub last_playlist_index: usize,
     pub window_transparent: bool,
     pub mica: bool,
     pub osc_autohide_secs: f32,
@@ -90,6 +94,9 @@ impl Default for Settings {
             preferred_subtitle_language: String::new(),
             remember_position: true,
             resume_positions: BTreeMap::new(),
+            resume_speeds: BTreeMap::new(),
+            last_playlist: Vec::new(),
+            last_playlist_index: 0,
             window_transparent: true,
             mica: true,
             osc_autohide_secs: 2.5,
@@ -330,6 +337,26 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn session_and_speed_fields_round_trip_and_old_configs_default() {
+        let mut settings = Settings {
+            last_playlist: vec!["a.mp4".into(), "magnet:?xt=urn:btih:abc".into()],
+            last_playlist_index: 1,
+            ..Settings::default()
+        };
+        settings.resume_speeds.insert("a.mp4".into(), 1.5);
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back.last_playlist, settings.last_playlist);
+        assert_eq!(back.last_playlist_index, 1);
+        assert_eq!(back.resume_speeds, settings.resume_speeds);
+
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.last_playlist.is_empty());
+        assert_eq!(old.last_playlist_index, 0);
+        assert!(old.resume_speeds.is_empty());
     }
 
     #[test]

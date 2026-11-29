@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub const MEDIA_EXTS: &[&str] = &[
     // video
     "mp4", "mkv", "webm", "avi", "mov", "m4v", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "wmv",
-    "flv", "f4v", "3gp", "ogv", "rm", "rmvb", "asf", "divx", "mxf", "nut", "gif",
+    "flv", "f4v", "3gp", "ogv", "rm", "rmvb", "asf", "divx", "mxf", "nut", "gif", "m3u", "m3u8",
     // audio
     "mp3", "flac", "ogg", "oga", "opus", "wav", "wma", "m4a", "aac", "aiff", "aif", "ape", "wv",
     "tta", "ac3", "dts", "mka", "au", "amr",
@@ -126,6 +126,69 @@ fn path_key(path: &Path) -> String {
     {
         path.to_string_lossy().into_owned()
     }
+}
+
+/// Parse a local `.m3u`/`.m3u8` playlist into media locations.
+/// Relative entries resolve against the playlist directory; HTTP(S) entries stay URLs.
+/// HLS media manifests are rejected so the caller can hand them to FFmpeg/mpv.
+pub fn parse_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read playlist: {e}"))?;
+    // M3U has no declared encoding; old lists are often Windows-1252. UTF-8 is
+    // authoritative, with a byte-preserving Latin-1 fallback for the rest.
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => error
+            .into_bytes()
+            .iter()
+            .map(|&byte| byte as char)
+            .collect(),
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if !text.trim_start().starts_with("#EXTM3U") {
+        return Err("not an M3U playlist".into());
+    }
+    if is_hls_manifest(text) {
+        return Err("HLS media manifest, not a playlist".into());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut items = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("http://") || line.starts_with("https://") {
+            items.push(PathBuf::from(line));
+        } else {
+            let candidate = Path::new(line);
+            items.push(if candidate.is_absolute() {
+                candidate.to_owned()
+            } else {
+                parent.join(candidate)
+            });
+        }
+    }
+    if items.is_empty() {
+        return Err("playlist has no entries".into());
+    }
+    Ok(items)
+}
+
+pub fn is_playlist(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "m3u" | "m3u8"))
+        .unwrap_or(false)
+}
+
+pub fn is_hls_manifest(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("#EXT-X-TARGETDURATION")
+            || line.starts_with("#EXT-X-STREAM-INF")
+            || line.starts_with("#EXT-X-MEDIA-SEQUENCE")
+            || line.starts_with("#EXT-X-PLAYLIST-TYPE")
+    })
 }
 
 pub fn is_media(path: &Path) -> bool {
@@ -337,6 +400,48 @@ mod tests {
 
         let error = pl.add_folder(&temp.0.join("missing")).unwrap_err();
         assert!(error.contains("missing") && error.contains("could not read folder"));
+    }
+
+    #[test]
+    fn m3u_playlist_parses_relative_and_remote_entries() {
+        let temp = TempDir::new("m3u");
+        let list = temp.0.join("list.m3u");
+        fs::write(
+            &list,
+            "\u{feff}#EXTM3U\n#EXTINF:-1,One\na.mp4\n# comment\nhttps://example.com/b.mkv\n\n",
+        )
+        .unwrap();
+        let items = parse_m3u(&list).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                temp.0.join("a.mp4"),
+                PathBuf::from("https://example.com/b.mkv")
+            ]
+        );
+        assert!(is_playlist(&list));
+    }
+
+    #[test]
+    fn legacy_single_byte_playlist_keeps_accented_paths() {
+        let temp = TempDir::new("m3u-ansi");
+        let list = temp.0.join("list.m3u");
+        fs::write(&list, b"#EXTM3U\ncaf\xe9.mp4\n").unwrap();
+        let items = parse_m3u(&list).unwrap();
+        assert_eq!(items, vec![temp.0.join("caf\u{e9}.mp4")]);
+    }
+
+    #[test]
+    fn hls_media_manifest_is_not_treated_as_a_playlist() {
+        let temp = TempDir::new("hls");
+        let list = temp.0.join("live.m3u8");
+        fs::write(
+            &list,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg1.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        assert!(is_hls_manifest(&fs::read_to_string(&list).unwrap()));
+        assert!(parse_m3u(&list).is_err());
     }
 
     #[test]

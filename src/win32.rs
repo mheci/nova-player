@@ -3,8 +3,11 @@
 
 #![cfg(windows)]
 
-use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -13,14 +16,20 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetCursorPos,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC,
-    GWL_STYLE, HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    IsZoomed, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_STYLE, HTTRANSPARENT, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -39,7 +48,7 @@ pub fn apply_window_chrome(hwnd: HWND, mica: bool) {
         );
 
         // Rounded window corners. The custom titlebar is transparent at the top,
-        // so DWM's rounded mask is not painted over by square egui fills.
+        // so DWM's rounded mask is not painted over by square client fills.
         let round: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -88,7 +97,7 @@ pub fn ensure_resizable(hwnd: HWND) {
 
 /// Overlay hit-testing: HTTRANSPARENT is what actually makes mouse input pass
 /// through to Nova (WS_EX_TRANSPARENT alone only affects paint order). All mouse
-/// and right-click input therefore reaches egui, never mpv's VO window.
+/// and right-click input therefore reaches the player UI, never mpv's VO window.
 unsafe extern "system" fn overlay_proc(
     hwnd: HWND,
     msg: u32,
@@ -101,7 +110,7 @@ unsafe extern "system" fn overlay_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Create the owned overlay HWND mpv renders into. A layered/transparent eframe
+/// Create the owned overlay HWND mpv renders into. A layered/transparent GPUI
 /// window hides child HWNDs, so mpv gets its own top-level window owned by Nova;
 /// WS_EX_TRANSPARENT + WS_EX_NOACTIVATE keep it click-through and unfocusable.
 pub fn create_video_overlay(owner: HWND) -> Option<HWND> {
@@ -205,9 +214,9 @@ unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(0)
 }
 
-/// eframe exposes its internal `Winit Thread Event Target` through the raw
-/// window handle on this winit version. Find the actual visible top-level
-/// `Window Class` window belonging to this process instead.
+/// Find the visible top-level player window belonging to this process. GPUI
+/// uses the `Zed::Window` class (legacy eframe used `Window Class`); both are
+/// accepted so geometry helpers keep working across the migration.
 pub fn find_main_window() -> Option<HWND> {
     let mut state = FindMain {
         pid: std::process::id(),
@@ -293,6 +302,71 @@ pub fn set_window_geometry(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
+    }
+}
+
+/// Set the native titlebar/taskbar icon from an `.ico` file. Best effort: a
+/// missing asset (for example a bare `cargo run`) leaves the default icon.
+pub fn set_window_icon(hwnd: HWND, path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let Ok(icon) = LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        ) else {
+            return;
+        };
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+    }
+}
+
+/// Current clipboard text, if it is plain Unicode text. Used by the Torrent
+/// button so a copied `magnet:` link can be opened without a text field.
+pub fn clipboard_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = (|| {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let memory = HGLOBAL(handle.0);
+            let ptr = GlobalLock(memory) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let value = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(memory);
+            Some(value)
+        })();
+        let _ = CloseClipboard();
+        text
     }
 }
 

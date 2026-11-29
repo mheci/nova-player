@@ -3,7 +3,7 @@
 Nova Player has two distribution paths:
 
 - **Setup** installs per-user or per-machine, creates shortcuts, can register
-  media associations and can bundle FFmpeg, mpv and yt-dlp. Build and behavior
+  media associations and can bundle FFmpeg, mpv, yt-dlp and rqbit. Build and behavior
   are documented in [INSTALLER.md](INSTALLER.md).
 - **Portable** uses an **unsigned zip**. Nothing needs administrator rights:
   unzip it and run `nova-player.exe`, or use `tools\install-portable.ps1` for a
@@ -42,8 +42,10 @@ hash. See [README.md](../README.md) for build instructions and
 2. Run `nova-player.exe` from that folder. There is no setup step and no
    registry entry.
 
-You can also drag files/folders onto the window, pass file paths on the command
-line, or open a single HTTP(S) URL with `Ctrl+U` when yt-dlp is installed.
+Pass file paths, folders, `.m3u`/`.m3u8` playlists or a `magnet:` link on the
+command line. In the app, **Open** selects a file or M3U playlist and **Torrent**
+opens the magnet link currently on the clipboard. The GPUI build has no drag and
+drop or yt-dlp URL prompt yet.
 
 ## Scripted install
 
@@ -73,8 +75,8 @@ The script:
   its own files;
 - creates a per-user Start Menu shortcut with `WScript.Shell`, and a desktop
   shortcut only with `-DesktopShortcut`;
-- reports which of `ffmpeg.exe`, `ffprobe.exe`, `mpv.exe` and `yt-dlp.exe` were
-  found, with install hints for the missing ones;
+- reports which of `ffmpeg.exe`, `ffprobe.exe`, `mpv.exe`, `yt-dlp.exe` and
+  `rqbit.exe` were found, with install hints for the missing ones;
 - makes **no registry writes** unless `-RegisterUninstall` is passed. That
   switch adds a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\
   Uninstall\NovaPlayer` entry (no admin) whose Uninstall command re-runs this
@@ -130,14 +132,16 @@ paths report missing tools, and neither downloads anything during installation.
 | Tool | Needed for | If missing |
 | --- | --- | --- |
 | `ffmpeg.exe` + `ffprobe.exe` | Native playback backend, metadata probing, smoke tests | `winget install --id Gyan.FFmpeg` |
-| `mpv.exe` | Optional mpv backend (hardware decoding, sidecar subtitles); Auto falls back to native | `winget install --id shinchiro.mpv`, or set `NOVA_MPV` / Settings → Backend |
-| `yt-dlp.exe` | Optional Media ▸ Open URL… (`Ctrl+U`) | `winget install --id yt-dlp`, or set `NOVA_YTDLP` / Settings → Backend |
+| `mpv.exe` | Optional mpv backend (hardware decoding, sidecar subtitles); Auto falls back to native | `winget install --id shinchiro.mpv`, or set `NOVA_MPV` / Settings -> Backend |
+| `yt-dlp.exe` | Optional URL resolution (Rust core; GPUI prompt not ported) | `winget install --id yt-dlp`, or set `NOVA_YTDLP` / Settings -> Backend |
+| `rqbit.exe` | Magnet-link streaming and the **Torrent** button | Download the official `rqbit.exe`, put it in `tools\`, or set `NOVA_RQBIT` |
 
-Local-file playback works without mpv and yt-dlp. Nova auto-detects `mpv.exe`
-and `yt-dlp.exe` next to the EXE, in `tools\`, on `PATH`, and in common Program
-Files / LocalAppData locations; see [YOUTUBE.md](YOUTUBE.md) for the full yt-dlp search
-order and privacy notes. After installing a tool, close and reopen Nova Player
-so it inherits the updated `PATH`.
+Local files, M3U playlists and subtitles work without mpv, yt-dlp and rqbit.
+Nova auto-detects `mpv.exe` and `yt-dlp.exe` next to the EXE, in `tools\`, on
+`PATH`, and in common Program Files / LocalAppData locations; see
+[YOUTUBE.md](YOUTUBE.md) for the yt-dlp search order. `rqbit.exe` is found via
+`NOVA_RQBIT`, `tools\`, the EXE folder or `PATH`. After installing a tool, close
+and reopen Nova Player so it inherits the updated `PATH`.
 
 ## Updating
 
