@@ -59,12 +59,14 @@ Built on 2026-11-28 with Inno Setup 6.7.4 and the verified vendor snapshot:
 
 | Artifact | Size | SHA256 |
 | --- | ---: | --- |
-| `dist\NovaPlayer-Setup-0.1.0.exe` | 188,226,276 bytes (179.5 MiB) | `A8A5A5A0383C46B454DE3FB774377C7F677A0B8FF86FE469D65C6220B8B5B83A` |
+| `dist\NovaPlayer-Setup-0.1.0.exe` | 188,263,371 bytes (179.5 MiB) | `51C86D809979D9E0B306E2CB81FA716BA562228C9E4B57CDB7A0B55C38A798E9` |
 
-The Setup compiled successfully, but it has **not** been installed or
-uninstalled on a test machine/VM. Per-user/per-machine install, bundled-tool
-launch, default-app confirmation, context-menu cleanup and uninstall
-preservation remain runtime-unverified.
+Verified 2026-11-29 on Windows 11 (per-user, `/CURRENTUSER`):
+
+- Silent install to a temp directory succeeded (exit 0): 39 files / 631,974,737 bytes including `nova-player.exe`, `tools\ffmpeg.exe`, `ffprobe.exe`, `mpv.exe`, `yt-dlp.exe` and the license/source-offer files.
+- Silent uninstall succeeded (exit 0): the install directory and its HKCU uninstall entry were removed; `%APPDATA%\nova-player` settings were preserved.
+- A component gate was found and removed: without it, Inno installed only the uninstaller.
+- Not verified: launching the installed EXE, per-machine/admin install, file-association/default-app dialogs, context-menu behavior, reboot/upgrade paths and SmartScreen/signing. Those require a disposable VM/human confirmation.
 
 ## Vendor tools and cache
 

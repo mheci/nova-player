@@ -66,30 +66,27 @@ CloseApplicationsFilter=*.exe,*.dll
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
-[Components]
-Name: "main"; Description: "Nova Player"; Flags: fixed
-
 [Tasks]
-Name: "startmenu"; Description: "Create a &Start Menu shortcut"; GroupDescription: "Shortcuts"; Components: main
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts"; Components: main; Flags: unchecked
-Name: "associate"; Description: "&Associate media files with Nova Player"; GroupDescription: "Shell integration"; Components: main; Flags: unchecked
-Name: "contextmenu"; Description: "Add ""Play with Nova Player"" to supported files"; GroupDescription: "Shell integration"; Components: main; Flags: unchecked
-Name: "bundledtools"; Description: "Install bundled &playback tools"; GroupDescription: "Runtime tools"; Components: main
+Name: "startmenu"; Description: "Create a &Start Menu shortcut"; GroupDescription: "Shortcuts"
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts"; Flags: unchecked
+Name: "associate"; Description: "&Associate media files with Nova Player"; GroupDescription: "Shell integration"; Flags: unchecked
+Name: "contextmenu"; Description: "Add ""Play with Nova Player"" to supported files"; GroupDescription: "Shell integration"; Flags: unchecked
+Name: "bundledtools"; Description: "Install bundled &playback tools"; GroupDescription: "Runtime tools"
 
 [Files]
-Source: "nova-player.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: main
-Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion; Components: main
-Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion; Components: main
-Source: "NOTICE"; DestDir: "{app}"; Flags: ignoreversion; Components: main
-Source: "THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion; Components: main
-Source: "docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: main
-Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: main
-Source: "tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: bundledtools; Components: main
-Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: bundledtools; Components: main
+Source: "nova-player.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: bundledtools
+Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: bundledtools
 
 [Icons]
-Name: "{group}\Nova Player"; Filename: "{app}\nova-player.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\nova.ico"; Tasks: startmenu; Components: main
-Name: "{autodesktop}\Nova Player"; Filename: "{app}\nova-player.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\nova.ico"; Tasks: desktopicon; Components: main
+Name: "{group}\Nova Player"; Filename: "{app}\nova-player.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\nova.ico"; Tasks: startmenu
+Name: "{autodesktop}\Nova Player"; Filename: "{app}\nova-player.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\nova.ico"; Tasks: desktopicon
 
 [Registry]
 ; ProgIDs are available to Windows but do not replace an existing default handler.
@@ -326,3 +323,4 @@ begin
   WizardForm.FinishedLabel.Caption := Notes;
   WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
 end;
+
