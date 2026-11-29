@@ -1671,22 +1671,6 @@ impl NovaPlayer {
                         ui.set_height(osc_h);
                         let pill = ui.max_rect();
                         let painter = ui.painter();
-                        // Native only: a real two-pass-blurred video frame,
-                        // linearly upscaled behind the controls. mpv's topmost
-                        // overlay cannot supply pixels; it gets alpha layers only.
-                        if let Some(tex) = &self.hud_blur {
-                            painter.image(
-                                tex.id(),
-                                pill,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::from_white_alpha(220),
-                            );
-                        }
-                        painter.rect_filled(
-                            pill.shrink(2.0),
-                            egui::CornerRadius::same(10),
-                            theme::HUD_INNER,
-                        );
                         let top = pill.top() + 2.0;
                         painter.line_segment(
                             [
