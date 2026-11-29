@@ -4,7 +4,7 @@
 #![cfg(windows)]
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -13,11 +13,11 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_STYLE, HTTRANSPARENT,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC,
+    GWL_STYLE, HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -167,5 +167,40 @@ pub fn hide_video_overlay(hwnd: HWND) {
 pub fn destroy_video_overlay(hwnd: HWND) {
     unsafe {
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Screen-space cursor position in physical pixels, for manual window dragging.
+pub fn cursor_screen_pos() -> Option<(f32, f32)> {
+    unsafe {
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p).ok()?;
+        Some((p.x as f32, p.y as f32))
+    }
+}
+
+/// Outer window top-left in physical screen pixels.
+pub fn window_outer_pos(hwnd: HWND) -> Option<(f32, f32)> {
+    unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        Some((r.left as f32, r.top as f32))
+    }
+}
+
+/// Move the frameless window manually. Unlike `ViewportCommand::StartDrag`,
+/// this does not depend on WS_CAPTION semantics and keeps working alongside
+/// the WS_THICKFRAME sizing border.
+pub fn move_window_to(hwnd: HWND, x: f32, y: f32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x.round() as i32,
+            y.round() as i32,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
