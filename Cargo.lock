@@ -1347,7 +1347,6 @@ dependencies = [
  "eframe",
  "egui",
  "ffmpeg-sidecar",
- "raw-window-handle",
  "rfd",
  "rodio",
  "serde",

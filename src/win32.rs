@@ -3,19 +3,22 @@
 
 #![cfg(windows)]
 
-use windows::core::w;
+use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_STYLE,
-    HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC,
+    GWL_STYLE, HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
@@ -167,6 +170,93 @@ pub fn hide_video_overlay(hwnd: HWND) {
 pub fn destroy_video_overlay(hwnd: HWND) {
     unsafe {
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+struct FindMain {
+    pid: u32,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut FindMain) };
+    if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != state.pid {
+        return BOOL(1);
+    }
+    let mut class = [0u16; 64];
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
+    if class_len <= 0 || String::from_utf16_lossy(&class[..class_len as usize]) != "Window Class" {
+        return BOOL(1);
+    }
+    let mut title = [0u16; 256];
+    let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
+    if title_len <= 0 {
+        return BOOL(1);
+    }
+    state.found = Some(hwnd);
+    BOOL(0)
+}
+
+/// eframe exposes its internal `Winit Thread Event Target` through the raw
+/// window handle on this winit version. Find the actual visible top-level
+/// `Window Class` window belonging to this process instead.
+pub fn find_main_window() -> Option<HWND> {
+    let mut state = FindMain {
+        pid: std::process::id(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_main_proc),
+            LPARAM(&mut state as *mut FindMain as isize),
+        );
+    }
+    state.found
+}
+
+/// Outer window rectangle in physical screen pixels: [x, y, width, height].
+pub fn window_geometry(hwnd: HWND) -> Option<[i32; 4]> {
+    unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
+    }
+}
+
+pub fn is_maximized(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+/// Default window rect centered on the monitor under the cursor (physical px).
+pub fn initial_window_geometry(preferred_w: i32, preferred_h: i32) -> Option<[i32; 4]> {
+    unsafe {
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor).ok()?;
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let work_w = info.rcWork.right - info.rcWork.left;
+        let work_h = info.rcWork.bottom - info.rcWork.top;
+        let w = preferred_w.min(work_w).max(640);
+        let h = preferred_h.min(work_h).max(400);
+        Some([
+            info.rcWork.left + (work_w - w) / 2,
+            info.rcWork.top + (work_h - h) / 2,
+            w,
+            h,
+        ])
     }
 }
 

@@ -787,7 +787,7 @@ enum Action {
 }
 
 impl eframe::App for NovaPlayer {
-    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
 
         if self.settings_dirty && self.last_settings_change.elapsed() >= Duration::from_millis(400)
@@ -820,18 +820,19 @@ impl eframe::App for NovaPlayer {
             self.window_level_applied = Some(self.settings.always_on_top);
         }
 
-        // ---- native window handle + Windows 11 Mica (once)
+        // ---- real top-level HWND + Windows 11 chrome
         #[cfg(windows)]
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = frame.window_handle() {
-                if let RawWindowHandle::Win32(w) = handle.as_raw() {
-                    let hwnd = HWND(w.hwnd.get() as *mut core::ffi::c_void);
-                    self.parent_hwnd = Some(hwnd);
-                    if !self.mica_applied {
-                        crate::win32::apply_window_chrome(hwnd, self.settings.mica);
-                        self.mica_applied = true;
-                    }
+            if self.parent_hwnd.is_none() {
+                self.parent_hwnd = crate::win32::find_main_window();
+            }
+            if let Some(hwnd) = self.parent_hwnd {
+                if !self.mica_applied {
+                    crate::win32::apply_window_chrome(hwnd, self.settings.mica);
+                    self.mica_applied = true;
+                }
+                if !self.fullscreen {
+                    crate::win32::ensure_resizable(hwnd);
                 }
             }
             if let Some(path) = self.pending_open.take() {
@@ -846,9 +847,6 @@ impl eframe::App for NovaPlayer {
                     self.pending_url_play = None;
                     self.play_url(request);
                 }
-            }
-            if let (Some(hwnd), false) = (self.parent_hwnd, self.fullscreen) {
-                crate::win32::ensure_resizable(hwnd);
             }
         }
 
@@ -1475,6 +1473,15 @@ impl eframe::App for NovaPlayer {
         #[allow(clippy::let_underscore_must_use)]
         let _ = self.url_ui.cancel();
         self.save_resume();
+        if !self.fullscreen {
+            if let Some(hwnd) = self.parent_hwnd {
+                if !crate::win32::is_maximized(hwnd) {
+                    if let Some(geometry) = crate::win32::window_geometry(hwnd) {
+                        self.settings.window_geometry = Some(geometry);
+                    }
+                }
+            }
+        }
         self.save_settings_now();
         self.playback = None;
         if let Some(child) = self.video_child.take() {

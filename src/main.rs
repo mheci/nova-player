@@ -12,22 +12,32 @@ use nova_player::settings::Settings;
 fn main() -> eframe::Result {
     nova_player::runtime::prepend_bundled_tools_to_path();
     nova_player::diag::init();
-    let transparent =
-        std::env::var_os("NOVA_OPAQUE").is_none() && Settings::load().window_transparent;
+    let settings = Settings::load();
+    let transparent = std::env::var_os("NOVA_OPAQUE").is_none() && settings.window_transparent;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Nova Player")
+        .with_app_id("nova-player")
+        .with_decorations(false) // custom Win11-style titlebar
+        .with_transparent(transparent)
+        .with_min_inner_size([640.0, 400.0])
+        .with_inner_size([1280.0, 760.0])
+        .with_drag_and_drop(true)
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: include_bytes!("../assets/nova.rgba").to_vec(),
+            width: 256,
+            height: 256,
+        }));
+    let geometry = settings
+        .window_geometry
+        .filter(|[_, _, w, h]| *w >= 640 && *h >= 400)
+        .or_else(|| nova_player::win32::initial_window_geometry(1280, 760));
+    if let Some([x, y, w, h]) = geometry {
+        viewport = viewport
+            .with_position(egui::Pos2::new(x as f32, y as f32))
+            .with_inner_size([w as f32, h as f32]);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Nova Player")
-            .with_app_id("nova-player")
-            .with_decorations(false) // custom Win11-style titlebar
-            .with_transparent(transparent)
-            .with_min_inner_size([640.0, 400.0])
-            .with_inner_size([1280.0, 760.0])
-            .with_drag_and_drop(true)
-            .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: include_bytes!("../assets/nova.rgba").to_vec(),
-                width: 256,
-                height: 256,
-            })),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
