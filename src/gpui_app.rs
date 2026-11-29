@@ -56,7 +56,7 @@ const ICON_BLANK: &str = "";
 const HUD_MAX_W: f32 = 820.0;
 const HUD_MARGIN: f32 = 24.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuId {
     Media,
     Playback,
@@ -753,6 +753,17 @@ impl GpuiPlayer {
                             Some(menu)
                         };
                         cx.notify();
+                    }))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        // Native menu-bar behavior: once a menu is open,
+                        // hovering a sibling switches to that menu.
+                        if *hovered {
+                            let next = hover_switch(this.open_menu, menu);
+                            if next != this.open_menu {
+                                this.open_menu = next;
+                                cx.notify();
+                            }
+                        }
                     })),
             )
             .when(open, |this| this.child(self.menu_dropdown(menu, cx)))
@@ -1789,6 +1800,15 @@ impl GpuiPlayer {
     }
 }
 
+/// Native menu-bar rule: hovering only changes the open menu; it never opens
+/// one from the closed state.
+fn hover_switch(open: Option<MenuId>, hovered: MenuId) -> Option<MenuId> {
+    match open {
+        Some(current) if current != hovered => Some(hovered),
+        other => other,
+    }
+}
+
 fn session_entry_available(path: &Path) -> bool {
     let text = path.to_string_lossy();
     text.starts_with("magnet:") || crate::probe::is_http_url(path) || path.is_file()
@@ -2126,4 +2146,26 @@ pub fn run() {
         .unwrap();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::{hover_switch, MenuId};
+
+    #[test]
+    fn hovering_switches_only_while_a_menu_is_open() {
+        assert_eq!(hover_switch(None, MenuId::Media), None);
+        assert_eq!(
+            hover_switch(Some(MenuId::Media), MenuId::Playback),
+            Some(MenuId::Playback)
+        );
+        assert_eq!(
+            hover_switch(Some(MenuId::Media), MenuId::Media),
+            Some(MenuId::Media)
+        );
+        assert_eq!(
+            hover_switch(Some(MenuId::View), MenuId::Help),
+            Some(MenuId::Help)
+        );
+    }
 }
