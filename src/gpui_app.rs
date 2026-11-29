@@ -170,16 +170,11 @@ impl GpuiPlayer {
             .iter()
             .map(PathBuf::from)
             .collect();
-        let saved = self
-            .settings
-            .last_playlist_index
-            .min(self.playlist.len() - 1);
-        // If the saved file was moved or deleted, pick the nearest surviving
-        // entry instead of failing the whole restore.
-        let index = (saved..self.playlist.len())
-            .chain(0..saved)
-            .find(|&i| session_entry_available(&self.playlist[i]))
-            .unwrap_or(saved);
+        let index = restore_index(
+            self.playlist.len(),
+            self.settings.last_playlist_index,
+            |i| session_entry_available(&self.playlist[i]),
+        );
         self.open_playlist_item(index);
     }
 
@@ -1814,6 +1809,20 @@ fn session_entry_available(path: &Path) -> bool {
     text.starts_with("magnet:") || crate::probe::is_http_url(path) || path.is_file()
 }
 
+/// Prefer the saved queue index; if that file moved or was deleted, scan
+/// forward then wrap to the start. Keep the saved index if nothing survives so
+/// the caller still reports the real error.
+fn restore_index(len: usize, saved: usize, available: impl Fn(usize) -> bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let saved = saved.min(len - 1);
+    (saved..len)
+        .chain(0..saved)
+        .find(|&index| available(index))
+        .unwrap_or(saved)
+}
+
 fn menu_separator() -> gpui::Div {
     div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(rgb(BORDER))
 }
@@ -2150,7 +2159,18 @@ pub fn run() {
 
 #[cfg(test)]
 mod menu_tests {
-    use super::{hover_switch, MenuId};
+    use super::{hover_switch, restore_index, MenuId};
+
+    #[test]
+    fn restore_prefers_saved_then_scans_forward_and_wraps() {
+        assert_eq!(restore_index(3, 1, |_| true), 1);
+        assert_eq!(restore_index(3, 1, |index| index == 2), 2);
+        assert_eq!(restore_index(3, 2, |index| index == 0), 0);
+        assert_eq!(restore_index(3, 1, |_| false), 1);
+        assert_eq!(restore_index(0, 9, |_| true), 0);
+        // Out-of-range saved indexes clamp to the last item.
+        assert_eq!(restore_index(3, 99, |_| true), 2);
+    }
 
     #[test]
     fn hovering_switches_only_while_a_menu_is_open() {
