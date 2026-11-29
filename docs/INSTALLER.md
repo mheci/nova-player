@@ -55,18 +55,33 @@ The portable archive remains `dist\NovaPlayer-<version>.zip`. The Setup uses
 Expect a large installer because Gyan's static FFmpeg full build dominates the
 payload. Use the actual output file size when planning release hosting.
 
-Last fully measured Setup (2026-11-28, before the GPUI rewrite and rqbit addition):
+Verified Setup (2026-11-30, GPUI shell with bundled rqbit):
 
 | Artifact | Size | SHA256 |
 | --- | ---: | --- |
-| `dist\NovaPlayer-Setup-0.1.0.exe` | 188,287,882 bytes (179.6 MiB) | `3B8F028EBB1E0194020FDA0B889931FDE845CC9D12C8207E2C6A2D63410AC8D3` |
+| `dist\NovaPlayer-Setup-0.1.0.exe` | 189,943,634 bytes (181.1 MiB) | `A790A17CC382A8295E9A9FBB051A0ED0A671B1DC95DCE7162E83FF45E8786B35` |
+| `dist\NovaPlayer-0.1.0.zip` (portable) | 3,539,801 bytes (3.4 MiB) | `52EA8185AE68B637A34F0FDD7C957DF82AA13EE563CFAA92570595F6CBE54DC3` |
 
-Verified 2026-11-29 on Windows 11 (per-user, `/CURRENTUSER`):
+Built by the `Installer (manual)` workflow from commit `01921fa` with
+`/TASKS=bundledtools`; no administrator rights and no admin install were used.
+The build run is <https://github.com/mheci/nova-player/actions/runs/46318952435>.
 
-- Silent install to a temp directory succeeded (exit 0): 39 files / 631,974,737 bytes including `nova-player.exe`, `tools\ffmpeg.exe`, `ffprobe.exe`, `mpv.exe`, `yt-dlp.exe` and the license/source-offer files.
-- Silent uninstall succeeded (exit 0): the install directory and its HKCU uninstall entry were removed; `%APPDATA%\nova-player` settings were preserved.
-- A component gate was found and removed: without it, Inno installed only the uninstaller.
-- Not verified: launching the installed EXE, per-machine/admin install, file-association/default-app dialogs, context-menu behavior, reboot/upgrade paths and SmartScreen/signing. Those require a disposable VM/human confirmation.
+- Silent install to a temp directory succeeded (exit 0): 41 files /
+  638,298,162 bytes including `nova-player.exe`, `tools\ffmpeg.exe`,
+  `ffprobe.exe`, `mpv.exe`, `yt-dlp.exe`, `rqbit.exe` and the
+  license/source-offer files.
+- The installed `tools\rqbit.exe` SHA256 is
+  `9FB0C0DBE63EA7CA04611039E0244E570D115E79D3A0D4AC2BBA22B9D80F3CBC`,
+  matching the pinned GitHub release digest.
+- The installed EXE was launched without `NOVA_RQBIT`; it found the bundled
+  `tools\rqbit.exe`, streamed a magnet from a local peer, and killed its rqbit
+  child when the window closed. The session stored the magnet, not the loopback
+  stream URL.
+- Silent uninstall succeeded (exit 0): the install directory was removed and
+  `%APPDATA%\nova-player` settings were preserved.
+- Not verified: per-machine/admin install, file-association/default-app
+  dialogs, context-menu behavior, reboot/upgrade paths and SmartScreen/signing.
+  Those require a disposable VM or human confirmation.
 
 ## Vendor tools and cache
 
@@ -96,13 +111,10 @@ Validated on 2026-11-28/29:
 | yt-dlp | `2026.11.23` | 23,627,865 | `622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c` |
 | rqbit | `9.1.0` | 12,760,064 | `9fb0c0dbe63ea7ca04611039e0244e570d115e79d3a0d4ac2bba22b9d80f3cbc` |
 
-The original three-tool staged runtime files total 611,849,249 bytes (583.50 MiB);
-rqbit.exe adds 12,760,064 bytes, so a four-tool stage is about 624.6 MB plus the
-rqbit license text. The original archive cache, including 7zr and yt-dlp's
-checksum list, totals 133,863,964 bytes (127.66 MiB) before the rqbit archive.
-These are snapshot measurements, not promises about future "latest" releases.
-The Setup hash and install-file counts above predate these additions; the
-installer workflow must publish fresh values for each release.
+The installed payload above is 638,298,162 bytes across 41 files, including
+the four runtime tools and their licenses. These are snapshot measurements,
+not promises about future "latest" releases; re-run the installer workflow
+and publish fresh hashes/counts for each release.
 
 A valid cache is reused without network access. To resolve upstream again and
 download only changed archives:

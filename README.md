@@ -197,7 +197,14 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - Live UI checks on DISPLAY2 confirmed the native dark caption and icon, menu
   dropdowns above the video, icon-only HUD, animated seek/volume tracks, the
   queue panel with current-item accent, the settings modal and the empty state.
-  The titlebar reads exactly `Nova Player` when no media is loaded.
+  The titlebar reads exactly `Nova Player` when no media is loaded. Menu hover
+  switching is covered by a unit test.
+- The `Installer (manual)` workflow built the bundled Setup from `01921fa`
+  (SHA256 `A790A17C...8786B35`). A silent install produced 41 files /
+  638,298,162 bytes with `tools\rqbit.exe` matching the pinned digest; the
+  installed EXE streamed a magnet without `NOVA_RQBIT` and removed its rqbit
+  child on close. Silent uninstall exited 0. Details:
+  [docs/INSTALLER.md](docs/INSTALLER.md).
 - Two headless tests exercise a real `mpv.exe` with 1-second local media and
   `--vo=null --ao=null`: one checks seven Lua API markers, the other sends a
   `keypress F9` over IPC and checks a script binding ran. Both skip when mpv or
@@ -221,7 +228,8 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - `tests/smoke.rs` — headless native decode tests
 - `assets/make_icon.ps1` — reproducible icon generator
 - `installer/nova.iss`, `tools/build-installer.ps1` — Windows Setup and verified vendor staging
-- `docs/INSTALLER.md`, `docs/BRAND.md`, `docs/DESIGN.md`, `docs/THIRD-PARTY.md` — installer, brand, UI and dependency notes
+- `docs/INSTALLER.md`, `docs/BRAND.md`, `docs/DESIGN.md`, `docs/THIRD-PARTY.md` - installer, brand, UI and dependency notes
+- `docs/HANDOVER.md` - playlist/session/torrent invariants and next steps
 
 ## License
 
