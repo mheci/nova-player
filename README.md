@@ -1,6 +1,6 @@
 # Nova Player
 
-A Windows-only video/audio player with a Windows 11 (Mica) UI, written in Rust.
+A Windows-only video/audio player with a native Windows 11 GPUI interface, written in Rust.
 It has two playback engines: an optional **mpv** backend and a built-in **native
 FFmpeg** backend, so it can run with or without mpv installed.
 
@@ -38,8 +38,7 @@ and yt-dlp URL flow still need to be ported from the former egui UI.
 
 ## Requirements
 
-- Windows 10 or 11, x64. Mica requires Windows 11 22H2+; on older versions the
-  dark fallback is used.
+- Windows 10 or 11, x64, with native window decorations.
 - Rust 1.95+ and Cargo to build (the toolchain used here reports 1.100).
 - **FFmpeg + ffprobe** for the native backend and the smoke tests. Source and
   portable runs need them on `PATH`. The Windows Setup can bundle Gyan's full
@@ -118,8 +117,8 @@ Stored in `%APPDATA%\nova-player\settings.json`.
   playback; the last chosen stream height only preselects the next prompt.
 - **Playback**: volume, mute, speed, hardware decoding, loop file, remember
   position, sidecar subtitles and their scale, preferred audio/subtitle language.
-- **Appearance (Windows 11)**: Mica, transparent window, always on top, OSC
-  auto-hide delay.
+- **Appearance**: the GPUI window currently uses native opaque chrome; Mica /
+  transparency and the old OSC auto-hide are pending a GPUI-native implementation.
 - **mpv options**: the full generated table of 754 documented mpv options,
   searchable and persisted. Values are passed to mpv as launch arguments; the
   native backend applies only `hwdec`, `loop-file`, `aid`, `vid`/`audio`,
@@ -134,7 +133,8 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 
 - The native backend uses wall-clock pacing, not mpv-grade PTS-driven A/V sync.
   It draws sidecar SRT/VTT text only; no embedded or ASS subtitle styling.
-- mpv embedding relies on a native overlay window because a transparent eframe
+- mpv embedding is temporarily unwired in the GPUI view; the existing overlay
+  implementation is retained for the backend port. The old eframe note:
   window hides child HWNDs. Window movement and DPI scaling are synced each
   frame but have only been verified on limited setups.
 - mpv option edits take effect on the next opened file. Editing options while a
@@ -193,3 +193,4 @@ the Setup can bundle GPL FFmpeg/mpv and Unlicense yt-dlp. The complete installer
 is not MIT-licensed. See [NOTICE](NOTICE),
 [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md) and the installed
 `licenses\SOURCE-OFFER.txt`. GPL/LGPL distribution needs legal review.
+
