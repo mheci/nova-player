@@ -48,15 +48,24 @@ function ConvertFrom-WebContent {
     return [string]$Content
 }
 
+function Get-GitHubHeaders {
+    param([string]$Url)
+    $headers = @{ 'User-Agent' = 'nova-player-build' }
+    if ($env:GITHUB_TOKEN -and $Url -like 'https://*.github.com/*') {
+        $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"
+    }
+    return $headers
+}
+
 function Get-ApiJson {
     param([string]$Url)
-    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers @{ 'User-Agent' = 'nova-player-build' } -TimeoutSec 120
+    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers (Get-GitHubHeaders $Url) -TimeoutSec 120
     return (ConvertFrom-WebContent $response.Content) | ConvertFrom-Json
 }
 
 function Get-TextUrl {
     param([string]$Url)
-    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers @{ 'User-Agent' = 'nova-player-build' } -TimeoutSec 120
+    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers (Get-GitHubHeaders $Url) -TimeoutSec 120
     return ConvertFrom-WebContent $response.Content
 }
 

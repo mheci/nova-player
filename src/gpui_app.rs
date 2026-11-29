@@ -259,7 +259,6 @@ impl GpuiPlayer {
         self.seek_preview = None;
         match Engine::open(path, cfg) {
             Ok(mut engine) => {
-                self.settings.apply_to_engine(&mut engine);
                 let key = self
                     .playlist
                     .get(self.playlist_index)
@@ -272,10 +271,10 @@ impl GpuiPlayer {
                     .copied()
                     .unwrap_or(self.settings.speed)
                     .clamp(0.05, 16.0);
+                // Apply the per-file speed before the engine settings so this
+                // does not spawn a second decoder generation.
                 self.settings.speed = speed;
-                engine.set_speed(speed);
-                engine.set_volume(self.settings.volume);
-                engine.set_muted(self.settings.muted);
+                self.settings.apply_to_engine(&mut engine);
                 if self.settings.remember_position {
                     if let Some(pos) = self.settings.resume_positions.get(&key).copied() {
                         if pos > 5.0
