@@ -115,6 +115,7 @@ pub mod single_instance;
 pub mod smart_playlists;
 pub mod smb_browser;
 pub mod smtc;
+pub mod snapshot_service;
 pub mod startup_task;
 pub mod stats_store;
 pub mod subs;
