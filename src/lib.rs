@@ -92,6 +92,7 @@ pub mod ui_playlist;
 pub mod ui_provider_config;
 pub mod ui_settings;
 pub mod ui_smb_browser;
+pub mod ui_track_menu;
 pub mod update_check;
 pub mod update_notification;
 pub mod update_transport;
