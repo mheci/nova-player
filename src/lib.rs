@@ -19,6 +19,7 @@ pub mod probe;
 pub mod runtime;
 pub mod settings;
 pub mod settings_editor;
+pub mod single_instance;
 pub mod subs;
 pub mod torrent;
 pub mod ytdlp;
