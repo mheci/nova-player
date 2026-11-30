@@ -7,6 +7,7 @@ pub mod diag;
 pub mod engine;
 pub mod gpui_app;
 pub mod library;
+pub mod library_db;
 pub mod library_scan;
 pub mod media_keys;
 pub mod media_tools;
