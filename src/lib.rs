@@ -30,6 +30,7 @@ pub mod enrichment_service;
 pub mod fs_watch;
 pub mod ftp_browse;
 pub mod gpui_app;
+pub mod health_check;
 pub mod hls;
 pub mod jump_list;
 pub mod keymap;
