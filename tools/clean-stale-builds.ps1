@@ -88,11 +88,19 @@ $tempCutoff = (Get-Date).AddHours(-24)
 if (Test-Path (Join-Path $tempRoot 'opencode')) {
     Get-ChildItem (Join-Path $tempRoot 'opencode') -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTime -lt $tempCutoff } |
-        ForEach-Object { if (-not $DryRun) { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue } }
+        ForEach-Object {
+            if (-not $DryRun) {
+                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
+            }
+        }
 }
 Get-ChildItem $tempRoot -Directory -Filter 'nova-*' -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
-    ForEach-Object { if (-not $DryRun) { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue } }
+    ForEach-Object {
+        if (-not $DryRun) {
+            try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop } catch { }
+        }
+    }
 
 $freeAfter = (Get-PSDrive C).Free
 $reclaimed = [math]::Round(($freeAfter - $freeBefore) / 1GB, 1)
