@@ -986,7 +986,9 @@ mod tests {
         let hidden = temp.dir("vault");
         let wide: Vec<u16> = hidden.as_os_str().encode_wide().chain(Some(0)).collect();
         assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), 0x2 | 0x4) }, 0);
-        let attrs = fs::metadata(&hidden).expect("stat hidden dir").file_attributes();
+        let attrs = fs::metadata(&hidden)
+            .expect("stat hidden dir")
+            .file_attributes();
         if !is_hidden_attrs(attrs) {
             eprintln!(
                 "skipping hidden-directory assertions: SetFileAttributesW did not stick \

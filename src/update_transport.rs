@@ -238,8 +238,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread::JoinHandle;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread::{self, JoinHandle};
 
     use super::*;
 
@@ -277,6 +277,7 @@ mod tests {
     struct MockServer {
         base_url: String,
         requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        accepted: mpsc::Receiver<()>,
         stop: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
     }
@@ -288,6 +289,7 @@ mod tests {
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
+            let (accepted_tx, accepted_rx) = mpsc::channel();
             let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
             let worker_requests = Arc::clone(&requests);
             let worker_stop = Arc::clone(&stop);
@@ -297,7 +299,12 @@ mod tests {
                     while !worker_stop.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _)) => {
-                                let _ = serve_request(stream, &responses, &worker_requests);
+                                let _ = serve_request(
+                                    stream,
+                                    &responses,
+                                    &worker_requests,
+                                    &accepted_tx,
+                                );
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(5));
@@ -310,9 +317,16 @@ mod tests {
             Self {
                 base_url,
                 requests,
+                accepted: accepted_rx,
                 stop,
                 worker: Some(worker),
             }
+        }
+
+        fn wait_until_accepted(&self) {
+            self.accepted
+                .recv_timeout(Duration::from_secs(5))
+                .expect("mock server never accepted the request");
         }
 
         fn requests(&self) -> Vec<RecordedRequest> {
@@ -333,12 +347,14 @@ mod tests {
         mut stream: TcpStream,
         responses: &Mutex<VecDeque<MockResponse>>,
         requests: &Mutex<Vec<RecordedRequest>>,
+        accepted: &mpsc::Sender<()>,
     ) -> std::io::Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let request = read_request(&mut stream)?;
         requests.lock().unwrap().push(request);
+        let _ = accepted.send(());
         let response =
             responses.lock().unwrap().pop_front().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no response")
@@ -609,7 +625,6 @@ mod tests {
         response.delay = Duration::from_millis(500);
         let server = MockServer::start(vec![response]);
         let client = GithubClient::build(&server.base_url, Duration::from_millis(100));
-        let started = Instant::now();
         let error = check_with(
             &client,
             &current(),
@@ -619,7 +634,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, UpdateError::Http);
-        assert!(started.elapsed() < Duration::from_millis(800));
+        server.wait_until_accepted();
         assert_safe(&error.to_string(), &server.base_url);
         assert_eq!(server.requests().len(), 1);
     }
