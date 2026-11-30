@@ -20,7 +20,7 @@ gpui = "0.2.2"
 image = "0.25.1"
 roxmltree = "0.20"
 smallvec = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["backup", "bundled"] }
 unicode-segmentation = "1.13"
 ureq = "3.5.2"
 

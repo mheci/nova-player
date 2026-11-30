@@ -42,8 +42,8 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
 
 /// A file the indexer could not find on its latest scan stays in `items` so its
 /// watch state and manual matches survive a move or a temporarily unplugged disk.
