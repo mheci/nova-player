@@ -3,6 +3,7 @@
 //! The DTOs here are deliberately small until the library foundation defines
 //! its item model. Timestamps stored by the schema are Unix seconds.
 
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::Path;
@@ -42,8 +43,8 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 3;
-pub(crate) const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
 
 const SCHEMA_V3: &str = r#"
 CREATE TABLE provider_metadata (
@@ -78,6 +79,40 @@ ALTER TABLE manual_matches ADD COLUMN revision INTEGER NOT NULL DEFAULT 1
     CHECK (revision >= 1);
 "#;
 
+/// Collections are keyed by library item ids (not paths, unlike the pure
+/// `library_collections` model). Text bounds mirror that model and
+/// `smart_playlists`; the extra unit in read `substr` bounds lets readers
+/// detect an oversized stored value instead of truncating it into a valid one.
+const SCHEMA_V4: &str = r#"
+CREATE TABLE collections (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE
+        CHECK (length(trim(name)) > 0 AND length(name) <= 120),
+    description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 2000),
+    color TEXT NOT NULL DEFAULT '' CHECK (length(color) <= 32),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()) CHECK (created_at >= 0)
+) STRICT;
+
+CREATE TABLE collection_items (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    PRIMARY KEY (collection_id, item_id)
+) STRICT;
+CREATE INDEX idx_collection_items_order ON collection_items(collection_id, position);
+CREATE INDEX idx_collection_items_item ON collection_items(item_id);
+
+CREATE TABLE smart_playlists (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE
+        CHECK (length(trim(name)) > 0 AND length(name) <= 256),
+    definition TEXT NOT NULL CHECK (length(definition) > 0 AND length(definition) <= 65536),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()) CHECK (created_at >= 0)
+) STRICT;
+"#;
+
 /// The kinds already accepted by `items.kind`; provider rows use the same set.
 const KNOWN_KINDS: &[&str] = &["movie", "series", "season", "episode", "other"];
 const MAX_KIND_BYTES: usize = 16;
@@ -88,6 +123,19 @@ const MAX_PATH_BYTES: usize = 1024;
 const MAX_GENRES_BYTES: usize = 4096;
 const MAX_GENRES: usize = 32;
 const MAX_GENRE_BYTES: usize = 64;
+const MAX_COLLECTION_NAME_BYTES: usize = crate::library_collections::MAX_NAME_LEN;
+const MAX_COLLECTION_DETAIL_BYTES: usize = crate::library_collections::MAX_DETAIL_LEN;
+const MAX_COLLECTION_COLOR_BYTES: usize = crate::library_collections::MAX_SHORT_LEN;
+const MAX_PLAYLIST_NAME_BYTES: usize = crate::smart_playlists::MAX_NAME_BYTES;
+const MAX_PLAYLIST_DEFINITION_BYTES: usize = crate::smart_playlists::MAX_JSON_BYTES;
+
+/// Bounded, ordered column list shared by every collection read. The `+1`
+/// length lets [`collection_from_row`] reject an oversized stored value.
+const COLLECTION_COLUMNS: &str = "id, substr(name, 1, 121), substr(description, 1, 2001), \
+     substr(color, 1, 33), sort_order, created_at";
+/// Bounded, ordered column list shared by every smart-playlist read.
+const PLAYLIST_COLUMNS: &str =
+    "id, substr(name, 1, 257), substr(definition, 1, 65537), sort_order, created_at";
 
 /// Bounded, ordered column list shared by every snapshot read.
 const SNAPSHOT_COLUMNS: &str = "substr(kind, 1, 16), substr(provider, 1, 32), \
@@ -627,6 +675,203 @@ impl LibraryDb {
         )?;
         Ok(changed != 0)
     }
+
+    pub fn create_collection(&self, input: CollectionInput) -> Result<Collection> {
+        let (name, description, color) =
+            clean_collection_fields(&input.name, &input.description, &input.color)?;
+        self.connection
+            .query_row(
+                "INSERT INTO collections (name, description, color, sort_order)
+                 VALUES (?1, ?2, ?3, ?4)
+                 RETURNING id, name, description, color, sort_order, created_at",
+                params![name, description, color, input.sort_order],
+                collection_from_row,
+            )
+            .map_err(Error::from)
+    }
+
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let sql =
+            format!("SELECT {COLLECTION_COLUMNS} FROM collections ORDER BY sort_order, name, id");
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map([], collection_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    }
+
+    pub fn collection(&self, id: i64) -> Result<Option<Collection>> {
+        let sql = format!("SELECT {COLLECTION_COLUMNS} FROM collections WHERE id = ?1");
+        self.connection
+            .query_row(&sql, params![id], collection_from_row)
+            .optional()
+            .map_err(Error::from)
+    }
+
+    /// One collection and its member item ids in display order.
+    pub fn collection_with_items(&self, id: i64) -> Result<Option<CollectionWithItems>> {
+        let Some(collection) = self.collection(id)? else {
+            return Ok(None);
+        };
+        let limit = crate::library_collections::MAX_ITEMS_PER_COLLECTION as i64 + 1;
+        let mut statement = self.connection.prepare(
+            "SELECT item_id FROM collection_items WHERE collection_id = ?1
+             ORDER BY position, item_id LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![id, limit], |row| row.get::<_, i64>(0))?;
+        let mut item_ids = Vec::new();
+        for row in rows {
+            item_ids.push(row?);
+        }
+        if item_ids.len() > crate::library_collections::MAX_ITEMS_PER_COLLECTION {
+            return Err(Error::Invalid("collection has too many items".into()));
+        }
+        Ok(Some(CollectionWithItems {
+            collection,
+            item_ids,
+        }))
+    }
+
+    pub fn update_collection(&self, collection: &Collection) -> Result<bool> {
+        let (name, description, color) =
+            clean_collection_fields(&collection.name, &collection.description, &collection.color)?;
+        let changed = self.connection.execute(
+            "UPDATE collections SET name = ?2, description = ?3, color = ?4,
+                 sort_order = ?5 WHERE id = ?1",
+            params![
+                collection.id,
+                name,
+                description,
+                color,
+                collection.sort_order
+            ],
+        )?;
+        Ok(changed != 0)
+    }
+
+    pub fn delete_collection(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .connection
+            .execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        Ok(changed != 0)
+    }
+
+    /// Adds an item at the end of a collection. Returns `false` when the item
+    /// is already a member; membership is unique per collection.
+    pub fn add_collection_item(&self, collection_id: i64, item_id: i64) -> Result<bool> {
+        let count: i64 = self.connection.query_row(
+            "SELECT count(*) FROM collection_items WHERE collection_id = ?1",
+            params![collection_id],
+            |row| row.get(0),
+        )?;
+        if count >= crate::library_collections::MAX_ITEMS_PER_COLLECTION as i64 {
+            return Err(Error::Invalid("collection is full".into()));
+        }
+        let next: i64 = self.connection.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM collection_items WHERE collection_id = ?1",
+            params![collection_id],
+            |row| row.get(0),
+        )?;
+        let changed = self.connection.execute(
+            "INSERT INTO collection_items (collection_id, item_id, position)
+             VALUES (?1, ?2, ?3) ON CONFLICT(collection_id, item_id) DO NOTHING",
+            params![collection_id, item_id, next],
+        )?;
+        Ok(changed != 0)
+    }
+
+    pub fn remove_collection_item(&self, collection_id: i64, item_id: i64) -> Result<bool> {
+        let changed = self.connection.execute(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND item_id = ?2",
+            params![collection_id, item_id],
+        )?;
+        Ok(changed != 0)
+    }
+
+    /// Replace the whole display order. The supplied ids must be the exact,
+    /// deduplicated membership; all position writes commit together.
+    pub fn reorder_collection_items(&self, collection_id: i64, item_ids: &[i64]) -> Result<()> {
+        if item_ids.len() > crate::library_collections::MAX_ITEMS_PER_COLLECTION {
+            return Err(Error::Invalid("collection has too many items".into()));
+        }
+        let mut requested = HashSet::with_capacity(item_ids.len());
+        for item_id in item_ids {
+            if !requested.insert(*item_id) {
+                return Err(Error::Invalid("duplicate item in collection order".into()));
+            }
+        }
+        // `&self` API, as in `save_provider_metadata`: the connection is owned
+        // here and all position writes commit together or not at all.
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut statement = transaction.prepare(
+            "SELECT item_id FROM collection_items WHERE collection_id = ?1 ORDER BY position, item_id",
+        )?;
+        let rows = statement.query_map(params![collection_id], |row| row.get::<_, i64>(0))?;
+        let mut current = Vec::new();
+        for row in rows {
+            current.push(row?);
+        }
+        drop(statement);
+        if current.len() != requested.len() || !current.iter().all(|id| requested.contains(id)) {
+            return Err(Error::Invalid(
+                "order does not match collection membership".into(),
+            ));
+        }
+        for (position, item_id) in item_ids.iter().enumerate() {
+            let changed = transaction.execute(
+                "UPDATE collection_items SET position = ?3
+                 WHERE collection_id = ?1 AND item_id = ?2",
+                params![collection_id, *item_id, position as i64],
+            )?;
+            if changed == 0 {
+                return Err(Error::Invalid("order lost a collection item".into()));
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Insert or update a definition by name. The definition is validated with
+    /// [`crate::smart_playlists::import_json`] before it reaches the database.
+    pub fn save_smart_playlist(&self, input: SmartPlaylistInput) -> Result<SmartPlaylist> {
+        let name = safe_text(&input.name, MAX_PLAYLIST_NAME_BYTES)?;
+        crate::smart_playlists::import_json(&input.definition).map_err(Error::Invalid)?;
+        self.connection
+            .query_row(
+                "INSERT INTO smart_playlists (name, definition, sort_order)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET
+                     definition = excluded.definition,
+                     sort_order = excluded.sort_order
+                 RETURNING id, name, definition, sort_order, created_at",
+                params![name, input.definition, input.sort_order],
+                smart_playlist_from_row,
+            )
+            .map_err(Error::from)
+    }
+
+    pub fn smart_playlist(&self, id: i64) -> Result<Option<SmartPlaylist>> {
+        let sql = format!("SELECT {PLAYLIST_COLUMNS} FROM smart_playlists WHERE id = ?1");
+        self.connection
+            .query_row(&sql, params![id], smart_playlist_from_row)
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn smart_playlists(&self) -> Result<Vec<SmartPlaylist>> {
+        let sql =
+            format!("SELECT {PLAYLIST_COLUMNS} FROM smart_playlists ORDER BY sort_order, name, id");
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map([], smart_playlist_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    }
+
+    pub fn delete_smart_playlist(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .connection
+            .execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])?;
+        Ok(changed != 0)
+    }
 }
 
 fn migrate(connection: &mut Connection) -> Result<()> {
@@ -647,6 +892,94 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     }
     transaction.commit()?;
     Ok(())
+}
+
+/// Database collection record. Membership uses library item ids, unlike the
+/// path-based `library_collections::Collection` model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionInput {
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionWithItems {
+    pub collection: Collection,
+    pub item_ids: Vec<i64>,
+}
+
+/// Database smart-playlist record. `definition` is the versioned JSON written
+/// by `smart_playlists::export_json`, validated on every read and write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartPlaylist {
+    pub id: i64,
+    pub name: String,
+    pub definition: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartPlaylistInput {
+    pub name: String,
+    pub definition: String,
+    pub sort_order: i64,
+}
+
+fn clean_collection_fields(
+    name: &str,
+    description: &str,
+    color: &str,
+) -> Result<(String, String, String)> {
+    Ok((
+        safe_text(name, MAX_COLLECTION_NAME_BYTES)?,
+        safe_or_empty(description, MAX_COLLECTION_DETAIL_BYTES)?,
+        safe_or_empty(color, MAX_COLLECTION_COLOR_BYTES)?,
+    ))
+}
+
+fn collection_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
+    let created_at: i64 = row.get(5)?;
+    if created_at < 0 {
+        return Err(conversion_error(5, "invalid timestamp"));
+    }
+    Ok(Collection {
+        id: row.get(0)?,
+        name: read_required(row, 1, MAX_COLLECTION_NAME_BYTES)?,
+        description: read_text(row, 2, MAX_COLLECTION_DETAIL_BYTES)?.unwrap_or_default(),
+        color: read_text(row, 3, MAX_COLLECTION_COLOR_BYTES)?.unwrap_or_default(),
+        sort_order: row.get(4)?,
+        created_at,
+    })
+}
+
+fn smart_playlist_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmartPlaylist> {
+    let created_at: i64 = row.get(4)?;
+    if created_at < 0 {
+        return Err(conversion_error(4, "invalid timestamp"));
+    }
+    let definition = read_required(row, 2, MAX_PLAYLIST_DEFINITION_BYTES)?;
+    crate::smart_playlists::import_json(&definition)
+        .map_err(|_| conversion_error(2, "invalid smart playlist definition"))?;
+    Ok(SmartPlaylist {
+        id: row.get(0)?,
+        name: read_required(row, 1, MAX_PLAYLIST_NAME_BYTES)?,
+        definition,
+        sort_order: row.get(3)?,
+        created_at,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,6 +1103,15 @@ fn safe_text(value: &str, max: usize) -> Result<String> {
 
 fn optional_text(value: Option<&str>, max: usize) -> Result<Option<String>> {
     value.map(|text| safe_text(text, max)).transpose()
+}
+
+fn safe_or_empty(value: &str, max: usize) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Ok(String::new())
+    } else {
+        safe_text(trimmed, max)
+    }
 }
 
 fn encode_genres(genres: &[String]) -> Result<String> {
@@ -980,6 +1322,8 @@ mod tests {
             tables,
             vec![
                 "artwork",
+                "collection_items",
+                "collections",
                 "episodes",
                 "items",
                 "manual_matches",
@@ -988,6 +1332,7 @@ mod tests {
                 "provider_metadata",
                 "seasons",
                 "series",
+                "smart_playlists",
                 "sources",
                 "watch_state",
             ]
@@ -1734,5 +2079,376 @@ mod tests {
             .unwrap();
         assert!(bounded.overview.unwrap().len() <= MAX_TEXT_BYTES);
         assert!(db.load_manual_match(item_id).is_err());
+    }
+
+    #[test]
+    fn migration_from_v3_preserves_rows_and_adds_collection_tables() {
+        let temp = TempDb::new("v3-upgrade");
+        let (source_id, item_id) = {
+            let connection = Connection::open(temp.path()).unwrap();
+            connection.execute_batch(SCHEMA_V1).unwrap();
+            connection.execute_batch(SCHEMA_V2).unwrap();
+            connection.execute_batch(SCHEMA_V3).unwrap();
+            connection
+                .pragma_update(None, "user_version", 3_i64)
+                .unwrap();
+            let source_id: i64 = connection
+                .query_row(
+                    "INSERT INTO sources (path, name) VALUES ('C:\\Media', 'Media') RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let item_id: i64 = connection
+                .query_row(
+                    "INSERT INTO items (source_id, path, kind, title)
+                     VALUES (?1, 'movie.mkv', 'movie', 'Movie') RETURNING id",
+                    params![source_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO watch_state (item_id, position_seconds, completed, last_played_at)
+                     VALUES (?1, 42.0, 1, 1700000000)",
+                    params![item_id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO manual_matches (item_id, provider, provider_id)
+                     VALUES (?1, 'tmdb', '603')",
+                    params![item_id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO provider_metadata
+                         (item_id, kind, provider, provider_id, genres, fetched_at, revision)
+                     VALUES (?1, 'movie', 'tmdb', '603', '[]', 100, 1)",
+                    params![item_id],
+                )
+                .unwrap();
+            (source_id, item_id)
+        };
+
+        let db = LibraryDb::open(temp.path()).unwrap();
+        let version: i64 = db
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(db.source(source_id).unwrap().unwrap().path, "C:\\Media");
+        assert_eq!(
+            db.item(item_id).unwrap().unwrap().title.as_deref(),
+            Some("Movie")
+        );
+        let watch = db.load_watch_state(item_id).unwrap().unwrap();
+        assert_eq!(watch.position_seconds, 42.0);
+        assert!(watch.completed);
+        assert_eq!(
+            db.load_manual_match(item_id).unwrap().unwrap().provider_id,
+            "603"
+        );
+        assert!(db
+            .load_provider_metadata(item_id, "tmdb", "603")
+            .unwrap()
+            .is_some());
+        assert!(db.collections().unwrap().is_empty());
+        assert!(db.smart_playlists().unwrap().is_empty());
+    }
+
+    #[test]
+    fn collection_crud_updates_and_rejects_invalid_text() {
+        let temp = TempDb::new("collection-crud");
+        let db = LibraryDb::open(temp.path()).unwrap();
+        let first = db
+            .create_collection(CollectionInput {
+                name: "Favorites".into(),
+                description: "Nice".into(),
+                color: "#ff0000".into(),
+                sort_order: 2,
+            })
+            .unwrap();
+        let second = db
+            .create_collection(CollectionInput {
+                name: "Watchlist".into(),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 1,
+            })
+            .unwrap();
+        assert!(first.created_at >= 0);
+        assert_eq!(
+            db.collections().unwrap(),
+            vec![second.clone(), first.clone()]
+        );
+        assert_eq!(db.collection(first.id).unwrap(), Some(first.clone()));
+
+        let mut changed = first.clone();
+        changed.name = "Top picks".into();
+        changed.description = "Updated".into();
+        changed.color = "blue".into();
+        changed.sort_order = 0;
+        assert!(db.update_collection(&changed).unwrap());
+        assert_eq!(db.collection(first.id).unwrap(), Some(changed.clone()));
+        assert!(!db
+            .update_collection(&Collection {
+                id: 999,
+                ..changed.clone()
+            })
+            .unwrap());
+
+        for input in [
+            CollectionInput {
+                name: "top picks".into(),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 0,
+            },
+            CollectionInput {
+                name: String::new(),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 0,
+            },
+            CollectionInput {
+                name: "x".repeat(MAX_COLLECTION_NAME_BYTES + 1),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 0,
+            },
+            CollectionInput {
+                name: "Long".into(),
+                description: "token=SECRET".into(),
+                color: String::new(),
+                sort_order: 0,
+            },
+            CollectionInput {
+                name: "Bad".into(),
+                description: String::new(),
+                color: "https://example/key".into(),
+                sort_order: 0,
+            },
+        ] {
+            assert!(db.create_collection(input).is_err());
+        }
+
+        assert!(db.delete_collection(changed.id).unwrap());
+        assert!(!db.delete_collection(changed.id).unwrap());
+        assert!(db.collection(changed.id).unwrap().is_none());
+        assert_eq!(db.collections().unwrap(), vec![second]);
+    }
+
+    #[test]
+    fn collection_membership_dedupes_and_reorders_transactionally() {
+        let temp = TempDb::new("collection-members");
+        let db = LibraryDb::open(temp.path()).unwrap();
+        let source = db.upsert_source(source_input("C:\\Media")).unwrap();
+        let a = db
+            .upsert_item(item_input(source.id, "a.mkv", "movie"))
+            .unwrap();
+        let b = db
+            .upsert_item(item_input(source.id, "b.mkv", "movie"))
+            .unwrap();
+        let c = db
+            .upsert_item(item_input(source.id, "c.mkv", "movie"))
+            .unwrap();
+        let collection = db
+            .create_collection(CollectionInput {
+                name: "Ordered".into(),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 0,
+            })
+            .unwrap();
+
+        assert!(db.add_collection_item(collection.id, a.id).unwrap());
+        assert!(!db.add_collection_item(collection.id, a.id).unwrap());
+        assert!(db.add_collection_item(collection.id, 999).is_err());
+        assert!(db.add_collection_item(collection.id, b.id).unwrap());
+        assert!(db.add_collection_item(collection.id, c.id).unwrap());
+        let loaded = db.collection_with_items(collection.id).unwrap().unwrap();
+        assert_eq!(loaded.collection, collection);
+        assert_eq!(loaded.item_ids, vec![a.id, b.id, c.id]);
+
+        db.reorder_collection_items(collection.id, &[c.id, a.id, b.id])
+            .unwrap();
+        for invalid in [
+            vec![a.id, a.id, b.id],
+            vec![a.id, b.id],
+            vec![a.id, b.id, 999],
+        ] {
+            assert!(db
+                .reorder_collection_items(collection.id, &invalid)
+                .is_err());
+        }
+        assert_eq!(
+            db.collection_with_items(collection.id)
+                .unwrap()
+                .unwrap()
+                .item_ids,
+            vec![c.id, a.id, b.id]
+        );
+
+        assert!(db.remove_collection_item(collection.id, a.id).unwrap());
+        assert!(!db.remove_collection_item(collection.id, a.id).unwrap());
+        assert!(!db.remove_collection_item(999, c.id).unwrap());
+        assert_eq!(
+            db.collection_with_items(collection.id)
+                .unwrap()
+                .unwrap()
+                .item_ids,
+            vec![c.id, b.id]
+        );
+        assert!(db.add_collection_item(collection.id, a.id).unwrap());
+        assert_eq!(
+            db.collection_with_items(collection.id)
+                .unwrap()
+                .unwrap()
+                .item_ids,
+            vec![c.id, b.id, a.id]
+        );
+        assert!(db.collection_with_items(999).unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_items_and_collections_cascades_membership_only() {
+        let temp = TempDb::new("collection-cascade");
+        let db = LibraryDb::open(temp.path()).unwrap();
+        let source = db.upsert_source(source_input("C:\\Media")).unwrap();
+        let one = db
+            .upsert_item(item_input(source.id, "one.mkv", "movie"))
+            .unwrap();
+        let two = db
+            .upsert_item(item_input(source.id, "two.mkv", "movie"))
+            .unwrap();
+        let first = db
+            .create_collection(CollectionInput {
+                name: "First".into(),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 0,
+            })
+            .unwrap();
+        let second = db
+            .create_collection(CollectionInput {
+                name: "Second".into(),
+                description: String::new(),
+                color: String::new(),
+                sort_order: 1,
+            })
+            .unwrap();
+        for collection in [&first, &second] {
+            assert!(db.add_collection_item(collection.id, one.id).unwrap());
+        }
+        assert!(db.add_collection_item(first.id, two.id).unwrap());
+
+        assert!(db.delete_item(one.id).unwrap());
+        assert_eq!(
+            db.collection_with_items(first.id)
+                .unwrap()
+                .unwrap()
+                .item_ids,
+            vec![two.id]
+        );
+        assert!(db
+            .collection_with_items(second.id)
+            .unwrap()
+            .unwrap()
+            .item_ids
+            .is_empty());
+        assert_eq!(table_count(&db.connection, "collection_items"), 1);
+
+        assert!(db.delete_collection(first.id).unwrap());
+        assert_eq!(table_count(&db.connection, "collection_items"), 0);
+        assert!(db.item(two.id).unwrap().is_some());
+        assert!(db.collection(second.id).unwrap().is_some());
+    }
+
+    fn playlist_definition(name: &str, limit: usize) -> String {
+        use crate::smart_playlists::{export_json, Field, Operator, Rule, SmartPlaylist};
+        let mut definition = SmartPlaylist::new(name);
+        definition.limit = limit;
+        definition.rules = vec![Rule::new(Field::Title, Operator::Contains, "arr")];
+        export_json(&definition).unwrap()
+    }
+
+    #[test]
+    fn smart_playlists_round_trip_and_reject_invalid_definitions() {
+        let temp = TempDb::new("smart-playlists");
+        let db = LibraryDb::open(temp.path()).unwrap();
+        let definition = playlist_definition("Recent", 25);
+        let saved = db
+            .save_smart_playlist(SmartPlaylistInput {
+                name: "Recent".into(),
+                definition: definition.clone(),
+                sort_order: 3,
+            })
+            .unwrap();
+        assert_eq!(saved.name, "Recent");
+        assert_eq!(saved.definition, definition);
+        assert!(saved.created_at >= 0);
+        assert_eq!(db.smart_playlist(saved.id).unwrap(), Some(saved.clone()));
+        assert_eq!(db.smart_playlists().unwrap(), vec![saved.clone()]);
+
+        let revised = playlist_definition("Revised", 10);
+        let updated = db
+            .save_smart_playlist(SmartPlaylistInput {
+                name: "recent".into(),
+                definition: revised.clone(),
+                sort_order: 4,
+            })
+            .unwrap();
+        assert_eq!(updated.id, saved.id);
+        assert_eq!(updated.created_at, saved.created_at);
+        assert_eq!(updated.sort_order, 4);
+        assert_eq!(db.smart_playlists().unwrap(), vec![updated.clone()]);
+
+        let mut wrong_version: serde_json::Value = serde_json::from_str(&definition).unwrap();
+        wrong_version["version"] = serde_json::json!(2);
+        let mut bad_rule: serde_json::Value = serde_json::from_str(&definition).unwrap();
+        bad_rule["rules"][0]["operator"] = serde_json::json!("gt");
+        for (name, definition) in [
+            ("Broken", "{not json".to_owned()),
+            ("Future", wrong_version.to_string()),
+            ("Bad rule", bad_rule.to_string()),
+            ("Huge", "x".repeat(MAX_PLAYLIST_DEFINITION_BYTES + 1)),
+            ("token=SECRET", definition.clone()),
+            ("", definition.clone()),
+        ] {
+            assert!(matches!(
+                db.save_smart_playlist(SmartPlaylistInput {
+                    name: name.into(),
+                    definition,
+                    sort_order: 0
+                }),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(db.smart_playlists().unwrap(), vec![updated.clone()]);
+
+        assert!(db.delete_smart_playlist(updated.id).unwrap());
+        assert!(!db.delete_smart_playlist(updated.id).unwrap());
+        assert!(db.smart_playlist(updated.id).unwrap().is_none());
+        assert!(db.smart_playlists().unwrap().is_empty());
+
+        drop(db);
+        let connection = Connection::open(temp.path()).unwrap();
+        connection
+            .pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let corrupt_id: i64 = connection
+            .query_row(
+                "INSERT INTO smart_playlists (name, definition) VALUES ('Corrupt', 'not json')
+                 RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(connection);
+        let db = LibraryDb::open(temp.path()).unwrap();
+        assert!(db.smart_playlist(corrupt_id).is_err());
+        assert!(db.smart_playlists().is_err());
     }
 }
