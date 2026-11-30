@@ -53,6 +53,7 @@ pub mod single_instance;
 pub mod smb_browser;
 pub mod subs;
 pub mod subtitle_search;
+pub mod subtitle_service;
 pub mod subtitle_style;
 pub mod text_edit;
 pub mod torrent;
