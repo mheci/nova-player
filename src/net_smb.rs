@@ -68,13 +68,13 @@ pub fn normalize(path: &Path) -> Result<PathBuf, SmbError> {
     }
 }
 
-/// Build a display string without exposing SMB URL userinfo or query tokens.
+/// Build a display string without exposing SMB URL userinfo, paths, queries, or fragments.
 pub fn display_source(path: &Path) -> String {
     let Some(text) = path.to_str() else {
         return path.display().to_string();
     };
     if is_smb_url_text(text) {
-        return redact_url(text);
+        return crate::probe::redact_url(text);
     }
     if has_unc_prefix(text) {
         return redact_unc_authority(text);
@@ -231,30 +231,6 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn redact_url(text: &str) -> String {
-    let Some((scheme, rest)) = text.split_once("://") else {
-        return "<invalid SMB URL>".to_owned();
-    };
-    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let suffix = &rest[authority_end..];
-    let (host, credentials) = authority
-        .rsplit_once('@')
-        .map_or((authority, false), |(_, host)| (host, true));
-    let mut redacted = format!("{scheme}://");
-    if credentials {
-        redacted.push_str("<redacted>@");
-    }
-    redacted.push_str(host);
-    if let Some(query) = suffix.find(['?', '#']) {
-        redacted.push_str(&suffix[..query]);
-        redacted.push_str("?<redacted>");
-    } else {
-        redacted.push_str(suffix);
-    }
-    redacted
-}
-
 fn redact_unc_authority(text: &str) -> String {
     let rest = &text[2..];
     let host_end = rest.find(['/', '\\']).unwrap_or(rest.len());
@@ -263,7 +239,7 @@ fn redact_unc_authority(text: &str) -> String {
         return text.to_owned();
     }
     let host = host.rsplit('@').next().unwrap_or(host);
-    format!(r"\\<redacted>@{host}{}", &rest[host_end..])
+    format!(r"\\{host}{}", &rest[host_end..])
 }
 
 #[cfg(test)]
@@ -328,19 +304,19 @@ mod tests {
         assert!(!path.to_string_lossy().contains("alice"));
         assert_eq!(
             displayed("smb://alice:top-secret@server/share/Movie.mkv?token=secret"),
-            "smb://<redacted>@server/share/Movie.mkv?<redacted>"
+            "smb://server/…?<redacted>"
         );
         assert_eq!(
             displayed("smb://alice@server/share/Movie.mkv"),
-            "smb://<redacted>@server/share/Movie.mkv"
+            "smb://server/…"
         );
         assert_eq!(
             displayed("smb://alice:secret@evil@server/share?token=secret"),
-            "smb://<redacted>@server/share?<redacted>"
+            "smb://server/…?<redacted>"
         );
         assert_eq!(
             displayed(r"\\alice:secret@server\share\Movie.mkv"),
-            r"\\<redacted>@server\share\Movie.mkv"
+            r"\\server\share\Movie.mkv"
         );
         assert!(normalize(Path::new(r"\\alice:secret@server\share\Movie.mkv")).is_err());
 

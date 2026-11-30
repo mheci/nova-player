@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::probe::classify_source;
+
 pub const MEDIA_EXTS: &[&str] = &[
     // video
     "mp4", "mkv", "webm", "avi", "mov", "m4v", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "wmv",
@@ -129,7 +131,7 @@ pub(crate) fn path_key(path: &Path) -> String {
 }
 
 /// Parse a local `.m3u`/`.m3u8` playlist into media locations.
-/// Relative entries resolve against the playlist directory; HTTP(S) entries stay URLs.
+/// Relative entries resolve against the playlist directory; network URLs and UNC paths stay verbatim.
 /// HLS media manifests are rejected so the caller can hand them to FFmpeg/mpv.
 pub fn parse_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read playlist: {e}"))?;
@@ -157,7 +159,7 @@ pub fn parse_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with("http://") || line.starts_with("https://") {
+        if classify_source(Path::new(line)).is_remote() {
             items.push(PathBuf::from(line));
         } else {
             let candidate = Path::new(line);
@@ -423,6 +425,39 @@ mod tests {
     }
 
     #[test]
+    fn m3u_preserves_network_schemes_credentials_tokens_and_unc_paths() {
+        let temp = TempDir::new("m3u-network");
+        let list = temp.0.join("list.m3u");
+        let network = [
+            "HTTP://user:p%40ss@example.test/video.mp4?token=A%2Fb#frag",
+            "HTTPS://example.test/video.mp4",
+            "FTP://user:pass@example.test:2121/video.mp4",
+            "FTPS://user:pass@example.test:990/video.mp4",
+            "SFTP://user@example.test/video.mp4",
+            "WEBDAV://user:pass@example.test/share/video.mp4?token=x",
+            "WEBDAVS://example.test/share/video.mp4",
+            "RTSP://user:pass@camera.test:554/live?token=x",
+            "RTSPS://camera.test/live",
+            "RTMP://media.test/live",
+            "RTMPS://media.test/live",
+            "RTP://239.0.0.1:5004",
+            "UDP://239.0.0.1:5004",
+            "SMB://user:secret@Server/Share/My%20Movie.mkv",
+            r"\\Server\Share\Movie.mkv",
+            "//Server/Share/Movie.mkv",
+        ];
+        fs::write(
+            &list,
+            format!("#EXTM3U\n{}\nrelative.mp4\n", network.join("\n")),
+        )
+        .unwrap();
+        let mut expected: Vec<PathBuf> =
+            network.iter().map(|entry| PathBuf::from(*entry)).collect();
+        expected.push(temp.0.join("relative.mp4"));
+        assert_eq!(parse_m3u(&list).unwrap(), expected);
+    }
+
+    #[test]
     fn legacy_single_byte_playlist_keeps_accented_paths() {
         let temp = TempDir::new("m3u-ansi");
         let list = temp.0.join("list.m3u");
@@ -458,6 +493,7 @@ mod tests {
         let drive = PathBuf::from(r"C:\Media\Movie.MP4");
         let unc = PathBuf::from(r"\\Server\Share\Movie.MP4");
         let verbatim = PathBuf::from(r"\\?\C:\Media\MOVIE.mp4");
+        assert!(is_media(&unc));
         let mut pl = Playlist::default();
         pl.add(drive.clone());
         pl.add(PathBuf::from("c:/media/./movie.mp4"));
