@@ -10,6 +10,7 @@ pub mod artwork_prefetch;
 pub mod artwork_scan;
 pub mod ass;
 pub mod ass_layout;
+pub mod ass_service;
 pub mod association_apply;
 pub mod audio_device;
 pub mod audio_eq;
