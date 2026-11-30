@@ -2,6 +2,7 @@
 
 #![cfg(windows)]
 
+pub mod artwork;
 pub mod credentials;
 pub mod desktop_core;
 pub mod diag;
