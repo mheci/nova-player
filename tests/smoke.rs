@@ -357,6 +357,24 @@ fn missing_ffmpeg_error_is_actionable_without_changing_the_parent_path() {
 }
 
 #[test]
+fn ftps_sources_are_rejected_before_probing() {
+    let error = expect_open_error(
+        Path::new("FTPS://user:top-secret@example.test:990/private.mp4"),
+        EngineConfig::default(),
+        "FTPS must be rejected",
+    );
+    let lower = error.to_ascii_lowercase();
+    assert!(lower.contains("ftps"), "unclear FTPS error: {error}");
+    assert!(lower.contains("unsupported"), "unclear FTPS error: {error}");
+    assert!(
+        lower.contains("sftp://"),
+        "FTPS error omitted alternatives: {error}"
+    );
+    assert!(!error.contains("top-secret"));
+    assert!(!error.contains("private.mp4"));
+}
+
+#[test]
 fn repeated_availability_checks_use_the_cached_status() {
     let _ = ffmpeg_available();
     let started = Instant::now();
@@ -510,6 +528,30 @@ fn http_headers_are_forwarded_and_403_requests_re_resolution() {
     )
     .expect("open protected HTTP media with headers");
     wait_for_frame(&engine).expect("protected HTTP video frame");
+    drop(engine);
+
+    let authority = server
+        .base_url
+        .strip_prefix("http://")
+        .expect("HTTP server");
+    let webdav_url = format!("webdav://{authority}/protected.mp4?token=top-secret");
+    let mut engine = Engine::open_with_headers(
+        Path::new(&webdav_url),
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+        vec![("X-Test".to_owned(), "yes".to_owned())],
+    )
+    .expect("open protected WebDAV media with headers");
+    assert_eq!(
+        engine.path,
+        PathBuf::from(webdav_url.replacen("webdav://", "http://", 1))
+    );
+    wait_for_frame(&engine).expect("protected WebDAV video frame");
+    engine.seek(0.1);
+    wait_for_frame(&engine).expect("WebDAV frame after normalized-source restart");
 }
 
 #[test]
