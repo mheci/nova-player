@@ -6,24 +6,39 @@ This is not the whole VLC surface: disc menus, capture devices,
 converter/recorder, skins, extensions, VLM and a DLNA server are excluded.
 See `GLOSSARY.md` and `docs/adr/`.
 
-## Current baseline
+## Current status
 
-- GPUI player with queue, resume, speeds, sidecar SRT/VTT, M3U/HLS, magnet
-  streaming and a tested release pipeline.
-- MPV playback surface merged: video-only overlay, track/chapter menus, delays,
-  A-B loop, frame-step, screenshot and media-info commands.
-- GPUI shell wiring merged: desktop_core argv startup, single-instance handoff,
-  Win32 message bridge (open/drop/media), media hotkeys and repeat gating.
-- Library foundation merged: NFO/filename metadata, scanner, SQLite index,
-  series grouping, search, background indexer, artwork discovery/cache and
-  optional TMDB transport. UI wiring is in progress.
-- Network foundations merged: SMB/UNC, FTP/SFTP/WebDAV, RTSP/RTMP/RTP/UDP,
-  UPnP discovery + bounded description fetch, and probe/engine/M3U ingress.
-- Power/desktop models merged: settings editor, media keys, keymap, OSD,
-  window state, video adjust, subtitle style/discovery, playlist I/O, update
-  check, credentials and diagnostics logging.
-- Rust ASS parser and native chapter/track groundwork merged; styled ASS layout
-  and native parity timing are in progress.
+**Wired in the GPUI shell** (`src/gpui_app.rs`): the MPV playback surface
+(video-only overlay, track/chapter menus, subtitle/audio delay, A-B loop,
+frame-step, screenshot, media info), desktop_core argv startup and
+single-instance handoff, the Win32 message bridge (open/drop/media), media keys,
+repeat gating, the queue and library views backed by the SQLite library worker,
+the command palette (`Ctrl+Shift+P`), and the newly wired ASS overlay, tray,
+mini-player, SMTC, taskbar transport and window state. Playback supports
+queue/resume, speeds, sidecar SRT/VTT, M3U/HLS, magnet streaming and a tested
+release pipeline. Network sources reach the shell through probe/engine/M3U
+ingress (SMB/UNC, FTP/SFTP/WebDAV, RTSP/RTMP/RTP/UDP, UPnP); the dedicated
+browser panels are not wired in.
+
+**Merged but not host-wired:** the TMDB adapter and enrichment service
+(`enrichment_prod`, `enrichment_service`); `LibraryWorkerEvent::ItemEnriched`
+is ignored by the shell, so library UI enrichment has no effect. The update
+flow (`update_check`, `update_install`, `update_notification`,
+`ui_update_banner`) is standalone — the About view shows update controls but
+reports them as not connected. Portable data mode (`portable_mode`) resolves
+`data/` paths from a marker, flag or env var, but only the standalone
+health-check service consumes them; settings/database/cache/log still use
+`%APPDATA%`. The first-run wizard, health/diagnostics panel, subtitle
+provider/search panel, network browser panels and keybinding editor ship as
+standalone modules. The
+keybinding editor stores overrides, but global keys are matched by a hardcoded
+table, so rebinding does not drive them.
+
+**Remaining gaps:** native parity timing and embedded ASS through the native
+engine (the wired ASS renderer handles sidecar `.ass`/`.ssa` only; mpv still
+renders embedded tracks), full native styled-ASS layout, end-to-end enrichment
+and update wiring, portable-path consumption by the app shell, and hooking the
+standalone panels into the host.
 
 ## Workstreams
 
