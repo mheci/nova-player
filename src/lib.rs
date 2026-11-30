@@ -51,6 +51,7 @@ pub mod playback_errors;
 pub mod playback_session;
 pub mod player;
 pub mod playlist_io;
+pub mod playlist_pls;
 pub mod playlist_ui;
 pub mod probe;
 pub mod provider_config;
