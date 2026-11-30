@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::artwork::ArtworkCache;
+use crate::artwork_bridge::{self, ArtworkRequest, ArtworkRole};
 use crate::diag;
 use crate::library::{self, LibraryItem, LocalMetadata, MediaKind, SidecarContext};
 use crate::library_db::{Item, ItemInput, LibraryDb, SourceInput, WatchState};
@@ -32,6 +34,7 @@ const ENRICH_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub enum Command {
+    Load,
     Scan(PathBuf),
     /// Opt-in probe enrichment. `None` means every indexed item; explicit paths
     /// are deduplicated and filtered before any probe is started.
@@ -69,8 +72,9 @@ pub enum Event {
         indexed: usize,
     },
     ItemIndexed {
-        path: PathBuf,
+        entry: Box<LibraryEntry>,
     },
+    Snapshot(Vec<LibraryEntry>),
     Finished {
         stats: ScanStats,
     },
@@ -106,6 +110,15 @@ pub struct ScanStats {
     pub failed: usize,
     /// Files kept despite an unreadable name or NFO sidecar.
     pub issues: usize,
+}
+
+/// One indexed file with the watch facts and local poster needed by the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryEntry {
+    pub item: LibraryItem,
+    pub watched: bool,
+    pub last_played_at: Option<u64>,
+    pub poster: Option<PathBuf>,
 }
 
 /// ADR 0007 location of the single-owner library database.
@@ -334,8 +347,22 @@ fn run(
                 }
                 break;
             }
-            // No scan is in flight here; a cancel only matters while probing.
-            Command::Cancel => shared.cancel.store(true, Ordering::SeqCst),
+            Command::Load => match db.as_ref() {
+                Some(db) => match load_snapshot(db) {
+                    Ok(snapshot) => events.terminal(Event::Snapshot(snapshot)),
+                    Err(error) => events.terminal(Event::Failed { message: error }),
+                },
+                None => events.terminal(Event::Failed {
+                    message: "library database is unavailable".into(),
+                }),
+            },
+            Command::Cancel => {
+                shared.cancel.store(true, Ordering::SeqCst);
+                if !pending.is_empty() {
+                    pending.clear();
+                    events.terminal(Event::Cancelled);
+                }
+            }
             Command::Scan(root) => {
                 shared.generation.fetch_add(1, Ordering::SeqCst);
                 shared.cancel.store(true, Ordering::SeqCst);
@@ -355,7 +382,16 @@ fn run(
                     None => ScanEnd::Failed("library database is unavailable".into()),
                 };
                 match outcome {
-                    ScanEnd::Done(stats) => events.terminal(Event::Finished { stats }),
+                    ScanEnd::Done(stats) => {
+                        let snapshot = db.as_ref().map_or(Ok(Vec::new()), load_snapshot);
+                        match snapshot {
+                            Ok(snapshot) => {
+                                events.terminal(Event::Snapshot(snapshot));
+                                events.terminal(Event::Finished { stats });
+                            }
+                            Err(error) => events.terminal(Event::Failed { message: error }),
+                        }
+                    }
                     ScanEnd::Failed(message) => events.terminal(Event::Failed { message }),
                     ScanEnd::Interrupted(interrupt) => {
                         events.terminal(Event::Cancelled);
@@ -668,6 +704,7 @@ fn scan_root(
     // the folder, so load each folder once even when it holds many episodes.
     let mut seen = HashSet::new();
     let mut sidecars: HashMap<String, SidecarContext> = HashMap::new();
+    let artwork_cache = ArtworkCache::default();
     for path in &paths {
         if let Some(interrupt) = take_interrupt(commands, pending, shared) {
             return ScanEnd::Interrupted(interrupt);
@@ -731,7 +768,20 @@ fn scan_root(
         }
 
         stats.indexed += 1;
-        events.incremental(Event::ItemIndexed { path: path.clone() });
+        let state = match db.load_watch_state(indexed.id) {
+            Ok(state) => state,
+            Err(error) => {
+                stats.failed += 1;
+                diag::warn(format_args!(
+                    "could not load watch state for {}: {error}",
+                    path.display()
+                ));
+                None
+            }
+        };
+        events.incremental(Event::ItemIndexed {
+            entry: Box::new(library_entry(item, state.as_ref(), &artwork_cache)),
+        });
         if let Some(event) = progress.update(stats.indexed) {
             events.incremental(event);
         }
@@ -767,6 +817,95 @@ fn source_paths(db: &LibraryDb, source_id: i64) -> Result<Vec<(i64, String)>, St
         .filter(|item| item.source_id == source_id)
         .map(|item| (item.id, path_key(Path::new(&item.path))))
         .collect())
+}
+
+fn load_snapshot(db: &LibraryDb) -> Result<Vec<LibraryEntry>, String> {
+    let sources = db
+        .sources()
+        .map_err(|error| format!("load sources: {error}"))?;
+    let enabled: HashSet<_> = sources
+        .into_iter()
+        .filter(|source| source.enabled)
+        .map(|source| source.id)
+        .collect();
+    let items = db.items().map_err(|error| format!("load items: {error}"))?;
+    let cache = ArtworkCache::default();
+    let mut snapshot = Vec::new();
+    for stored in items {
+        if !enabled.contains(&stored.source_id)
+            || db
+                .is_item_missing(stored.id)
+                .map_err(|error| format!("load missing state: {error}"))?
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let state = db
+            .load_watch_state(stored.id)
+            .map_err(|error| format!("load watch state: {error}"))?;
+        snapshot.push(library_entry(
+            item_from_stored(&stored),
+            state.as_ref(),
+            &cache,
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn item_from_stored(item: &Item) -> LibraryItem {
+    if let Ok(item) = library::local_item(Path::new(&item.path)) {
+        return item;
+    }
+    let path = PathBuf::from(&item.path);
+    let parsed = library::parse_name(item.title.as_deref().unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Unknown")
+    }));
+    let kind = match item.kind.as_str() {
+        "movie" => MediaKind::Movie,
+        "episode" => MediaKind::Episode,
+        "other" => MediaKind::Other,
+        _ => parsed.kind,
+    };
+    LibraryItem {
+        path,
+        kind,
+        metadata: LocalMetadata {
+            title: item.title.clone().or(Some(parsed.title)),
+            show_title: parsed.show_title,
+            year: parsed.year,
+            season: parsed.season,
+            episode: parsed.episode,
+            ..LocalMetadata::default()
+        },
+        metadata_issue: None,
+        sidecars: SidecarContext::default(),
+    }
+}
+
+fn library_entry(
+    item: LibraryItem,
+    state: Option<&WatchState>,
+    cache: &ArtworkCache,
+) -> LibraryEntry {
+    let poster = artwork_bridge::resolve(&ArtworkRequest {
+        item: &item,
+        role: ArtworkRole::Poster,
+        provider: None,
+        policy: None,
+        cache,
+    })
+    .file()
+    .map(Path::to_path_buf);
+    LibraryEntry {
+        item,
+        watched: state.is_some_and(|state| state.completed),
+        last_played_at: state
+            .filter(|state| state.last_played_at > 0)
+            .map(|state| state.last_played_at as u64),
+        poster,
+    }
 }
 
 fn item_for_path(path: &Path, sidecars: &SidecarContext) -> LibraryItem {
@@ -812,10 +951,12 @@ fn take_interrupt(
 ) -> Option<Interrupt> {
     loop {
         match commands.try_recv() {
+            Ok(Command::Load) => pending.push_back(Command::Load),
             Ok(Command::Scan(root)) => pending.push_back(Command::Scan(root)),
             Ok(enrich @ Command::Enrich { .. }) => pending.push_back(enrich),
             Ok(Command::Cancel) => {
                 shared.cancel.store(true, Ordering::SeqCst);
+                pending.clear();
                 return Some(Interrupt::Cancel);
             }
             Ok(Command::Shutdown) => return Some(Interrupt::Shutdown),
@@ -1034,7 +1175,7 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                Event::ItemIndexed { path } => Some(path.clone()),
+                Event::ItemIndexed { entry } => Some(entry.item.path.clone()),
                 _ => None,
             })
             .collect()
@@ -1132,6 +1273,44 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, item.id);
         assert_eq!(db.load_watch_state(item.id).unwrap(), Some(newer));
+    }
+
+    #[test]
+    fn load_emits_local_metadata_watch_state_and_poster() {
+        let fixture = Fixture::new("load");
+        let media = fixture.file("Arrival.2016.mkv");
+        let poster = fixture.root.join("poster.jpg");
+        fs::write(&poster, b"image").unwrap();
+        fixture.scan(&Settings::default());
+
+        let db = open_db(&fixture);
+        let item = db.items().unwrap().pop().unwrap();
+        db.save_watch_state(
+            item.id,
+            &WatchState {
+                position_seconds: 42.0,
+                duration_seconds: Some(100.0),
+                playback_speed: 1.0,
+                completed: true,
+                last_played_at: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        drop(db);
+
+        let mut worker = fixture.worker(&Settings::default());
+        worker.send(Command::Load).unwrap();
+        let events = drain(worker.events(), |event| matches!(event, Event::Snapshot(_)));
+        worker.shutdown();
+        let Event::Snapshot(entries) = &events[0] else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].item.path, media);
+        assert_eq!(entries[0].item.metadata.title.as_deref(), Some("Arrival"));
+        assert!(entries[0].watched);
+        assert_eq!(entries[0].last_played_at, Some(1_700_000_000));
+        assert_eq!(entries[0].poster, Some(poster));
     }
 
     #[test]

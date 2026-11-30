@@ -69,6 +69,10 @@ pub struct Settings {
     pub screenshot_dir: Option<PathBuf>,
     /// Last normal window outer rect: [x, y, width, height] in physical pixels.
     pub window_geometry: Option<[i32; 4]>,
+    // ---- library
+    pub library_enabled: bool,
+    /// Configured library roots. Every folder in this list is enabled.
+    pub library_folders: Vec<PathBuf>,
     // ---- complete mpv option surface; key = mpv option name without `--`, value = raw string
     pub mpv: BTreeMap<String, String>,
     /// User-selected Lua scripts and script-opts. Loaded by the mpv backend only.
@@ -118,6 +122,8 @@ impl Default for Settings {
             subtitle_scale: 1.0,
             screenshot_dir: None,
             window_geometry: None,
+            library_enabled: true,
+            library_folders: Vec::new(),
             mpv: BTreeMap::new(),
             scripts: ScriptConfig::default(),
             forward_unmatched_keys: false,
@@ -510,16 +516,20 @@ mod tests {
             ..Settings::default()
         };
         settings.resume_speeds.insert("a.mp4".into(), 1.5);
+        settings.library_folders = vec![PathBuf::from(r"C:\Media")];
         let back: Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(back.last_playlist, settings.last_playlist);
         assert_eq!(back.last_playlist_index, 1);
         assert_eq!(back.resume_speeds, settings.resume_speeds);
+        assert_eq!(back.library_folders, settings.library_folders);
 
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.last_playlist.is_empty());
         assert_eq!(old.last_playlist_index, 0);
         assert!(old.resume_speeds.is_empty());
+        assert!(old.library_enabled);
+        assert!(old.library_folders.is_empty());
     }
 
     #[test]
