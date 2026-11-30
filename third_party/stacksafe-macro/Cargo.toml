@@ -1,0 +1,15 @@
+[package]
+name = "stacksafe-macro"
+version = "0.1.4"
+edition = "2021"
+rust-version = "1.80.0"
+license = "Apache-2.0"
+description = "Procedural macro implementation for the stacksafe crate (vendored without proc-macro-error2)"
+repository = "https://github.com/fast/stacksafe"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "1"
+syn = { version = "2", features = ["full"] }
