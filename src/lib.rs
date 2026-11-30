@@ -9,6 +9,7 @@ pub mod gpui_app;
 pub mod library;
 pub mod library_scan;
 pub mod media_tools;
+pub mod metadata;
 pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
