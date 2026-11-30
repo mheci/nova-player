@@ -171,14 +171,19 @@ The main application component is required. Tasks are:
 | Desktop shortcut | `desktopicon` | Not selected |
 | Associate media files with Nova Player | `associate` | Not selected |
 | Add "Play with Nova Player" to supported files | `contextmenu` | Not selected |
+| Run Nova Player at sign-in | `startup` | Not selected |
 | Install bundled playback tools | `bundledtools` | Selected |
+
+The `startup` task writes only the per-user
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NovaPlayer` value, even for
+an all-users install. It adds no admin requirement and is removed on uninstall.
 
 Setup remembers task choices from an earlier install of the same application.
 Command-line callers can select an exact task list:
 
 ```powershell
 .\dist\NovaPlayer-Setup-0.1.0.exe /CURRENTUSER /TASKS="startmenu,bundledtools"
-.\dist\NovaPlayer-Setup-0.1.0.exe /ALLUSERS /TASKS="startmenu,desktopicon,associate,contextmenu,bundledtools"
+.\dist\NovaPlayer-Setup-0.1.0.exe /ALLUSERS /TASKS="startmenu,desktopicon,associate,contextmenu,startup,bundledtools"
 ```
 
 `/ALLUSERS` still requires elevation. There is no UAC bypass. Setup adds no
@@ -230,10 +235,11 @@ corresponding-source requirement. Obtain counsel review before publishing.
 
 ## File associations and the context menu
 
-The `associate` task registers two program IDs:
+The `associate` task registers three program IDs:
 
 - `NovaPlayer.Video` for video extensions.
 - `NovaPlayer.Audio` for audio extensions.
+- `NovaPlayer.Playlist` for `.m3u` and `.m3u8` playlists, distinct from both.
 
 Each program ID has an icon, a friendly type name and an open command that passes
 the selected file as `"%1"`. Setup also:
@@ -242,6 +248,8 @@ the selected file as `"%1"`. Setup also:
 - Registers `Software\NovaPlayer\Capabilities` and its `FileAssociations` values.
 - Adds Nova Player to `RegisteredApplications` so Windows can list it in Default
   apps.
+- Registers the `nova://` URL protocol with a quoted `"%1"` command, matching the
+  argv shape the app parses at startup.
 
 The list matches `MEDIA_EXTS` in `src/player.rs`:
 
@@ -249,6 +257,7 @@ The list matches `MEDIA_EXTS` in `src/player.rs`:
 | --- | --- |
 | Video | `.3gp`, `.asf`, `.avi`, `.divx`, `.f4v`, `.flv`, `.gif`, `.mkv`, `.m2ts`, `.m4v`, `.mov`, `.mp4`, `.mpeg`, `.mpg`, `.mts`, `.mxf`, `.nut`, `.ogv`, `.rm`, `.rmvb`, `.ts`, `.vob`, `.webm`, `.wmv` |
 | Audio | `.aac`, `.aif`, `.aiff`, `.amr`, `.ape`, `.au`, `.ac3`, `.dts`, `.flac`, `.m4a`, `.mka`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.tta`, `.wav`, `.wma`, `.wv` |
+| Playlist | `.m3u`, `.m3u8` |
 
 The `contextmenu` task adds **Play with Nova Player** under each listed
 extension's `SystemFileAssociations` key. It can be selected independently of
@@ -267,9 +276,10 @@ apps**, choose the extension and select Nova Player. The Setup finish page repea
 this caveat when the association task is selected.
 
 Uninstall removes Nova's `OpenWithProgids` values, program IDs, capabilities,
-RegisteredApplications value and context-menu keys. It does not change another
-application's default handler or edit Windows `UserChoice` records. If Nova was a
-default, check Default apps afterward.
+RegisteredApplications value, `nova://` protocol key and context-menu keys. It
+also removes the optional startup Run value without touching other Run entries.
+It does not change another application's default handler or edit Windows
+`UserChoice` records. If Nova was a default, check Default apps afterward.
 
 ## Runtime dependencies
 
@@ -347,13 +357,17 @@ Association writes are also opt-in:
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools\test-installer.ps1 -Setup .\dist\NovaPlayer-Setup-0.2.0.exe -ExpectedVersion 0.2.0 -Associate
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\test-installer.ps1 -Setup .\dist\NovaPlayer-Setup-0.2.0.exe -ExpectedVersion 0.2.0 -Associate -Startup
 ```
 
-Without `-Associate`, the test snapshots the `.m3u` and `.m3u8` Nova registry
-values and requires them to remain unchanged. With `-Associate`, it selects
-`bundledtools,associate`, verifies both `OpenWithProgids` entries and capability
-mappings, then requires the uninstaller to remove them. This mode writes real
-HKCU association registrations and refuses to run if Nova is already
+Without `-Associate`, the test snapshots the `.m3u` and `.m3u8` playlist
+registrations, the `nova://` command and the startup Run value, then requires
+them to remain unchanged. With `-Associate`, it selects `bundledtools,associate`
+and verifies the `NovaPlayer.Playlist` `OpenWithProgids` and capability values
+(not `NovaPlayer.Video`), the playlist open command and the quoted `nova://`
+command; the uninstaller must remove them. `-Startup` adds `startup` to the task
+list, verifies the quoted per-user Run value and requires its removal. Both
+modes write real HKCU registrations and refuse to run if Nova is already
 registered.
 
 The test refuses to start while Nova Player is running or while a Nova Player
@@ -379,14 +393,15 @@ resolution makes builds time-dependent unless the verified cache is preserved.
 
 Static and headless checks:
 
-- Parse `tools\fetch-vendor-tools.ps1` and `tools\build-installer.ps1` with Windows
-  PowerShell 5.1 and PowerShell 7.
+- Parse `tools\fetch-vendor-tools.ps1`, `tools\build-installer.ps1` and
+  `tools\test-installer.ps1` with Windows PowerShell 5.1 and PowerShell 7.
 - Verify official archive hashes, yt-dlp `SHA2-256SUMS`, x64 PE headers, required
   files and the generated manifest.
 - Re-run the fetch script against the cache and confirm it makes no network
   requests. Test `-VendorDir` with a copied offline cache.
 - Compare all three installer extension sets against `MEDIA_EXTS`: OpenWithProgids,
-  Capabilities and context-menu keys.
+  Capabilities and context-menu keys; confirm `.m3u`/`.m3u8` use
+  `NovaPlayer.Playlist` in the first two.
 - Run `cargo test --test runtime_tools` with dummy files and PATH. It must not
   open a window or execute a media tool.
 - Review every registry entry for the correct `Tasks` value and uninstall flag.
@@ -403,7 +418,12 @@ Manual checks on disposable Windows 10 and 11 accounts or VMs:
 - Clearing `bundledtools` omits tools and licenses and leaves external discovery
   available.
 - Default task selection leaves associations and the context menu untouched.
-- `associate` adds all 43 extensions without changing a pre-existing default.
+- `associate` adds all 45 extensions (24 video, 19 audio, 2 playlist) without
+  changing a pre-existing default.
+- `.m3u`/`.m3u8` use `NovaPlayer.Playlist`, and a `nova://open?url=...` link opens
+  in Nova with a quoted `"%1"` command.
+- `startup` adds a per-user Run value; uninstall removes it and leaves other Run
+  entries intact.
 - Nova appears in Default apps, and the user can select it through Windows
   Settings.
 - `contextmenu` appears for a supported extension and not for an unsupported one.
