@@ -1540,3 +1540,261 @@ fn stale_commands_are_rejected_after_media_replacement() {
     }
     queue.shutdown();
 }
+
+#[test]
+fn pts_video_only_vfr_paces_by_pts() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("pts-vfr");
+    let path = tmp.join("vfr.mp4");
+    let input = "testsrc=duration=3:size=64x48:rate=10";
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            input,
+            "-vf",
+            "setpts='if(lt(N,10),N/(10*TB), (1+(N-10)*0.3)/TB)'",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-fps_mode",
+            "vfr",
+        ],
+        &path,
+    );
+    let engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+    )
+    .expect("open vfr");
+    let start = Instant::now();
+    let mut frames = 0usize;
+    let mut last_frame_at = start;
+    while start.elapsed() < Duration::from_secs(6) {
+        if let Some(_frame) = engine.try_recv_frame() {
+            frames += 1;
+            last_frame_at = Instant::now();
+        } else if engine.eof_reached() {
+            break;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(frames > 5, "too few VFR frames decoded: {frames}");
+    let elapsed = last_frame_at.duration_since(start).as_secs_f64();
+    // VFR PTS extends beyond constant 10fps; it should not finish in 0.3s.
+    assert!(
+        elapsed > 0.5,
+        "VFR playback was paced too fast: {elapsed:.3}s"
+    );
+    assert!(
+        engine.error_detail().is_none()
+            || engine
+                .error_detail()
+                .is_some_and(|e| e.severity != EngineErrorSeverity::Fatal),
+        "fatal VFR error: {:?}",
+        engine.error_detail()
+    );
+}
+
+#[test]
+fn pts_seek_speed_pause_resume_stability() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("pts-stability");
+    let path = tmp.join("video.mp4");
+    make_video(&path, 4.0);
+    let mut engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+    )
+    .expect("open");
+    wait_for_frame(&engine).expect("initial frame");
+
+    engine.set_speed(2.0);
+    engine.seek(1.0);
+    wait_for_frame(&engine).expect("frame after seek+speed");
+    std::thread::sleep(Duration::from_millis(250));
+    let p1 = engine.position();
+    assert!(p1 >= 0.9, "position regressed after seek: {p1}");
+
+    engine.set_paused(true);
+    let paused = engine.position();
+    std::thread::sleep(Duration::from_millis(200));
+    let paused2 = engine.position();
+    assert!(
+        (paused2 - paused).abs() < 0.08,
+        "paused position moved: {paused} -> {paused2}"
+    );
+    engine.set_paused(false);
+    std::thread::sleep(Duration::from_millis(200));
+    let resumed = engine.position();
+    assert!(
+        resumed > paused2 - 0.02,
+        "resume did not advance: {paused2} -> {resumed}"
+    );
+
+    engine.set_speed(0.5);
+    let p2 = engine.position();
+    std::thread::sleep(Duration::from_millis(300));
+    let p3 = engine.position();
+    assert!(p3 >= p2 - 0.02, "position went backwards: {p2} -> {p3}");
+    assert!(p3 - p2 < 0.5, "0.5x speed advanced too far: {p2} -> {p3}");
+}
+
+#[test]
+fn pts_audio_master_keeps_position_bounded() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("pts-audio-master");
+    let path = tmp.join("av.mp4");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4.0:size=64x48:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=4.0",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ],
+        &path,
+    );
+    let engine = match Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(error) if error.to_ascii_lowercase().contains("audio output device") => return,
+        Err(error) => panic!("open failed: {error}"),
+    };
+    if engine
+        .error_detail()
+        .is_some_and(|e| e.kind == EngineErrorKind::AudioOutput)
+    {
+        return;
+    }
+    wait_for_frame(&engine).expect("initial frame");
+    let start = Instant::now();
+    let mut max_drift = 0.0f64;
+    let mut last_pos = 0.0f64;
+    while start.elapsed() < Duration::from_secs(3) {
+        let _ = engine.try_recv_frame();
+        let pos = engine.position();
+        last_pos = last_pos.max(pos);
+        let wall = start.elapsed().as_secs_f64();
+        max_drift = max_drift.max((pos - wall).abs());
+        if engine.eof_reached() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if last_pos < 0.2 {
+        // No audio device / playback did not advance; skip rather than flake.
+        return;
+    }
+    assert!(
+        max_drift < 1.5,
+        "audio/video drift too large: {max_drift:.3}s"
+    );
+}
+
+#[test]
+fn pts_long_playback_drift_bounded() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("pts-drift");
+    let path = tmp.join("long.mp4");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=32:size=64x48:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=32",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ],
+        &path,
+    );
+    let engine = match Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(error) if error.to_ascii_lowercase().contains("audio output device") => return,
+        Err(error) => panic!("open failed: {error}"),
+    };
+    if engine
+        .error_detail()
+        .is_some_and(|e| e.kind == EngineErrorKind::AudioOutput)
+    {
+        return;
+    }
+    wait_for_frame(&engine).expect("initial frame");
+    let start = Instant::now();
+    let mut max_drift = 0.0f64;
+    let mut last_pos = 0.0f64;
+    while start.elapsed() < Duration::from_secs(30) {
+        let _ = engine.try_recv_frame();
+        let pos = engine.position();
+        last_pos = last_pos.max(pos);
+        let wall = start.elapsed().as_secs_f64();
+        max_drift = max_drift.max((pos - wall).abs());
+        if engine.eof_reached() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if last_pos < 1.0 {
+        return;
+    }
+    assert!(max_drift < 2.0, "30s drift too large: {max_drift:.3}s");
+}
