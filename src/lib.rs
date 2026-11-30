@@ -72,6 +72,7 @@ pub mod thumbnail_service;
 pub mod torrent;
 pub mod track_model;
 pub mod ui_library;
+pub mod ui_media_tools;
 pub mod update_check;
 pub mod update_notification;
 pub mod update_transport;
