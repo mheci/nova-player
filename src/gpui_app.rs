@@ -20,9 +20,11 @@ use smallvec::SmallVec;
 use windows::Win32::Foundation::HWND;
 
 use crate::command_palette::{CommandPayload, CommandRegistry};
+use crate::credentials::CredentialStore;
 use crate::desktop_core::{self, OpenRequest};
 use crate::engine::{TrackSelection, VideoFrame};
 use crate::keymap::Action as KeymapAction;
+use crate::library::{self, LocalMetadata, MediaKind};
 use crate::library_sources::{SourceDraft, SourceList};
 use crate::library_ui::BrowserItem;
 use crate::library_worker::{
@@ -30,14 +32,17 @@ use crate::library_worker::{
 };
 use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
+use crate::metadata_edit::NfoWritePlan;
 use crate::mini_player::{MiniAction, MiniMode, MiniPlayer, RestoreSnapshot, TrayMenuItem};
 use crate::mpv::{MpvChapter, MpvTrack};
+use crate::nfo_writer::{self, nfo_path_for_media, NfoMetadata, NfoRating};
 use crate::osd::{self, OsdKind};
 use crate::playback::{self, Playback, Resolved};
 use crate::playback_errors::{self, RecoveryAction};
 use crate::playback_session::{QueueItem, RepeatMode};
 use crate::player;
 use crate::playlist_io::{self, M3uEntry};
+use crate::provider_config::{self, KeyPresence, Provider, ProviderConfig, TestErrorKind};
 use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
@@ -56,8 +61,10 @@ use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_library_sources::{SourceEvent, SourceListView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
+use crate::ui_metadata_edit::{MetadataEditEvent, MetadataEditView};
 use crate::ui_osd::OsdView;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
+use crate::ui_provider_config::{ProviderConfigView, ProviderEvent};
 use crate::ui_settings::{SettingsEvent, SettingsView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView};
 use crate::video_adjust::MpvAdjustments;
@@ -257,6 +264,64 @@ fn persisted_source_paths(list: &SourceList) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Translate the sanitised editor plan into the sidecar model. Kept pure so the
+/// field mapping can be checked without touching the filesystem.
+fn nfo_metadata_for_plan(
+    plan: &NfoWritePlan,
+    kind: MediaKind,
+    base: &LocalMetadata,
+) -> NfoMetadata {
+    let mut nfo = NfoMetadata {
+        kind,
+        show_title: base.show_title.clone(),
+        season: base.season,
+        episode: base.episode,
+        ids: plan.provider_ids.iter().map(|id| id.id.clone()).collect(),
+        uniqueids: plan
+            .provider_ids
+            .iter()
+            .map(|id| (id.provider.as_str().to_owned(), id.id.clone()))
+            .collect(),
+        ..NfoMetadata::default()
+    };
+    for field in &plan.fields {
+        match field.name {
+            "title" => nfo.title = Some(field.value.clone()),
+            "originaltitle" => nfo.original_title = Some(field.value.clone()),
+            "sorttitle" => nfo.title = Some(field.value.clone()),
+            "showtitle" => nfo.show_title = Some(field.value.clone()),
+            "plot" => nfo.plot = Some(field.value.clone()),
+            "tagline" => nfo.outline = Some(field.value.clone()),
+            "premiered" => nfo.premiered = Some(field.value.clone()),
+            "year" => nfo.year = field.value.parse().ok(),
+            "genre" => nfo.genres.push(field.value.clone()),
+            "studio" => nfo.studio = Some(field.value.clone()),
+            "runtime" => nfo.runtime_secs = field.value.parse::<u64>().ok().map(|mins| mins * 60),
+            "rating" => {
+                if let Ok(value) = field.value.parse::<f64>() {
+                    nfo.ratings.push(NfoRating {
+                        name: None,
+                        value,
+                        max: Some(10.0),
+                        default: true,
+                    });
+                }
+            }
+            "season" => nfo.season = field.value.parse().ok(),
+            "episode" => nfo.episode = field.value.parse().ok(),
+            _ => {}
+        }
+    }
+    for art in &plan.artwork {
+        match art.kind {
+            crate::metadata_edit::ArtworkKind::Poster => nfo.posters.push(art.reference.clone()),
+            crate::metadata_edit::ArtworkKind::Fanart => nfo.fanart.push(art.reference.clone()),
+            crate::metadata_edit::ArtworkKind::Thumb => nfo.thumbnails.push(art.reference.clone()),
+        }
+    }
+    nfo
+}
+
 /// Shared scrim + panel frame for the host-driven UI views. Views own their
 /// own content sizing; the host only supplies width and a height fraction.
 fn centered_modal(child: impl IntoElement, width: f32, height: f32) -> impl IntoElement {
@@ -393,6 +458,13 @@ pub struct GpuiPlayer {
     library_scans_pending: usize,
     sources_view: Entity<SourceListView>,
     show_sources: bool,
+    metadata_view: Entity<MetadataEditView>,
+    metadata_path: Option<PathBuf>,
+    metadata_revision: u64,
+    show_metadata: bool,
+    provider_view: Entity<ProviderConfigView>,
+    provider_config: ProviderConfig,
+    show_providers: bool,
     show_help: bool,
     notice: Option<SharedString>,
     volume_drag: bool,
@@ -465,6 +537,13 @@ impl GpuiPlayer {
                     .map(|source| source.path.clone()),
             )
         });
+        let provider_config: ProviderConfig = settings
+            .extras
+            .get("provider_config")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let provider_view = cx.new(|_| ProviderConfigView::new(&provider_config));
+        let metadata_view = cx.new(|_| MetadataEditView::new(LocalMetadata::default(), 0));
         let keymap = settings.keymap();
         let osd = cx.new(|_| OsdView::new());
         let track_menu = cx.new(|_| TrackMenuView::new());
@@ -525,6 +604,13 @@ impl GpuiPlayer {
             library_scans_pending: 0,
             sources_view,
             show_sources: false,
+            metadata_view,
+            metadata_path: None,
+            metadata_revision: 0,
+            show_metadata: false,
+            provider_view,
+            provider_config,
+            show_providers: false,
             show_help: false,
             notice: None,
             volume_drag: false,
@@ -1384,6 +1470,8 @@ impl GpuiPlayer {
                 self.show_queue = false;
                 self.show_library = false;
                 self.show_sources = false;
+                self.show_metadata = false;
+                self.show_providers = false;
                 self.close_menus();
             }
             KeymapAction::Screenshot => self.screenshot(cx),
@@ -1977,6 +2065,10 @@ impl GpuiPlayer {
     fn drain_library_view_events(&mut self, cx: &mut Context<Self>) {
         let events = self.library.update(cx, |view, _| view.events());
         for event in events {
+            if let LibraryEvent::RefreshMetadata(paths) = &event {
+                self.open_metadata_editor(paths.first().cloned(), cx);
+                continue;
+            }
             let watched = match &event {
                 LibraryEvent::ToggleWatched(paths) => self
                     .library
@@ -2084,6 +2176,228 @@ impl GpuiPlayer {
                     }
                 }
                 SourceEvent::Close => self.show_sources = false,
+            }
+        }
+    }
+
+    // ---- metadata editor and provider configuration -------------------------
+
+    fn selected_library_path(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        let view = self.library.read(cx);
+        view.cursor()
+            .and_then(|index| view.visible_rows().get(index))
+            .and_then(|row| row.primary_path.clone())
+    }
+
+    fn open_metadata_editor(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(path) = path.or_else(|| self.selected_library_path(cx)).or_else(|| {
+            self.playing_source
+                .clone()
+                .or_else(|| self.playlist.get(self.playlist_index).cloned())
+        }) else {
+            self.notice = Some("Select a library item to edit its metadata.".into());
+            return;
+        };
+        let item = match library::local_item(&path) {
+            Ok(item) => item,
+            Err(error) => {
+                self.error = Some(error.into());
+                return;
+            }
+        };
+        self.metadata_path = Some(path);
+        self.metadata_revision = 0;
+        self.metadata_view.update(cx, |view, cx| {
+            view.set_metadata(item.metadata, 0);
+            view.set_candidates(Vec::new());
+            cx.notify();
+        });
+        self.show_metadata = true;
+        self.show_queue = false;
+        cx.notify();
+    }
+
+    fn drain_metadata_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.metadata_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MetadataEditEvent::Save(plan) => {
+                    if plan.revision != self.metadata_revision {
+                        self.notice = Some("Metadata changed elsewhere; reopen the editor.".into());
+                        continue;
+                    }
+                    let Some(path) = self.metadata_path.clone() else {
+                        continue;
+                    };
+                    let kind = library::local_item(&path)
+                        .map(|item| item.kind)
+                        .unwrap_or(MediaKind::Movie);
+                    let nfo = nfo_metadata_for_plan(&plan.nfo, kind, &plan.metadata);
+                    let result = nfo_path_for_media(&path)
+                        .and_then(|sidecar| nfo_writer::write_nfo(&sidecar, &nfo, true));
+                    match result {
+                        Ok(()) => {
+                            self.metadata_revision += 1;
+                            self.metadata_view.update(cx, |view, cx| {
+                                view.set_metadata(plan.metadata.clone(), self.metadata_revision);
+                                cx.notify();
+                            });
+                            if let Ok(item) = library::local_item(&path) {
+                                let watched =
+                                    self.library_watched.get(&path).copied().unwrap_or(false);
+                                self.library.update(cx, |view, _| {
+                                    view.upsert_item(BrowserItem::new(item, watched, None), None);
+                                });
+                            }
+                            self.notice = Some("Metadata saved to its NFO sidecar".into());
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                MetadataEditEvent::SearchMatch(_) => {
+                    self.notice = Some("Provider matching is not connected in this view.".into());
+                }
+                MetadataEditEvent::OpenArtwork(_) => {
+                    self.notice = Some("Artwork picker is not connected in this view.".into());
+                }
+                MetadataEditEvent::Close => self.show_metadata = false,
+                MetadataEditEvent::Revert
+                | MetadataEditEvent::Undo
+                | MetadataEditEvent::Redo
+                | MetadataEditEvent::SelectMatch(_)
+                | MetadataEditEvent::ClearMatch => {}
+            }
+        }
+    }
+
+    fn credential_presence(&self, provider: Provider) -> KeyPresence {
+        match CredentialStore.get(provider.credential_target()) {
+            Ok(Some(secret)) => provider_config::presence_from_validation(
+                provider_config::validate_key(provider, &secret),
+            ),
+            Ok(None) => KeyPresence::Missing,
+            Err(error) => {
+                crate::diag::warn(format_args!(
+                    "could not read {} credential presence: {error}",
+                    provider.label()
+                ));
+                KeyPresence::Missing
+            }
+        }
+    }
+
+    fn feed_provider_presence(&mut self, cx: &mut Context<Self>) {
+        let presence: Vec<_> = Provider::ALL
+            .iter()
+            .map(|provider| (*provider, self.credential_presence(*provider)))
+            .collect();
+        self.provider_view.update(cx, |view, cx| {
+            view.refresh_presence(presence);
+            cx.notify();
+        });
+    }
+
+    fn save_provider_config(&mut self) {
+        match serde_json::to_value(&self.provider_config) {
+            Ok(value) => {
+                self.settings.extras.insert("provider_config".into(), value);
+                self.settings.save();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not persist provider settings: {error}").into());
+            }
+        }
+    }
+
+    fn open_provider_config(&mut self, cx: &mut Context<Self>) {
+        let config = self.provider_config.clone();
+        self.provider_view.update(cx, |view, cx| {
+            view.set_enabled(Provider::Tmdb, config.tmdb.enabled);
+            view.set_enabled(Provider::Tvdb, config.tvdb.enabled);
+            view.set_language(&config.tmdb.language);
+            view.set_rate_limit(config.tmdb.rate_limit);
+            cx.notify();
+        });
+        self.feed_provider_presence(cx);
+        self.show_providers = true;
+        cx.notify();
+    }
+
+    fn drain_provider_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.provider_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                ProviderEvent::SetEnabled(provider, enabled) => {
+                    self.provider_config.settings_mut(provider).enabled = enabled;
+                    self.save_provider_config();
+                }
+                ProviderEvent::SetLanguage(language) => {
+                    for provider in Provider::ALL {
+                        self.provider_config.settings_mut(provider).language = language.clone();
+                    }
+                    self.save_provider_config();
+                }
+                ProviderEvent::SetArtworkSize(size) => {
+                    for provider in Provider::ALL {
+                        self.provider_config.settings_mut(provider).artwork_size = size;
+                    }
+                    self.save_provider_config();
+                }
+                ProviderEvent::SetRateLimitMode(mode) => {
+                    for provider in Provider::ALL {
+                        self.provider_config.settings_mut(provider).rate_limit = mode;
+                    }
+                    self.save_provider_config();
+                }
+                ProviderEvent::ConfigureKey(_) => {}
+                ProviderEvent::ClearKey(provider) => {
+                    match CredentialStore.delete(provider.credential_target()) {
+                        Ok(()) => {
+                            self.feed_provider_presence(cx);
+                            self.notice = Some(format!("{} key removed", provider.label()).into());
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Could not remove key: {error}").into());
+                        }
+                    }
+                }
+                ProviderEvent::SubmitKey { provider, secret } => {
+                    match CredentialStore.set(provider.credential_target(), &secret) {
+                        Ok(()) => {
+                            self.feed_provider_presence(cx);
+                            self.notice = Some(format!("{} key saved", provider.label()).into());
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Could not save key: {error}").into());
+                        }
+                    }
+                }
+                ProviderEvent::TestConnection(provider) => {
+                    self.provider_view.update(cx, |view, cx| {
+                        view.set_testing(provider);
+                        cx.notify();
+                    });
+                    let presence = self.credential_presence(provider);
+                    let result = if presence.is_configured() {
+                        Err(TestErrorKind::Network)
+                    } else {
+                        Err(TestErrorKind::Auth)
+                    };
+                    self.provider_view.update(cx, |view, cx| {
+                        view.finish_test(provider, result);
+                        cx.notify();
+                    });
+                    self.notice = Some(
+                        "Provider connection test is not connected; only key presence was checked."
+                            .into(),
+                    );
+                }
+                ProviderEvent::Save(config) => {
+                    self.provider_config = config;
+                    self.save_provider_config();
+                    self.notice = Some("Provider configuration saved".into());
+                }
+                ProviderEvent::Close => self.show_providers = false,
             }
         }
     }
@@ -3040,6 +3354,20 @@ impl GpuiPlayer {
             self.drain_sources_events(cx);
             return true;
         }
+        if self.show_metadata {
+            let _ = self
+                .metadata_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_metadata_events(cx);
+            return true;
+        }
+        if self.show_providers {
+            let _ = self
+                .provider_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_provider_events(cx);
+            return true;
+        }
         false
     }
 
@@ -3584,6 +3912,26 @@ impl GpuiPlayer {
                                 this.show_queue = false;
                                 cx.notify();
                             }
+                            this.open_menu = None;
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-metadata",
+                        ICON_BLANK,
+                        "Edit metadata...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_metadata_editor(None, cx);
+                            this.open_menu = None;
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-providers",
+                        ICON_BLANK,
+                        "Metadata providers...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_provider_config(cx);
                             this.open_menu = None;
                         }),
                     ))
@@ -5085,6 +5433,8 @@ impl Render for GpuiPlayer {
         self.poll_library(window, cx);
         self.drain_library_view_events(cx);
         self.drain_sources_events(cx);
+        self.drain_metadata_events(cx);
+        self.drain_provider_events(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
             window.request_animation_frame();
@@ -5247,6 +5597,8 @@ impl Render for GpuiPlayer {
             || self.show_queue
             || self.show_library
             || self.show_sources
+            || self.show_metadata
+            || self.show_providers
             || self.show_settings
             || self.show_help
             || self.show_media_info
@@ -5408,6 +5760,12 @@ impl Render for GpuiPlayer {
                     })
                     .when(self.show_sources, |this| {
                         this.child(centered_modal(self.sources_view.clone(), 760.0, 0.82))
+                    })
+                    .when(self.show_metadata, |this| {
+                        this.child(centered_modal(self.metadata_view.clone(), 900.0, 0.88))
+                    })
+                    .when(self.show_providers, |this| {
+                        this.child(centered_modal(self.provider_view.clone(), 720.0, 0.82))
                     })
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
@@ -5926,6 +6284,44 @@ mod shell_tests {
         assert!(persisted_source_paths(&sources).is_empty());
         sources.set_enabled(disabled_id, true).unwrap();
         assert_eq!(persisted_source_paths(&sources), vec![disabled]);
+    }
+
+    #[test]
+    fn nfo_plan_maps_sanitised_fields_and_artwork() {
+        use crate::metadata_edit::{ArtworkKind, NfoArtwork, NfoField};
+        let plan = NfoWritePlan {
+            fields: vec![
+                NfoField {
+                    name: "title",
+                    value: "A Title".into(),
+                },
+                NfoField {
+                    name: "runtime",
+                    value: "125".into(),
+                },
+                NfoField {
+                    name: "rating",
+                    value: "7.5".into(),
+                },
+            ],
+            artwork: vec![NfoArtwork {
+                kind: ArtworkKind::Poster,
+                reference: "poster.jpg".into(),
+            }],
+            provider_ids: Vec::new(),
+        };
+        let base = LocalMetadata {
+            show_title: Some("Show".into()),
+            season: Some(1),
+            ..LocalMetadata::default()
+        };
+        let nfo = nfo_metadata_for_plan(&plan, MediaKind::Episode, &base);
+        assert_eq!(nfo.kind, MediaKind::Episode);
+        assert_eq!(nfo.title.as_deref(), Some("A Title"));
+        assert_eq!(nfo.runtime_secs, Some(125 * 60));
+        assert_eq!(nfo.ratings.len(), 1);
+        assert_eq!(nfo.posters, ["poster.jpg"]);
+        assert_eq!(nfo.season, Some(1));
     }
 
     #[test]
