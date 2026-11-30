@@ -81,6 +81,7 @@ pub mod update_notification;
 pub mod update_transport;
 pub mod url_prompt;
 pub mod video_adjust;
+pub mod watch_state_ui;
 pub mod window_state;
 pub mod ytdlp;
 
