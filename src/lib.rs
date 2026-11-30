@@ -106,6 +106,7 @@ pub mod rename_executor;
 pub mod runtime;
 pub mod scan_scheduler;
 pub mod screenshot_gallery;
+pub mod screenshot_service;
 pub mod settings;
 pub mod settings_backup;
 pub mod settings_editor;
