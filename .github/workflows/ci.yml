@@ -30,6 +30,9 @@ jobs:
     runs-on: windows-latest
     env:
       NOVA_MUTE: "1"
+      # Smoke tests spawn FFmpeg and audio sinks; parallel execution makes
+      # timing assertions flaky on the 4-core runner.
+      RUST_TEST_THREADS: "1"
     timeout-minutes: 45
     steps:
       - name: Checkout
