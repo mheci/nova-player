@@ -35,6 +35,7 @@ pub mod net_upnp_fetch;
 pub mod net_webdav;
 pub mod osd;
 pub mod playback;
+pub mod playback_errors;
 pub mod player;
 pub mod playlist_io;
 pub mod probe;
