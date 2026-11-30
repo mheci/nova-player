@@ -32,6 +32,7 @@ pub mod library_worker;
 pub mod match_model;
 pub mod media_info_panel;
 pub mod media_keys;
+pub mod media_rename;
 pub mod media_tags;
 pub mod media_tools;
 pub mod metadata;
