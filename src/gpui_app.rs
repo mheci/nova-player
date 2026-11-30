@@ -1870,9 +1870,10 @@ fn entry_label(path: &Path) -> String {
     if text.starts_with("magnet:") {
         return "Magnet stream".into();
     }
-    if text.starts_with("http://") || text.starts_with("https://") {
-        let clean = text.split(['?', '#']).next().unwrap_or(&text);
-        let tail = clean.rsplit('/').next().unwrap_or(clean);
+    if let Some((_, rest)) = text.split_once("://") {
+        let path_start = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        let clean = rest[path_start..].split(['?', '#']).next().unwrap_or("");
+        let tail = clean.rsplit(['/', '\\']).next().unwrap_or("");
         return if tail.is_empty() {
             "Remote stream".into()
         } else {
@@ -2161,6 +2162,32 @@ pub fn run() {
         .unwrap();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::entry_label;
+    use std::path::Path;
+
+    #[test]
+    fn url_labels_use_only_the_last_path_segment() {
+        for url in [
+            "https://alice:password@example.test",
+            "https://alice:password@example.test/",
+            "https://alice:password@example.test?token=secret",
+            "ftp://alice:password@example.test",
+        ] {
+            let label = entry_label(Path::new(url));
+            assert_eq!(label, "Remote stream", "{url}");
+            assert!(!label.contains("alice") && !label.contains("password"));
+        }
+        assert_eq!(
+            entry_label(Path::new(
+                "https://alice:password@example.test/media/clip.mp4?token=secret"
+            )),
+            "clip.mp4"
+        );
+    }
 }
 
 #[cfg(test)]
