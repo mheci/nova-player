@@ -71,6 +71,7 @@ pub mod settings_ui;
 pub mod shell_integration;
 pub mod single_instance;
 pub mod smb_browser;
+pub mod startup_task;
 pub mod subs;
 pub mod subtitle_search;
 pub mod subtitle_service;

@@ -234,7 +234,7 @@ pub fn format_command_line(program: &str, args: &[&str]) -> Result<String> {
     Ok(line)
 }
 
-fn validate_executable(path: &str) -> Result<()> {
+pub fn validate_executable(path: &str) -> Result<()> {
     let bytes = path.as_bytes();
     let absolute = (bytes.first().is_some_and(u8::is_ascii_alphabetic)
         && bytes.get(1) == Some(&b':')
