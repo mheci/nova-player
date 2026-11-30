@@ -122,6 +122,7 @@ pub mod ui_settings;
 pub mod ui_smb_browser;
 pub mod ui_track_menu;
 pub mod ui_update_banner;
+pub mod ui_upnp_browser;
 pub mod update_check;
 pub mod update_install;
 pub mod update_notification;
