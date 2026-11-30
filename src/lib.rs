@@ -131,6 +131,7 @@ pub mod ui_metadata_edit;
 pub mod ui_open_dialog;
 pub mod ui_osd;
 pub mod ui_playlist;
+pub mod ui_playlist_save;
 pub mod ui_provider_config;
 pub mod ui_settings;
 pub mod ui_smb_browser;
