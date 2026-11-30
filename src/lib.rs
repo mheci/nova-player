@@ -25,6 +25,7 @@ pub mod match_model;
 pub mod media_keys;
 pub mod media_tools;
 pub mod metadata;
+pub mod mini_player;
 pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
