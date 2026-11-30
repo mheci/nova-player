@@ -76,17 +76,7 @@ pub enum MetadataMatch {
     Ambiguous,
 }
 
-/// Minimal local input shape until the library foundation supplies its own type.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LocalMetadata {
-    pub title: Option<String>,
-    pub original_title: Option<String>,
-    pub year: Option<i32>,
-    pub overview: Option<String>,
-    pub genres: Vec<String>,
-    pub poster_path: Option<String>,
-    pub backdrop_path: Option<String>,
-}
+pub use crate::library::LocalMetadata;
 
 /// Local values remain intact; provider values are available separately and as
 /// accessors only where local data is missing.
@@ -117,15 +107,18 @@ impl MetadataEnrichment {
     }
 
     pub fn original_title(&self) -> Option<&str> {
-        preferred_text(&self.local.original_title, &self.provider.original_title)
+        provider_text(&self.provider.original_title)
     }
 
     pub fn year(&self) -> Option<i32> {
-        self.local.year.or(self.provider.year)
+        self.local
+            .year
+            .and_then(|year| i32::try_from(year).ok())
+            .or(self.provider.year)
     }
 
     pub fn overview(&self) -> Option<&str> {
-        preferred_text(&self.local.overview, &self.provider.overview)
+        preferred_text(&self.local.plot, &self.provider.overview)
     }
 
     pub fn genres(&self) -> &[String] {
@@ -137,12 +130,16 @@ impl MetadataEnrichment {
     }
 
     pub fn poster_path(&self) -> Option<&str> {
-        preferred_text(&self.local.poster_path, &self.provider.poster_path)
+        provider_text(&self.provider.poster_path)
     }
 
     pub fn backdrop_path(&self) -> Option<&str> {
-        preferred_text(&self.local.backdrop_path, &self.provider.backdrop_path)
+        provider_text(&self.provider.backdrop_path)
     }
+}
+
+fn provider_text(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.trim().is_empty())
 }
 
 fn preferred_text<'a>(local: &'a Option<String>, provider: &'a Option<String>) -> Option<&'a str> {
@@ -184,12 +181,12 @@ mod tests {
     fn enrichment_preserves_local_values_and_fills_only_gaps() {
         let local = LocalMetadata {
             title: Some("Local filename title".into()),
-            original_title: Some(String::new()),
+            show_title: Some("Local show".into()),
             year: None,
-            overview: Some("Local NFO overview".into()),
+            plot: Some("Local NFO overview".into()),
             genres: vec!["Local genre".into()],
-            poster_path: Some("local-poster.jpg".into()),
-            backdrop_path: None,
+            artwork: vec!["local-poster.jpg".into()],
+            ..Default::default()
         };
         let enrichment = MetadataEnrichment::from_match(
             local.clone(),
@@ -206,9 +203,31 @@ mod tests {
         assert_eq!(enrichment.year(), Some(1999));
         assert_eq!(enrichment.overview(), Some("Local NFO overview"));
         assert_eq!(enrichment.genres(), &["Local genre".to_owned()]);
-        assert_eq!(enrichment.poster_path(), Some("local-poster.jpg"));
+        assert_eq!(enrichment.poster_path(), Some("/matrix.jpg"));
         assert_eq!(enrichment.backdrop_path(), Some("/matrix-backdrop.jpg"));
+        assert_eq!(
+            enrichment.local.artwork,
+            vec![std::path::PathBuf::from("local-poster.jpg")]
+        );
         assert_eq!(enrichment.provider.title.as_deref(), Some("The Matrix"));
+    }
+
+    #[test]
+    fn enrichment_preserves_local_year() {
+        let local = LocalMetadata {
+            year: Some(2024),
+            ..Default::default()
+        };
+        let enrichment = MetadataEnrichment::from_match(
+            local,
+            MetadataMatch::Matched {
+                metadata: provider_metadata(),
+                confidence: MatchConfidence::TitleYear,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(enrichment.year(), Some(2024));
     }
 
     #[test]
