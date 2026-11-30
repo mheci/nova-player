@@ -417,7 +417,7 @@ pub fn validate_download_url(url: &str) -> Result<(), UpdateError> {
     }
 }
 
-fn validate_release_page(url: &str) -> Result<(), UpdateError> {
+pub fn validate_release_page(url: &str) -> Result<(), UpdateError> {
     if url_parts(url)?.host.eq_ignore_ascii_case("github.com") {
         Ok(())
     } else {

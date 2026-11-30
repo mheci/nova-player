@@ -74,6 +74,8 @@ pub struct Settings {
     /// Forward keys Nova did not consume to mpv scripts. Off by default: script
     /// bindings can collide with Nova's own shortcuts.
     pub forward_unmatched_keys: bool,
+    /// Persisted update-notification state (ignored versions, snooze, backoff).
+    pub update_notifications: crate::update_notification::PersistedUpdateState,
 }
 
 impl Default for Settings {
@@ -107,6 +109,7 @@ impl Default for Settings {
             mpv: BTreeMap::new(),
             scripts: ScriptConfig::default(),
             forward_unmatched_keys: false,
+            update_notifications: crate::update_notification::PersistedUpdateState::default(),
         }
     }
 }
