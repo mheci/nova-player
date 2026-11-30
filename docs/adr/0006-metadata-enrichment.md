@@ -8,6 +8,12 @@ library local-only.
 
 **Status:** accepted
 
+## Implementation status
+
+The TMDB v3 adapter (`enrichment_prod` + `enrichment_service`) is merged but not
+host-wired: the shell ignores `LibraryWorkerEvent::ItemEnriched`, so no online
+metadata is applied from the library UI yet.
+
 **Consequences:**
 - Add one blocking HTTP client (ureq + rustls) behind a worker, with timeouts,
   rate limiting, retry/backoff and response-size caps.

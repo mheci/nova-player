@@ -7,6 +7,12 @@ from TMDB/TVDB only when the user supplies their own key in Settings.
 
 **Status:** accepted
 
+## Implementation status
+
+Local NFO/artwork and filename metadata are indexed and browsable. The optional
+TMDB adapter and key handling are merged in standalone modules but are not
+host-wired, so online enrichment is not yet reachable from the app.
+
 **Consequences:**
 - The library works offline and without an account; online enrichment is
   opt-in.
