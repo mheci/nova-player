@@ -48,10 +48,20 @@ function ConvertFrom-WebContent {
     return [string]$Content
 }
 
+# Only the GitHub API endpoints used below receive the build token. An exact
+# host match prevents a lookalike host from receiving it.
+$vendorTokenHosts = @('api.github.com')
+
 function Get-GitHubHeaders {
     param([string]$Url)
     $headers = @{ 'User-Agent' = 'nova-player-build' }
-    if ($env:GITHUB_TOKEN -and $Url -like 'https://*.github.com/*') {
+    if (-not $env:GITHUB_TOKEN) { return $headers }
+    try {
+        $uri = [Uri]$Url
+    } catch {
+        return $headers
+    }
+    if ($uri.Scheme -eq 'https' -and $vendorTokenHosts -contains $uri.Host) {
         $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"
     }
     return $headers

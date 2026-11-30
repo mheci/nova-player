@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #error Define AppVersion with the ISCC /DAppVersion option.
 #endif
+#ifndef AppVersionFull
+  #define AppVersionFull AppVersion
+#endif
 #ifndef FFmpegVersion
   #error Define FFmpegVersion from vendor/tools-manifest.json.
 #endif
@@ -26,7 +29,7 @@
 [Setup]
 AppId={{80A177B5-B21F-4C1F-9AD9-66659A48FFBC}}
 AppName=Nova Player
-AppVerName=Nova Player {#AppVersion}
+AppVerName=Nova Player {#AppVersionFull}
 AppVersion={#AppVersion}
 AppPublisher=mheci
 AppCopyright=Copyright (c) 2026 mheci
@@ -35,7 +38,7 @@ DefaultDirName={autopf}\Nova Player
 DefaultGroupName=Nova Player
 SourceDir={#StageDir}
 OutputDir={#SourceRoot}\dist
-OutputBaseFilename=NovaPlayer-Setup-{#AppVersion}
+OutputBaseFilename=NovaPlayer-Setup-{#AppVersionFull}
 SetupIconFile={#StageDir}\assets\nova.ico
 LicenseFile={#StageDir}\LICENSE.txt
 UninstallDisplayIcon={app}\assets\nova.ico
