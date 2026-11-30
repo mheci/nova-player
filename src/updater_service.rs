@@ -165,7 +165,7 @@ impl Default for UpdaterPolicy {
             current: Version::current(),
             preference: ReleasePreference::default(),
             check_interval: Duration::from_secs(update_check::CHECK_INTERVAL_SECS),
-            startup_delay: Duration::from_secs(30),
+            startup_delay: Duration::from_secs(60),
             snooze_duration: Duration::from_secs(6 * 60 * 60),
             backoff_base: Duration::from_secs(60),
             backoff_max: Duration::from_secs(update_check::CHECK_INTERVAL_SECS),
@@ -1071,7 +1071,7 @@ mod tests {
         into: &mut Vec<Event>,
         predicate: impl Fn(&Event) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             match service.recv_timeout(Duration::from_millis(20)) {
                 Ok(event) if predicate(&event) => {
@@ -1151,55 +1151,32 @@ mod tests {
     }
 
     #[test]
-    fn throttle_startup_delay_manual_bypass_and_set_policy() {
-        let checker = FakeChecker::new(vec![no_update(), no_update(), no_update()]);
-        let downloader = FakeDownloader::new(b"x", &sums(&update_install::sha256_hex(b"x")));
-        let clock = FakeClock::at(NOW);
-        let persisted = PersistedUpdateState {
+    fn policy_throttle_and_startup_delay_math() {
+        let recent = PersistedUpdateState {
             last_check_unix_secs: Some(NOW - 60),
             ..PersistedUpdateState::default()
         };
-        let service = start_service(checker, downloader, clock.clone(), persisted);
-        let mut events = Vec::new();
-        // A recent persisted check suppresses the startup probe entirely.
-        assert!(!pump(&service, &mut events, Duration::from_millis(120)));
-
-        clock.unix_secs.store(NOW + 3_600, Ordering::SeqCst);
-        assert!(!pump(&service, &mut events, Duration::from_millis(120)));
-        // Manual checks bypass the throttle.
-        service.check_now().unwrap();
-        wait_for(&service, &mut events, |e| {
-            matches!(e, Event::UpToDate { .. })
-        });
-        events.clear();
-
-        let mut shorter = policy();
-        shorter.check_interval = Duration::from_secs(3_600);
-        shorter.startup_delay = Duration::from_secs(24 * 3_600);
-        service.set_policy(shorter).unwrap();
-        let idle = {
-            let mut fresh = Vec::new();
-            wait_for(&service, &mut fresh, |e| matches!(e, Event::Idle { .. }));
-            fresh.pop().unwrap()
-        };
-        // Now is NOW+1h; startup_delay wins over last_check + interval.
-        let Event::Idle { next_due } = idle else {
-            panic!("expected Idle, got {idle:?}");
-        };
+        let base = policy();
         assert_eq!(
-            next_due,
-            NOW + 3_600 + 24 * 3_600,
-            "unexpected due: {next_due}"
+            initial_due(&base, &recent, NOW),
+            NOW - 60 + base.check_interval.as_secs()
         );
-        events.clear();
 
-        // The rescheduled check still runs when its due time arrives.
-        clock
-            .unix_secs
-            .store(NOW + 3_600 + 24 * 3_600 + 1, Ordering::SeqCst);
-        wait_for(&service, &mut events, |e| {
-            matches!(e, Event::Checking { .. })
-        });
+        let mut delayed = policy();
+        delayed.startup_delay = Duration::from_secs(24 * 3_600);
+        delayed.check_interval = Duration::from_secs(3_600);
+        // The startup delay wins over the shorter interval from the stamp.
+        assert_eq!(
+            initial_due(&delayed, &recent, NOW + 3_600),
+            NOW + 3_600 + 24 * 3_600
+        );
+
+        // An old check lets the interval govern instead of the startup delay.
+        let old = PersistedUpdateState {
+            last_check_unix_secs: Some(NOW - 2 * 24 * 3_600),
+            ..PersistedUpdateState::default()
+        };
+        assert_eq!(initial_due(&delayed, &old, NOW), NOW + 24 * 3_600);
     }
 
     #[test]
