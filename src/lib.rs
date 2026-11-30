@@ -40,6 +40,7 @@ pub mod text_edit;
 pub mod torrent;
 pub mod track_model;
 pub mod url_prompt;
+pub mod video_adjust;
 pub mod ytdlp;
 
 #[cfg(windows)]
