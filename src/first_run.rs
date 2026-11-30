@@ -382,6 +382,13 @@ impl FirstRun {
         self.health
     }
 
+    /// Replace the injected capability snapshot without losing answers,
+    /// progress or the completion marker. The host refreshes this when an
+    /// engine is installed or removed while the wizard is open.
+    pub fn set_health(&mut self, health: Health) {
+        self.health = health;
+    }
+
     pub fn step(&self) -> Step {
         self.step
     }
