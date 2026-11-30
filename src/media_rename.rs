@@ -449,7 +449,7 @@ fn too_long(path: &Path) -> bool {
 
 /// Windows ignores trailing dots and spaces in path identity, so fold them in
 /// addition to the case/separator normalization `player::path_key` already does.
-fn identity_key(path: &Path) -> String {
+pub(crate) fn identity_key(path: &Path) -> String {
     let normalized: PathBuf = path
         .components()
         .map(|part| {
@@ -465,7 +465,7 @@ fn identity_key(path: &Path) -> String {
     player::path_key(&normalized)
 }
 
-fn under_root(root: &Path, path: &Path) -> bool {
+pub(crate) fn under_root(root: &Path, path: &Path) -> bool {
     let traversal = |p: &Path| {
         p.components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
