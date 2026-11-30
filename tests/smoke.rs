@@ -764,6 +764,69 @@ fn probe_rotates_dimensions_and_reports_failures() {
 }
 
 #[test]
+fn probe_and_engine_expose_container_chapters() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("chapters");
+    let source = tmp.join("source.mp4");
+    let metadata = tmp.join("chapters.ffmeta");
+    let path = tmp.join("chaptered.mp4");
+    make_video(&source, 2.0);
+    std::fs::write(
+        &metadata,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=750\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=750\nEND=2000\ntitle=Main\n",
+    )
+    .expect("write chapter metadata");
+    run_ffmpeg(
+        &[
+            "-i",
+            source.to_str().unwrap(),
+            "-i",
+            metadata.to_str().unwrap(),
+            "-map",
+            "0:v:0",
+            "-map_metadata",
+            "1",
+            "-map_chapters",
+            "1",
+            "-c",
+            "copy",
+        ],
+        &path,
+    );
+
+    let info = nova_player::probe::probe(&path);
+    assert_eq!(info.chapters.len(), 2);
+    assert_eq!(info.chapters[0].title.as_deref(), Some("Intro"));
+    assert!((info.chapters[0].end - 0.75).abs() < 0.001);
+    assert_eq!(info.chapter_at(0.5).map(|(index, _)| index), Some(0));
+    assert_eq!(info.chapter_at(0.75).map(|(index, _)| index), Some(1));
+    assert_eq!(info.next_chapter(0.5).map(|(index, _)| index), Some(1));
+    assert_eq!(info.previous_chapter(0.75).map(|(index, _)| index), Some(0));
+
+    let engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+    )
+    .expect("open chaptered video");
+    assert_eq!(engine.chapters().len(), 2);
+    assert_eq!(engine.chapter_at(1.0).map(|(index, _)| index), Some(1));
+    assert_eq!(
+        engine.selected_audio_track(),
+        nova_player::engine::TrackSelection::Auto
+    );
+    assert_eq!(
+        engine.selected_subtitle_track(),
+        nova_player::engine::TrackSelection::Auto
+    );
+}
+
+#[test]
 fn unknown_duration_warns_and_still_advances_to_eof() {
     if !ffmpeg_available() {
         return;

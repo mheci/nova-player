@@ -19,8 +19,8 @@ use ffmpeg_sidecar::command::FfmpegCommand;
 
 use crate::probe::{
     check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, ffmpeg_headers_arg, is_http_url,
-    probe_checked_with_headers, redact_urls_in_text, source_display, MediaInfo, ProbeError,
-    ProbeErrorKind,
+    probe_checked_with_headers, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
+    ProbeError, ProbeErrorKind, TrackInfo,
 };
 
 pub const AUDIO_RATE: u32 = 48_000;
@@ -70,6 +70,37 @@ impl Default for EngineConfig {
             audio: true,
         }
     }
+}
+
+/// Track selection uses absolute FFmpeg stream indices from `MediaInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackSelection {
+    Auto,
+    Disabled,
+    Stream(u32),
+}
+
+impl TrackSelection {
+    fn from_stream_index(index: Option<u32>) -> Self {
+        match index {
+            None => Self::Auto,
+            Some(u32::MAX) => Self::Disabled,
+            Some(index) => Self::Stream(index),
+        }
+    }
+}
+
+/// Backend-neutral command vocabulary for later native track/chapter support.
+/// Declaring a command does not mean the native engine executes it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineCommand {
+    SelectAudioTrack(TrackSelection),
+    /// Records embedded-subtitle selection intent until native extraction exists.
+    SelectSubtitleTrack(TrackSelection),
+    /// Index into `MediaInfo::chapters`, sorted by start time.
+    SeekChapter(usize),
+    NextChapter,
+    PreviousChapter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,8 +272,8 @@ pub struct Engine {
     pub audio_enabled: bool,
     // knobs mapped from mpv options where supported
     pub hwdec: bool,
-    pub audio_track: Option<u32>,    // absolute stream index
-    pub subtitle_track: Option<u32>, // kept for parity; native sub rendering not implemented
+    pub audio_track: Option<u32>, // absolute stream index; u32::MAX disables audio
+    pub subtitle_track: Option<u32>, // selection intent only; native extraction/rendering is not implemented
     pub video_filters: Vec<String>,  // ffmpeg -vf chain entries
     pub audio_filters: Vec<String>,  // ffmpeg -af chain entries
     pub extra_args: Vec<String>,     // raw extra ffmpeg args (currently unused by Settings)
@@ -923,6 +954,40 @@ impl Engine {
         if let Some(volume) = &self.audio_volume {
             volume.set(if self.muted { 0.0 } else { self.volume });
         }
+    }
+
+    pub fn audio_tracks(&self) -> &[TrackInfo] {
+        &self.info.audio_tracks
+    }
+
+    pub fn subtitle_tracks(&self) -> &[TrackInfo] {
+        &self.info.subtitle_tracks
+    }
+
+    pub fn chapters(&self) -> &[ChapterInfo] {
+        &self.info.chapters
+    }
+
+    pub fn selected_audio_track(&self) -> TrackSelection {
+        TrackSelection::from_stream_index(self.audio_track)
+    }
+
+    /// Selection intent only. Native embedded-subtitle extraction and rendering
+    /// are not implemented, so this does not imply a visible subtitle stream.
+    pub fn selected_subtitle_track(&self) -> TrackSelection {
+        TrackSelection::from_stream_index(self.subtitle_track)
+    }
+
+    pub fn chapter_at(&self, at_time: f64) -> Option<(usize, &ChapterInfo)> {
+        self.info.chapter_at(at_time)
+    }
+
+    pub fn next_chapter(&self, at_time: f64) -> Option<(usize, &ChapterInfo)> {
+        self.info.next_chapter(at_time)
+    }
+
+    pub fn previous_chapter(&self, at_time: f64) -> Option<(usize, &ChapterInfo)> {
+        self.info.previous_chapter(at_time)
     }
 
     /// Current playback position in seconds (wall-clock estimate).
@@ -1939,7 +2004,7 @@ mod tests {
     use super::{
         atempo_filters, decode_pcm, read_bounded_line, read_chunk, set_error, stderr_reader,
         video_frame_size, video_reader, EngineError, EngineErrorKind, EngineErrorSeverity, Shared,
-        VideoFormat,
+        TrackSelection, VideoFormat,
     };
     use std::io::{self, Cursor, Read};
     use std::path::PathBuf;
@@ -1947,6 +2012,22 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn track_selection_preserves_existing_stream_index_encoding() {
+        assert_eq!(
+            TrackSelection::from_stream_index(None),
+            TrackSelection::Auto
+        );
+        assert_eq!(
+            TrackSelection::from_stream_index(Some(u32::MAX)),
+            TrackSelection::Disabled
+        );
+        assert_eq!(
+            TrackSelection::from_stream_index(Some(7)),
+            TrackSelection::Stream(7)
+        );
+    }
 
     #[test]
     fn stderr_ignores_sidecar_info_but_keeps_errors() {
