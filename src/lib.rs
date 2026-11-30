@@ -24,6 +24,7 @@ pub mod hls;
 pub mod jump_list;
 pub mod keymap;
 pub mod library;
+pub mod library_collections;
 pub mod library_db;
 pub mod library_dedupe;
 pub mod library_group;
