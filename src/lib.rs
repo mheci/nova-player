@@ -124,6 +124,7 @@ pub mod watch_state_ui;
 pub mod webdav_browse;
 pub mod window_state;
 pub mod ytdlp;
+pub mod ytdlp_cache;
 
 #[cfg(windows)]
 pub mod win32;
