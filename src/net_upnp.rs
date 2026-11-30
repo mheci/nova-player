@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::UdpSocket;
+use std::net::{Ipv6Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
 const SSDP_MULTICAST: &str = "239.255.255.250:1900";
@@ -14,6 +14,7 @@ const MAX_DESCRIPTION: usize = 256 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_LEN: usize = 4096;
 const MAX_URL_LEN: usize = 8192;
+const MAX_DEVICES: usize = 64;
 const MAX_DISCOVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,9 @@ impl fmt::Display for DiscoveredDevice {
 
 /// Strip userinfo, path, query and fragment from a discovered URL before logging.
 fn redacted_url(url: &str) -> String {
+    if validate_location(url).is_err() {
+        return "<invalid device URL>".to_owned();
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<invalid device URL>".to_owned();
     };
@@ -216,6 +220,7 @@ pub fn validate_location(url: &str) -> Result<(), UpnpError> {
     };
     if url.is_empty()
         || url.len() > MAX_URL_LEN
+        || url.contains('\\')
         || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
     {
         return Err(invalid());
@@ -226,34 +231,82 @@ pub fn validate_location(url: &str) -> Result<(), UpnpError> {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(invalid());
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let (host, port) = if let Some(bracket) = authority.strip_prefix('[') {
-        let Some(end) = bracket.find(']') else {
-            return Err(invalid());
-        };
-        let tail = &bracket[end + 1..];
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return Err(invalid());
-        }
-        (&authority[..end + 2], tail.strip_prefix(':'))
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        }
-    };
-    if host.is_empty() || host.contains('@') {
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if valid_location_authority(authority).is_none()
+        || !valid_percent_encoding(&rest[authority_end..])
+    {
         return Err(invalid());
     }
-    if let Some(port) = port {
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err()
-        {
-            return Err(invalid());
+    Ok(())
+}
+
+fn valid_location_authority(authority: &str) -> Option<()> {
+    if authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        if rest[..end].parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() {
+            location_port(tail.strip_prefix(':')?)?;
+        }
+        return Some(());
+    }
+    if authority.matches(':').count() > 1 || authority.contains(['[', ']']) {
+        return None;
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            location_port(port)?;
+            host
+        }
+        None => authority,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 || !host.split('.').all(valid_host_label) {
+        return None;
+    }
+    Some(())
+}
+
+fn valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn location_port(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+fn valid_percent_encoding(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
         }
     }
-    Ok(())
+    true
 }
 
 /// Fields Nova needs from a UPnP device description (the document at LOCATION).
@@ -346,6 +399,22 @@ pub fn parse_device_description(xml: &str) -> Result<DeviceDescription, UpnpErro
     })
 }
 
+fn push_device(
+    devices: &mut Vec<DiscoveredDevice>,
+    seen: &mut HashSet<String>,
+    device: DiscoveredDevice,
+    target: SearchTarget,
+) -> bool {
+    if devices.len() >= MAX_DEVICES
+        || !matches_target(&device.search_target, target)
+        || !seen.insert(device.usn.clone())
+    {
+        return false;
+    }
+    devices.push(device);
+    true
+}
+
 /// Sends one M-SEARCH and collects unique matching responses until the timeout.
 pub struct UpnpController {
     socket: UdpSocket,
@@ -382,10 +451,10 @@ impl UpnpController {
             match self.socket.recv_from(&mut buffer) {
                 Ok((len, _)) => {
                     if let Ok(device) = parse_ssdp_response(&buffer[..len]) {
-                        if matches_target(&device.search_target, target)
-                            && seen.insert(device.usn.clone())
+                        if push_device(&mut devices, &mut seen, device, target)
+                            && devices.len() == MAX_DEVICES
                         {
-                            devices.push(device);
+                            break;
                         }
                     }
                 }
@@ -456,20 +525,71 @@ mod tests {
 
     #[test]
     fn location_validation_rejects_credentials_and_malformed_ports() {
-        assert!(validate_location("http://example.test:80/desc.xml").is_ok());
-        assert!(validate_location("https://[::1]:1900/desc.xml").is_ok());
+        for url in [
+            "http://example.test:80/desc.xml",
+            "https://[::1]:1900/desc.xml",
+            "HTTP://example.test./desc.xml",
+            "http://example.test?device=1",
+            "http://example.test/a%20b.xml",
+        ] {
+            assert!(validate_location(url).is_ok(), "{url}");
+        }
         for url in [
             "http://user:pass@example.test/desc.xml",
+            "http://user@@example.test/desc.xml",
             "http://example.test:notaport/desc.xml",
+            "http://example.test:80:90/desc.xml",
+            "http://::1/desc.xml",
+            "http://[::1]:80:90/desc.xml",
+            "http://[not::ipv6]/desc.xml",
+            "http://[]/desc.xml",
+            "http://[::1]extra/desc.xml",
+            "http://[::1]]:80/desc.xml",
+            "http://example.test:0/desc.xml",
+            "http://example.test/%zz",
+            "http://example.test\\evil/desc.xml",
             "file:///desc.xml",
             "http://example.test/a b.xml",
             "http://",
         ] {
             assert_eq!(
                 validate_location(url).unwrap_err().kind,
-                UpnpErrorKind::InvalidUrl
+                UpnpErrorKind::InvalidUrl,
+                "{url}"
             );
         }
+    }
+
+    #[test]
+    fn discovered_devices_are_unique_and_capped() {
+        let mut devices = Vec::new();
+        let mut seen = HashSet::new();
+        for index in 0..MAX_DEVICES {
+            let device = DiscoveredDevice {
+                location: format!("http://192.0.2.{index}/desc.xml"),
+                usn: format!("uuid:{index}"),
+                search_target: SearchTarget::All.urn().into(),
+            };
+            assert!(push_device(
+                &mut devices,
+                &mut seen,
+                device,
+                SearchTarget::All
+            ));
+        }
+        let overflow = DiscoveredDevice {
+            location: "http://192.0.2.99/desc.xml".into(),
+            usn: "uuid:overflow".into(),
+            search_target: SearchTarget::All.urn().into(),
+        };
+        assert!(!push_device(
+            &mut devices,
+            &mut seen,
+            overflow,
+            SearchTarget::All
+        ));
+        assert_eq!(devices.len(), MAX_DEVICES);
+        assert_eq!(seen.len(), MAX_DEVICES);
     }
 
     #[test]
@@ -506,8 +626,9 @@ mod tests {
             assert!(!shown.contains("user:secret"));
             assert!(!shown.contains("token=abc"));
             assert!(!shown.contains("/x?"));
-            assert!(shown.contains("192.0.2.10"));
+            assert!(shown.contains("<invalid device URL>"));
         }
+        assert_eq!(redacted_url("http://user:secret"), "<invalid device URL>");
         let info = parse_device_description(&DESCRIPTION.replace(
             "http://192.0.2.10:80/",
             "http://192.0.2.10:80/?token=secret",

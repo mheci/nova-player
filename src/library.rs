@@ -6,11 +6,20 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use roxmltree::Document;
 
 use crate::player;
+
+const MAX_NFO_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NFO_NODES: usize = 50_000;
+const MAX_NFO_DEPTH: usize = 64;
+const MAX_ARTWORK_DEPTH: usize = 32;
+const MAX_ARTWORK_NODES: usize = 4096;
+const MAX_SEASON: u32 = 99;
+const MAX_EPISODE: u32 = 9999;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -116,8 +125,19 @@ pub fn parse_name(stem: &str) -> ParsedName {
 
 /// Parse a Kodi-compatible movie or episode NFO.
 pub fn parse_nfo(path: &Path) -> Result<LocalNfo, String> {
-    let text = fs::read_to_string(path)
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_NFO_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
         .map_err(|e| format!("{}: could not read NFO: {e}", path.display()))?;
+    if text.len() > MAX_NFO_BYTES {
+        return Err(format!(
+            "{}: NFO exceeds the {MAX_NFO_BYTES}-byte limit",
+            path.display()
+        ));
+    }
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     parse_nfo_text(text, base).map_err(|e| format!("{}: {e}", path.display()))
@@ -125,7 +145,21 @@ pub fn parse_nfo(path: &Path) -> Result<LocalNfo, String> {
 
 /// Parse NFO text. Relative artwork is resolved against `base`.
 pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
-    let doc = Document::parse(xml).map_err(|e| format!("invalid NFO XML: {e}"))?;
+    if xml.len() > MAX_NFO_BYTES {
+        return Err(format!("NFO exceeds the {MAX_NFO_BYTES}-byte limit"));
+    }
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: MAX_NFO_NODES as u32,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let doc = Document::parse_with_options(xml, options).map_err(|error| {
+        if matches!(&error, roxmltree::Error::NodesLimitReached) {
+            format!("NFO exceeds the {MAX_NFO_NODES}-node limit")
+        } else {
+            format!("invalid NFO XML: {error}")
+        }
+    })?;
+    validate_nfo_tree(&doc)?;
     let root = doc.root_element();
     let kind = match root.tag_name().name() {
         "movie" => MediaKind::Movie,
@@ -146,13 +180,28 @@ pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
             .map(str::to_owned)
     };
     let child_number = |name: &str| child_text(name).and_then(|text| parse_number(&text));
+    let raw_season = child_number("season");
+    let raw_episode = child_number("episode");
+    let (season, episode) = match (raw_season, raw_episode) {
+        (Some(season), Some(episode)) => {
+            if season <= u64::from(MAX_SEASON) && episode <= u64::from(MAX_EPISODE) {
+                (Some(season as u32), Some(episode as u32))
+            } else {
+                (None, None)
+            }
+        }
+        (season, episode) => (
+            season.and_then(|value| bounded_number(value, MAX_SEASON)),
+            episode.and_then(|value| bounded_number(value, MAX_EPISODE)),
+        ),
+    };
 
     let mut metadata = LocalMetadata {
         title: child_text("title"),
         show_title: child_text("showtitle"),
         year: child_number("year").and_then(|value| u32::try_from(value).ok()),
-        season: child_number("season").and_then(|value| u32::try_from(value).ok()),
-        episode: child_number("episode").and_then(|value| u32::try_from(value).ok()),
+        season,
+        episode,
         plot: child_text("plot"),
         genres: Vec::new(),
         runtime_secs: child_text("runtime")
@@ -177,10 +226,11 @@ pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
     let mut genres = HashSet::new();
     metadata.genres.retain(|genre| genres.insert(genre.clone()));
 
+    let mut artwork_nodes = 0usize;
     for node in root.children().filter(|node| node.is_element()) {
         match node.tag_name().name() {
             "thumb" | "poster" | "fanart" => {
-                collect_artwork(node, base, &mut metadata.artwork);
+                collect_artwork(node, base, &mut metadata.artwork, &mut artwork_nodes, 0)?;
             }
             "uniqueid" => {
                 let kind = node
@@ -270,7 +320,30 @@ fn merge_metadata(target: &mut LocalMetadata, source: LocalMetadata) {
     }
 }
 
-fn collect_artwork(node: roxmltree::Node<'_, '_>, base: &Path, out: &mut Vec<PathBuf>) {
+fn validate_nfo_tree(doc: &Document<'_>) -> Result<(), String> {
+    let mut stack = vec![(doc.root_element(), 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if node.is_element() && depth > MAX_NFO_DEPTH {
+            return Err(format!("NFO exceeds the {MAX_NFO_DEPTH}-level depth limit"));
+        }
+        for child in node.children() {
+            stack.push((child, if child.is_element() { depth + 1 } else { depth }));
+        }
+    }
+    Ok(())
+}
+
+fn collect_artwork(
+    node: roxmltree::Node<'_, '_>,
+    base: &Path,
+    out: &mut Vec<PathBuf>,
+    visited: &mut usize,
+    depth: usize,
+) -> Result<(), String> {
+    *visited += 1;
+    if *visited > MAX_ARTWORK_NODES || depth > MAX_ARTWORK_DEPTH {
+        return Err("NFO artwork traversal exceeds its depth or node limit".into());
+    }
     if let Some(value) = node.text().map(str::trim).filter(|text| !text.is_empty()) {
         let lower = value.to_ascii_lowercase();
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -286,8 +359,9 @@ fn collect_artwork(node: roxmltree::Node<'_, '_>, base: &Path, out: &mut Vec<Pat
         .children()
         .filter(|child| child.is_element() && child.tag_name().name() == "thumb")
     {
-        collect_artwork(child, base, out);
+        collect_artwork(child, base, out, visited, depth + 1)?;
     }
+    Ok(())
 }
 
 fn normalize_name(stem: &str) -> String {
@@ -349,7 +423,9 @@ fn find_episode(text: &str) -> Option<EpisodeMark> {
             let Some((_, season_token)) = parts.next() else {
                 continue;
             };
-            let Some(season) = parse_number(season_token) else {
+            let Some(season) =
+                parse_number(season_token).and_then(|value| bounded_number(value, MAX_SEASON))
+            else {
                 continue;
             };
             let Some((_, episode_word)) = parts.next() else {
@@ -364,17 +440,17 @@ fn find_episode(text: &str) -> Option<EpisodeMark> {
             let Some((episode_start, episode_token)) = parts.next() else {
                 continue;
             };
-            let Some(episode) = parse_number(episode_token) else {
+            let Some(episode) =
+                parse_number(episode_token).and_then(|value| bounded_number(value, MAX_EPISODE))
+            else {
                 continue;
             };
-            if let (Ok(season), Ok(episode)) = (u32::try_from(season), u32::try_from(episode)) {
-                return Some(EpisodeMark {
-                    start: *start,
-                    end: episode_start + episode_token.len(),
-                    season,
-                    episode,
-                });
-            }
+            return Some(EpisodeMark {
+                start: *start,
+                end: episode_start + episode_token.len(),
+                season,
+                episode,
+            });
         }
     }
     None
@@ -404,7 +480,7 @@ fn parse_se(token: &str) -> Option<(u32, u32)> {
     let (season, episode) = rest.split_once('e')?;
     let season = season.parse().ok()?;
     let episode = episode.parse().ok()?;
-    Some((season, episode))
+    (season <= MAX_SEASON && episode <= MAX_EPISODE).then_some((season, episode))
 }
 
 fn parse_cross(token: &str) -> Option<(u32, u32)> {
@@ -412,7 +488,7 @@ fn parse_cross(token: &str) -> Option<(u32, u32)> {
     let (season, episode) = token.split_once('x')?;
     let season = season.parse().ok()?;
     let episode = episode.parse().ok()?;
-    Some((season, episode))
+    (season <= MAX_SEASON && episode <= MAX_EPISODE).then_some((season, episode))
 }
 
 fn split_movie_year(text: &str) -> (String, Option<u32>) {
@@ -467,6 +543,10 @@ fn parse_number(text: &str) -> Option<u64> {
     } else {
         digits.parse().ok()
     }
+}
+
+fn bounded_number(value: u64, max: u32) -> Option<u32> {
+    (value <= u64::from(max)).then_some(value as u32)
 }
 
 #[cfg(test)]
@@ -566,6 +646,31 @@ mod tests {
     }
 
     #[test]
+    fn resolution_tokens_and_implausible_episode_numbers_are_not_episodes() {
+        for stem in [
+            "Movie.1920x1080.BluRay.x264",
+            "Show.S1920E1080.1080p",
+            "Show Season 1920 Episode 1080",
+            "Show.S99E10000",
+        ] {
+            let parsed = parse_name(stem);
+            assert_eq!(parsed.kind, MediaKind::Movie, "{stem}");
+            assert_eq!(parsed.season, None, "{stem}");
+            assert_eq!(parsed.episode, None, "{stem}");
+        }
+        let edge = parse_name("Show.S99E9999");
+        assert_eq!((edge.season, edge.episode), (Some(99), Some(9999)));
+
+        let nfo = parse_nfo_text(
+            "<episodedetails><season>1920</season><episode>1080</episode></episodedetails>",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(nfo.metadata.season, None);
+        assert_eq!(nfo.metadata.episode, None);
+    }
+
+    #[test]
     fn parses_movie_nfo_with_artwork_and_ids() {
         let nfo = r#"
             <movie>
@@ -651,6 +756,74 @@ mod tests {
         fs::write(&nfo, "\u{feff}<movie><thumb>poster.jpg</thumb></movie>").unwrap();
         let parsed = parse_nfo(&nfo).unwrap();
         assert_eq!(parsed.metadata.artwork, vec![temp.0.join("poster.jpg")]);
+    }
+
+    #[test]
+    fn nfo_size_node_and_depth_limits_reject_crafted_inputs() {
+        let temp = TempDir::new("nfo-limits");
+        let path = temp.0.join("large.nfo");
+        fs::write(&path, vec![b'x'; MAX_NFO_BYTES + 1]).unwrap();
+        assert!(parse_nfo(&path)
+            .unwrap_err()
+            .contains(&format!("{MAX_NFO_BYTES}-byte")));
+        assert!(
+            parse_nfo_text(&" ".repeat(MAX_NFO_BYTES + 1), Path::new("."))
+                .unwrap_err()
+                .contains("byte limit")
+        );
+
+        let many_nodes = format!("<movie>{}</movie>", "<x/>".repeat(MAX_NFO_NODES));
+        assert!(parse_nfo_text(&many_nodes, Path::new("."))
+            .unwrap_err()
+            .contains("node limit"));
+
+        let deep = format!(
+            "<movie>{}<title>x</title>{}</movie>",
+            "<x>".repeat(MAX_NFO_DEPTH + 1),
+            "</x>".repeat(MAX_NFO_DEPTH + 1)
+        );
+        assert!(parse_nfo_text(&deep, Path::new("."))
+            .unwrap_err()
+            .contains("depth limit"));
+    }
+
+    #[test]
+    fn artwork_traversal_has_depth_and_iteration_limits() {
+        let ordered = parse_nfo_text(
+            "<movie><fanart><thumb>a.jpg</thumb><thumb>b.jpg</thumb></fanart></movie>",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(
+            ordered.metadata.artwork,
+            vec![Path::new(".").join("a.jpg"), Path::new(".").join("b.jpg")]
+        );
+
+        let deep = format!(
+            "<movie><fanart>{}poster.jpg{}</fanart></movie>",
+            "<thumb>".repeat(MAX_ARTWORK_DEPTH + 1),
+            "</thumb>".repeat(MAX_ARTWORK_DEPTH + 1)
+        );
+        assert!(parse_nfo_text(&deep, Path::new("."))
+            .unwrap_err()
+            .contains("artwork traversal"));
+
+        let wide = format!(
+            "<movie><fanart>{}</fanart></movie>",
+            "<thumb>art.jpg</thumb>".repeat(MAX_ARTWORK_NODES)
+        );
+        assert!(parse_nfo_text(&wide, Path::new("."))
+            .unwrap_err()
+            .contains("artwork traversal"));
+
+        let group = format!(
+            "<fanart>{}</fanart>",
+            "<thumb>art.jpg</thumb>".repeat(MAX_ARTWORK_NODES / 2)
+        );
+        let split = format!("<movie>{group}{group}</movie>");
+        assert!(parse_nfo_text(&split, Path::new("."))
+            .unwrap_err()
+            .contains("artwork traversal"));
     }
 
     #[test]

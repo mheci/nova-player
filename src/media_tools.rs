@@ -2,6 +2,7 @@
 //! and media-info display. All functions are synchronous; callers handling large
 //! frames should run them on a worker thread.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -18,6 +19,7 @@ use crate::probe::{MediaInfo, TrackInfo};
 const MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 80;
 const MAX_COLLISIONS: usize = 10_000;
+const MAX_LANGUAGES: usize = 32;
 
 /// Channel order of the decoded frame passed to [`save_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,10 +228,20 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Safe filename stem derived from a local path or URL's last path segment.
 pub fn suggested_screenshot_stem(media: &Path) -> String {
     let text = media.to_string_lossy();
-    let segment = text
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or("screenshot");
+    let segment = if let Some((_, rest)) = text.split_once("://") {
+        let path_start = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        let path = &rest[path_start..];
+        path.split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or("screenshot")
+    } else {
+        text.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or("screenshot")
+    };
     let segment = segment.split(['?', '#']).next().unwrap_or(segment);
     let stem = Path::new(segment)
         .file_stem()
@@ -306,15 +318,16 @@ pub fn format_media_info(container: &str, info: &MediaInfo) -> String {
     } else {
         &info.audio_codec
     };
-    format!(
+    single_line(format!(
         "Container: {container} | Duration: {} | Resolution: {resolution} | FPS: {fps} | Video: {video} | Audio: {audio} | Audio languages: {} | Subtitle languages: {}",
         format_time(info.duration),
         languages(&info.audio_tracks),
         languages(&info.subtitle_tracks)
-    )
+    ))
 }
 
 fn languages(tracks: &[TrackInfo]) -> String {
+    let mut seen = HashSet::new();
     let mut unique: Vec<&str> = Vec::new();
     for track in tracks {
         let Some(language) = track.language.as_deref() else {
@@ -327,11 +340,11 @@ fn languages(tracks: &[TrackInfo]) -> String {
         {
             continue;
         }
-        if !unique
-            .iter()
-            .any(|seen| seen.eq_ignore_ascii_case(language))
-        {
+        if unique.len() < MAX_LANGUAGES && seen.insert(language.to_ascii_lowercase()) {
             unique.push(language);
+        }
+        if unique.len() == MAX_LANGUAGES {
+            break;
         }
     }
     if unique.is_empty() {
@@ -339,6 +352,23 @@ fn languages(tracks: &[TrackInfo]) -> String {
     } else {
         unique.join(", ")
     }
+}
+
+fn single_line(text: String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -564,6 +594,57 @@ mod tests {
     }
 
     #[test]
+    fn media_info_deduplicates_and_caps_languages_and_stays_one_line() {
+        let tracks = (0..(MAX_LANGUAGES + 8))
+            .map(|index| TrackInfo {
+                language: Some(format!("lang{index:02}")),
+                ..TrackInfo::default()
+            })
+            .collect();
+        let info = MediaInfo {
+            audio_tracks: tracks,
+            ..MediaInfo::default()
+        };
+        let formatted = format_media_info("matroska", &info);
+        let languages = formatted
+            .split("Audio languages: ")
+            .nth(1)
+            .unwrap()
+            .split(" | ")
+            .next()
+            .unwrap();
+        assert_eq!(languages.split(", ").count(), MAX_LANGUAGES);
+        assert!(languages.contains("lang00") && languages.contains("lang31"));
+        assert!(!languages.contains("lang32"));
+
+        let hostile = MediaInfo {
+            video_codec: "h264\r\nInjected".into(),
+            audio_codec: "aac\0hidden".into(),
+            audio_tracks: vec![
+                TrackInfo {
+                    language: Some("eng".into()),
+                    ..TrackInfo::default()
+                },
+                TrackInfo {
+                    language: Some("ENG".into()),
+                    ..TrackInfo::default()
+                },
+                TrackInfo {
+                    language: Some("fra\nspa".into()),
+                    ..TrackInfo::default()
+                },
+            ],
+            ..MediaInfo::default()
+        };
+        let formatted = format_media_info("matroska\nforged", &hostile);
+        assert!(!formatted.chars().any(char::is_control), "{formatted:?}");
+        assert!(formatted.contains("Container: matroska forged"));
+        assert!(formatted.contains("Video: h264 Injected"));
+        assert!(formatted.contains("Audio: aac hidden"));
+        assert!(formatted.contains("Audio languages: eng, fra spa"));
+    }
+
+    #[test]
     fn suggested_names_sanitize_paths_urls_and_stamps() {
         assert_eq!(
             suggested_screenshot_stem(Path::new(r"C:\Media\My Movie (2024).mkv")),
@@ -578,6 +659,27 @@ mod tests {
         );
         assert_eq!(suggested_screenshot_stem(Path::new("..\\")), "screenshot");
         assert_eq!(timestamped_filename("a/b", "../evil"), "a_b-evil.png");
+    }
+
+    #[test]
+    fn screenshot_names_never_use_url_authority_or_userinfo() {
+        for url in [
+            "https://alice:password@example.test",
+            "https://alice:password@example.test/",
+            "https://alice:password@example.test?token=secret",
+            "https://alice:password@example.test#fragment",
+            "ftp://alice:password@example.test",
+        ] {
+            let stem = suggested_screenshot_stem(Path::new(url));
+            assert_eq!(stem, "screenshot", "{url}");
+            assert!(!stem.contains("alice") && !stem.contains("password"));
+        }
+        assert_eq!(
+            suggested_screenshot_stem(Path::new(
+                "https://alice:password@example.test/media/clip.mp4?token=secret"
+            )),
+            "clip"
+        );
     }
 
     #[test]
