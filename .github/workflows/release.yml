@@ -6,8 +6,21 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Version bump for a manual stable release"
+        type: choice
+        options:
+          - none
+          - patch
+          - minor
+          - major
+        default: none
+      version:
+        description: "Explicit version (overrides bump; e.g. 0.2.0)"
+        required: false
+        type: string
       tag:
-        description: "Release tag (blank = v<Cargo.toml version>)"
+        description: "Existing tag (blank = v<resolved version>)"
         required: false
         type: string
       draft:
@@ -19,7 +32,7 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: "Build and checksum only; do not create or modify a GitHub Release"
+        description: "Build and checksum only; do not commit, tag or create a GitHub Release"
         type: boolean
         default: true
 
@@ -42,6 +55,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -110,23 +125,57 @@ jobs:
           cargo test --locked --release
           if ($LASTEXITCODE -ne 0) { throw 'cargo test --release failed.' }
 
-      - name: Resolve release identity
+      - name: Prepare release version
         id: identity
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          $manifestPath = 'Cargo.toml'
+          $lockPath = 'Cargo.lock'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw
           if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw 'Could not read the package version from Cargo.toml.'
           }
-          $version = $Matches[1]
+          $current = $Matches[1]
+          $version = $current
           $isTagPush = $env:EVENT_NAME -eq 'push'
+          $changed = $false
+
+          if (-not $isTagPush) {
+            if ($env:INPUT_VERSION) {
+              $version = $env:INPUT_VERSION.Trim()
+              $changed = $version -ne $current
+            } elseif ($env:INPUT_BUMP -and $env:INPUT_BUMP -ne 'none') {
+              $match = [regex]::Match($current, '^(\d+)\.(\d+)\.(\d+)')
+              if (-not $match.Success) {
+                throw "Current version '$current' is not a numeric stable version."
+              }
+              $major = [int]$match.Groups[1].Value
+              $minor = [int]$match.Groups[2].Value
+              $patch = [int]$match.Groups[3].Value
+              switch ($env:INPUT_BUMP) {
+                'major' { $major++; $minor = 0; $patch = 0 }
+                'minor' { $minor++; $patch = 0 }
+                'patch' { $patch++ }
+                default { throw "Unsupported bump '$($env:INPUT_BUMP)'." }
+              }
+              $version = "$major.$minor.$patch"
+              $changed = $true
+            }
+          }
+
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Unsupported version '$version'. Use MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-suffix."
+          }
+
           $tag = if ($isTagPush) {
             $env:GITHUB_REF_NAME
           } elseif ($env:INPUT_TAG) {
@@ -138,8 +187,32 @@ jobs:
             throw "Unsupported release tag '$tag'. Use vMAJOR.MINOR.PATCH or a vMAJOR.MINOR.PATCH-suffix tag."
           }
           if ($tag -ne "v$version" -and -not $tag.StartsWith("v$version-")) {
-            throw "Tag '$tag' does not match Cargo.toml version '$version'."
+            throw "Tag '$tag' does not match released version '$version'."
           }
+          if ($changed -and $tag -ne "v$version") {
+            throw "A version bump must use the tag v$version (got '$tag')."
+          }
+
+          if ($changed) {
+            $tomlMatches = [regex]::Matches($manifest, '(?m)^version\s*=\s*"[^"]+"').Count
+            if ($tomlMatches -ne 1) { throw "Expected exactly one Cargo.toml version line, found $tomlMatches." }
+            $manifest = [regex]::Replace($manifest, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"")
+            $lock = Get-Content -LiteralPath $lockPath -Raw
+            $lockMatches = [regex]::Matches($lock, '(?m)(name = "nova-player"\r?\nversion = ")[^"]+(")').Count
+            if ($lockMatches -ne 1) { throw "Expected exactly one nova-player Cargo.lock version block, found $lockMatches." }
+            $replacement = '${1}' + $version + '${2}'
+            $lock = [regex]::Replace($lock, '(?m)(name = "nova-player"\r?\nversion = ")[^"]+(")', $replacement)
+            $utf8 = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText((Resolve-Path $manifestPath), $manifest, $utf8)
+            [System.IO.File]::WriteAllText((Resolve-Path $lockPath), $lock, $utf8)
+            Write-Host "Bumped $current -> $version in Cargo.toml and Cargo.lock."
+          }
+
+          if ($changed) {
+            $existing = git tag --list $tag
+            if ($existing) { throw "Tag '$tag' already exists; choose another version." }
+          }
+
           $dry = if ($isTagPush) { 'false' } else { $env:INPUT_DRY_RUN.ToLowerInvariant() }
           $draft = if ($isTagPush) { 'false' } else { $env:INPUT_DRAFT.ToLowerInvariant() }
           $pre = if ($isTagPush) {
@@ -149,10 +222,11 @@ jobs:
           }
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "changed=$($changed.ToString().ToLowerInvariant())"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "dry_run=$dry"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "draft=$draft"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "prerelease=$pre"
-          Write-Host "Release tag: $tag (version $version, dry=$dry, draft=$draft, prerelease=$pre)"
+          Write-Host "Release tag: $tag (version $version, changed=$changed, dry=$dry, draft=$draft, prerelease=$pre)"
 
       - name: Build Setup and portable archive
         shell: pwsh
@@ -194,11 +268,46 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Prepare release target
+        id: target
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.identity.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.identity.outputs.version }}
+          RELEASE_CHANGED: ${{ steps.identity.outputs.changed }}
+          RELEASE_DRY_RUN: ${{ steps.identity.outputs.dry_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_CHANGED -eq 'true' -and $env:RELEASE_DRY_RUN -ne 'true') {
+            if ($env:EVENT_NAME -eq 'push') {
+              throw 'A version bump is not allowed on a tag push.'
+            }
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            git commit -m "Release v$($env:RELEASE_VERSION)"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not commit the version bump.' }
+            git tag -a "v$($env:RELEASE_VERSION)" -m "Nova Player v$($env:RELEASE_VERSION)"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the release tag.' }
+            git push origin "HEAD:$env:GITHUB_REF_NAME"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not push the version bump.' }
+            git push origin "v$($env:RELEASE_VERSION)"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not push the release tag.' }
+          } elseif ($env:RELEASE_CHANGED -eq 'true') {
+            Write-Host 'Dry run: version files changed only in this runner; no commit or tag.'
+          }
+          $sha = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $sha) { throw 'Could not resolve the release target commit.' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "target=$sha"
+          Write-Host "Release target: $sha"
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.identity.outputs.tag }}
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
+          RELEASE_TARGET: ${{ steps.target.outputs.target }}
           RELEASE_DRY_RUN: ${{ steps.identity.outputs.dry_run }}
           RELEASE_DRAFT: ${{ steps.identity.outputs.draft }}
           RELEASE_PRERELEASE: ${{ steps.identity.outputs.prerelease }}
@@ -211,8 +320,8 @@ jobs:
             Write-Host "Dry run: artifacts are uploaded, but no GitHub Release is created or changed."
             exit 0
           }
-          if (-not $env:RELEASE_TAG -or -not $env:SETUP_PATH -or -not $env:ZIP_PATH -or -not $env:SUMS_PATH) {
-            throw 'Release metadata or asset paths are missing.'
+          if (-not $env:RELEASE_TAG -or -not $env:RELEASE_TARGET -or -not $env:SETUP_PATH -or -not $env:ZIP_PATH -or -not $env:SUMS_PATH) {
+            throw 'Release metadata, target or asset paths are missing.'
           }
           $assets = @($env:SETUP_PATH, $env:ZIP_PATH, $env:SUMS_PATH)
           gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
@@ -222,10 +331,12 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
+            $notes = 'Unsigned Windows x64 build. Verify SHA256SUMS.txt before running. See docs/INSTALLER.md for dependencies and SmartScreen notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
-              '--target', $env:GITHUB_SHA,
+              '--target', $env:RELEASE_TARGET,
               '--title', "Nova Player $($env:RELEASE_VERSION)",
+              '--notes', $notes,
               '--generate-notes'
             )
             if ($env:RELEASE_DRAFT -eq 'true') { $args += '--draft' }

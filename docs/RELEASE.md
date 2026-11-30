@@ -5,9 +5,36 @@ Nova Player releases are built and published by
 (`version = "0.1.0"`). A release tag must match it: `v0.1.0`, or a
 pre-release such as `v0.1.0-rc.1`.
 
+## One-click stable release (recommended)
+
+Everything can be done from the Actions tab:
+
+1. Open **Actions -> Release -> Run workflow**.
+2. Select `bump`: `patch`, `minor` or `major`, or set an explicit `version`
+   such as `0.2.0`.
+3. Leave `tag` blank, set `dry_run` **off**, `draft` **off** and
+   `prerelease` **off**.
+4. Run the workflow.
+
+It edits `Cargo.toml` and `Cargo.lock`, verifies and tests the bumped tree,
+builds the Setup and portable ZIP, writes checksums, commits
+`Release vX.Y.Z`, creates the annotated tag, pushes the commit and tag, and
+publishes the stable GitHub Release. Nothing is committed or tagged if
+verification, tests or packaging fail. The default dry run is the safe way to
+inspect the new version and artifacts first; a dry run does not commit or tag.
+
+The workflow pushes the bump commit directly to the branch it was dispatched
+from (normally `main`). Branch protection that forbids direct pushes will block
+the commit/tag step; the artifact upload still succeeds, but no release is
+published. Use a tag push or a ruleset that allows the release bot in that
+case.
+
 ## Automated release (tag push)
 
-1. Bump `version` in `Cargo.toml` and refresh user-facing docs.
+A manually pushed tag follows the same verification/build/publish path without
+editing the version:
+
+1. Make sure `Cargo.toml` already contains the intended version.
 2. Commit and push `main`; wait for CI to stay green.
 3. Create and push the tag:
 
@@ -40,14 +67,17 @@ Run **Release** from the Actions tab (`workflow_dispatch`):
 
 | Input | Meaning |
 | --- | --- |
-| `tag` | Blank means `v<Cargo.toml version>` |
+| `bump` | `none`, `patch`, `minor` or `major` for a manual release |
+| `version` | Explicit version such as `0.2.0`; overrides `bump` |
+| `tag` | Blank means `v<resolved version>` |
 | `draft` | Keep the GitHub Release unpublished (default `true`) |
 | `prerelease` | Mark it as a pre-release |
-| `dry_run` | Build and checksum only; do not create or edit a release (default `true`) |
+| `dry_run` | Build and checksum only; do not commit, tag or create/edit a release (default `true`) |
 
 The default manual run is a safe dry run: it produces the same artifacts and
-checksums and uploads them to the workflow run. Uncheck `dry_run` to create a
-draft release, then publish it from GitHub after review.
+checksums and uploads them to the workflow run. With a bump, `Cargo.toml` and
+`Cargo.lock` are changed only in the runner and are not committed. Uncheck
+`dry_run` to create/publish a release; keep `draft` on for review first.
 
 Re-running a tag release is idempotent: an existing release is edited to the
 requested draft/pre-release state and its assets are replaced with `--clobber`.
