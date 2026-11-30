@@ -190,36 +190,7 @@ pub fn safe_display_url(url: &str) -> String {
 
 /// Scrub network URLs from third-party diagnostics before they reach logs.
 pub fn redact_net_urls_in_text(text: &str) -> Cow<'_, str> {
-    if next_net_offset(text).is_none() {
-        return Cow::Borrowed(text);
-    }
-    let mut cursor = 0;
-    let mut output = String::with_capacity(text.len());
-    while let Some(relative) = next_net_offset(&text[cursor..]) {
-        let start = cursor + relative;
-        output.push_str(&text[cursor..start]);
-        let rest = &text[start..];
-        let end = rest
-            .find(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ']' | ')' | '}')
-            })
-            .unwrap_or(rest.len());
-        output.push_str(&safe_display_url(&rest[..end]));
-        cursor = start + end;
-    }
-    output.push_str(&text[cursor..]);
-    Cow::Owned(output)
-}
-
-fn next_net_offset(text: &str) -> Option<usize> {
-    ["ftp://", "ftps://", "sftp://", "webdav://", "webdavs://"]
-        .iter()
-        .filter_map(|scheme| {
-            text.as_bytes()
-                .windows(scheme.len())
-                .position(|window| window.eq_ignore_ascii_case(scheme.as_bytes()))
-        })
-        .min()
+    crate::probe::redact_urls_in_text(text)
 }
 
 fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {

@@ -11,6 +11,8 @@ use std::sync::{mpsc::sync_channel, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::{net_rtsp, net_smb, net_webdav};
+
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const URL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -139,40 +141,239 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
-/// True when a path is actually an HTTP(S) URL rather than a local filename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceProtocol {
+    Local,
+    Http,
+    Https,
+    Ftp,
+    Ftps,
+    Sftp,
+    Webdav,
+    Webdavs,
+    Rtsp,
+    Rtsps,
+    Rtmp,
+    Rtmps,
+    Rtp,
+    Udp,
+    Smb,
+    Unc,
+}
+
+impl SourceProtocol {
+    fn from_scheme(scheme: &str) -> Option<Self> {
+        if scheme.eq_ignore_ascii_case("http") {
+            Some(Self::Http)
+        } else if scheme.eq_ignore_ascii_case("https") {
+            Some(Self::Https)
+        } else if scheme.eq_ignore_ascii_case("ftp") {
+            Some(Self::Ftp)
+        } else if scheme.eq_ignore_ascii_case("ftps") {
+            Some(Self::Ftps)
+        } else if scheme.eq_ignore_ascii_case("sftp") {
+            Some(Self::Sftp)
+        } else if scheme.eq_ignore_ascii_case("webdav") {
+            Some(Self::Webdav)
+        } else if scheme.eq_ignore_ascii_case("webdavs") {
+            Some(Self::Webdavs)
+        } else if let Some(protocol) = net_rtsp::Protocol::from_scheme(scheme) {
+            Some(match protocol {
+                net_rtsp::Protocol::Rtsp => Self::Rtsp,
+                net_rtsp::Protocol::Rtsps => Self::Rtsps,
+                net_rtsp::Protocol::Rtmp => Self::Rtmp,
+                net_rtsp::Protocol::Rtmps => Self::Rtmps,
+                net_rtsp::Protocol::Rtp => Self::Rtp,
+                net_rtsp::Protocol::Udp => Self::Udp,
+            })
+        } else if scheme.eq_ignore_ascii_case("smb") {
+            Some(Self::Smb)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_remote(self) -> bool {
+        !matches!(self, Self::Local)
+    }
+
+    pub fn is_http_family(self) -> bool {
+        matches!(
+            self,
+            Self::Http | Self::Https | Self::Webdav | Self::Webdavs
+        )
+    }
+
+    pub fn allows_unknown_duration(self) -> bool {
+        matches!(self, Self::Rtsp | Self::Rtsps | Self::Rtp | Self::Udp)
+    }
+
+    pub fn http_headers_arg(self, headers: &[(String, String)]) -> Option<String> {
+        if self.is_http_family() {
+            ffmpeg_headers_arg(headers)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NormalizedSource {
+    pub path: PathBuf,
+    pub protocol: SourceProtocol,
+}
+
+impl NormalizedSource {
+    pub fn probe_timeout(&self) -> Duration {
+        if self.protocol.is_remote() {
+            URL_PROBE_TIMEOUT
+        } else {
+            PROBE_TIMEOUT
+        }
+    }
+}
+
+/// Classify a media source without touching the filesystem or network.
+pub fn classify_source(path: &Path) -> SourceProtocol {
+    let Some(text) = path.to_str() else {
+        return SourceProtocol::Local;
+    };
+    if net_smb::is_unc_path(path) {
+        return SourceProtocol::Unc;
+    }
+    text.split_once("://")
+        .and_then(|(scheme, _)| SourceProtocol::from_scheme(scheme))
+        .unwrap_or(SourceProtocol::Local)
+}
+
+/// True when a path is actually an HTTP(S) URL rather than another network source.
 pub fn is_http_url(path: &Path) -> bool {
-    path.to_str().is_some_and(|text| {
-        let Some((scheme, _)) = text.split_once("://") else {
-            return false;
-        };
-        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    matches!(
+        classify_source(path),
+        SourceProtocol::Http | SourceProtocol::Https
+    )
+}
+
+pub(crate) fn normalize_source(path: &Path) -> Result<NormalizedSource, ProbeError> {
+    let protocol = classify_source(path);
+    let normalized = match protocol {
+        SourceProtocol::Local => path.to_owned(),
+        SourceProtocol::Http | SourceProtocol::Https => {
+            let url = path.to_str().ok_or_else(|| {
+                ProbeError::new(
+                    ProbeErrorKind::InvalidMedia,
+                    "HTTP media URL is not valid UTF-8",
+                )
+            })?;
+            validate_http_url(url)?;
+            path.to_owned()
+        }
+        SourceProtocol::Ftps => {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Unsupported,
+                "FTPS media URLs are unsupported: FFmpeg has no ftps protocol; use sftp:// or https://",
+            ));
+        }
+        SourceProtocol::Ftp
+        | SourceProtocol::Sftp
+        | SourceProtocol::Webdav
+        | SourceProtocol::Webdavs => {
+            let url = path.to_str().ok_or_else(|| {
+                ProbeError::new(
+                    ProbeErrorKind::InvalidMedia,
+                    "network media URL is not valid UTF-8",
+                )
+            })?;
+            let parsed = net_webdav::NetUrl::parse(url)
+                .map_err(|error| ProbeError::new(ProbeErrorKind::InvalidMedia, error))?;
+            let ffmpeg_url = parsed
+                .to_ffmpeg_url()
+                .map_err(|message| ProbeError::new(ProbeErrorKind::Unsupported, message))?;
+            PathBuf::from(ffmpeg_url)
+        }
+        SourceProtocol::Rtsp
+        | SourceProtocol::Rtsps
+        | SourceProtocol::Rtmp
+        | SourceProtocol::Rtmps
+        | SourceProtocol::Rtp
+        | SourceProtocol::Udp => {
+            let url = path.to_str().ok_or_else(|| {
+                ProbeError::new(
+                    ProbeErrorKind::InvalidMedia,
+                    "network media URL is not valid UTF-8",
+                )
+            })?;
+            net_rtsp::NetUrl::parse(url).map_err(|error| {
+                ProbeError::new(ProbeErrorKind::InvalidMedia, error.to_string())
+            })?;
+            path.to_owned()
+        }
+        SourceProtocol::Smb | SourceProtocol::Unc => net_smb::normalize(path)
+            .map_err(|error| ProbeError::new(ProbeErrorKind::InvalidMedia, error.to_string()))?,
+    };
+    let protocol = match protocol {
+        SourceProtocol::Webdav => SourceProtocol::Http,
+        SourceProtocol::Webdavs => SourceProtocol::Https,
+        SourceProtocol::Smb | SourceProtocol::Unc => SourceProtocol::Unc,
+        other => other,
+    };
+    Ok(NormalizedSource {
+        path: normalized,
+        protocol,
     })
 }
 
-/// Local paths are shown verbatim; URLs never expose userinfo or query tokens.
+/// Local paths are shown verbatim; URLs never expose userinfo, paths or tokens.
 pub(crate) fn source_display(path: &Path) -> String {
+    let protocol = classify_source(path);
     match path.to_str() {
-        Some(url) if is_http_url(path) => redact_url(url),
+        Some(url) if protocol.is_remote() && protocol != SourceProtocol::Unc => redact_url(url),
         _ => path.display().to_string(),
     }
 }
 
-fn redact_url(url: &str) -> String {
+/// Remove userinfo, path, query and fragment from a supported network URL.
+pub(crate) fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<invalid media URL>".to_owned();
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let suffix = &rest[authority_end..];
-    let mut redacted = format!("{scheme}://{host}/…");
-    if suffix.contains('?') || suffix.contains('#') {
-        redacted.push_str("?<redacted>");
+    if SourceProtocol::from_scheme(scheme).is_none() {
+        return "<invalid media URL>".to_owned();
     }
-    redacted
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = if host.is_empty() { "<invalid>" } else { host };
+    let suffix = &rest[authority_end..];
+    let sensitive_suffix = if suffix.contains(['?', '#']) {
+        "?<redacted>"
+    } else {
+        ""
+    };
+    format!(
+        "{}://{host}/…{sensitive_suffix}",
+        scheme.to_ascii_lowercase()
+    )
 }
 
-/// Scrub URLs from third-party diagnostics before they reach logs or `Engine::error`.
+const NET_URL_PREFIXES: [&[u8]; 14] = [
+    b"http://",
+    b"https://",
+    b"ftp://",
+    b"ftps://",
+    b"sftp://",
+    b"webdav://",
+    b"webdavs://",
+    b"rtsp://",
+    b"rtsps://",
+    b"rtmp://",
+    b"rtmps://",
+    b"rtp://",
+    b"udp://",
+    b"smb://",
+];
+
+/// Scrub network URLs from third-party diagnostics before they reach logs or `Engine::error`.
 /// Borrows untouched text so the common no-URL case allocates nothing.
 pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
     if next_url_offset(text).is_none() {
@@ -184,11 +385,7 @@ pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
         let start = cursor + relative;
         output.push_str(&text[cursor..start]);
         let rest = &text[start..];
-        let end = rest
-            .find(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ']' | ')' | '}')
-            })
-            .unwrap_or(rest.len());
+        let end = url_token_end(rest);
         output.push_str(&redact_url(&rest[..end]));
         cursor = start + end;
     }
@@ -197,29 +394,41 @@ pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
 }
 
 fn next_url_offset(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let http = bytes
-        .windows(7)
-        .position(|window| window.eq_ignore_ascii_case(b"http://"));
-    let https = bytes
-        .windows(8)
-        .position(|window| window.eq_ignore_ascii_case(b"https://"));
-    match (http, https) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    NET_URL_PREFIXES
+        .iter()
+        .filter_map(|prefix| {
+            text.as_bytes()
+                .windows(prefix.len())
+                .position(|window| window.eq_ignore_ascii_case(prefix))
+        })
+        .min()
+}
+
+fn url_token_end(text: &str) -> usize {
+    let mut end = text
+        .find(|ch: char| ch.is_whitespace() || ch.is_control())
+        .unwrap_or(text.len());
+    while let Some(ch) = text[..end].chars().next_back() {
+        if !matches!(
+            ch,
+            '.' | ',' | ';' | ':' | '!' | '"' | '\'' | '<' | '>' | '`' | ')' | '}' | ']'
+        ) {
+            break;
+        }
+        end -= ch.len_utf8();
     }
+    end
 }
 
 fn validate_http_url(url: &str) -> Result<(), ProbeError> {
     if url.is_empty()
         || url.len() > 16 * 1024
         || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || url.contains('\\')
     {
         return Err(ProbeError::new(
             ProbeErrorKind::InvalidMedia,
-            "invalid HTTP media URL: use one http(s) URL without whitespace or control characters",
+            "invalid HTTP media URL: use one http(s) URL without whitespace, control characters, or backslashes",
         ));
     }
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -235,14 +444,85 @@ fn validate_http_url(url: &str) -> Result<(), ProbeError> {
         ));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    if host.is_empty() {
+    let host_port = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => {
+            if userinfo.is_empty() || userinfo.contains('@') || !valid_percent_encoding(userinfo) {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::InvalidMedia,
+                    "invalid HTTP media URL: malformed userinfo",
+                ));
+            }
+            host_port
+        }
+        None => authority,
+    };
+    if !valid_http_host_port(host_port) || !valid_percent_encoding(rest) {
         return Err(ProbeError::new(
             ProbeErrorKind::InvalidMedia,
-            "invalid HTTP media URL: the host is missing",
+            "invalid HTTP media URL: malformed host, port, path, query, or fragment",
         ));
     }
     Ok(())
+}
+
+fn valid_http_host_port(host_port: &str) -> bool {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        let (address, zone) = host.split_once("%25").unwrap_or((host, ""));
+        let valid_zone = zone.is_empty()
+            || (zone.len() <= 64
+                && zone
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte)));
+        if !valid_zone || address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let tail = &rest[end + 1..];
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port);
+    }
+    if host_port.matches(':').count() > 1 {
+        return false;
+    }
+    let (host, port) = match host_port.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (host_port, None),
+    };
+    !host.is_empty() && !host.contains(['[', ']', '@']) && port.is_none_or(valid_port)
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+fn valid_percent_encoding(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let Some([high, low]) = bytes.get(index + 1..index + 3) else {
+                return false;
+            };
+            let (Some(high), Some(low)) = (
+                char::from(*high).to_digit(16),
+                char::from(*low).to_digit(16),
+            ) else {
+                return false;
+            };
+            let value = (high << 4) | low;
+            if value < 0x20 || value == 0x7f {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
 }
 
 pub(crate) fn validate_http_headers(headers: &[(String, String)]) -> Result<(), ProbeError> {
@@ -306,24 +586,19 @@ pub fn probe(path: &Path) -> MediaInfo {
 }
 
 pub(crate) fn probe_checked(path: &Path) -> Result<MediaInfo, ProbeError> {
-    probe_checked_with_headers(path, &[])
+    let source = normalize_source(path)?;
+    probe_checked_source(&source, &[])
 }
 
-pub(crate) fn probe_checked_with_headers(
-    path: &Path,
+pub(crate) fn probe_checked_source(
+    source: &NormalizedSource,
     http_headers: &[(String, String)],
 ) -> Result<MediaInfo, ProbeError> {
-    let remote = is_http_url(path);
-    if remote {
-        let url = path.to_str().ok_or_else(|| {
-            ProbeError::new(
-                ProbeErrorKind::InvalidMedia,
-                "HTTP media URL is not valid UTF-8",
-            )
-        })?;
-        validate_http_url(url)?;
+    let path = &source.path;
+    let remote = source.protocol.is_remote();
+    if source.protocol.is_http_family() {
         validate_http_headers(http_headers)?;
-    } else {
+    } else if !remote {
         let metadata = fs::metadata(path).map_err(|e| {
             ProbeError::new(
                 ProbeErrorKind::Io,
@@ -349,22 +624,14 @@ pub(crate) fn probe_checked_with_headers(
         "-show_streams",
         "-show_chapters",
     ]);
-    if remote {
+    if let Some(headers) = source.protocol.http_headers_arg(http_headers) {
+        command.args(["-headers", &headers]);
+    }
+    if source.protocol.is_http_family() {
         command.args(["-rw_timeout", "15000000"]);
-        if let Some(headers) = ffmpeg_headers_arg(http_headers) {
-            command.args(["-headers", &headers]);
-        }
     }
     command.arg(path);
-    let out = run_output(
-        command,
-        &description,
-        if remote {
-            URL_PROBE_TIMEOUT
-        } else {
-            PROBE_TIMEOUT
-        },
-    )?;
+    let out = run_output(command, &description, source.probe_timeout())?;
     if !out.status.success() {
         let stderr_text = String::from_utf8_lossy(&out.stderr);
         let diagnostic = redact_urls_in_text(&stderr_text);
@@ -934,10 +1201,12 @@ fn terminate(mut child: std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_remote_failure, parse_probe, redact_urls_in_text, run_output,
-        validate_http_headers, validate_streams, ChapterInfo, MediaInfo, ProbeErrorKind,
+        classify_remote_failure, classify_source, normalize_source, parse_probe,
+        redact_urls_in_text, run_output, validate_http_headers, validate_streams, ChapterInfo,
+        MediaInfo, ProbeErrorKind, SourceProtocol, PROBE_TIMEOUT, URL_PROBE_TIMEOUT,
     };
     use serde_json::json;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     #[test]
@@ -1128,6 +1397,181 @@ mod tests {
     }
 
     #[test]
+    fn classifies_and_normalizes_supported_sources() {
+        let cases = [
+            (
+                "media.mp4",
+                SourceProtocol::Local,
+                "media.mp4",
+                SourceProtocol::Local,
+            ),
+            (
+                "HTTP://user:pass@example.test/a.mp4?token=x",
+                SourceProtocol::Http,
+                "HTTP://user:pass@example.test/a.mp4?token=x",
+                SourceProtocol::Http,
+            ),
+            (
+                "WEBDAV://user:pass@example.test/a.mp4?token=x",
+                SourceProtocol::Webdav,
+                "http://user:pass@example.test/a.mp4?token=x",
+                SourceProtocol::Http,
+            ),
+            (
+                "WEBDAVS://example.test/a.mp4",
+                SourceProtocol::Webdavs,
+                "https://example.test/a.mp4",
+                SourceProtocol::Https,
+            ),
+            (
+                "FTP://user:pass@example.test:2121/a.mp4",
+                SourceProtocol::Ftp,
+                "ftp://user:pass@example.test:2121/a.mp4",
+                SourceProtocol::Ftp,
+            ),
+            (
+                "SFTP://example.test/a.mp4",
+                SourceProtocol::Sftp,
+                "sftp://example.test/a.mp4",
+                SourceProtocol::Sftp,
+            ),
+            (
+                "RTSP://example.test/live",
+                SourceProtocol::Rtsp,
+                "RTSP://example.test/live",
+                SourceProtocol::Rtsp,
+            ),
+            (
+                "RTSPS://example.test/live",
+                SourceProtocol::Rtsps,
+                "RTSPS://example.test/live",
+                SourceProtocol::Rtsps,
+            ),
+            (
+                "RTMP://example.test/live",
+                SourceProtocol::Rtmp,
+                "RTMP://example.test/live",
+                SourceProtocol::Rtmp,
+            ),
+            (
+                "RTMPS://example.test/live",
+                SourceProtocol::Rtmps,
+                "RTMPS://example.test/live",
+                SourceProtocol::Rtmps,
+            ),
+            (
+                "RTP://239.0.0.1:5004",
+                SourceProtocol::Rtp,
+                "RTP://239.0.0.1:5004",
+                SourceProtocol::Rtp,
+            ),
+            (
+                "UDP://239.0.0.1:5004",
+                SourceProtocol::Udp,
+                "UDP://239.0.0.1:5004",
+                SourceProtocol::Udp,
+            ),
+            (
+                "SMB://user:secret@Server/Share/My%20Movie.mkv",
+                SourceProtocol::Smb,
+                r"\\Server\Share\My Movie.mkv",
+                SourceProtocol::Unc,
+            ),
+            (
+                "//Server/Share/./Movie.mkv",
+                SourceProtocol::Unc,
+                r"\\Server\Share\Movie.mkv",
+                SourceProtocol::Unc,
+            ),
+        ];
+        for (input, classified, normalized_path, normalized_protocol) in cases {
+            let path = Path::new(input);
+            assert_eq!(classify_source(path), classified, "{input}");
+            let source = normalize_source(path).expect(input);
+            assert_eq!(source.path, PathBuf::from(normalized_path), "{input}");
+            assert_eq!(source.protocol, normalized_protocol, "{input}");
+            assert!(
+                super::is_http_url(path)
+                    == matches!(classified, SourceProtocol::Http | SourceProtocol::Https),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_options_and_timeouts_follow_the_normalized_protocol() {
+        let headers = vec![("X-Test".to_owned(), "yes".to_owned())];
+        for (input, http_family, live) in [
+            ("media.mp4", false, false),
+            ("http://example.test/a.mp4", true, false),
+            ("https://example.test/a.mp4", true, false),
+            ("webdav://example.test/a.mp4", true, false),
+            ("webdavs://example.test/a.mp4", true, false),
+            ("ftp://example.test/a.mp4", false, false),
+            ("sftp://example.test/a.mp4", false, false),
+            ("rtsp://example.test/live", false, true),
+            ("rtsps://example.test/live", false, true),
+            ("rtmp://example.test/live", false, false),
+            ("rtmps://example.test/live", false, false),
+            ("rtp://239.0.0.1:5004", false, true),
+            ("udp://239.0.0.1:5004", false, true),
+            ("smb://server/share/a.mp4", false, false),
+            (r"\\server\share\a.mp4", false, false),
+        ] {
+            let source = normalize_source(Path::new(input)).expect(input);
+            assert!(source.protocol.is_http_family() == http_family, "{input}");
+            assert!(source.protocol.allows_unknown_duration() == live, "{input}");
+            assert_eq!(
+                source.probe_timeout(),
+                if source.protocol.is_remote() {
+                    URL_PROBE_TIMEOUT
+                } else {
+                    PROBE_TIMEOUT
+                },
+                "{input}"
+            );
+            assert!(
+                source.protocol.http_headers_arg(&headers).is_some() == http_family,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_sources_are_rejected_without_echoing_secrets() {
+        for input in [
+            "http://",
+            "http://user:password@/media.mp4",
+            "http://example.test:bad/media.mp4",
+            "http://[::1/media.mp4",
+            "http://example.test/%0G",
+            "ftp://example.test/%zz",
+            "webdav://@example.test/media.mp4",
+            "rtsp://example.test",
+            "rtp://239.0.0.1:5004/media.mp4",
+            "smb://server/share/../secret.mp4",
+        ] {
+            let error = normalize_source(Path::new(input)).expect_err(input);
+            assert_eq!(error.kind, ProbeErrorKind::InvalidMedia, "{input}");
+            assert!(!error.message.contains("password"), "{input}");
+            assert!(!error.message.contains("secret.mp4"), "{input}");
+        }
+    }
+
+    #[test]
+    fn ftps_is_unsupported_instead_of_downgraded() {
+        let error = normalize_source(Path::new(
+            "FTPS://user:top-secret@example.test:990/private.mp4",
+        ))
+        .expect_err("FTPS must be rejected");
+        assert_eq!(error.kind, ProbeErrorKind::Unsupported);
+        assert!(error.message.contains("no ftps protocol"));
+        assert!(error.message.contains("sftp://"));
+        assert!(!error.message.contains("top-secret"));
+        assert!(!error.message.contains("private.mp4"));
+    }
+
+    #[test]
     fn diagnostics_redact_userinfo_and_query_tokens() {
         let redacted = redact_urls_in_text(
             "GET https://user:password@example.test/media.mp4?token=top-secret failed",
@@ -1142,6 +1586,20 @@ mod tests {
             redact_urls_in_text("plain ffmpeg diagnostic"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn diagnostic_redaction_preserves_surrounding_punctuation() {
+        let redacted = redact_urls_in_text(
+            "GET (HTTPS://user:pass@[2001:db8::1]:443/private?token=one), \"RTSP://user:pass@camera.test:554/live#part\"; sftp://bob:pw@host:22/a,b?token=two.",
+        );
+        assert_eq!(
+            redacted,
+            "GET (https://[2001:db8::1]:443/…?<redacted>), \"rtsp://camera.test:554/…?<redacted>\"; sftp://host:22/…?<redacted>."
+        );
+        for secret in ["user", "pass", "private", "one", "part", "bob", "pw", "two"] {
+            assert!(!redacted.contains(secret), "{secret}");
+        }
     }
 
     #[test]

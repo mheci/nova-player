@@ -6,14 +6,6 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 const MAX_URL_LEN: usize = 16 * 1024;
-const URL_PREFIXES: [&[u8]; 6] = [
-    b"rtsp://",
-    b"rtsps://",
-    b"rtmp://",
-    b"rtmps://",
-    b"rtp://",
-    b"udp://",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -412,18 +404,17 @@ pub fn redact_url(url: &str) -> String {
         return "<invalid media URL>".to_owned();
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let display = parse_endpoint(host_port)
-        .map(|endpoint| endpoint.to_string())
-        .unwrap_or_else(|_| "<invalid>".to_owned());
-    let suffix = &rest[authority_end..];
-    let sensitive_suffix = if suffix.contains(['?', '#']) {
-        "?<redacted>"
-    } else {
-        ""
-    };
-    format!("{}://{display}/…{sensitive_suffix}", protocol.scheme())
+    let host_port = rest[..authority_end].rsplit('@').next().unwrap_or_default();
+    if parse_endpoint(host_port).is_err() {
+        let suffix = &rest[authority_end..];
+        let sensitive_suffix = if suffix.contains(['?', '#']) {
+            "?<redacted>"
+        } else {
+            ""
+        };
+        return format!("{}://<invalid>/…{sensitive_suffix}", protocol.scheme());
+    }
+    crate::probe::redact_url(url)
 }
 
 impl fmt::Display for Endpoint<'_> {
@@ -441,48 +432,7 @@ impl fmt::Display for Endpoint<'_> {
 }
 
 pub fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
-    if next_url_offset(text).is_none() {
-        return Cow::Borrowed(text);
-    }
-    let mut cursor = 0;
-    let mut output = String::with_capacity(text.len());
-    while let Some(relative) = next_url_offset(&text[cursor..]) {
-        let start = cursor + relative;
-        output.push_str(&text[cursor..start]);
-        let rest = &text[start..];
-        let end = url_token_end(rest);
-        output.push_str(&redact_url(&rest[..end]));
-        cursor = start + end;
-    }
-    output.push_str(&text[cursor..]);
-    Cow::Owned(output)
-}
-
-fn next_url_offset(text: &str) -> Option<usize> {
-    URL_PREFIXES
-        .iter()
-        .filter_map(|prefix| {
-            text.as_bytes()
-                .windows(prefix.len())
-                .position(|window| window.eq_ignore_ascii_case(prefix))
-        })
-        .min()
-}
-
-fn url_token_end(text: &str) -> usize {
-    let mut in_brackets = false;
-    for (index, ch) in text.char_indices() {
-        if ch.is_whitespace() || ch.is_control() {
-            return index;
-        }
-        match ch {
-            '[' => in_brackets = true,
-            ']' if in_brackets => in_brackets = false,
-            '"' | '\'' | '<' | '>' | '`' | ')' | '}' | ']' => return index,
-            _ => {}
-        }
-    }
-    text.len()
+    crate::probe::redact_urls_in_text(text)
 }
 
 #[cfg(test)]

@@ -110,18 +110,7 @@ impl fmt::Display for DiscoveredDevice {
 
 /// Strip userinfo, path, query and fragment from a discovered URL before logging.
 fn redacted_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return "<invalid device URL>".to_owned();
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let suffix = &rest[authority_end..];
-    let mut redacted = format!("{scheme}://{host}/…");
-    if suffix.contains(['?', '#']) {
-        redacted.push_str("?<redacted>");
-    }
-    redacted
+    crate::probe::redact_url(url)
 }
 
 fn valid_header_name(name: &str) -> bool {
