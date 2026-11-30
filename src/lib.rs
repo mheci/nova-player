@@ -8,6 +8,7 @@ pub mod artwork_chooser;
 pub mod artwork_fetch;
 pub mod artwork_prefetch;
 pub mod artwork_scan;
+pub mod artwork_service;
 pub mod ass;
 pub mod ass_layout;
 pub mod ass_service;
