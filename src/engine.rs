@@ -384,12 +384,15 @@ fn run_engine_commands(
                 headers,
                 reply,
             } => {
-                let result = Engine::open_inner(&path, config, headers).map(|opened| {
-                    engine = opened;
-                    current_generation += 1;
-                    generation.store(current_generation, Ordering::Release);
-                    engine.info.clone()
-                });
+                let result = normalize_source(&path)
+                    .map_err(EngineError::from)
+                    .and_then(|source| Engine::open_inner(source, config, headers))
+                    .map(|opened| {
+                        engine = opened;
+                        current_generation += 1;
+                        generation.store(current_generation, Ordering::Release);
+                        engine.info.clone()
+                    });
                 let _ = reply.send(EngineReply::MediaChanged {
                     generation: current_generation,
                     result,
