@@ -11,6 +11,8 @@ use std::sync::{mpsc::sync_channel, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{net_rtsp, net_smb, net_webdav};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
@@ -23,7 +25,8 @@ const MAX_HEADER_VALUE: usize = 4096;
 const MAX_HEADER_BLOCK: usize = 32 * 1024;
 static FFMPEG_STATUS: OnceLock<Result<(), Arc<ProbeError>>> = OnceLock::new();
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MediaInfo {
     pub duration: f64, // seconds; 0 if unknown
     pub width: u32,
@@ -41,7 +44,8 @@ pub struct MediaInfo {
     pub chapters: Vec<ChapterInfo>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackInfo {
     pub index: u32,
     pub codec: String,
@@ -49,7 +53,8 @@ pub struct TrackInfo {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChapterInfo {
     /// Container chapter ID, when ffprobe supplies one.
     pub id: Option<i64>,
