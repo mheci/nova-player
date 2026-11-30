@@ -76,6 +76,7 @@ pub mod mpv_options;
 pub mod mpv_options_validate;
 pub mod mpv_profiles;
 pub mod mpv_scripts;
+pub mod native_subtitle_bridge;
 pub mod net_rtsp;
 pub mod net_smb;
 pub mod net_upnp;
