@@ -851,8 +851,10 @@ mod tests {
         let a = root("A");
         let b = root("B");
         let (sink, state) = FakeSink::new();
-        let mut scheduler = FakeScheduler::default();
-        scheduler.diff_cancel = Some((b.clone(), 7));
+        let scheduler = FakeScheduler {
+            diff_cancel: Some((b.clone(), 7)),
+            ..Default::default()
+        };
         let mut service = core(FakeWatcher::default(), scheduler, sink);
         service.handle(Command::SetSources(vec![
             config(1, &a, true),
@@ -930,8 +932,10 @@ mod tests {
         let mut watcher = FakeWatcher::default();
         watcher.script(Vec::new());
         watcher.script(vec![added(&a, "d", "clip.mkv")]);
-        let mut scheduler = FakeScheduler::default();
-        scheduler.current = 1;
+        let mut scheduler = FakeScheduler {
+            current: 1,
+            ..Default::default()
+        };
         scheduler.valid.insert(1);
         scheduler.script_tick(vec![SchedulerEvent::Idle { next_due: None }]);
         scheduler.script_tick(vec![due(&a, 1)]);
