@@ -18,9 +18,9 @@ use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 
 use crate::probe::{
-    check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, ffmpeg_headers_arg, is_http_url,
-    probe_checked_with_headers, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
-    ProbeError, ProbeErrorKind, TrackInfo,
+    check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, normalize_source,
+    probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo, ProbeError,
+    ProbeErrorKind, SourceProtocol, TrackInfo,
 };
 
 pub const AUDIO_RATE: u32 = 48_000;
@@ -251,6 +251,7 @@ type ChildSlot = Arc<Mutex<Option<Box<FfmpegChild>>>>;
 pub struct Engine {
     pub info: MediaInfo,
     pub path: PathBuf,
+    source_protocol: SourceProtocol,
     frame_rx: Receiver<VideoFrame>,
     frame_tx: SyncSender<VideoFrame>,
     video_child: ChildSlot,
@@ -365,8 +366,8 @@ impl Engine {
         Self::open_with_headers(path, cfg, Vec::new())
     }
 
-    /// URL-aware entry point. Headers are reused for every decoder restart and
-    /// are never included in diagnostics. Local paths ignore the header list.
+    /// URL-aware entry point. HTTP(S), including normalized WebDAV, reuses headers
+    /// for every decoder restart. Other sources ignore them. Headers never reach diagnostics.
     pub fn open_with_headers(
         path: &Path,
         cfg: EngineConfig,
@@ -380,13 +381,14 @@ impl Engine {
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
     ) -> Result<Engine, EngineError> {
+        let source = normalize_source(path)?;
         check_ffmpeg()?;
-        let http_headers = if is_http_url(path) {
+        let http_headers = if source.protocol.is_http_family() {
             http_headers.into_boxed_slice()
         } else {
             Vec::new().into_boxed_slice()
         };
-        let info = probe_checked_with_headers(path, &http_headers)?;
+        let info = probe_checked_source(&source, &http_headers)?;
         let video = cfg.video && info.has_video;
         let audio = cfg.audio && info.has_audio;
         if !video && !audio {
@@ -394,7 +396,7 @@ impl Engine {
                 EngineErrorKind::NoStreams,
                 format!(
                     "no playable streams enabled in {} (audio/video may be disabled in Settings)",
-                    source_display(path)
+                    source_display(&source.path)
                 ),
             ));
         }
@@ -409,7 +411,7 @@ impl Engine {
                 Err(error) if video => {
                     audio_issue = Some(format!(
                         "audio output unavailable for {}: {error}; continuing with video only",
-                        source_display(path)
+                        source_display(&source.path)
                     ));
                     None
                 }
@@ -418,7 +420,7 @@ impl Engine {
                         EngineErrorKind::AudioOutput,
                         format!(
                             "cannot play audio-only file {}: {error}",
-                            source_display(path)
+                            source_display(&source.path)
                         ),
                     ));
                 }
@@ -440,7 +442,8 @@ impl Engine {
 
         let mut engine = Engine {
             info,
-            path: path.to_owned(),
+            path: source.path,
+            source_protocol: source.protocol,
             frame_rx,
             frame_tx,
             video_child: Arc::new(Mutex::new(None)),
@@ -511,12 +514,17 @@ impl Engine {
         ));
         self.shared = shared.clone();
         if !self.info.duration.is_finite() || self.info.duration <= 0.0 {
+            let source_kind = if self.source_protocol.allows_unknown_duration() {
+                "live source "
+            } else {
+                ""
+            };
             set_error(
                 &shared,
                 &EngineError::recoverable(
                     EngineErrorKind::Duration,
                     format!(
-                        "duration is unknown for {}; seek limits and end-of-file position estimates are unavailable",
+                        "duration is unknown for {source_kind}{}; seek limits and end-of-file position estimates are unavailable",
                         source_display(&self.path)
                     ),
                 ),
@@ -636,10 +644,10 @@ impl Engine {
         let h = self.info.height.max(1);
         let mut cmd = FfmpegCommand::new();
         cmd.args(["-v", "error", "-nostdin", "-hide_banner"]);
-        if let Some(headers) = ffmpeg_headers_arg(&self.http_headers) {
+        if let Some(headers) = self.source_protocol.http_headers_arg(&self.http_headers) {
             cmd.args(["-headers", &headers]);
         }
-        if is_http_url(&self.path) {
+        if self.source_protocol.is_http_family() {
             cmd.args(["-rw_timeout", "15000000"]);
         }
         if self.hwdec {
@@ -738,10 +746,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let mut cmd = FfmpegCommand::new();
         cmd.args(["-v", "error", "-nostdin", "-hide_banner"]);
-        if let Some(headers) = ffmpeg_headers_arg(&self.http_headers) {
+        if let Some(headers) = self.source_protocol.http_headers_arg(&self.http_headers) {
             cmd.args(["-headers", &headers]);
         }
-        if is_http_url(&self.path) {
+        if self.source_protocol.is_http_family() {
             cmd.args(["-rw_timeout", "15000000"]);
         }
         cmd.args(["-ss", seek]);
@@ -2007,7 +2015,7 @@ mod tests {
         TrackSelection, VideoFormat,
     };
     use std::io::{self, Cursor, Read};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc::sync_channel;
     use std::sync::Arc;
     use std::thread;
@@ -2061,6 +2069,30 @@ mod tests {
         assert!(stored.message.contains("re-resolve"));
         assert!(!stored.message.contains("password"));
         assert!(!stored.message.contains("top-secret"));
+    }
+
+    #[test]
+    fn decoder_diagnostics_redact_non_http_network_urls() {
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        let url = "sftp://alice:password@media.example:22/private.mp4?token=top-secret";
+        stderr_reader(
+            std::io::Cursor::new(format!("[error] could not read {url}\n").into_bytes()),
+            shared.clone(),
+            "audio",
+            Path::new(url),
+        );
+        let stored = shared
+            .stderr
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("decoder error");
+        assert!(stored
+            .message
+            .contains("sftp://media.example:22/…?<redacted>"));
+        for secret in ["alice", "password", "private.mp4", "top-secret"] {
+            assert!(!stored.message.contains(secret), "{secret}");
+        }
     }
 
     #[test]
