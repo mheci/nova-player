@@ -24,6 +24,7 @@ rustybuzz = "0.20"
 roxmltree = "0.20"
 smallvec = "1"
 rusqlite = { version = "0.37", features = ["backup", "bundled"] }
+sha2 = "0.11"
 unicode-segmentation = "1.13"
 ureq = "3.5.2"
 
