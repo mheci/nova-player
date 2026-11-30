@@ -11,6 +11,7 @@ pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
 pub mod net_upnp;
+pub mod net_webdav;
 pub mod playback;
 pub mod player;
 pub mod probe;
