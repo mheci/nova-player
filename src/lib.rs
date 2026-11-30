@@ -108,6 +108,7 @@ pub mod ui_smb_browser;
 pub mod ui_track_menu;
 pub mod ui_update_banner;
 pub mod update_check;
+pub mod update_install;
 pub mod update_notification;
 pub mod update_transport;
 pub mod url_prompt;
