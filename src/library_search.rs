@@ -671,6 +671,7 @@ mod tests {
                 ..Default::default()
             },
             metadata_issue: None,
+            sidecars: Default::default(),
         };
         let search = SearchItem::from_library(&item, true, Some(42));
         assert_eq!(search.title.as_deref(), Some("Arrival"));
