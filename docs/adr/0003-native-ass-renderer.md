@@ -14,6 +14,13 @@ so subtitles remain a Nova overlay and the native/HUD model stays consistent.
 - Text-only native subtitles: cheap, but violates the full native parity
   decision.
 
+## Implementation status
+
+The Rust ASS renderer is wired into the GPUI shell as a presentation-only
+overlay, but it currently handles sidecar/external `.ass`/`.ssa` files only;
+embedded ASS tracks remain rendered by mpv and native-engine embedded-ASS
+parity is outstanding.
+
 **Consequences:**
 - The renderer must cover ASS layout, fonts/fallback, styling, positioning,
   karaoke/effects and timing; this is a substantial subsystem with golden-image

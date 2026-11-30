@@ -15,6 +15,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::bookmarks::{media_key, MediaKey};
 use crate::subtitle_style::{SubtitleStyle, MAX_MARGIN_PERCENT, MPV_SCALED_HEIGHT};
 
@@ -40,7 +42,8 @@ pub const SCALE_STEP: f32 = 0.1;
 pub const MAX_MARGIN_PIXELS: f32 = MAX_MARGIN_PERCENT * MPV_SCALED_HEIGHT / 100.0;
 
 /// Vertical alignment preset; the horizontal anchor stays centered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AlignmentPreset {
     Top,
     Center,
@@ -76,7 +79,8 @@ impl fmt::Display for AlignmentPreset {
 /// The complete, validated position/scale state for one scope (global or a
 /// single video). Values are clamped on input; the mappers clamp again so a
 /// directly constructed struct can never emit an unsafe option.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubtitlePosition {
     /// `sub-pos`, percent of screen height, clamped into the safe area.
     pub position: f32,
@@ -99,6 +103,26 @@ impl Default for SubtitlePosition {
 }
 
 impl SubtitlePosition {
+    /// Check raw fields before persistence; the mappers clamp again on output.
+    pub fn validate(&self) -> Result<(), String> {
+        check_range(
+            self.position,
+            SAFE_POSITION_MIN,
+            SAFE_POSITION_MAX,
+            "position",
+        )?;
+        check_range(
+            self.font_scale,
+            FONT_SCALE_MIN,
+            FONT_SCALE_MAX,
+            "font scale",
+        )?;
+        if let Some(margin) = self.margin_override {
+            check_range(margin, 0.0, MAX_MARGIN_PIXELS, "margin")?;
+        }
+        Ok(())
+    }
+
     /// mpv `sub-pos` value, safe-area clamped.
     pub fn sub_pos(&self) -> f32 {
         if self.position.is_finite() {
@@ -309,6 +333,14 @@ impl SubtitlePositionStore {
                 self.overrides.insert(media, base.apply(intent));
             }
         }
+    }
+}
+
+fn check_range(value: f32, min: f32, max: f32, field: &str) -> Result<(), String> {
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{field} {value} is outside {min}..={max}"))
     }
 }
 

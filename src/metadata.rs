@@ -5,6 +5,7 @@
 
 pub mod http;
 pub mod tmdb;
+pub mod tvdb;
 
 use serde::{Deserialize, Serialize};
 

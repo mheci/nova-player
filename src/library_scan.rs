@@ -189,6 +189,13 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_hidden_attrs(bits: u32) -> bool {
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    bits & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+}
+
 pub(crate) fn is_hidden_or_system(path: &Path, metadata: &Metadata) -> bool {
     if path
         .file_name()
@@ -200,9 +207,7 @@ pub(crate) fn is_hidden_or_system(path: &Path, metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-        metadata.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+        is_hidden_attrs(metadata.file_attributes())
     }
     #[cfg(not(windows))]
     {
@@ -294,6 +299,16 @@ mod tests {
         temp.file(".cache/secret2.mkv");
 
         assert_eq!(scan(std::slice::from_ref(&temp.0)).unwrap(), vec![keep]);
+    }
+
+    #[test]
+    fn hidden_and_system_attribute_bits_are_detected() {
+        assert!(!is_hidden_attrs(0));
+        assert!(is_hidden_attrs(0x2));
+        assert!(is_hidden_attrs(0x4));
+        assert!(is_hidden_attrs(0x2 | 0x4));
+        assert!(!is_hidden_attrs(0x1));
+        assert!(!is_hidden_attrs(0x20));
     }
 
     #[cfg(windows)]
