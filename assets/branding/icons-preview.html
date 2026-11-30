@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nova — 10 icon directions</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 48px;
+    background: #0b0c10;
+    color: #f3f4f6;
+    font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.02em; }
+  p.lede { margin: 0 0 36px; color: #9ca3af; max-width: 70ch; }
+  .grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 22px; }
+  .card {
+    background: #12141a; border: 1px solid #222633; border-radius: 18px;
+    padding: 18px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .art { background: #0b0c10; border-radius: 14px; padding: 14px; display: grid; place-items: center; }
+  .art svg { width: 100%; height: auto; display: block; }
+  .mini { display: flex; align-items: center; gap: 10px; color: #9ca3af; font-size: 12px; }
+  .mini svg { width: 32px; height: 32px; border-radius: 7px; }
+  h2 { margin: 0; font-size: 14px; letter-spacing: .04em; text-transform: uppercase; color: #e5e7eb; }
+  .tag { color: #8b93a7; font-size: 13px; min-height: 40px; }
+  .letter { color: #fbbf24; font-weight: 700; }
+  @media (max-width: 1100px) { .grid { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 720px) { body { padding: 24px; } .grid { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+  <h1>Nova — 10 icon directions</h1>
+  <p class="lede">Editable SVGs. Each is built for a square app tile and a 32&nbsp;px taskbar/GitHub avatar. Pick a letter and I’ll refine that direction into the final app icon, .ico, and repo social preview.</p>
+  <div class="grid">
+
+  <!-- A -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon A, gold supernova burst">
+        <defs><linearGradient id="aBg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#111a33"/><stop offset="1" stop-color="#070b18"/></linearGradient></defs>
+        <rect width="256" height="256" rx="56" fill="url(#aBg)"/>
+        <g fill="#f8c15c">
+          <g transform="translate(128 128)">
+            <rect x="-7" y="-96" width="14" height="58" rx="7"/>
+            <rect x="-7" y="38" width="14" height="58" rx="7"/>
+            <rect x="-96" y="-7" width="58" height="14" rx="7"/>
+            <rect x="38" y="-7" width="58" height="14" rx="7"/>
+            <g transform="rotate(45)"><rect x="-5" y="-72" width="10" height="34" rx="5"/><rect x="-5" y="38" width="10" height="34" rx="5"/></g>
+            <g transform="rotate(-45)"><rect x="-5" y="-72" width="10" height="34" rx="5"/><rect x="-5" y="38" width="10" height="34" rx="5"/></g>
+          </g>
+        </g>
+        <path d="M128 96l18 32-18 32-18-32z" fill="#fff7e6"/>
+        <circle cx="128" cy="128" r="7" fill="#fff"/>
+      </svg>
+    </div>
+    <h2><span class="letter">A</span> · Supernova</h2>
+    <div class="tag">Classic Nova burst. Warm gold on deep navy; strongest silhouette at small sizes.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#0b1226"/><g fill="#f8c15c"><rect x="121" y="32" width="14" height="58" rx="7"/><rect x="121" y="166" width="14" height="58" rx="7"/><rect x="32" y="121" width="58" height="14" rx="7"/><rect x="166" y="121" width="58" height="14" rx="7"/></g><path d="M128 96l18 32-18 32-18-32z" fill="#fff7e6"/></svg> 32 px</div>
+  </div>
+
+  <!-- B -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon B, cyan orbital ring">
+        <defs><linearGradient id="bRing" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#22d3ee"/><stop offset=".55" stop-color="#3b82f6"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs>
+        <rect width="256" height="256" rx="56" fill="#05080f"/>
+        <circle cx="128" cy="128" r="82" fill="none" stroke="url(#bRing)" stroke-width="10"/>
+        <ellipse cx="128" cy="128" rx="106" ry="38" fill="none" stroke="#38bdf8" stroke-width="7" transform="rotate(-24 128 128)"/>
+        <circle cx="128" cy="128" r="26" fill="#0b1220" stroke="#a5f3fc" stroke-width="5"/>
+        <path d="M128 103l8 17 18 8-18 8-8 17-8-17-18-8 18-8z" fill="#fff"/>
+        <circle cx="203" cy="78" r="6" fill="#a5f3fc"/>
+      </svg>
+    </div>
+    <h2><span class="letter">B</span> · Orbit</h2>
+    <div class="tag">Orbital ring crossing a star core. Cyan→indigo reads as modern software and video.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#05080f"/><circle cx="128" cy="128" r="74" fill="none" stroke="#22d3ee" stroke-width="14"/><ellipse cx="128" cy="128" rx="104" ry="32" fill="none" stroke="#3b82f6" stroke-width="8" transform="rotate(-24 128 128)"/><circle cx="128" cy="128" r="24" fill="#a5f3fc"/></svg> 32 px</div>
+  </div>
+
+  <!-- C -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon C, faceted prism star">
+        <defs>
+          <linearGradient id="c1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fb7185"/><stop offset="1" stop-color="#e11d48"/></linearGradient>
+          <linearGradient id="c2" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fbbf24"/><stop offset="1" stop-color="#f97316"/></linearGradient>
+          <linearGradient id="c3" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#c084fc"/><stop offset="1" stop-color="#7c3aed"/></linearGradient>
+        </defs>
+        <rect width="256" height="256" rx="56" fill="#17121c"/>
+        <g stroke="#17121c" stroke-width="4" stroke-linejoin="round">
+          <path d="M128 22 160 96 128 128 96 96z" fill="url(#c1)"/>
+          <path d="M128 234 96 160 128 128 160 160z" fill="url(#c1)"/>
+          <path d="M22 128 96 96 128 128 96 160z" fill="url(#c2)"/>
+          <path d="M234 128 160 160 128 128 160 96z" fill="url(#c3)"/>
+          <path d="M52 52 106 106 128 128 96 96z" fill="url(#c3)"/>
+          <path d="M204 204 150 150 128 128 160 160z" fill="url(#c2)"/>
+        </g>
+        <circle cx="128" cy="128" r="10" fill="#fff7ed"/>
+      </svg>
+    </div>
+    <h2><span class="letter">C</span> · Prism</h2>
+    <div class="tag">Faceted multi-color star. More expressive and creator-platform energy.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#17121c"/><path d="M128 26 158 98 128 128 98 98z" fill="#e11d48"/><path d="M128 230 98 158 128 128 158 158z" fill="#f97316"/><path d="M26 128 98 98 128 128 98 158z" fill="#fbbf24"/><path d="M230 128 158 158 128 128 158 98z" fill="#7c3aed"/></svg> 32 px</div>
+  </div>
+
+  <!-- D -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon D, coral play triangle nova">
+        <defs><linearGradient id="dBg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#3b0a1e"/><stop offset="1" stop-color="#16040d"/></linearGradient></defs>
+        <rect width="256" height="256" rx="56" fill="url(#dBg)"/>
+        <g fill="#fb7185">
+          <rect x="121" y="26" width="14" height="40" rx="7"/>
+          <rect x="121" y="190" width="14" height="40" rx="7"/>
+          <rect x="26" y="121" width="40" height="14" rx="7"/>
+          <rect x="190" y="121" width="40" height="14" rx="7"/>
+          <g transform="rotate(45)"><rect x="55" y="55" width="12" height="34" rx="6" transform="rotate(45 61 72)"/></g>
+          <g transform="rotate(-45)"><rect x="189" y="55" width="12" height="34" rx="6" transform="rotate(-45 195 72)"/></g>
+        </g>
+        <path d="M96 76l92 52-92 52z" fill="#fff1f2"/>
+        <path d="M112 96l58 32-58 32z" fill="#fb7185"/>
+      </svg>
+    </div>
+    <h2><span class="letter">D</span> · Playnova</h2>
+    <div class="tag">Play triangle carved by nova rays. Most literal “media player” at a glance.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#2a0716"/><g fill="#fb7185"><rect x="121" y="28" width="14" height="44" rx="7"/><rect x="121" y="184" width="14" height="44" rx="7"/><rect x="28" y="121" width="44" height="14" rx="7"/><rect x="184" y="121" width="44" height="14" rx="7"/></g><path d="M98 78l90 50-90 50z" fill="#fff1f2"/></svg> 32 px</div>
+  </div>
+
+  <!-- E -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon E, teal aperture star">
+        <defs><linearGradient id="e1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2dd4bf"/><stop offset="1" stop-color="#0f766e"/></linearGradient></defs>
+        <rect width="256" height="256" rx="56" fill="#0a1416"/>
+        <g fill="none" stroke="url(#e1)" stroke-width="14" stroke-linejoin="round">
+          <path d="M128 36 168 108 128 128 88 108z"/>
+          <path d="M214 82 156 118 128 128 146 82z"/>
+          <path d="M214 174 156 138 128 128 146 174z"/>
+          <path d="M128 220 88 148 128 128 168 148z"/>
+          <path d="M42 174 100 138 128 128 110 174z"/>
+          <path d="M42 82 100 118 128 128 110 82z"/>
+        </g>
+        <circle cx="128" cy="128" r="20" fill="#03110f"/>
+        <circle cx="128" cy="128" r="9" fill="#5eead4"/>
+      </svg>
+    </div>
+    <h2><span class="letter">E</span> · Aperture</h2>
+    <div class="tag">Camera-aperture blades forming a star. Teal/mint; precise, premium, slightly cinematic.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#0a1416"/><g fill="none" stroke="#2dd4bf" stroke-width="18" stroke-linejoin="round"><path d="M128 34 170 110 128 128 86 110z"/><path d="M220 174 156 138 128 128 146 180z"/><path d="M128 222 86 146 128 128 170 146z"/><path d="M36 82 100 118 128 128 110 76z"/></g><circle cx="128" cy="128" r="20" fill="#03110f"/></svg> 32 px</div>
+  </div>
+
+  <!-- F -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon F, lime pixel nova">
+        <rect width="256" height="256" rx="56" fill="#080c06"/>
+        <g fill="#a3e635">
+          <rect x="120" y="28" width="16" height="46"/>
+          <rect x="120" y="182" width="16" height="46"/>
+          <rect x="28" y="120" width="46" height="16"/>
+          <rect x="182" y="120" width="46" height="16"/>
+          <rect x="70" y="70" width="18" height="18"/>
+          <rect x="168" y="70" width="18" height="18"/>
+          <rect x="70" y="168" width="18" height="18"/>
+          <rect x="168" y="168" width="18" height="18"/>
+        </g>
+        <g fill="#ecfccb">
+          <rect x="104" y="104" width="48" height="48" rx="6"/>
+          <rect x="120" y="88" width="16" height="16"/>
+          <rect x="120" y="152" width="16" height="16"/>
+          <rect x="88" y="120" width="16" height="16"/>
+          <rect x="152" y="120" width="16" height="16"/>
+        </g>
+        <rect x="120" y="120" width="16" height="16" fill="#65a30d"/>
+      </svg>
+    </div>
+    <h2><span class="letter">F</span> · Pixel</h2>
+    <div class="tag">Pixel nova. Playful, tech-forward, and extremely legible at 16–32 px.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#080c06"/><g fill="#a3e635"><rect x="120" y="28" width="16" height="46"/><rect x="120" y="182" width="16" height="46"/><rect x="28" y="120" width="46" height="16"/><rect x="182" y="120" width="46" height="16"/></g><rect x="104" y="104" width="48" height="48" rx="6" fill="#ecfccb"/></svg> 32 px</div>
+  </div>
+
+  <!-- G -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon G, white constellation monoline">
+        <rect width="256" height="256" rx="56" fill="#05060a"/>
+        <g stroke="#e5e7eb" stroke-width="5" stroke-linecap="round" fill="none">
+          <path d="M62 176 112 102 158 150 202 70"/>
+          <path d="M112 102 128 42"/>
+          <path d="M158 150 200 190"/>
+        </g>
+        <g fill="#fff">
+          <circle cx="62" cy="176" r="8"/>
+          <circle cx="112" cy="102" r="9"/>
+          <circle cx="158" cy="150" r="8"/>
+          <circle cx="202" cy="70" r="10"/>
+          <circle cx="200" cy="190" r="6"/>
+        </g>
+        <circle cx="128" cy="42" r="11" fill="#60a5fa" stroke="#bfdbfe" stroke-width="4"/>
+        <circle cx="128" cy="128" r="104" fill="none" stroke="#1f2937" stroke-width="3" stroke-dasharray="4 12"/>
+      </svg>
+    </div>
+    <h2><span class="letter">G</span> · Constellation</h2>
+    <div class="tag">Monoline constellation with one blue star. Quiet, editorial, and unlike typical player icons.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#05060a"/><g stroke="#e5e7eb" stroke-width="8" stroke-linecap="round"><path d="M60 178 114 100 160 150 204 68"/><path d="M114 100 130 40"/></g><circle cx="130" cy="40" r="14" fill="#60a5fa"/></svg> 32 px</div>
+  </div>
+
+  <!-- H -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon H, blue eclipse corona">
+        <defs>
+          <radialGradient id="hGlow"><stop stop-color="#60a5fa"/><stop offset=".62" stop-color="#2563eb"/><stop offset="1" stop-color="#060b1a"/></radialGradient>
+          <linearGradient id="hCorona" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#93c5fd"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
+        </defs>
+        <rect width="256" height="256" rx="56" fill="#060b1a"/>
+        <circle cx="128" cy="128" r="94" fill="none" stroke="url(#hCorona)" stroke-width="8"/>
+        <circle cx="128" cy="128" r="82" fill="#05070d"/>
+        <circle cx="128" cy="128" r="70" fill="#0b1220"/>
+        <path d="M128 44v22M128 190v22M44 128h22M190 128h22" stroke="#bfdbfe" stroke-width="6" stroke-linecap="round"/>
+        <circle cx="128" cy="128" r="16" fill="url(#hGlow)"/>
+        <circle cx="128" cy="128" r="6" fill="#fff"/>
+      </svg>
+    </div>
+    <h2><span class="letter">H</span> · Eclipse</h2>
+    <div class="tag">Eclipse with a thin electric corona. Dramatic, dark-mode native, strong circular mark.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#060b1a"/><circle cx="128" cy="128" r="92" fill="none" stroke="#60a5fa" stroke-width="10"/><circle cx="128" cy="128" r="78" fill="#05070d"/><circle cx="128" cy="128" r="14" fill="#bfdbfe"/></svg> 32 px</div>
+  </div>
+
+  <!-- I -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon I, retro amber badge">
+        <rect width="256" height="256" rx="56" fill="#2a0b0b"/>
+        <circle cx="128" cy="128" r="94" fill="#3b1010" stroke="#f59e0b" stroke-width="6"/>
+        <circle cx="128" cy="128" r="78" fill="none" stroke="#fbbf24" stroke-width="3" stroke-dasharray="2 10"/>
+        <path d="M128 56l18 54 54 18-54 18-18 54-18-54-54-18 54-18z" fill="#fbbf24"/>
+        <path d="M128 84l11 33 33 11-33 11-11 33-11-33-33-11 33-11z" fill="#7c2d12"/>
+        <path d="M44 128a84 84 0 0 1 168 0" fill="none" stroke="#fde68a" stroke-width="3"/>
+      </svg>
+    </div>
+    <h2><span class="letter">I</span> · Retro badge</h2>
+    <div class="tag">Screen-print amber badge on oxblood. Warm, distinctive, good for a creator-focused brand.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#2a0b0b"/><circle cx="128" cy="128" r="92" fill="#3b1010" stroke="#f59e0b" stroke-width="8"/><path d="M128 56l18 54 54 18-54 18-18 54-18-54-54-18 54-18z" fill="#fbbf24"/></svg> 32 px</div>
+  </div>
+
+  <!-- J -->
+  <div class="card">
+    <div class="art">
+      <svg viewBox="0 0 256 256" role="img" aria-label="Nova icon J, aurora glass orb">
+        <defs>
+          <radialGradient id="jOrb" cx=".35" cy=".3"><stop stop-color="#a7f3d0"/><stop offset=".35" stop-color="#22d3ee"/><stop offset=".72" stop-color="#3b82f6"/><stop offset="1" stop-color="#4c1d95"/></radialGradient>
+          <linearGradient id="jWave" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#6ee7b7"/><stop offset=".5" stop-color="#22d3ee"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
+        </defs>
+        <rect width="256" height="256" rx="56" fill="#040b16"/>
+        <circle cx="128" cy="128" r="84" fill="url(#jOrb)"/>
+        <path d="M44 154c28-26 52-26 84-8s56 18 84-8" fill="none" stroke="#ecfeff" stroke-width="7" stroke-linecap="round" opacity=".85"/>
+        <path d="M44 178c28-22 52-22 84-6s56 16 84-6" fill="none" stroke="#0e7490" stroke-width="5" stroke-linecap="round" opacity=".55"/>
+        <path d="M128 72l11 32 32 11-32 11-11 32-11-32-32-11 32-11z" fill="#fff"/>
+        <circle cx="96" cy="94" r="12" fill="#ecfeff" opacity=".55"/>
+      </svg>
+    </div>
+    <h2><span class="letter">J</span> · Aurora</h2>
+    <div class="tag">Glass aurora orb with a white star flare. Rich gradients; best for large sizes and marketing.</div>
+    <div class="mini"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#040b16"/><circle cx="128" cy="128" r="84" fill="#22d3ee"/><path d="M56 156c30-24 54-22 82-6s50 18 74-6" fill="none" stroke="#ecfeff" stroke-width="10" stroke-linecap="round"/><path d="M128 78l12 32 32 12-32 12-12 32-12-32-32-12 32-12z" fill="#fff"/></svg> 32 px</div>
+  </div>
+
+  </div>
+</body>
+</html>
