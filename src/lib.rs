@@ -51,6 +51,7 @@ pub mod media_tools;
 pub mod metadata;
 pub mod metadata_edit;
 pub mod mini_player;
+pub mod mouse_controls;
 pub mod mpv;
 pub mod mpv_log;
 pub mod mpv_options;
