@@ -73,6 +73,7 @@ pub mod torrent;
 pub mod track_model;
 pub mod ui_library;
 pub mod update_check;
+pub mod update_transport;
 pub mod url_prompt;
 pub mod video_adjust;
 pub mod window_state;
