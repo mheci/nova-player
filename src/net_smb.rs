@@ -68,7 +68,7 @@ pub fn normalize(path: &Path) -> Result<PathBuf, SmbError> {
     }
 }
 
-/// Build a display string without exposing SMB URL userinfo or query tokens.
+/// Build a display string without exposing SMB credentials, paths, or query tokens.
 pub fn display_source(path: &Path) -> String {
     let Some(text) = path.to_str() else {
         return path.display().to_string();
@@ -232,25 +232,19 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 fn redact_url(text: &str) -> String {
-    let Some((scheme, rest)) = text.split_once("://") else {
+    let Some((_, rest)) = text.split_once("://") else {
         return "<invalid SMB URL>".to_owned();
     };
     let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    let suffix = &rest[authority_end..];
-    let (host, credentials) = authority
-        .rsplit_once('@')
-        .map_or((authority, false), |(_, host)| (host, true));
-    let mut redacted = format!("{scheme}://");
-    if credentials {
-        redacted.push_str("<redacted>@");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if !valid_host(host) {
+        return "<invalid SMB URL>".to_owned();
     }
-    redacted.push_str(host);
-    if let Some(query) = suffix.find(['?', '#']) {
-        redacted.push_str(&suffix[..query]);
+    let suffix = &rest[authority_end..];
+    let mut redacted = format!("smb://{host}/…");
+    if suffix.contains(['?', '#']) {
         redacted.push_str("?<redacted>");
-    } else {
-        redacted.push_str(suffix);
     }
     redacted
 }
@@ -258,12 +252,14 @@ fn redact_url(text: &str) -> String {
 fn redact_unc_authority(text: &str) -> String {
     let rest = &text[2..];
     let host_end = rest.find(['/', '\\']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    if !host.contains('@') {
-        return text.to_owned();
+    let host = rest[..host_end]
+        .rsplit('@')
+        .next()
+        .unwrap_or(&rest[..host_end]);
+    if !valid_host(host) {
+        return "<invalid SMB source>".to_owned();
     }
-    let host = host.rsplit('@').next().unwrap_or(host);
-    format!(r"\\<redacted>@{host}{}", &rest[host_end..])
+    format!(r"\\{host}\…")
 }
 
 #[cfg(test)]
@@ -328,20 +324,23 @@ mod tests {
         assert!(!path.to_string_lossy().contains("alice"));
         assert_eq!(
             displayed("smb://alice:top-secret@server/share/Movie.mkv?token=secret"),
-            "smb://<redacted>@server/share/Movie.mkv?<redacted>"
+            "smb://server/…?<redacted>"
         );
         assert_eq!(
             displayed("smb://alice@server/share/Movie.mkv"),
-            "smb://<redacted>@server/share/Movie.mkv"
+            "smb://server/…"
         );
         assert_eq!(
             displayed("smb://alice:secret@evil@server/share?token=secret"),
-            "smb://<redacted>@server/share?<redacted>"
+            "smb://server/…?<redacted>"
         );
         assert_eq!(
             displayed(r"\\alice:secret@server\share\Movie.mkv"),
-            r"\\<redacted>@server\share\Movie.mkv"
+            r"\\server\…"
         );
+        assert_eq!(displayed(r"\\Server\Share\Movies\film.mkv"), r"\\Server\…");
+        assert_eq!(displayed("smb://alice:secret@server"), "smb://server/…");
+        assert_eq!(displayed("smb://alice:secret"), "<invalid SMB URL>");
         assert!(normalize(Path::new(r"\\alice:secret@server\share\Movie.mkv")).is_err());
 
         let error = normalize(Path::new("smb://alice:top-secret@bad host/share"))
@@ -349,6 +348,20 @@ mod tests {
             .to_string();
         assert!(!error.contains("alice"));
         assert!(!error.contains("top-secret"));
+    }
+
+    #[test]
+    fn display_redacts_punctuation_credentials_and_paths() {
+        for punctuation in [')', ']', '"', '\'', '`'] {
+            let source = format!(
+                "smb://alice:{punctuation}password@server/private/Movie.mkv?token={punctuation}secret"
+            );
+            let shown = displayed(&source);
+            assert_eq!(shown, "smb://server/…?<redacted>");
+            for secret in ["alice", "password", "private", "Movie.mkv", "secret"] {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+        }
     }
 
     #[test]
