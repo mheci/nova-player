@@ -102,6 +102,7 @@ pub mod proxy_config;
 pub mod runtime;
 pub mod scan_scheduler;
 pub mod screenshot_gallery;
+pub mod screenshot_service;
 pub mod settings;
 pub mod settings_editor;
 pub mod settings_migration;
