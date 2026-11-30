@@ -10,6 +10,7 @@ pub mod audio_device;
 pub mod credentials;
 pub mod desktop_core;
 pub mod diag;
+pub mod diagnostics_bundle;
 pub mod engine;
 pub mod gpui_app;
 pub mod keymap;
