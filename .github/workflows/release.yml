@@ -223,6 +223,7 @@ jobs:
         shell: pwsh
         env:
           NOVA_MUTE: "1"
+          RUST_TEST_THREADS: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           cargo fmt --all -- --check
