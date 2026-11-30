@@ -3,6 +3,12 @@
 //! This module is deliberately storage- and network-free: it turns a media
 //! filename and an optional Kodi-compatible NFO into a `LibraryItem`. Folder
 //! scanning, persistence and provider enrichment build on this model.
+//!
+//! [`parse_nfo`] and [`parse_nfo_text`] keep handling movie/episode sidecars.
+//! TV shows and seasons use separate entry points ([`parse_nfo_tvshow`],
+//! [`parse_nfo_season`]) so existing callers are unaffected. Embedded
+//! `<episode>` elements inside a `<tvshow>` are not expanded: use sibling
+//! `episodedetails` NFOs for episodes.
 
 use std::collections::HashSet;
 use std::fs;
@@ -18,6 +24,7 @@ const MAX_NFO_NODES: usize = 50_000;
 const MAX_NFO_DEPTH: usize = 64;
 const MAX_ARTWORK_DEPTH: usize = 32;
 const MAX_ARTWORK_NODES: usize = 4096;
+const MAX_NFO_LIST: usize = 512;
 const MAX_SEASON: u32 = 99;
 const MAX_EPISODE: u32 = 9999;
 
@@ -56,6 +63,54 @@ pub struct ParsedName {
 pub struct LocalNfo {
     pub kind: MediaKind,
     pub metadata: LocalMetadata,
+}
+
+/// One `<rating>` from a `<ratings>` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalNfoRating {
+    pub name: Option<String>,
+    pub value: f64,
+    pub max: f64,
+    pub default: bool,
+}
+
+/// One `<actor>` from an NFO.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNfoActor {
+    pub name: String,
+    pub role: Option<String>,
+    pub thumb: Option<String>,
+}
+
+/// Metadata parsed from a `<tvshow>` NFO.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalTvShow {
+    pub title: Option<String>,
+    pub original_title: Option<String>,
+    pub year: Option<u32>,
+    pub plot: Option<String>,
+    pub outline: Option<String>,
+    pub genres: Vec<String>,
+    pub ratings: Vec<LocalNfoRating>,
+    pub studio: Option<String>,
+    pub premiered: Option<String>,
+    pub status: Option<String>,
+    pub runtime_secs: Option<u64>,
+    pub artwork: Vec<PathBuf>,
+    pub provider_ids: Vec<(String, String)>,
+    /// Plain `<id>` values, matching `nfo_writer::TvShowNfo::ids`.
+    pub ids: Vec<String>,
+    pub actors: Vec<LocalNfoActor>,
+}
+
+/// Metadata parsed from a `<season>` NFO.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSeason {
+    /// Bounded by `MAX_SEASON`; accepts `<seasonnumber>` or `<season>`.
+    pub season: Option<u32>,
+    pub title: Option<String>,
+    pub plot: Option<String>,
+    pub artwork: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,41 +180,14 @@ pub fn parse_name(stem: &str) -> ParsedName {
 
 /// Parse a Kodi-compatible movie or episode NFO.
 pub fn parse_nfo(path: &Path) -> Result<LocalNfo, String> {
-    let mut text = String::new();
-    fs::File::open(path)
-        .and_then(|file| {
-            file.take(MAX_NFO_BYTES as u64 + 1)
-                .read_to_string(&mut text)
-        })
-        .map_err(|e| format!("{}: could not read NFO: {e}", path.display()))?;
-    if text.len() > MAX_NFO_BYTES {
-        return Err(format!(
-            "{}: NFO exceeds the {MAX_NFO_BYTES}-byte limit",
-            path.display()
-        ));
-    }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = read_nfo_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_nfo_text(text, base).map_err(|e| format!("{}: {e}", path.display()))
+    parse_nfo_text(&text, base).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Parse NFO text. Relative artwork is resolved against `base`.
 pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
-    if xml.len() > MAX_NFO_BYTES {
-        return Err(format!("NFO exceeds the {MAX_NFO_BYTES}-byte limit"));
-    }
-    let options = roxmltree::ParsingOptions {
-        nodes_limit: MAX_NFO_NODES as u32,
-        ..roxmltree::ParsingOptions::default()
-    };
-    let doc = Document::parse_with_options(xml, options).map_err(|error| {
-        if matches!(&error, roxmltree::Error::NodesLimitReached) {
-            format!("NFO exceeds the {MAX_NFO_NODES}-node limit")
-        } else {
-            format!("invalid NFO XML: {error}")
-        }
-    })?;
-    validate_nfo_tree(&doc)?;
+    let doc = parse_document(xml)?;
     let root = doc.root_element();
     let kind = match root.tag_name().name() {
         "movie" => MediaKind::Movie,
@@ -171,17 +199,8 @@ pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
         }
     };
 
-    let child_text = |name: &str| {
-        root.children()
-            .find(|node| node.is_element() && node.tag_name().name() == name)
-            .and_then(|node| node.text())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    let child_number = |name: &str| child_text(name).and_then(|text| parse_number(&text));
-    let raw_season = child_number("season");
-    let raw_episode = child_number("episode");
+    let raw_season = child_number(root, "season");
+    let raw_episode = child_number(root, "episode");
     let (season, episode) = match (raw_season, raw_episode) {
         (Some(season), Some(episode)) => {
             if season <= u64::from(MAX_SEASON) && episode <= u64::from(MAX_EPISODE) {
@@ -197,58 +216,82 @@ pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
     };
 
     let mut metadata = LocalMetadata {
-        title: child_text("title"),
-        show_title: child_text("showtitle"),
-        year: child_number("year").and_then(|value| u32::try_from(value).ok()),
+        title: child_text(root, "title"),
+        show_title: child_text(root, "showtitle"),
+        year: child_number(root, "year").and_then(|value| u32::try_from(value).ok()),
         season,
         episode,
-        plot: child_text("plot"),
-        genres: Vec::new(),
-        runtime_secs: child_text("runtime")
-            .and_then(|text| text.parse::<f64>().ok())
-            .and_then(|minutes| {
-                let seconds = (minutes * 60.0).round();
-                (seconds.is_finite() && seconds > 0.0 && seconds < u64::MAX as f64)
-                    .then_some(seconds as u64)
-            }),
+        plot: child_text(root, "plot"),
+        genres: collect_genres(root),
+        runtime_secs: runtime_secs(child_text(root, "runtime")),
         artwork: Vec::new(),
         provider_ids: Vec::new(),
     };
 
-    metadata.genres = root
-        .children()
-        .filter(|node| node.is_element() && node.tag_name().name() == "genre")
-        .filter_map(|node| node.text())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let mut genres = HashSet::new();
-    metadata.genres.retain(|genre| genres.insert(genre.clone()));
-
-    let mut artwork_nodes = 0usize;
-    for node in root.children().filter(|node| node.is_element()) {
-        match node.tag_name().name() {
-            "thumb" | "poster" | "fanart" => {
-                collect_artwork(node, base, &mut metadata.artwork, &mut artwork_nodes, 0)?;
-            }
-            "uniqueid" => {
-                let kind = node
-                    .attribute("type")
-                    .map(str::trim)
-                    .filter(|kind| !kind.is_empty())
-                    .unwrap_or("unknown");
-                if let Some(value) = node.text().map(str::trim).filter(|v| !v.is_empty()) {
-                    metadata
-                        .provider_ids
-                        .push((kind.to_owned(), value.to_owned()));
-                }
-            }
-            _ => {}
-        }
-    }
+    collect_uniqueids(root, &mut metadata.provider_ids);
+    collect_artwork_from(root, base, &mut metadata.artwork)?;
 
     Ok(LocalNfo { kind, metadata })
+}
+
+/// Parse a Kodi-compatible `<tvshow>` NFO.
+pub fn parse_nfo_tvshow(path: &Path) -> Result<LocalTvShow, String> {
+    let text = read_nfo_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_nfo_tvshow_text(&text, base).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Parse `<tvshow>` NFO text. Relative artwork is resolved against `base`.
+pub fn parse_nfo_tvshow_text(xml: &str, base: &Path) -> Result<LocalTvShow, String> {
+    let doc = parse_document(xml)?;
+    let root = doc.root_element();
+    require_root(root, "tvshow")?;
+
+    let mut show = LocalTvShow {
+        title: child_text(root, "title"),
+        original_title: child_text(root, "originaltitle"),
+        year: child_number(root, "year").and_then(|value| u32::try_from(value).ok()),
+        plot: child_text(root, "plot"),
+        outline: child_text(root, "outline"),
+        genres: collect_genres(root),
+        ratings: collect_ratings(root),
+        studio: child_text(root, "studio"),
+        premiered: child_text(root, "premiered"),
+        status: child_text(root, "status"),
+        runtime_secs: runtime_secs(child_text(root, "runtime")),
+        artwork: Vec::new(),
+        provider_ids: Vec::new(),
+        ids: child_texts(root, "id"),
+        actors: collect_actors(root),
+    };
+    collect_uniqueids(root, &mut show.provider_ids);
+    collect_artwork_from(root, base, &mut show.artwork)?;
+    Ok(show)
+}
+
+/// Parse a Kodi-compatible `<season>` NFO.
+pub fn parse_nfo_season(path: &Path) -> Result<LocalSeason, String> {
+    let text = read_nfo_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_nfo_season_text(&text, base).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Parse `<season>` NFO text. Relative artwork is resolved against `base`.
+pub fn parse_nfo_season_text(xml: &str, base: &Path) -> Result<LocalSeason, String> {
+    let doc = parse_document(xml)?;
+    let root = doc.root_element();
+    require_root(root, "season")?;
+
+    let mut season = LocalSeason {
+        season: child_number(root, "seasonnumber")
+            .or_else(|| child_number(root, "season"))
+            .and_then(|value| bounded_number(value, MAX_SEASON)),
+        title: child_text(root, "title"),
+        plot: child_text(root, "plot"),
+        artwork: Vec::new(),
+    };
+    collect_artwork_from(root, base, &mut season.artwork)?;
+    Ok(season)
 }
 
 /// Build one item from a media path and an optional sibling `.nfo`.
@@ -318,6 +361,174 @@ fn merge_metadata(target: &mut LocalMetadata, source: LocalMetadata) {
     if !source.provider_ids.is_empty() {
         target.provider_ids = source.provider_ids;
     }
+}
+
+fn read_nfo_file(path: &Path) -> Result<String, String> {
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_NFO_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|e| format!("could not read NFO: {e}"))?;
+    if text.len() > MAX_NFO_BYTES {
+        return Err(format!("NFO exceeds the {MAX_NFO_BYTES}-byte limit"));
+    }
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+}
+
+fn parse_document(xml: &str) -> Result<Document<'_>, String> {
+    if xml.len() > MAX_NFO_BYTES {
+        return Err(format!("NFO exceeds the {MAX_NFO_BYTES}-byte limit"));
+    }
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: MAX_NFO_NODES as u32,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let doc = Document::parse_with_options(xml, options).map_err(|error| {
+        if matches!(&error, roxmltree::Error::NodesLimitReached) {
+            format!("NFO exceeds the {MAX_NFO_NODES}-node limit")
+        } else {
+            format!("invalid NFO XML: {error}")
+        }
+    })?;
+    validate_nfo_tree(&doc)?;
+    Ok(doc)
+}
+
+fn require_root(root: roxmltree::Node<'_, '_>, expected: &str) -> Result<(), String> {
+    let found = root.tag_name().name();
+    if found == expected {
+        Ok(())
+    } else {
+        Err(format!("expected <{expected}> root, found <{found}>"))
+    }
+}
+
+fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    node.children()
+        .find(|child| child.is_element() && child.tag_name().name() == name)
+        .and_then(|child| child.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn child_number(node: roxmltree::Node<'_, '_>, name: &str) -> Option<u64> {
+    child_text(node, name).and_then(|text| parse_number(&text))
+}
+
+fn runtime_secs(text: Option<String>) -> Option<u64> {
+    text?.parse::<f64>().ok().and_then(|minutes| {
+        let seconds = (minutes * 60.0).round();
+        (seconds.is_finite() && seconds > 0.0 && seconds < u64::MAX as f64)
+            .then_some(seconds as u64)
+    })
+}
+
+fn child_texts(node: roxmltree::Node<'_, '_>, name: &str) -> Vec<String> {
+    node.children()
+        .filter(|child| child.is_element() && child.tag_name().name() == name)
+        .filter_map(|child| child.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn collect_genres(node: roxmltree::Node<'_, '_>) -> Vec<String> {
+    let mut genres = child_texts(node, "genre");
+    let mut seen = HashSet::new();
+    genres.retain(|genre| seen.insert(genre.clone()));
+    genres
+}
+
+fn collect_uniqueids(node: roxmltree::Node<'_, '_>, out: &mut Vec<(String, String)>) {
+    for child in node
+        .children()
+        .filter(|child| child.is_element() && child.tag_name().name() == "uniqueid")
+    {
+        let kind = child
+            .attribute("type")
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or("unknown");
+        if let Some(value) = child
+            .text()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            out.push((kind.to_owned(), value.to_owned()));
+        }
+    }
+}
+
+fn collect_artwork_from(
+    node: roxmltree::Node<'_, '_>,
+    base: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut visited = 0usize;
+    for child in node.children().filter(|child| child.is_element()) {
+        match child.tag_name().name() {
+            "thumb" | "poster" | "fanart" => {
+                collect_artwork(child, base, out, &mut visited, 0)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_ratings(node: roxmltree::Node<'_, '_>) -> Vec<LocalNfoRating> {
+    let Some(block) = node
+        .children()
+        .find(|child| child.is_element() && child.tag_name().name() == "ratings")
+    else {
+        return Vec::new();
+    };
+    block
+        .children()
+        .filter(|child| child.is_element() && child.tag_name().name() == "rating")
+        .take(MAX_NFO_LIST)
+        .filter_map(|rating| {
+            let value = rating.text().map(str::trim)?.parse::<f64>().ok()?;
+            let max = rating
+                .attribute("max")
+                .and_then(|max| max.trim().parse::<f64>().ok())
+                .filter(|max| max.is_finite() && *max > 0.0)
+                .unwrap_or(10.0);
+            if !value.is_finite() || value < 0.0 || value > max {
+                return None;
+            }
+            Some(LocalNfoRating {
+                name: rating
+                    .attribute("name")
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                value,
+                max,
+                default: rating.attribute("default").is_some_and(|value| {
+                    value.trim().eq_ignore_ascii_case("true") || value.trim() == "1"
+                }),
+            })
+        })
+        .collect()
+}
+
+fn collect_actors(node: roxmltree::Node<'_, '_>) -> Vec<LocalNfoActor> {
+    node.children()
+        .filter(|child| child.is_element() && child.tag_name().name() == "actor")
+        .take(MAX_NFO_LIST)
+        .filter_map(|actor| {
+            Some(LocalNfoActor {
+                name: child_text(actor, "name")?,
+                role: child_text(actor, "role"),
+                thumb: child_text(actor, "thumb"),
+            })
+        })
+        .collect()
 }
 
 fn validate_nfo_tree(doc: &Document<'_>) -> Result<(), String> {
@@ -844,6 +1055,228 @@ mod tests {
 
         assert!(parse_nfo_text("<tvshow><title>x</title></tvshow>", Path::new(".")).is_err());
         assert!(parse_nfo_text("<movie>", Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn parses_tvshow_nfo_with_ids_artwork_ratings_and_actors() {
+        let nfo = r#"
+            <tvshow>
+              <title>Severance &amp; Friends</title>
+              <originaltitle>Severance (original)</originaltitle>
+              <year>2022</year>
+              <plot> Lumon &amp; the &lt; 12 &gt; 7 puzzle. </plot>
+              <outline>Office mystery</outline>
+              <genre>Drama</genre>
+              <genre>Thriller</genre>
+              <genre>Drama</genre>
+              <ratings>
+                <rating name="imdb" max="10" default="true">8.7</rating>
+                <rating name="custom" max="5">4</rating>
+                <rating name="bad" max="5">9</rating>
+              </ratings>
+              <studio>Apple TV+</studio>
+              <premiered>2022-02-18</premiered>
+              <status>Continuing</status>
+              <runtime>50</runtime>
+              <id>tt11280740</id>
+              <uniqueid type="tvdb">403581</uniqueid>
+              <uniqueid type=" ">unknown-id</uniqueid>
+              <thumb>poster.jpg</thumb>
+              <poster>art/cover.jpg</poster>
+              <fanart><thumb>fanart.jpg</thumb><thumb>HTTPS://example.invalid/skip.jpg</thumb></fanart>
+              <actor><name>Pat &lt;Adam&gt;</name><role>Mark</role><thumb>mark.jpg</thumb></actor>
+              <actor><name>No Role</name></actor>
+            </tvshow>
+        "#;
+        let base = Path::new(r"C:\library\Severance");
+        let show = parse_nfo_tvshow_text(nfo, base).unwrap();
+        assert_eq!(show.title.as_deref(), Some("Severance & Friends"));
+        assert_eq!(show.original_title.as_deref(), Some("Severance (original)"));
+        assert_eq!(show.year, Some(2022));
+        assert_eq!(show.plot.as_deref(), Some("Lumon & the < 12 > 7 puzzle."));
+        assert_eq!(show.outline.as_deref(), Some("Office mystery"));
+        assert_eq!(show.genres, vec!["Drama", "Thriller"]);
+        assert_eq!(show.studio.as_deref(), Some("Apple TV+"));
+        assert_eq!(show.premiered.as_deref(), Some("2022-02-18"));
+        assert_eq!(show.status.as_deref(), Some("Continuing"));
+        assert_eq!(show.runtime_secs, Some(3000));
+        assert_eq!(show.ids, vec!["tt11280740"]);
+        assert_eq!(
+            show.provider_ids,
+            vec![
+                ("tvdb".to_owned(), "403581".to_owned()),
+                ("unknown".to_owned(), "unknown-id".to_owned()),
+            ]
+        );
+        assert_eq!(
+            show.artwork,
+            vec![
+                base.join("poster.jpg"),
+                base.join("art/cover.jpg"),
+                base.join("fanart.jpg"),
+            ]
+        );
+        assert_eq!(
+            show.ratings,
+            vec![
+                LocalNfoRating {
+                    name: Some("imdb".into()),
+                    value: 8.7,
+                    max: 10.0,
+                    default: true,
+                },
+                LocalNfoRating {
+                    name: Some("custom".into()),
+                    value: 4.0,
+                    max: 5.0,
+                    default: false,
+                },
+            ]
+        );
+        assert_eq!(
+            show.actors,
+            vec![
+                LocalNfoActor {
+                    name: "Pat <Adam>".into(),
+                    role: Some("Mark".into()),
+                    thumb: Some("mark.jpg".into()),
+                },
+                LocalNfoActor {
+                    name: "No Role".into(),
+                    role: None,
+                    thumb: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_season_nfo_with_bounds_and_artwork() {
+        let nfo = r#"
+            <season>
+              <seasonnumber>2</seasonnumber>
+              <title>Season 2</title>
+              <plot>  More trouble.  </plot>
+              <thumb>season2.jpg</thumb>
+              <fanart><thumb>art/fanart.jpg</thumb></fanart>
+            </season>
+        "#;
+        let season = parse_nfo_season_text(nfo, Path::new("library")).unwrap();
+        assert_eq!(season.season, Some(2));
+        assert_eq!(season.title.as_deref(), Some("Season 2"));
+        assert_eq!(season.plot.as_deref(), Some("More trouble."));
+        assert_eq!(
+            season.artwork,
+            vec![
+                Path::new("library").join("season2.jpg"),
+                Path::new("library").join("art/fanart.jpg"),
+            ]
+        );
+
+        let alias =
+            parse_nfo_season_text("<season><season>7</season></season>", Path::new(".")).unwrap();
+        assert_eq!(alias.season, Some(7));
+        for out_of_bounds in ["100", "9999"] {
+            let xml = format!("<season><seasonnumber>{out_of_bounds}</seasonnumber></season>");
+            let parsed = parse_nfo_season_text(&xml, Path::new(".")).unwrap();
+            assert_eq!(parsed.season, None, "season {out_of_bounds}");
+        }
+        let incomplete = parse_nfo_season_text(
+            r#"<season><season>1</season><seasonnumber>9</seasonnumber></season>"#,
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(incomplete.season, Some(9));
+    }
+
+    #[test]
+    fn tvshow_and_season_missing_fields_are_empty_and_roots_are_checked() {
+        let show = parse_nfo_tvshow_text("<tvshow />", Path::new(".")).unwrap();
+        assert_eq!(show, LocalTvShow::default());
+        let season = parse_nfo_season_text("<season />", Path::new(".")).unwrap();
+        assert_eq!(season, LocalSeason::default());
+
+        for (xml, expected) in [
+            ("<movie><title>x</title></movie>", "expected <tvshow>"),
+            ("<season />", "expected <tvshow>"),
+            ("<tvshow", "invalid NFO XML"),
+        ] {
+            assert!(parse_nfo_tvshow_text(xml, Path::new("."))
+                .unwrap_err()
+                .contains(expected));
+        }
+        for (xml, expected) in [
+            ("<episodedetails />", "expected <season>"),
+            ("<tvshow />", "expected <season>"),
+            ("<season", "invalid NFO XML"),
+        ] {
+            assert!(parse_nfo_season_text(xml, Path::new("."))
+                .unwrap_err()
+                .contains(expected));
+        }
+        assert!(parse_nfo_text("<season />", Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn tvshow_and_season_share_size_node_depth_and_artwork_caps() {
+        let temp = TempDir::new("tvshow-limits");
+        let path = temp.0.join("tvshow.nfo");
+        fs::write(&path, vec![b'x'; MAX_NFO_BYTES + 1]).unwrap();
+        assert!(parse_nfo_tvshow(&path)
+            .unwrap_err()
+            .contains(&format!("{MAX_NFO_BYTES}-byte")));
+        fs::write(
+            &path,
+            format!("<tvshow>{}</tvshow>", "<x/>".repeat(MAX_NFO_NODES)),
+        )
+        .unwrap();
+        assert!(parse_nfo_tvshow(&path).unwrap_err().contains("node limit"));
+
+        let deep = format!(
+            "<tvshow>{}<title>x</title>{}</tvshow>",
+            "<x>".repeat(MAX_NFO_DEPTH + 1),
+            "</x>".repeat(MAX_NFO_DEPTH + 1)
+        );
+        assert!(parse_nfo_tvshow_text(&deep, Path::new("."))
+            .unwrap_err()
+            .contains("depth limit"));
+        let deep_season = format!(
+            "<season>{}<title>x</title>{}</season>",
+            "<x>".repeat(MAX_NFO_DEPTH + 1),
+            "</x>".repeat(MAX_NFO_DEPTH + 1)
+        );
+        assert!(parse_nfo_season_text(&deep_season, Path::new("."))
+            .unwrap_err()
+            .contains("depth limit"));
+
+        let wide = format!(
+            "<tvshow><fanart>{}</fanart></tvshow>",
+            "<thumb>art.jpg</thumb>".repeat(MAX_ARTWORK_NODES)
+        );
+        assert!(parse_nfo_tvshow_text(&wide, Path::new("."))
+            .unwrap_err()
+            .contains("artwork traversal"));
+        let wide_season = format!(
+            "<season><fanart>{}</fanart></season>",
+            "<thumb>art.jpg</thumb>".repeat(MAX_ARTWORK_NODES)
+        );
+        assert!(parse_nfo_season_text(&wide_season, Path::new("."))
+            .unwrap_err()
+            .contains("artwork traversal"));
+    }
+
+    #[test]
+    fn embedded_tvshow_episodes_are_ignored() {
+        let nfo = r#"
+            <tvshow>
+              <title>Severance</title>
+              <episode><title>Pilot</title><season>1</season><episode>1</episode></episode>
+              <episode><title>Half Loop</title><season>1</season><episode>2</episode></episode>
+            </tvshow>
+        "#;
+        let show = parse_nfo_tvshow_text(nfo, Path::new(".")).unwrap();
+        assert_eq!(show.title.as_deref(), Some("Severance"));
+        assert!(show.artwork.is_empty());
     }
 
     #[test]
