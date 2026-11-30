@@ -664,48 +664,34 @@ mod tests {
         seeded_db(&temp, "movie");
         let maintenance = LibraryMaintenance::open_existing(temp.path()).unwrap();
         let report = maintenance.schema_version().unwrap();
+        let supported = MIGRATIONS.len() as i64;
+        assert_eq!(supported, SCHEMA_VERSION);
         assert_eq!(report.current, SCHEMA_VERSION);
         assert_eq!(report.supported, SCHEMA_VERSION);
         assert!(!report.is_future());
-        assert_eq!(
-            maintenance.migration_plan().unwrap(),
-            vec![
-                MigrationStep {
-                    version: 1,
-                    action: MigrationAction::Noop,
-                },
-                MigrationStep {
-                    version: 2,
-                    action: MigrationAction::Noop,
-                },
-            ]
-        );
+        let noops: Vec<_> = (1..=supported)
+            .map(|version| MigrationStep {
+                version,
+                action: MigrationAction::Noop,
+            })
+            .collect();
+        assert_eq!(maintenance.migration_plan().unwrap(), noops);
 
         drop(maintenance);
+        let future = SCHEMA_VERSION + 1;
         let connection = Connection::open(temp.path()).unwrap();
         connection
-            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .pragma_update(None, "user_version", future)
             .unwrap();
         drop(connection);
         let maintenance = LibraryMaintenance::open_existing(temp.path()).unwrap();
         assert!(maintenance.schema_version().unwrap().is_future());
-        assert_eq!(
-            maintenance.migration_plan().unwrap(),
-            vec![
-                MigrationStep {
-                    version: 1,
-                    action: MigrationAction::Noop,
-                },
-                MigrationStep {
-                    version: 2,
-                    action: MigrationAction::Noop,
-                },
-                MigrationStep {
-                    version: 3,
-                    action: MigrationAction::Future,
-                },
-            ]
-        );
+        let mut expected = noops;
+        expected.push(MigrationStep {
+            version: future,
+            action: MigrationAction::Future,
+        });
+        assert_eq!(maintenance.migration_plan().unwrap(), expected);
     }
 
     #[test]
