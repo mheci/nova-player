@@ -25,6 +25,7 @@ use crate::desktop_core::{self, OpenRequest};
 use crate::engine::{TrackSelection, VideoFrame};
 use crate::keymap::Action as KeymapAction;
 use crate::library::{self, LocalMetadata, MediaKind};
+use crate::library_collections::CollectionLibrary;
 use crate::library_sources::{SourceDraft, SourceList};
 use crate::library_ui::BrowserItem;
 use crate::library_worker::{
@@ -47,6 +48,7 @@ use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
 use crate::single_instance::{self, Instance};
+use crate::smart_playlists::{self, SmartItem, SmartPlaylist, WatchMetadata};
 use crate::smtc::Smtc;
 use crate::subs;
 use crate::subtitle_service::{self, Candidate};
@@ -55,6 +57,7 @@ use crate::torrent::{self, TorrentServer, TorrentStream};
 use crate::track_model::SubtitleChoice;
 use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
 use crate::ui_ass::{self, AssOverlay};
+use crate::ui_collections::{CollectionsEvent, CollectionsView};
 use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
 use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
 use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
@@ -66,6 +69,7 @@ use crate::ui_osd::OsdView;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
 use crate::ui_provider_config::{ProviderConfigView, ProviderEvent};
 use crate::ui_settings::{SettingsEvent, SettingsView};
+use crate::ui_smart_rules::{PreviewCounts, SmartRuleEvent, SmartRulesView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView};
 use crate::video_adjust::MpvAdjustments;
 use crate::watch_state_ui::WatchEntry;
@@ -262,6 +266,14 @@ fn persisted_source_paths(list: &SourceList) -> Vec<PathBuf> {
         .filter(|source| source.enabled)
         .map(|source| source.path.clone())
         .collect()
+}
+
+fn preview_counts(preview: &smart_playlists::Preview) -> PreviewCounts {
+    PreviewCounts {
+        total: preview.total,
+        matched: preview.matched,
+        returned: preview.returned,
+    }
 }
 
 /// Translate the sanitised editor plan into the sidecar model. Kept pure so the
@@ -465,6 +477,11 @@ pub struct GpuiPlayer {
     provider_view: Entity<ProviderConfigView>,
     provider_config: ProviderConfig,
     show_providers: bool,
+    collections_view: Entity<CollectionsView>,
+    collection_library: CollectionLibrary,
+    show_collections: bool,
+    smart_rules_view: Entity<SmartRulesView>,
+    show_smart_rules: bool,
     show_help: bool,
     notice: Option<SharedString>,
     volume_drag: bool,
@@ -543,6 +560,13 @@ impl GpuiPlayer {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
         let provider_view = cx.new(|_| ProviderConfigView::new(&provider_config));
+        let collection_library: CollectionLibrary = settings
+            .extras
+            .get("collections")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let collections_view = cx.new(|_| CollectionsView::new());
+        let smart_rules_view = cx.new(|_| SmartRulesView::new(SmartPlaylist::default()));
         let metadata_view = cx.new(|_| MetadataEditView::new(LocalMetadata::default(), 0));
         let keymap = settings.keymap();
         let osd = cx.new(|_| OsdView::new());
@@ -611,6 +635,11 @@ impl GpuiPlayer {
             provider_view,
             provider_config,
             show_providers: false,
+            collections_view,
+            collection_library,
+            show_collections: false,
+            smart_rules_view,
+            show_smart_rules: false,
             show_help: false,
             notice: None,
             volume_drag: false,
@@ -1472,6 +1501,8 @@ impl GpuiPlayer {
                 self.show_sources = false;
                 self.show_metadata = false;
                 self.show_providers = false;
+                self.show_collections = false;
+                self.show_smart_rules = false;
                 self.close_menus();
             }
             KeymapAction::Screenshot => self.screenshot(cx),
@@ -2398,6 +2429,245 @@ impl GpuiPlayer {
                     self.notice = Some("Provider configuration saved".into());
                 }
                 ProviderEvent::Close => self.show_providers = false,
+            }
+        }
+    }
+
+    // ---- collections and smart playlists ------------------------------------
+
+    fn library_browser_items(&self) -> Vec<BrowserItem> {
+        self.watch_entries
+            .iter()
+            .filter_map(|entry| {
+                let path = PathBuf::from(&entry.key);
+                let item = library::local_item(&path).ok()?;
+                let watched = self
+                    .library_watched
+                    .get(&path)
+                    .copied()
+                    .unwrap_or(entry.completed);
+                Some(BrowserItem::new(
+                    item,
+                    watched,
+                    (entry.last_played_at > 0).then_some(entry.last_played_at as u64),
+                ))
+            })
+            .collect()
+    }
+
+    fn smart_library_items(&self) -> Vec<SmartItem> {
+        self.watch_entries
+            .iter()
+            .filter_map(|entry| {
+                let item = library::local_item(Path::new(&entry.key)).ok()?;
+                Some(SmartItem::from_library(
+                    &item,
+                    WatchMetadata {
+                        watched: self
+                            .library_watched
+                            .get(&PathBuf::from(&entry.key))
+                            .copied()
+                            .unwrap_or(entry.completed),
+                        last_played: (entry.last_played_at > 0).then_some(entry.last_played_at),
+                        ..WatchMetadata::default()
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn save_collection_library(&mut self) {
+        match serde_json::to_value(&self.collection_library) {
+            Ok(value) => {
+                self.settings.extras.insert("collections".into(), value);
+                self.settings.save();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not persist collections: {error}").into());
+            }
+        }
+    }
+
+    fn feed_collections(&mut self, cx: &mut Context<Self>) {
+        let collections = self.collection_library.collections().to_vec();
+        let items = self.library_browser_items();
+        let selected = self.collections_view.read(cx).selected_collection();
+        let members = selected
+            .and_then(|id| self.collection_library.get(id))
+            .map(|collection| collection.items.clone())
+            .unwrap_or_default();
+        self.collections_view.update(cx, |view, cx| {
+            view.set_collections(collections);
+            view.set_library_items(items);
+            if let Some(id) = selected {
+                view.select(id);
+                view.set_collection_items(id, members);
+            }
+            cx.notify();
+        });
+    }
+
+    fn open_collections(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.library_enabled {
+            self.notice = Some("Library is disabled in settings.".into());
+            return;
+        }
+        self.feed_collections(cx);
+        self.show_collections = true;
+        self.show_queue = false;
+        cx.notify();
+    }
+
+    fn drain_collections_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.collections_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                CollectionsEvent::Create(name) => {
+                    match self.collection_library.create(&name, "", "", "") {
+                        Ok(id) => {
+                            self.save_collection_library();
+                            self.feed_collections(cx);
+                            self.collections_view.update(cx, |view, _| view.select(id));
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                CollectionsEvent::Rename { id, name } => {
+                    if let Err(error) = self.collection_library.rename(id, &name) {
+                        self.error = Some(error.into());
+                    } else {
+                        self.save_collection_library();
+                        self.feed_collections(cx);
+                    }
+                }
+                CollectionsEvent::Delete(id) => {
+                    self.collection_library.delete(id);
+                    self.save_collection_library();
+                    self.feed_collections(cx);
+                }
+                CollectionsEvent::Duplicate(id) => match self.collection_library.duplicate(id) {
+                    Ok(_) => {
+                        self.save_collection_library();
+                        self.feed_collections(cx);
+                    }
+                    Err(error) => self.error = Some(error.into()),
+                },
+                CollectionsEvent::Select(id) => {
+                    let members = self
+                        .collection_library
+                        .get(id)
+                        .map(|collection| collection.items.clone())
+                        .unwrap_or_default();
+                    self.collections_view.update(cx, |view, cx| {
+                        view.set_collection_items(id, members);
+                        cx.notify();
+                    });
+                }
+                CollectionsEvent::AddItems { collection, paths } => {
+                    for path in &paths {
+                        if let Err(error) = self.collection_library.add_item(collection, path) {
+                            self.error = Some(error.into());
+                            break;
+                        }
+                    }
+                    self.save_collection_library();
+                    self.feed_collections(cx);
+                }
+                CollectionsEvent::RemoveItems { collection, paths } => {
+                    for path in &paths {
+                        self.collection_library.remove_item(collection, path);
+                    }
+                    self.save_collection_library();
+                    self.feed_collections(cx);
+                }
+                CollectionsEvent::Reorder {
+                    collection,
+                    from,
+                    to,
+                } => {
+                    if let Err(error) = self.collection_library.reorder_item(collection, from, to) {
+                        self.error = Some(error.into());
+                    } else {
+                        self.save_collection_library();
+                        self.feed_collections(cx);
+                    }
+                }
+                CollectionsEvent::Play(paths) => {
+                    if !paths.is_empty() {
+                        self.start_queue(paths);
+                        self.show_collections = false;
+                    }
+                }
+                CollectionsEvent::Close => self.show_collections = false,
+            }
+        }
+    }
+
+    fn saved_smart_playlists(&self) -> Vec<SmartPlaylist> {
+        self.settings
+            .extras
+            .get("smart_playlists")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_smart_playlist(&mut self, definition: SmartPlaylist) {
+        let mut all = self.saved_smart_playlists();
+        all.retain(|saved| saved.name != definition.name);
+        all.push(definition);
+        match serde_json::to_value(all) {
+            Ok(value) => {
+                self.settings.extras.insert("smart_playlists".into(), value);
+                self.settings.save();
+                self.notice = Some("Smart playlist saved".into());
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not persist smart playlist: {error}").into());
+            }
+        }
+    }
+
+    fn open_smart_rules(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.library_enabled {
+            self.notice = Some("Library is disabled in settings.".into());
+            return;
+        }
+        let definition = self
+            .saved_smart_playlists()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        self.smart_rules_view.update(cx, |view, cx| {
+            view.set_definition(definition);
+            cx.notify();
+        });
+        self.show_smart_rules = true;
+        self.show_queue = false;
+        cx.notify();
+    }
+
+    fn drain_smart_rule_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.smart_rules_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SmartRuleEvent::Save(definition) => self.save_smart_playlist(definition),
+                SmartRuleEvent::Preview(definition) => {
+                    let items = self.smart_library_items();
+                    match smart_playlists::preview(&items, &definition) {
+                        Ok(result) => self.smart_rules_view.update(cx, |view, cx| {
+                            view.set_preview(Some(preview_counts(&result)));
+                            cx.notify();
+                        }),
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                SmartRuleEvent::Close => self.show_smart_rules = false,
+                SmartRuleEvent::AddRule(_)
+                | SmartRuleEvent::RemoveRule(_)
+                | SmartRuleEvent::UpdateRule { .. }
+                | SmartRuleEvent::SetMatchMode(_)
+                | SmartRuleEvent::SetSort { .. }
+                | SmartRuleEvent::SetLimit(_) => {}
             }
         }
     }
@@ -3368,6 +3638,20 @@ impl GpuiPlayer {
             self.drain_provider_events(cx);
             return true;
         }
+        if self.show_collections {
+            let _ = self
+                .collections_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_collections_events(cx);
+            return true;
+        }
+        if self.show_smart_rules {
+            let _ = self
+                .smart_rules_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_smart_rule_events(cx);
+            return true;
+        }
         false
     }
 
@@ -3912,6 +4196,26 @@ impl GpuiPlayer {
                                 this.show_queue = false;
                                 cx.notify();
                             }
+                            this.open_menu = None;
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-collections",
+                        ICON_BLANK,
+                        "Collections...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_collections(cx);
+                            this.open_menu = None;
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-smart-rules",
+                        ICON_BLANK,
+                        "Smart playlists...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_smart_rules(cx);
                             this.open_menu = None;
                         }),
                     ))
@@ -5435,6 +5739,8 @@ impl Render for GpuiPlayer {
         self.drain_sources_events(cx);
         self.drain_metadata_events(cx);
         self.drain_provider_events(cx);
+        self.drain_collections_events(cx);
+        self.drain_smart_rule_events(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
             window.request_animation_frame();
@@ -5599,6 +5905,8 @@ impl Render for GpuiPlayer {
             || self.show_sources
             || self.show_metadata
             || self.show_providers
+            || self.show_collections
+            || self.show_smart_rules
             || self.show_settings
             || self.show_help
             || self.show_media_info
@@ -5766,6 +6074,12 @@ impl Render for GpuiPlayer {
                     })
                     .when(self.show_providers, |this| {
                         this.child(centered_modal(self.provider_view.clone(), 720.0, 0.82))
+                    })
+                    .when(self.show_collections, |this| {
+                        this.child(centered_modal(self.collections_view.clone(), 900.0, 0.86))
+                    })
+                    .when(self.show_smart_rules, |this| {
+                        this.child(centered_modal(self.smart_rules_view.clone(), 760.0, 0.86))
                     })
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
@@ -6322,6 +6636,24 @@ mod shell_tests {
         assert_eq!(nfo.ratings.len(), 1);
         assert_eq!(nfo.posters, ["poster.jpg"]);
         assert_eq!(nfo.season, Some(1));
+    }
+
+    #[test]
+    fn smart_preview_counts_keep_evaluator_totals() {
+        let preview = smart_playlists::Preview {
+            total: 12,
+            matched: 7,
+            returned: 5,
+            per_rule: Vec::new(),
+        };
+        assert_eq!(
+            preview_counts(&preview),
+            PreviewCounts {
+                total: 12,
+                matched: 7,
+                returned: 5,
+            }
+        );
     }
 
     #[test]
