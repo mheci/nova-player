@@ -118,7 +118,7 @@ For subtitle drag/drop, pass the `.srt`/`.vtt` file to `Manual-Drag` while video
 ## Outputs and exit codes
 
 - `tools/qa/report.md` — summary, environment, build/cleanup/config-restoration evidence and per-case results.
-- `tools/qa/reports/<timestamp>.md|json` — immutable per-run archive of the same evidence.
+- `tools/qa/reports/<timestamp>.md|json` - immutable per-run archive of the same evidence. This directory is generated locally and ignored by git; commit only the summary (`QA-REPORT.md`) and matrix when evidence must be retained.
 - `tools/qa/run.json` — machine-readable results, screenshot paths, monitor/window metadata and config hashes.
 - `tools/qa/shots/<timestamp>/` — PNGs named with timestamp, `DISPLAY2`, backend and case label.
 - `tools/qa/state/<timestamp>/` — temporary config backup; removed after verified restoration.

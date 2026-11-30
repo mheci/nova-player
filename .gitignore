@@ -2,9 +2,11 @@
 /dist
 /vendor
 
-# Generated QA artifacts (large screenshots/logs)
+# Generated QA artifacts (large screenshots/logs/reports)
 /tools/qa/shots/
 /tools/qa/headless/logs/
+/tools/qa/reports/
+/tools/qa/state/
 /tools/qa/report.md
 /tools/qa/run.json
 *.log
