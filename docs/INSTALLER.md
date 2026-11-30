@@ -83,6 +83,10 @@ install were used. The release is
   stream URL.
 - Silent uninstall succeeded (exit 0): the install directory was removed and
   `%APPDATA%\nova-player` settings were preserved.
+- The default `tools\test-installer.ps1` smoke test passed on 2026-11-30: 42
+  files, all bundled tool executables, x64 GUI PE subsystem 2, the pinned rqbit
+  hash, unchanged `.m3u`/`.m3u8` registry values, preserved settings and complete
+  uninstall. The opt-in association and GUI launch paths were not run.
 - Not verified: per-machine/admin install, file-association/default-app
   dialogs, context-menu behavior, reboot/upgrade paths and SmartScreen/signing.
   Those require a disposable VM or human confirmation.
@@ -313,6 +317,51 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tools\install-portable.ps1 -Uninst
 Add `-RemoveSettings` to the portable command only if you want to delete
 `%APPDATA%\nova-player` too. See [INSTALL.md](INSTALL.md) for the portable
 workflow.
+
+## Installer smoke test
+
+Run the reusable per-user install/uninstall check against a built Setup:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\test-installer.ps1 -Setup .\dist\NovaPlayer-Setup-0.2.0.exe -ExpectedVersion 0.2.0
+```
+
+`-Setup` is mandatory and `-ExpectedVersion` is optional. The expected version
+must be numeric. The script checks it against the Setup and uninstall registry
+metadata, and against the installed app when version metadata is embedded.
+
+The default run selects exactly `/TASKS=bundledtools`. It prints the Setup
+SHA256, requires exit 0, accepts 38-50 installed files around the v0.2.0 count
+of 42, checks FFmpeg/ffprobe, mpv, yt-dlp and rqbit, verifies the app is an x64
+GUI PE, and compares rqbit with the pinned v0.2.0 SHA256 recorded above. Update
+`$script:PinnedRqbitSha256` when a release intentionally ships a different
+verified rqbit binary.
+
+Nova Player has no `--help` mode. Passing `--help` would open the GUI, so the
+script never uses it. Add `-Launch` only when a display check is wanted. It
+requires `DISPLAY2`, moves the window there, waits for a `Nova Player` title,
+and closes only the process it started. The launched app uses isolated
+`APPDATA` and `LOCALAPPDATA` directories under the test temp folder.
+
+Association writes are also opt-in:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\test-installer.ps1 -Setup .\dist\NovaPlayer-Setup-0.2.0.exe -ExpectedVersion 0.2.0 -Associate
+```
+
+Without `-Associate`, the test snapshots the `.m3u` and `.m3u8` Nova registry
+values and requires them to remain unchanged. With `-Associate`, it selects
+`bundledtools,associate`, verifies both `OpenWithProgids` entries and capability
+mappings, then requires the uninstaller to remove them. This mode writes real
+HKCU association registrations and refuses to run if Nova is already
+registered.
+
+The test refuses to start while Nova Player is running or while a Nova Player
+installation is registered. It backs up `%APPDATA%\nova-player`, verifies that
+uninstall preserves it, and restores the backup if the installer changes it.
+It runs `unins000.exe`, checks removal of
+the install directory and uninstall entry, and removes its temp folder on
+success and failure. No test artifacts are written to the repository.
 
 ## Signing and limitations
 
