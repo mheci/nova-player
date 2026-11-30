@@ -567,6 +567,10 @@ impl Gallery {
         &self.root
     }
 
+    pub fn trash_dir(&self) -> &Path {
+        &self.trash
+    }
+
     pub fn error(&self) -> Option<&GalleryError> {
         self.error.as_ref()
     }
