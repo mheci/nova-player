@@ -16,13 +16,16 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint,
+    ReleaseDC, HDC, LOGPIXELSX, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, COPYDATASTRUCT,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+use crate::window_state::MonitorInfo;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -31,15 +34,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, GetClassNameW,
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, IsZoomed, LoadImageW, SendMessageTimeoutW, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_COPYDATA, WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_THICKFRAME, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumChildWindows, EnumWindows,
+    GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, LoadIconW, LoadImageW,
+    SendMessageTimeoutW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HICON, HTTRANSPARENT, ICON_BIG,
+    ICON_SMALL, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_COPYDATA, WM_NCHITTEST, WM_SETICON,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -560,4 +564,180 @@ pub fn register_media_hotkeys(hwnd: HWND) -> MediaHotkeys {
         }
     }
     MediaHotkeys { hwnd, ids }
+}
+
+/// RAII owner of the icon shown in the titlebar, taskbar and notification area.
+/// A bundled `.ico` is preferred; a stock icon keeps tray setup working from a
+/// bare `cargo run` where `assets/nova.ico` is absent.
+pub struct AppIcon {
+    icon: HICON,
+    owned: bool,
+}
+
+impl AppIcon {
+    pub fn load() -> Option<Self> {
+        if let Ok(exe) = std::env::current_exe() {
+            let path = exe.parent()?.join("assets").join("nova.ico");
+            if path.is_file() {
+                let wide: Vec<u16> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                if let Ok(icon) = unsafe {
+                    LoadImageW(
+                        None,
+                        PCWSTR(wide.as_ptr()),
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                    )
+                } {
+                    return Some(Self {
+                        icon: HICON(icon.0),
+                        owned: true,
+                    });
+                }
+            }
+        }
+        unsafe { LoadIconW(None, IDI_APPLICATION) }
+            .ok()
+            .map(|icon| Self { icon, owned: false })
+    }
+
+    pub fn handle(&self) -> HICON {
+        self.icon
+    }
+}
+
+impl Drop for AppIcon {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = unsafe { DestroyIcon(self.icon) };
+        }
+    }
+}
+
+/// Apply the mini-player window policy to an existing top-level window. Only
+/// called when the policy actually changes, so the taskbar entry and z-order
+/// are not churned every frame.
+pub fn apply_window_policy(hwnd: HWND, policy: crate::mini_player::WindowPolicy) {
+    use crate::win32_tray::window_ex_style_for_policy;
+    unsafe {
+        let base = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let wanted = window_ex_style_for_policy(policy, base);
+        if wanted != base {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted.0 as isize);
+        }
+        let _ = ShowWindow(
+            hwnd,
+            if policy.focus_on_show {
+                SW_SHOW
+            } else {
+                SW_SHOWNOACTIVATE
+            },
+        );
+    }
+}
+
+fn monitor_rect(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<MonitorInfo> {
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        return None;
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(32);
+    let rect =
+        |r: RECT| crate::window_state::Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    Some(MonitorInfo::new(
+        String::from_utf16_lossy(&info.szDevice[..len]),
+        rect(info.monitorInfo.rcMonitor),
+        rect(info.monitorInfo.rcWork),
+    ))
+}
+
+/// Stock icon reused for the play/pause/error taskbar badges. It is owned by
+/// Windows and must never be destroyed by us.
+pub fn overlay_icons() -> crate::taskbar::OverlayIcons {
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.ok();
+    crate::taskbar::OverlayIcons {
+        play: icon,
+        pause: icon,
+        error: icon,
+    }
+}
+
+/// Hide a window without destroying it; the tray icon is the way back.
+pub fn hide_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Current monitors in enumeration order, with work areas for restore clamping.
+pub fn monitor_infos() -> Vec<MonitorInfo> {
+    let mut monitors = Vec::new();
+    unsafe extern "system" fn each(
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        _dc: HDC,
+        _area: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
+        if let Some(info) = monitor_rect(monitor) {
+            monitors.push(info);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        );
+    }
+    monitors
+}
+
+/// Monitor containing a window rect's center, used when saving state.
+pub fn monitor_info_for_rect(rect: crate::window_state::Rect) -> Option<MonitorInfo> {
+    let (x, y) = rect.center();
+    let monitor = unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    monitor_rect(monitor)
+}
+
+/// System DPI scale from the primary screen DC (96 DPI = 1.0).
+pub fn system_scale() -> f32 {
+    unsafe {
+        let dc = GetDC(None);
+        if dc.0.is_null() {
+            return 1.0;
+        }
+        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX);
+        ReleaseDC(None, dc);
+        if dpi > 0 {
+            (dpi as f32 / 96.0).clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    }
 }
