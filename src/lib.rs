@@ -119,6 +119,7 @@ pub mod thumbnail_service;
 pub mod torrent;
 pub mod track_model;
 pub mod ui_about;
+pub mod ui_auth;
 pub mod ui_bookmarks;
 pub mod ui_collections;
 pub mod ui_command_palette;
