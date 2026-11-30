@@ -38,7 +38,10 @@ ports from the old egui front-end.
 6. **The UI thread never waits on metadata.** `start_magnet` starts the local
    rqbit server, then `add_magnet` runs on a worker and is polled by
    `poll_torrent`. Starting the server itself is fast and synchronous.
-7. **rqbit is a child process.** `TorrentServer` is held by the view and killed
+7. **On restore, set the chosen index before saving.** `restore_session`
+   assigns `playlist_index` before its initial `remember_current`; otherwise a
+   failed open or an early exit leaves index 0 in the saved session.
+8. **rqbit is a child process.** `TorrentServer` is held by the view and killed
    on Drop. The HTTP API binds to `127.0.0.1` on a free port; the peer listener
    also gets a private port so another rqbit/server does not collide.
 8. **Hover only switches an open menu.** `hover_switch` never opens a closed

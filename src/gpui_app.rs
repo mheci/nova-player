@@ -175,7 +175,12 @@ impl GpuiPlayer {
             self.settings.last_playlist_index,
             |i| session_entry_available(&self.playlist[i]),
         );
-        self.open_playlist_item(index);
+        // There is no outgoing item to remember at restore time, but the chosen
+        // index must be in place before any save: remember_current keys the
+        // session by playlist_index.
+        self.playlist_index = index;
+        self.remember_current();
+        self.play_playlist_item(index);
     }
 
     fn open_playlist_item(&mut self, index: usize) {
