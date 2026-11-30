@@ -33,6 +33,7 @@ pub mod settings;
 pub mod settings_editor;
 pub mod single_instance;
 pub mod subs;
+pub mod subtitle_search;
 pub mod text_edit;
 pub mod torrent;
 pub mod ytdlp;
