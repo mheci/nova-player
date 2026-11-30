@@ -27,3 +27,5 @@ pub mod ytdlp;
 
 #[cfg(windows)]
 pub mod win32;
+#[cfg(windows)]
+pub mod win32_message;
