@@ -845,7 +845,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// Keep only plain, bounded text: no URLs, credentials, controls, bidi marks,
 /// path separators or quoting that could be read as a separate instruction.
-fn sanitize_label(raw: &str, fallback: &str) -> String {
+pub fn sanitize_label(raw: &str, fallback: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if raw.contains("://")
         || raw.contains('@')
