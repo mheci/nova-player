@@ -2,6 +2,7 @@
 
 #![cfg(windows)]
 
+pub mod artwork;
 pub mod diag;
 pub mod engine;
 pub mod gpui_app;
