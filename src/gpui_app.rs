@@ -19,6 +19,7 @@ use image::Frame;
 use smallvec::SmallVec;
 use windows::Win32::Foundation::HWND;
 
+use crate::ass_layout::RenderTarget;
 use crate::bookmarks::BookmarkStore;
 use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::credentials::CredentialStore;
@@ -37,6 +38,7 @@ use crate::media_keys::MediaCommand;
 use crate::metadata_edit::NfoWritePlan;
 use crate::mini_player::{MiniAction, MiniMode, MiniPlayer, RestoreSnapshot, TrayMenuItem};
 use crate::mpv::{MpvChapter, MpvTrack};
+use crate::native_subtitle_bridge::NativeSubtitleBridge;
 use crate::nfo_writer::{self, nfo_path_for_media, NfoMetadata, NfoRating};
 use crate::osd::{self, OsdKind};
 use crate::playback::{self, Playback, Resolved};
@@ -48,6 +50,7 @@ use crate::provider_config::{self, KeyPresence, Provider, ProviderConfig, TestEr
 use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
+use crate::settings_writer::{SettingsWriter, WriteKind, WriterEvent};
 use crate::single_instance::{self, Instance};
 use crate::smart_playlists::{self, SmartItem, SmartPlaylist, WatchMetadata};
 use crate::smtc::Smtc;
@@ -466,9 +469,11 @@ pub struct GpuiPlayer {
     playing_source: Option<PathBuf>,
     overlay: Option<HWND>,
     settings: Settings,
+    settings_writer: SettingsWriter,
     image: Option<Arc<RenderImage>>,
     video_size: Option<(f32, f32)>,
     subtitles: Option<subs::Subtitles>,
+    native_subtitles: NativeSubtitleBridge,
     title: SharedString,
     paused: bool,
     error: Option<SharedString>,
@@ -672,9 +677,11 @@ impl GpuiPlayer {
             playing_source: None,
             overlay: None,
             settings,
+            settings_writer: SettingsWriter::new(),
             image: None,
             video_size: None,
             subtitles: None,
+            native_subtitles: NativeSubtitleBridge::new(),
             title: "Nova Player".into(),
             paused: false,
             error: None,
@@ -866,6 +873,17 @@ impl GpuiPlayer {
     // ---- track / subtitle popup ---------------------------------------------
 
     fn current_subtitle_choice(&self) -> SubtitleChoice {
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| !playback.is_mpv())
+        {
+            return self
+                .native_subtitles
+                .selected()
+                .cloned()
+                .unwrap_or(SubtitleChoice::Off);
+        }
         let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
             return SubtitleChoice::Off;
         };
@@ -940,21 +958,68 @@ impl GpuiPlayer {
         });
     }
 
+    fn subtitle_target(&self) -> RenderTarget {
+        let (width, height) = self.video_size.unwrap_or((1280.0, 720.0));
+        RenderTarget {
+            width: f64::from(width.max(1.0)),
+            height: f64::from(height.max(1.0)),
+        }
+    }
+
     fn apply_subtitle_choice(&mut self, choice: SubtitleChoice, cx: &mut Context<Self>) {
+        let native = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| !playback.is_mpv());
         match choice {
             SubtitleChoice::Off => {
                 if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
                     mpv.select_subtitle_track(None);
                 }
+                if native {
+                    let generation = self.native_subtitles.generation();
+                    let _ = self.native_subtitles.clear(generation);
+                }
                 self.subtitles = None;
                 self.queue_ass(None);
             }
             SubtitleChoice::Embedded(index) => {
-                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                    mpv.select_subtitle_track(Some(index as i64));
+                if native {
+                    let generation = self.native_subtitles.generation();
+                    let style = self.settings.subtitle_style.clone();
+                    let position = self.settings.subtitle_position.clone();
+                    let target = self.subtitle_target();
+                    let mut asset = None;
+                    let mut failure = None;
+                    if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                        match engine.select_subtitle_track(TrackSelection::Stream(index)) {
+                            Ok(()) => asset = engine.subtitle_asset_path().map(Path::to_path_buf),
+                            Err(error) => failure = Some(error.message.to_string()),
+                        }
+                    }
+                    if let Some(message) = failure {
+                        let _ = self.native_subtitles.clear(generation);
+                        self.notice = Some(message.into());
+                    } else if let Err(error) = self.native_subtitles.select_track(
+                        generation,
+                        &SubtitleChoice::Embedded(index),
+                        asset.as_deref(),
+                        &style,
+                        &position,
+                        target,
+                    ) {
+                        let _ = self.native_subtitles.clear(generation);
+                        self.notice = Some(error.to_string().into());
+                    }
+                    self.subtitles = None;
+                    self.queue_ass(None);
+                } else {
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.select_subtitle_track(Some(index as i64));
+                    }
+                    self.subtitles = None;
+                    self.queue_ass(None);
                 }
-                self.subtitles = None;
-                self.queue_ass(None);
             }
             SubtitleChoice::External(id) => {
                 let source = self
@@ -969,19 +1034,47 @@ impl GpuiPlayer {
                             .into_iter()
                             .find(|candidate| candidate.id == id)
                     });
-                let loaded = candidate
-                    .as_ref()
-                    .and_then(|candidate| subs::load(&candidate.path).ok());
-                match loaded {
-                    Some(subtitles) => {
-                        self.subtitles = Some(subtitles);
-                        self.queue_ass(
-                            candidate
-                                .as_ref()
-                                .and_then(|candidate| ui_ass::document_from_path(&candidate.path)),
-                        );
-                        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                            mpv.select_subtitle_track(None);
+                match candidate {
+                    Some(candidate) => {
+                        if native {
+                            let generation = self.native_subtitles.generation();
+                            let style = self.settings.subtitle_style.clone();
+                            let position = self.settings.subtitle_position.clone();
+                            let target = self.subtitle_target();
+                            match self.native_subtitles.select_track(
+                                generation,
+                                &SubtitleChoice::External(id),
+                                Some(&candidate.path),
+                                &style,
+                                &position,
+                                target,
+                            ) {
+                                Ok(()) => {
+                                    self.subtitles = subs::load(&candidate.path).ok();
+                                    self.queue_ass(None);
+                                }
+                                Err(error) => {
+                                    let _ = self.native_subtitles.clear(generation);
+                                    self.notice = Some(error.to_string().into());
+                                }
+                            }
+                        } else {
+                            let loaded = subs::load(&candidate.path).ok();
+                            match loaded {
+                                Some(subtitles) => {
+                                    self.subtitles = Some(subtitles);
+                                    self.queue_ass(ui_ass::document_from_path(&candidate.path));
+                                    if let Some(mpv) =
+                                        self.playback.as_mut().and_then(Playback::mpv_mut)
+                                    {
+                                        mpv.select_subtitle_track(None);
+                                    }
+                                }
+                                None => {
+                                    self.notice =
+                                        Some("External subtitle is no longer available.".into())
+                                }
+                            }
                         }
                     }
                     None => self.notice = Some("External subtitle is no longer available.".into()),
@@ -1155,7 +1248,7 @@ impl GpuiPlayer {
                     if let Some(playback) = &mut self.playback {
                         playback.set_loop_file(self.settings.loop_file);
                     }
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                 }
                 PlaylistEvent::ToggleShuffle => {
                     self.playlist_shuffle = !self.playlist_shuffle;
@@ -1653,7 +1746,7 @@ impl GpuiPlayer {
                 KeybindingEvent::Save => {
                     let payload = self.keybindings_view.read(cx).save_payload();
                     self.settings.keyboard_overrides = payload;
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                     self.notice = Some("Keybindings saved".into());
                 }
                 KeybindingEvent::Reset(_)
@@ -1662,7 +1755,7 @@ impl GpuiPlayer {
                 | KeybindingEvent::Cancel => {
                     let payload = self.keybindings_view.read(cx).save_payload();
                     self.settings.keyboard_overrides = payload;
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                 }
                 KeybindingEvent::Close => self.show_keybindings = false,
             }
@@ -1734,16 +1827,23 @@ impl GpuiPlayer {
         for event in events {
             match event {
                 SettingsEvent::Apply(settings, keymap) => {
+                    let subtitles_enabled = self.settings.subtitles;
                     self.settings = settings;
                     self.settings.keyboard_overrides = Settings::export_keyboard_overrides(&keymap);
-                    self.settings.save();
+                    if subtitles_enabled && !self.settings.subtitles {
+                        self.subtitles = None;
+                        let generation = self.native_subtitles.generation();
+                        let _ = self.native_subtitles.clear(generation);
+                        self.queue_ass(None);
+                    }
+                    self.settings_writer.submit(self.settings.clone());
                     self.settings_view
                         .update(cx, |view, _| view.set_keymap(&keymap));
                     self.notice = Some("Settings applied".into());
                 }
                 SettingsEvent::Reset => {
                     let defaults = Settings::default();
-                    defaults.save();
+                    self.settings_writer.submit(defaults.clone());
                     self.settings = defaults.clone();
                     self.settings_view =
                         cx.new(|_| SettingsView::new(&defaults, &defaults.keymap()));
@@ -1837,12 +1937,12 @@ impl GpuiPlayer {
                     for (name, value) in options {
                         self.settings.mpv.insert(name, value);
                     }
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                     self.notice = Some("Video adjustments will apply on the next open.".into());
                 }
                 MediaToolsEvent::ApplySubtitleStyle(style) => {
                     style.apply_to_mpv(&mut self.settings.mpv);
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                     self.notice = Some("Subtitle style will apply on the next open.".into());
                 }
                 MediaToolsEvent::SetSubtitleDelay(delay) => {
@@ -1852,7 +1952,7 @@ impl GpuiPlayer {
                 }
                 MediaToolsEvent::ApplyAudio(audio) => {
                     audio.apply_to_mpv(&mut self.settings.mpv);
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                     self.notice = Some("Audio processing will apply on the next open.".into());
                 }
                 MediaToolsEvent::ScreenshotAction(plan) => match plan {
@@ -1901,7 +2001,7 @@ impl GpuiPlayer {
         } else {
             BackendKind::Native
         };
-        self.settings.save();
+        self.settings_writer.submit(self.settings.clone());
         self.fallback_asked = true;
         if !self.playlist.is_empty() {
             self.open_playlist_item(self.playlist_index);
@@ -2025,7 +2125,7 @@ impl GpuiPlayer {
                         }
                         CommandPayload::SettingKey(_) => self.show_settings = true,
                     }
-                    self.settings.save();
+                    self.settings_writer.submit(self.settings.clone());
                     self.palette.update(cx, |view, _| view.close());
                 }
                 PaletteEvent::Close => self.palette.update(cx, |view, _| view.close()),
@@ -2465,6 +2565,19 @@ impl GpuiPlayer {
         }
     }
 
+    fn drain_settings_writer_events(&mut self) {
+        for event in self.settings_writer.drain_events() {
+            if let WriterEvent::Failed { kind, error, .. } = event {
+                let target = match kind {
+                    WriteKind::Settings => "settings",
+                    WriteKind::WindowState => "window state",
+                };
+                crate::diag::error(format_args!("could not save {target}: {error}"));
+                self.notice = Some(format!("Could not save {target}: {error}").into());
+            }
+        }
+    }
+
     fn save_window_state(&mut self, window: &Window) {
         let always_on_top = self.mini.always_on_top();
         let mut changed = self.window_state.main.always_on_top != always_on_top;
@@ -2495,7 +2608,8 @@ impl GpuiPlayer {
 
         if changed {
             self.window_state.main.always_on_top = always_on_top;
-            self.window_state.save();
+            self.settings_writer
+                .submit_window_state(self.window_state.clone());
         }
     }
 
@@ -2770,7 +2884,7 @@ impl GpuiPlayer {
     fn save_source_settings(&mut self) {
         let paths = persisted_source_paths(&self.library_sources);
         self.settings.library_folders = paths;
-        self.settings.save();
+        self.settings_writer.submit(self.settings.clone());
     }
 
     fn source_view_path(&self, cx: &Context<Self>, id: i64) -> Option<PathBuf> {
@@ -2978,7 +3092,7 @@ impl GpuiPlayer {
         match serde_json::to_value(&self.provider_config) {
             Ok(value) => {
                 self.settings.extras.insert("provider_config".into(), value);
-                self.settings.save();
+                self.settings_writer.submit(self.settings.clone());
             }
             Err(error) => {
                 self.error = Some(format!("Could not persist provider settings: {error}").into());
@@ -3126,7 +3240,7 @@ impl GpuiPlayer {
         match serde_json::to_value(&self.collection_library) {
             Ok(value) => {
                 self.settings.extras.insert("collections".into(), value);
-                self.settings.save();
+                self.settings_writer.submit(self.settings.clone());
             }
             Err(error) => {
                 self.error = Some(format!("Could not persist collections: {error}").into());
@@ -3264,7 +3378,7 @@ impl GpuiPlayer {
         match serde_json::to_value(all) {
             Ok(value) => {
                 self.settings.extras.insert("smart_playlists".into(), value);
-                self.settings.save();
+                self.settings_writer.submit(self.settings.clone());
                 self.notice = Some("Smart playlist saved".into());
             }
             Err(error) => {
@@ -3798,6 +3912,7 @@ impl GpuiPlayer {
     }
 
     fn finish_open(&mut self, playback: Playback, path: &Path, title: String) {
+        self.native_subtitles.open_media(path);
         self.subtitles = if playback::local_subtitles_supported(path) && self.settings.subtitles {
             subs::load_for(path)
         } else {
@@ -3825,6 +3940,8 @@ impl GpuiPlayer {
         self.image = None;
         self.video_size = None;
         self.subtitles = None;
+        let generation = self.native_subtitles.generation();
+        let _ = self.native_subtitles.clear(generation);
         self.queue_ass(None);
         self.seek_preview = None;
         self.ab_loop_a = None;
@@ -3876,7 +3993,7 @@ impl GpuiPlayer {
         }
         // Persist the choice: the prompt is deliberately asked only once.
         self.settings.backend = BackendKind::Native;
-        self.settings.save();
+        self.settings_writer.submit(self.settings.clone());
         self.open_native_at(&request.path, request.title, request.start_at);
         self.notice = Some(
             format!(
@@ -3999,7 +4116,7 @@ impl GpuiPlayer {
             self.settings.last_playlist = playlist;
             self.settings.last_playlist_index = index;
         }
-        self.settings.save();
+        self.settings_writer.submit(self.settings.clone());
         self.last_session_save = Instant::now();
     }
 
@@ -4150,7 +4267,7 @@ impl GpuiPlayer {
     fn volume_end(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.volume_drag {
             self.volume_drag = false;
-            self.settings.save();
+            self.settings_writer.submit(self.settings.clone());
             cx.notify();
         }
     }
@@ -4177,7 +4294,7 @@ impl GpuiPlayer {
         if let Some(playback) = &mut self.playback {
             playback.set_volume(self.settings.volume);
         }
-        self.settings.save();
+        self.settings_writer.submit(self.settings.clone());
         cx.notify();
     }
 
@@ -4186,7 +4303,7 @@ impl GpuiPlayer {
         if let Some(playback) = &mut self.playback {
             playback.set_muted(self.settings.muted);
         }
-        self.settings.save();
+        self.settings_writer.submit(self.settings.clone());
         cx.notify();
     }
 
@@ -4828,7 +4945,7 @@ impl GpuiPlayer {
                             if let Some(playback) = &mut this.playback {
                                 playback.set_loop_file(this.settings.loop_file);
                             }
-                            this.settings.save();
+                            this.settings_writer.submit(this.settings.clone());
                             this.open_menu = None;
                             cx.notify();
                         }),
@@ -6293,7 +6410,10 @@ impl Drop for GpuiPlayer {
         if let Some(tray) = self.tray.as_mut() {
             let _ = tray.delete();
         }
-        self.window_state.save();
+        self.settings_writer.submit(self.settings.clone());
+        self.settings_writer
+            .submit_window_state(self.window_state.clone());
+        self.settings_writer.shutdown();
         if let Some(overlay) = self.overlay.take() {
             crate::win32::destroy_video_overlay(overlay);
         }
@@ -6600,6 +6720,7 @@ impl Render for GpuiPlayer {
         self.sync_smtc();
         self.sync_mini_transport();
         self.poll_tray(window, cx);
+        self.drain_settings_writer_events();
         let policy = self.mini.window_policy();
         if self.last_window_policy != Some(policy) {
             if let Some(hwnd) = self.hwnd {
@@ -6747,22 +6868,13 @@ impl Render for GpuiPlayer {
                             self.last_geometry = Some(geometry);
                             self.last_geometry_save = Instant::now();
                             self.settings.window_geometry = Some(geometry);
-                            self.settings.save();
+                            self.settings_writer.submit(self.settings.clone());
                         }
                     }
                 }
             }
             self.save_window_state(window);
         }
-        let cue = if self.settings.subtitles {
-            self.subtitles.as_ref().and_then(|subs| {
-                self.playback
-                    .as_ref()
-                    .and_then(|p| subs.active(p.position()).map(|text| text.to_owned()))
-            })
-        } else {
-            None
-        };
         let window_width = f32::from(window.bounds().size.width);
         let fullscreen = matches!(window.window_bounds(), WindowBounds::Fullscreen(_));
         let menu_height = if fullscreen { 0.0 } else { 38.0 };
@@ -6782,20 +6894,47 @@ impl Render for GpuiPlayer {
                     .filter(|(w, h)| *w > 0 && *h > 0)
             });
         let (video_x, video_y, video_w, video_h) = video_rect(video_area.0, video_area.1, video);
+        let time = self
+            .playback
+            .as_ref()
+            .map(Playback::position)
+            .unwrap_or(0.0);
+        let is_native = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| !playback.is_mpv());
+        let native_frame =
+            if self.settings.subtitles && is_native && self.native_subtitles.is_loaded() {
+                let target = RenderTarget {
+                    width: f64::from(video_w.max(1.0)),
+                    height: f64::from(video_h.max(1.0)),
+                };
+                let generation = self.native_subtitles.generation();
+                Some(self.native_subtitles.frame(generation, time, target))
+            } else {
+                None
+            };
+        let cue = if self.settings.subtitles {
+            native_frame
+                .as_ref()
+                .and_then(|frame| frame.active_text.clone())
+                .or_else(|| {
+                    self.subtitles.as_ref().and_then(|subs| {
+                        self.playback
+                            .as_ref()
+                            .and_then(|p| subs.active(p.position()).map(|text| text.to_owned()))
+                    })
+                })
+        } else {
+            None
+        };
+        let rect = ui_ass::frame_for_video((video_x, video_y, video_w, video_h), menu_height, time);
         let ass = self.ass_overlay.clone();
-        ass.update(cx, |view, cx| {
-            view.set_frame(
-                ui_ass::frame_for_video(
-                    (video_x, video_y, video_w, video_h),
-                    menu_height,
-                    self.playback
-                        .as_ref()
-                        .map(Playback::position)
-                        .unwrap_or(0.0),
-                ),
-                cx,
-            );
-        });
+        if let Some(frame) = native_frame {
+            ass.update(cx, |view, cx| view.set_plan(Some(frame.plan), rect, cx));
+        } else {
+            ass.update(cx, |view, cx| view.set_frame(rect, cx));
+        }
         let overlay_blocked = self.torrent_status.is_some()
             || self.network_status.is_some()
             || self.show_queue

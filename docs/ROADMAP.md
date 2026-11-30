@@ -13,10 +13,12 @@ See `GLOSSARY.md` and `docs/adr/`.
 frame-step, screenshot, media info), desktop_core argv startup and
 single-instance handoff, the Win32 message bridge (open/drop/media), media keys,
 repeat gating, the queue and library views backed by the SQLite library worker,
-the command palette (`Ctrl+Shift+P`), and the newly wired ASS overlay, tray,
-mini-player, SMTC, taskbar transport and window state. Playback supports
-queue/resume, speeds, sidecar SRT/VTT, M3U/HLS, magnet streaming and a tested
-release pipeline. Network sources reach the shell through probe/engine/M3U
+the command palette (`Ctrl+Shift+P`), the ASS overlay, tray, mini-player, SMTC,
+taskbar transport, window state and the coalescing background settings/window-
+state writer. The native subtitle bridge drives embedded text-track extraction,
+sidecar ASS/SRT/VTT plans and active-text OSD on the native engine. Playback
+supports queue/resume, speeds, sidecar SRT/VTT, M3U/HLS, magnet streaming and a
+tested release pipeline. Network sources reach the shell through probe/engine/M3U
 ingress (SMB/UNC, FTP/SFTP/WebDAV, RTSP/RTMP/RTP/UDP, UPnP); the dedicated
 browser panels are not wired in.
 
@@ -47,12 +49,11 @@ facades chooser/prefetch/fetch/cache behind a host API; update downloader is the
 background worker in `updater_service`. Test hardening on main includes
 load-sensitive fs_watch, timeout and smoke-test fixes.
 
-**Remaining gaps:** native PTS/subtitle bridge not merged; native parity timing
-and embedded ASS through the native engine (the wired ASS renderer handles
-sidecar `.ass`/`.ssa` only; mpv still renders embedded tracks); full native
-styled-ASS layout; integration/a11y fixes not merged; end-to-end enrichment and
-update wiring; portable-path consumption by the app shell; and hooking the
-standalone panels into the host.
+**Remaining gaps:** bitmap subtitle tracks still require mpv; native audio and
+chapter menu actions still route through mpv; full native styled-ASS layout;
+integration/a11y fixes not merged; end-to-end enrichment and update wiring;
+portable-path consumption by the app shell; and hooking the standalone panels
+into the host.
 
 ## Workstreams
 

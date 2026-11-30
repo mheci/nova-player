@@ -12,7 +12,7 @@ use gpui::prelude::*;
 use gpui::{div, px, rgba, Context, IntoElement, Render, Window};
 
 use crate::ass::AssDocument;
-use crate::ass_layout::{self, RenderTarget, SystemTextShaping};
+use crate::ass_layout::{self, RenderPlan, RenderTarget, SystemTextShaping};
 
 const MAX_ASS_BYTES: usize = 8 * 1024 * 1024;
 
@@ -90,9 +90,10 @@ fn color(primary: crate::ass::AssColor) -> u32 {
         | primary.a as u32
 }
 
-/// One ASS document plus the last frame the host fed in.
+/// One ASS document or a precomputed plan, plus the last frame the host fed in.
 pub struct AssOverlay {
     document: Option<AssDocument>,
+    plan: Option<RenderPlan>,
     frame: AssFrame,
     shaper: SystemTextShaping,
 }
@@ -107,6 +108,7 @@ impl AssOverlay {
     pub fn new() -> Self {
         Self {
             document: None,
+            plan: None,
             frame: AssFrame::default(),
             shaper: SystemTextShaping::new(),
         }
@@ -115,7 +117,15 @@ impl AssOverlay {
     /// Replace the document. `None` clears the overlay.
     pub fn set_document(&mut self, document: Option<AssDocument>, cx: &mut Context<Self>) {
         self.document = document;
+        self.plan = None;
         cx.notify();
+    }
+
+    /// Paint a plan produced by `AssService` (native subtitle bridge). No
+    /// notify: the playback host already renders this view every frame.
+    pub fn set_plan(&mut self, plan: Option<RenderPlan>, frame: AssFrame, _cx: &mut Context<Self>) {
+        self.plan = plan;
+        self.frame = frame;
     }
 
     /// Feed the current video rect/time. Called every frame; no notify, since
@@ -131,19 +141,27 @@ impl AssOverlay {
 
 impl Render for AssOverlay {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let (Some(document), true) = (self.document.as_ref(), self.frame.valid()) else {
+        let frame = self.frame;
+        if !frame.valid() {
+            return div().into_any_element();
+        }
+        let computed;
+        let plan = if let Some(plan) = &self.plan {
+            plan
+        } else if let Some(document) = &self.document {
+            computed = ass_layout::render_plan(
+                document,
+                frame.time,
+                RenderTarget {
+                    width: frame.width as f64,
+                    height: frame.height as f64,
+                },
+                &self.shaper,
+            );
+            &computed
+        } else {
             return div().into_any_element();
         };
-        let frame = self.frame;
-        let plan = ass_layout::render_plan(
-            document,
-            frame.time,
-            RenderTarget {
-                width: frame.width as f64,
-                height: frame.height as f64,
-            },
-            &self.shaper,
-        );
         let mut layer = div()
             .absolute()
             .left(px(frame.x))
