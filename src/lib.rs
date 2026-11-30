@@ -106,3 +106,5 @@ pub mod ytdlp;
 pub mod win32;
 #[cfg(windows)]
 pub mod win32_message;
+#[cfg(windows)]
+pub mod win32_tray;
