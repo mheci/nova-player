@@ -5,13 +5,13 @@
 //! provider code runs here. A scan never deletes an item: files missing from a
 //! completed scan are flagged and keep their watch state.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
 use crate::diag;
-use crate::library::{self, LibraryItem, LocalMetadata, MediaKind};
+use crate::library::{self, LibraryItem, LocalMetadata, MediaKind, SidecarContext};
 use crate::library_db::{ItemInput, LibraryDb, SourceInput, WatchState};
 use crate::library_scan;
 use crate::player::path_key;
@@ -205,8 +205,10 @@ fn scan_root(
     };
 
     // `library_scan` walks a whole root at once; the cancel checks sit between
-    // files, where the expensive parsing and writes happen.
+    // files, where the expensive parsing and writes happen. Sidecars belong to
+    // the folder, so load each folder once even when it holds many episodes.
     let mut seen = HashSet::new();
+    let mut sidecars: HashMap<String, SidecarContext> = HashMap::new();
     for path in &paths {
         if let Some(interrupt) = take_interrupt(commands, pending) {
             return ScanEnd::Interrupted(interrupt);
@@ -222,7 +224,20 @@ fn scan_root(
             continue;
         }
 
-        let item = item_for_path(path);
+        let folder = path.parent().unwrap_or_else(|| Path::new("."));
+        let folder_key = path_key(folder);
+        let context = sidecars
+            .entry(folder_key)
+            .or_insert_with(|| library::load_sidecar_context(folder))
+            .clone();
+        for issue in &context.issues {
+            stats.issues += 1;
+            diag::warn(format_args!("{issue}"));
+        }
+        // ffprobe JSON is not produced here; callers that have it can hand it
+        // to `local_item_with_probe` or `enrich_item_from_probe` instead of
+        // making the worker probe every file.
+        let item = item_for_path(path, &context);
         if let Some(issue) = item.metadata_issue.as_deref() {
             stats.issues += 1;
             diag::warn(format_args!("{issue}"));
@@ -295,8 +310,8 @@ fn source_paths(db: &LibraryDb, source_id: i64) -> Result<Vec<(i64, String)>, St
         .collect())
 }
 
-fn item_for_path(path: &Path) -> LibraryItem {
-    match library::local_item(path) {
+fn item_for_path(path: &Path, sidecars: &SidecarContext) -> LibraryItem {
+    match library::local_item_with_probe(path, None, sidecars) {
         Ok(item) => item,
         Err(error) => {
             // Keep a playable file even when its name or NFO cannot be parsed.
@@ -317,6 +332,7 @@ fn item_for_path(path: &Path) -> LibraryItem {
                     ..LocalMetadata::default()
                 },
                 metadata_issue: Some(error),
+                sidecars: sidecars.clone(),
             }
         }
     }
@@ -723,6 +739,46 @@ mod tests {
         let item = db.items().unwrap().pop().unwrap();
         assert_eq!(item.title.as_deref(), Some("Arrival"));
         assert_eq!(item.kind, "movie");
+    }
+
+    #[test]
+    fn folder_sidecars_are_attached_and_rescan_is_stable() {
+        let fixture = Fixture::new("sidecars");
+        let folder = fixture.root.join("Season 1");
+        fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("Show.S01E01.mkv");
+        let second = folder.join("Show.S01E02.mkv");
+        fs::write(&first, b"not real media").unwrap();
+        fs::write(&second, b"not real media").unwrap();
+        fs::write(
+            folder.join("tvshow.nfo"),
+            "<tvshow><title>Show Title</title></tvshow>",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("season.nfo"),
+            "<season><seasonnumber>1</seasonnumber><plot>Season plot</plot></season>",
+        )
+        .unwrap();
+
+        let context = library::load_sidecar_context(&folder);
+        let item = item_for_path(&first, &context);
+        assert_eq!(item.metadata.show_title.as_deref(), Some("Show Title"));
+        assert_eq!(item.metadata.plot.as_deref(), Some("Season plot"));
+        assert!(item.sidecars.show.is_some() && item.sidecars.season.is_some());
+
+        let expected = ScanStats {
+            found: 2,
+            indexed: 2,
+            ..ScanStats::default()
+        };
+        assert_eq!(*finished(&fixture.scan(&Settings::default())), expected);
+        assert_eq!(*finished(&fixture.scan(&Settings::default())), expected);
+
+        let db = open_db(&fixture);
+        let items = db.items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.kind == "episode"));
     }
 
     #[test]

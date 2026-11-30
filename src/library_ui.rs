@@ -1104,6 +1104,7 @@ mod tests {
                     ..Default::default()
                 },
                 metadata_issue: None,
+                sidecars: Default::default(),
             },
             false,
             None,
@@ -1123,6 +1124,7 @@ mod tests {
                     ..Default::default()
                 },
                 metadata_issue: None,
+                sidecars: Default::default(),
             },
             false,
             None,
@@ -1136,6 +1138,7 @@ mod tests {
                 kind: MediaKind::Other,
                 metadata: LocalMetadata::default(),
                 metadata_issue: None,
+                sidecars: Default::default(),
             },
             false,
             None,

@@ -9,6 +9,10 @@
 //! [`parse_nfo_season`]) so existing callers are unaffected. Embedded
 //! `<episode>` elements inside a `<tvshow>` are not expanded: use sibling
 //! `episodedetails` NFOs for episodes.
+//!
+//! Item construction also accepts optional ffprobe JSON and a per-folder
+//! [`SidecarContext`]. Metadata precedence is item NFO > embedded tags >
+//! filename, with folder sidecars filling fields no stronger source supplied.
 
 use std::collections::HashSet;
 use std::fs;
@@ -16,8 +20,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use roxmltree::Document;
+use serde_json::Value;
 
-use crate::player;
+use crate::media_tags::{self, EmbeddedTags};
+use crate::player::{self, path_key};
 
 const MAX_NFO_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NFO_NODES: usize = 50_000;
@@ -113,7 +119,16 @@ pub struct LocalSeason {
     pub artwork: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Show/season NFOs found in the media file's folder. Loaded once per folder by
+/// the scanner; an unreadable sidecar yields an issue without losing the item.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SidecarContext {
+    pub show: Option<LocalTvShow>,
+    pub season: Option<LocalSeason>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct LibraryItem {
     pub path: PathBuf,
     pub kind: MediaKind,
@@ -121,7 +136,13 @@ pub struct LibraryItem {
     /// A malformed or unsupported NFO is reported here; filename metadata is
     /// still used so one bad sidecar cannot hide a playable file.
     pub metadata_issue: Option<String>,
+    /// Folder-level show/season metadata and any sidecar read failures.
+    pub sidecars: SidecarContext,
 }
+
+// Sidecar ratings are finite floats, so the derived PartialEq stays an
+// equivalence relation and existing Eq users keep working.
+impl Eq for LibraryItem {}
 
 /// Parse a media filename stem into movie/episode hints.
 ///
@@ -294,8 +315,61 @@ pub fn parse_nfo_season_text(xml: &str, base: &Path) -> Result<LocalSeason, Stri
     Ok(season)
 }
 
-/// Build one item from a media path and an optional sibling `.nfo`.
+/// Load the `tvshow.nfo` and `season.nfo` sidecars of one folder. Both files
+/// share the NFO size/node/depth/artwork caps; a bad file is an issue, not a
+/// failed scan. Call once per folder and reuse the result for its media files.
+pub fn load_sidecar_context(dir: &Path) -> SidecarContext {
+    let mut context = SidecarContext::default();
+    let show_path = dir.join("tvshow.nfo");
+    if show_path.is_file() {
+        match parse_nfo_tvshow(&show_path) {
+            Ok(show) => context.show = Some(show),
+            Err(error) => context.issues.push(error),
+        }
+    }
+    let season_path = dir.join("season.nfo");
+    if season_path.is_file() {
+        match parse_nfo_season(&season_path) {
+            Ok(season) => context.season = Some(season),
+            Err(error) => context.issues.push(error),
+        }
+    }
+    context
+}
+
+/// Build one item from a media path, an optional sibling `.nfo` and folder
+/// sidecars, with no ffprobe tags.
 pub fn local_item(path: &Path) -> Result<LibraryItem, String> {
+    build_item(path, None, &SidecarContext::default())
+}
+
+/// Build one item with ffprobe JSON that the caller already has. The JSON is
+/// parsed in-process; this never starts ffprobe.
+pub fn local_item_with_probe(
+    path: &Path,
+    probe_json: Option<&Value>,
+    sidecars: &SidecarContext,
+) -> Result<LibraryItem, String> {
+    let tags = probe_json.map(media_tags::from_probe_value);
+    build_item(path, tags.as_ref(), sidecars)
+}
+
+/// Explicit late enrichment for a worker that had no probe JSON at scan time.
+/// Rebuilds the item with `NFO > embedded > filename` precedence without
+/// re-probing or touching the filesystem beyond the bounded NFO sidecar.
+pub fn enrich_item_from_probe(item: &mut LibraryItem, probe_json: &str) -> Result<(), String> {
+    let tags = media_tags::parse_ffprobe_json(probe_json)
+        .map_err(|error| format!("ffprobe JSON for {}: {error}", item.path.display()))?;
+    let enriched = build_item(&item.path, Some(&tags), &item.sidecars)?;
+    *item = enriched;
+    Ok(())
+}
+
+fn build_item(
+    path: &Path,
+    tags: Option<&EmbeddedTags>,
+    sidecars: &SidecarContext,
+) -> Result<LibraryItem, String> {
     if !path.is_file() {
         return Err(format!("not a file: {}", path.display()));
     }
@@ -308,7 +382,7 @@ pub fn local_item(path: &Path) -> Result<LibraryItem, String> {
         .and_then(|stem| stem.to_str())
         .unwrap_or("Unknown");
     let parsed = parse_name(stem);
-    let mut metadata = LocalMetadata {
+    let filename = LocalMetadata {
         title: Some(parsed.title.clone()),
         show_title: parsed.show_title.clone(),
         year: parsed.year,
@@ -318,24 +392,103 @@ pub fn local_item(path: &Path) -> Result<LibraryItem, String> {
     };
     let mut kind = parsed.kind;
     let mut metadata_issue = None;
+    let mut nfo_meta = None;
 
     let nfo_path = path.with_extension("nfo");
     if nfo_path.is_file() {
         match parse_nfo(&nfo_path) {
             Ok(nfo) => {
                 kind = nfo.kind;
-                merge_metadata(&mut metadata, nfo.metadata);
+                nfo_meta = Some(nfo.metadata);
             }
             Err(error) => metadata_issue = Some(error),
         }
     }
+
+    let mut metadata = match tags {
+        Some(tags) => tags.merge_with(
+            &filename,
+            nfo_meta.as_ref().unwrap_or(&LocalMetadata::default()),
+        ),
+        None => filename.clone(),
+    };
+    if let Some(nfo) = nfo_meta.as_ref() {
+        merge_metadata(&mut metadata, nfo.clone());
+    }
+    merge_sidecars(&mut metadata, sidecars, kind, &filename);
+    dedupe_metadata(&mut metadata);
 
     Ok(LibraryItem {
         path: path.to_owned(),
         kind,
         metadata,
         metadata_issue,
+        sidecars: sidecars.clone(),
     })
+}
+
+/// Folder sidecars only fill fields no stronger source supplied; artwork and
+/// provider IDs are additive so NFO values are never replaced. A filename
+/// show title is a guess, so the show NFO may replace it.
+fn merge_sidecars(
+    target: &mut LocalMetadata,
+    sidecars: &SidecarContext,
+    kind: MediaKind,
+    filename: &LocalMetadata,
+) {
+    if kind != MediaKind::Episode {
+        return;
+    }
+    if let Some(show) = &sidecars.show {
+        if target.show_title.is_none() || target.show_title == filename.show_title {
+            if let Some(title) = show.title.clone().or_else(|| show.original_title.clone()) {
+                target.show_title = Some(title);
+            }
+        }
+        if target.year.is_none() {
+            target.year = show.year;
+        }
+        if target.plot.is_none() {
+            target.plot = show.plot.clone().or_else(|| show.outline.clone());
+        }
+        if target.genres.is_empty() {
+            target.genres = show.genres.clone();
+        }
+        target.runtime_secs = target.runtime_secs.or(show.runtime_secs);
+        target.artwork.extend(show.artwork.iter().cloned());
+        target
+            .provider_ids
+            .extend(show.provider_ids.iter().cloned());
+    }
+    if let Some(season) = &sidecars.season {
+        if season.season.is_none() || season.season == target.season {
+            if target.plot.is_none() {
+                target.plot = season.plot.clone();
+            }
+            target.artwork.extend(season.artwork.iter().cloned());
+        }
+    }
+}
+
+fn dedupe_metadata(metadata: &mut LocalMetadata) {
+    dedupe_paths(&mut metadata.artwork);
+    dedupe_ids(&mut metadata.provider_ids);
+    let mut genres = HashSet::new();
+    metadata
+        .genres
+        .retain(|genre| genres.insert(genre.to_ascii_lowercase()));
+}
+
+fn dedupe_paths(paths: &mut Vec<PathBuf>) {
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(path_key(path)));
+}
+
+fn dedupe_ids(ids: &mut Vec<(String, String)>) {
+    let mut seen = HashSet::new();
+    ids.retain(|(kind, value)| {
+        seen.insert((kind.to_ascii_lowercase(), value.to_ascii_lowercase()))
+    });
 }
 
 fn merge_metadata(target: &mut LocalMetadata, source: LocalMetadata) {
@@ -461,6 +614,7 @@ fn collect_uniqueids(node: roxmltree::Node<'_, '_>, out: &mut Vec<(String, Strin
             out.push((kind.to_owned(), value.to_owned()));
         }
     }
+    dedupe_ids(out);
 }
 
 fn collect_artwork_from(
@@ -477,6 +631,7 @@ fn collect_artwork_from(
             _ => {}
         }
     }
+    dedupe_paths(out);
     Ok(())
 }
 
@@ -763,6 +918,7 @@ fn bounded_number(value: u64, max: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1328,5 +1484,183 @@ mod tests {
         let unknown = temp.0.join("notes.txt");
         fs::write(&unknown, "not media").unwrap();
         assert!(local_item(&unknown).is_err());
+    }
+
+    #[test]
+    fn probe_tags_fill_gaps_without_clobbering_nfo() {
+        let temp = TempDir::new("probe-nfo");
+        let media = temp.0.join("Movie.1999.1080p.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        fs::write(
+            temp.0.join("Movie.1999.1080p.nfo"),
+            r"<movie><title>NFO Title</title><year>2018</year><thumb>poster.jpg</thumb><uniqueid type='tmdb'>42</uniqueid></movie>",
+        )
+        .unwrap();
+        let probe = json!({
+            "format": { "tags": {
+                "TITLE": "Embedded Title",
+                "DATE": "2016-01-01",
+                "PLOT": "Embedded plot",
+                "GENRE": "Action;Drama"
+            }}
+        });
+
+        let item = local_item_with_probe(&media, Some(&probe), &SidecarContext::default()).unwrap();
+        assert_eq!(item.metadata.title.as_deref(), Some("NFO Title"));
+        assert_eq!(item.metadata.year, Some(2018));
+        assert_eq!(item.metadata.plot.as_deref(), Some("Embedded plot"));
+        assert_eq!(item.metadata.genres, ["Action", "Drama"]);
+        assert_eq!(item.metadata.artwork, vec![temp.0.join("poster.jpg")]);
+        assert_eq!(
+            item.metadata.provider_ids,
+            vec![("tmdb".to_owned(), "42".to_owned())]
+        );
+        assert!(item.sidecars.show.is_none());
+        assert!(item.metadata_issue.is_none());
+    }
+
+    #[test]
+    fn probe_tags_override_filename_and_late_enrichment_keeps_precedence() {
+        let temp = TempDir::new("probe-late");
+        let media = temp.0.join("Arrival.1999.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        let probe = json!({
+            "format": { "tags": { "title": "Arrival Embedded", "date": "2016", "genre": "Drama" } }
+        });
+
+        let scanned = local_item(&media).unwrap();
+        assert_eq!(scanned.metadata.title.as_deref(), Some("Arrival"));
+        assert_eq!(scanned.metadata.year, Some(1999));
+
+        let mut enriched = scanned.clone();
+        enrich_item_from_probe(&mut enriched, &probe.to_string()).unwrap();
+        assert_eq!(enriched.metadata.title.as_deref(), Some("Arrival Embedded"));
+        assert_eq!(enriched.metadata.year, Some(2016));
+        assert_eq!(enriched.metadata.genres, ["Drama"]);
+        assert_eq!(enriched.path, media);
+
+        let error = enrich_item_from_probe(&mut enriched, r#"{"format":{"tags":"#).unwrap_err();
+        assert!(error.contains("invalid ffprobe JSON"));
+        assert_eq!(enriched.metadata.title.as_deref(), Some("Arrival Embedded"));
+    }
+
+    #[test]
+    fn folder_sidecars_attach_to_episodes_and_nfo_still_wins() {
+        let temp = TempDir::new("sidecars");
+        let folder = temp.0.join("Season 1");
+        fs::create_dir_all(&folder).unwrap();
+        let media = folder.join("Show.S01E02.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        fs::write(
+            folder.join("tvshow.nfo"),
+            r"<tvshow><title>Show Title</title><year>2022</year><genre>Drama</genre><thumb>poster.jpg</thumb><uniqueid type='tvdb'>7</uniqueid><actor><name>Star</name></actor></tvshow>",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("season.nfo"),
+            r"<season><seasonnumber>1</seasonnumber><plot>Season plot</plot><thumb>season.jpg</thumb></season>",
+        )
+        .unwrap();
+
+        let context = load_sidecar_context(&folder);
+        assert!(context.issues.is_empty());
+        assert_eq!(
+            context.show.as_ref().unwrap().title.as_deref(),
+            Some("Show Title")
+        );
+        assert_eq!(context.season.as_ref().unwrap().season, Some(1));
+
+        let item = local_item_with_probe(&media, None, &context).unwrap();
+        assert_eq!(item.kind, MediaKind::Episode);
+        assert_eq!(item.metadata.show_title.as_deref(), Some("Show Title"));
+        assert_eq!(item.metadata.year, Some(2022));
+        assert_eq!(item.metadata.plot.as_deref(), Some("Season plot"));
+        assert_eq!(item.metadata.genres, ["Drama"]);
+        assert_eq!(
+            item.metadata.artwork,
+            vec![folder.join("poster.jpg"), folder.join("season.jpg")]
+        );
+        assert_eq!(
+            item.metadata.provider_ids,
+            vec![("tvdb".to_owned(), "7".to_owned())]
+        );
+        assert_eq!(item.sidecars, context);
+
+        // An episode NFO overrides sidecar values; artwork and IDs stay unique.
+        fs::write(
+            folder.join("Show.S01E02.nfo"),
+            r"<episodedetails><title>Episode Title</title><showtitle>Episode Show</showtitle><plot>Episode plot</plot><thumb>ep.jpg</thumb><thumb>EP.JPG</thumb><uniqueid type='imdb'>tt7</uniqueid><uniqueid type='IMDB'>tt7</uniqueid></episodedetails>",
+        )
+        .unwrap();
+        let item = local_item_with_probe(&media, None, &context).unwrap();
+        assert_eq!(item.metadata.title.as_deref(), Some("Episode Title"));
+        assert_eq!(item.metadata.show_title.as_deref(), Some("Episode Show"));
+        assert_eq!(item.metadata.plot.as_deref(), Some("Episode plot"));
+        assert_eq!(
+            item.metadata.artwork,
+            vec![
+                folder.join("ep.jpg"),
+                folder.join("poster.jpg"),
+                folder.join("season.jpg")
+            ]
+        );
+        assert_eq!(
+            item.metadata.provider_ids,
+            vec![
+                ("imdb".to_owned(), "tt7".to_owned()),
+                ("tvdb".to_owned(), "7".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn season_sidecar_only_applies_to_its_season() {
+        let temp = TempDir::new("sidecar-season");
+        let media = temp.0.join("Show.S02E01.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        fs::write(
+            temp.0.join("season.nfo"),
+            "<season><seasonnumber>1</seasonnumber><plot>Wrong season</plot></season>",
+        )
+        .unwrap();
+        let context = load_sidecar_context(&temp.0);
+        let item = local_item_with_probe(&media, None, &context).unwrap();
+        assert_eq!(item.metadata.plot, None);
+        assert!(item.sidecars.season.is_some());
+    }
+
+    #[test]
+    fn absent_sidecars_leave_single_file_and_movie_behavior_unchanged() {
+        let temp = TempDir::new("no-sidecars");
+        let media = temp.0.join("Movie.2020.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        fs::write(
+            temp.0.join("Movie.2020.nfo"),
+            "<movie><title>Movie</title><plot>Plot</plot></movie>",
+        )
+        .unwrap();
+        let context = load_sidecar_context(&temp.0);
+        assert_eq!(context, SidecarContext::default());
+        assert_eq!(
+            local_item_with_probe(&media, None, &context).unwrap(),
+            local_item(&media).unwrap()
+        );
+    }
+
+    #[test]
+    fn malformed_sidecars_report_issues_without_hiding_the_file() {
+        let temp = TempDir::new("bad-sidecars");
+        let media = temp.0.join("Show.S01E01.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        fs::write(temp.0.join("tvshow.nfo"), "<broken>").unwrap();
+        fs::write(temp.0.join("season.nfo"), "<movie />").unwrap();
+
+        let context = load_sidecar_context(&temp.0);
+        assert_eq!(context.issues.len(), 2);
+        assert!(context.show.is_none() && context.season.is_none());
+        let item = local_item_with_probe(&media, None, &context).unwrap();
+        assert_eq!(item.kind, MediaKind::Episode);
+        assert_eq!(item.metadata.title.as_deref(), Some("Show"));
+        assert_eq!(item.sidecars, context);
     }
 }

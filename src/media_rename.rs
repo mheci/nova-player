@@ -1260,6 +1260,7 @@ mod tests {
             kind: item.kind,
             metadata: item.metadata.clone(),
             metadata_issue: None,
+            sidecars: Default::default(),
         };
         assert_eq!(RenameItem::from_library(&library), item);
     }
