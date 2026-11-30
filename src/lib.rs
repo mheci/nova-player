@@ -51,6 +51,7 @@ pub mod player;
 pub mod playlist_io;
 pub mod playlist_ui;
 pub mod probe;
+pub mod provider_config;
 pub mod runtime;
 pub mod settings;
 pub mod settings_editor;
