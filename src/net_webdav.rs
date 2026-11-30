@@ -65,6 +65,8 @@ pub struct NetUrl {
     raw: String,
     host: String,
     port: Option<u16>,
+    userinfo: Option<String>,
+    path: String,
     has_credentials: bool,
     has_suffix: bool,
 }
@@ -115,6 +117,8 @@ impl NetUrl {
             raw: url.to_owned(),
             host,
             port,
+            userinfo: userinfo.map(str::to_owned),
+            path: path.to_owned(),
             has_credentials: userinfo.is_some(),
             has_suffix: path_end != suffix.len(),
         })
@@ -126,6 +130,25 @@ impl NetUrl {
 
     pub fn has_credentials(&self) -> bool {
         self.has_credentials
+    }
+
+    /// Validated host, including IPv6 brackets. Safe to log.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// Raw, still percent-encoded userinfo. Callers must never log or echo this.
+    pub fn userinfo(&self) -> Option<&str> {
+        self.userinfo.as_deref()
+    }
+
+    /// Raw, still percent-encoded path; query and fragment are excluded.
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// The URL to hand to FFmpeg/mpv, with WebDAV aliases rewritten to HTTP(S).
