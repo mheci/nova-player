@@ -28,6 +28,7 @@ pub mod net_upnp;
 pub mod net_webdav;
 pub mod playback;
 pub mod player;
+pub mod playlist_io;
 pub mod probe;
 pub mod runtime;
 pub mod settings;
