@@ -3596,6 +3596,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "unicode-segmentation",
  "windows 0.62.2",
 ]
 
