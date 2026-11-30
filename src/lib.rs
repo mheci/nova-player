@@ -134,6 +134,7 @@ pub mod ui_library_sources;
 pub mod ui_magnet;
 pub mod ui_media_tools;
 pub mod ui_metadata_edit;
+pub mod ui_mini;
 pub mod ui_open_dialog;
 pub mod ui_osd;
 pub mod ui_playlist;
