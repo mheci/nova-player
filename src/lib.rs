@@ -19,6 +19,7 @@ pub mod autoplay_next;
 pub mod battery_policy;
 pub mod bookmarks;
 pub mod chapter_thumbnails;
+pub mod collection_db_adapter;
 pub mod command_palette;
 pub mod crash_recovery;
 pub mod crash_store;
