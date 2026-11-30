@@ -7,6 +7,7 @@ pub mod artwork_bridge;
 pub mod artwork_fetch;
 pub mod artwork_scan;
 pub mod ass;
+pub mod ass_layout;
 pub mod association_apply;
 pub mod audio_device;
 pub mod audio_processing;
