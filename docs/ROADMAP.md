@@ -43,6 +43,30 @@ Acceptance checklist:
 - no HUD/menu/queue occlusion by the overlay;
 - menu/HUD paths remain keyboard accessible.
 
+### Headless mpv contract check
+
+`tools/qa/mpv-surface-check.ps1` checks the mpv side of this milestone without
+opening a window or using the suspended GUI automation. It validates the fixture
+with ffprobe, then compares mpv audio languages, subtitle count and chapter names
+with that metadata. Live mode also switches tracks, seeks every chapter, sets
+and resets delay and A-B loop properties, accepts a frame step, and requires a
+clean mpv exit.
+
+```powershell
+# Fixture-only validation. Requires ffprobe on PATH.
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools/qa/mpv-surface-check.ps1 `
+  -Fixture C:\path\nova-mpv-fixture.mkv -SkipLive
+
+# Live JSON IPC validation. Use an unused pipe, or omit -Pipe to generate one.
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools/qa/mpv-surface-check.ps1 `
+  -Mpv C:\path\mpv.exe -Fixture C:\path\nova-mpv-fixture.mkv `
+  -Pipe \\.\pipe\nova-mpv-qa
+```
+
+`tools/make-test-media.ps1` generates a matching fixture. The harness prints a
+compact report and exits nonzero on a failed assertion or cleanup. It kills only
+the mpv process it started.
+
 Deferred until after this milestone: the advanced 754-option mpv/Lua editor,
 crop/rotate tools, library, protocol clients, full desktop shell and native
 ASS/track parity.
