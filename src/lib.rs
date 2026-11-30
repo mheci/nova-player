@@ -19,6 +19,7 @@ pub mod diag;
 pub mod diagnostics_bundle;
 pub mod engine;
 pub mod gpui_app;
+pub mod jump_list;
 pub mod keymap;
 pub mod library;
 pub mod library_db;
