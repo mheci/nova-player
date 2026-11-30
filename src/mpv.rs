@@ -232,11 +232,19 @@ impl MpvBackend {
             .arg(format!("--input-ipc-server={pipe_path}"))
             .arg(format!(
                 "--volume={:.0}",
-                if headless_muted() { 0.0 } else { opts.volume * 100.0 }
+                if headless_muted() {
+                    0.0
+                } else {
+                    opts.volume * 100.0
+                }
             ))
             .arg(format!(
                 "--mute={}",
-                if headless_muted() || opts.muted { "yes" } else { "no" }
+                if headless_muted() || opts.muted {
+                    "yes"
+                } else {
+                    "no"
+                }
             ))
             .arg(format!("--speed={}", opts.speed));
         if let Some(hwnd) = hwnd {
