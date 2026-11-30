@@ -50,7 +50,7 @@ struct TestHttpServer {
 
 impl TestHttpServer {
     fn start(media: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(media)?;
+        let bytes = Arc::new(std::fs::read(media)?);
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -76,11 +76,18 @@ impl Drop for TestHttpServer {
     }
 }
 
-fn serve_http(listener: TcpListener, bytes: Vec<u8>, stop: Arc<AtomicBool>) {
+fn serve_http(listener: TcpListener, bytes: Arc<Vec<u8>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = handle_http_connection(stream, &bytes);
+                // ffmpeg can open more than one connection per open; one slow
+                // connection must not stall the others.
+                let bytes = Arc::clone(&bytes);
+                let _ = thread::Builder::new()
+                    .name("nova-http-smoke-conn".into())
+                    .spawn(move || {
+                        let _ = handle_http_connection(stream, &bytes);
+                    });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -91,6 +98,7 @@ fn serve_http(listener: TcpListener, bytes: Vec<u8>, stop: Arc<AtomicBool>) {
 }
 
 fn handle_http_connection(mut stream: TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = Vec::new();
@@ -242,7 +250,14 @@ fn write_http_response(
     if !head {
         stream.write_all(body)?;
     }
-    stream.flush()
+    stream.flush()?;
+    // Finish the request cleanly so a fast client close cannot turn the last
+    // response into a connection-abort error.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut sink = [0u8; 256];
+    while stream.read(&mut sink).is_ok_and(|count| count > 0) {}
+    Ok(())
 }
 
 fn ffmpeg_available() -> bool {
