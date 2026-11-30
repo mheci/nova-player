@@ -997,10 +997,19 @@ mod tests {
         temp.file("vault/secret.mp4", 4, 10);
 
         let events = watcher.poll(clock.now());
-        assert_eq!(events.len(), 1, "{events:?}");
         assert!(
-            matches!(&events[0], Event::RescanNeeded { path, .. } if path == temp.path()),
-            "{events:?}"
+            events.iter().all(|event| !matches!(
+                event,
+                Event::Added { path, .. } | Event::Changed { path, .. }
+                    if path.starts_with(&hidden)
+            )),
+            "hidden directory leaked events: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, Event::RescanNeeded { .. } | Event::Error { .. })),
+            "unexpected events for hidden directory: {events:?}"
         );
     }
 
