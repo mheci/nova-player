@@ -65,6 +65,7 @@ pub mod media_open;
 pub mod media_rename;
 pub mod media_tags;
 pub mod media_tools;
+pub mod merge_db_adapter;
 pub mod metadata;
 pub mod metadata_edit;
 pub mod mini_player;
