@@ -295,6 +295,9 @@ impl GpuiPlayer {
         // The platform window already exists when the root view is built, so
         // the overlay owner is available before the first media open.
         this.hwnd = crate::win32::find_main_window();
+        if let Some(hwnd) = this.hwnd {
+            this.ensure_message_bridge(hwnd);
+        }
         // Command-line and Explorer "Open with" arguments go through the same
         // validated conversion as single-instance handoffs and drag/drop.
         let requests = desktop_core::parse_argv(std::env::args().skip(1)).ok();
@@ -311,6 +314,26 @@ impl GpuiPlayer {
             this.start_queue(queue);
         }
         this
+    }
+
+    fn ensure_message_bridge(&mut self, hwnd: HWND) {
+        if self.message_bridge.is_some() {
+            return;
+        }
+        match MessageBridge::install(hwnd) {
+            Ok(bridge) => {
+                self.message_bridge = Some(bridge);
+                if let Err(err) = single_instance::mark_main_window(hwnd) {
+                    crate::diag::warn(format_args!(
+                        "could not tag the primary window for handoff: {err}"
+                    ));
+                }
+                self.media_hotkeys = Some(crate::win32::register_media_hotkeys(hwnd));
+            }
+            Err(err) => crate::diag::error(format_args!(
+                "could not install the window message bridge: {err}"
+            )),
+        }
     }
 
     fn restore_session(&mut self) {
@@ -3179,17 +3202,7 @@ impl Render for GpuiPlayer {
         // `new()` may have found the HWND already, so install independently of
         // the chrome path above.
         if let Some(hwnd) = self.hwnd {
-            if self.message_bridge.is_none() {
-                match MessageBridge::install(hwnd) {
-                    Ok(bridge) => {
-                        self.message_bridge = Some(bridge);
-                        self.media_hotkeys = Some(crate::win32::register_media_hotkeys(hwnd));
-                    }
-                    Err(err) => crate::diag::error(format_args!(
-                        "could not install the window message bridge: {err}"
-                    )),
-                }
-            }
+            self.ensure_message_bridge(hwnd);
         }
         self.drain_shell_messages(window, cx);
         // WndProc messages do not wake GPUI by themselves; keep a frame pending
@@ -3456,24 +3469,14 @@ pub fn run() {
     crate::diag::init();
     crate::runtime::prepend_bundled_tools_to_path();
 
-    // The mutex guard is captured by the 'static run closure and stays alive
-    // until the application exits. Hand off this process's argv to the live
-    // window instead of starting a second player.
+    // Keep the guard bound outside the launch closure so it stays alive until
+    // `Application::run` returns. Hand off argv instead of starting a second player.
     let guard = match single_instance::acquire("nova-player") {
         Ok(Instance::AlreadyRunning { window }) => {
             let args: Vec<String> = std::env::args().skip(1).collect();
             match desktop_core::parse_argv(&args) {
                 Ok(requests) => match desktop_core::encode_handoff(&requests) {
                     Ok(wire) => {
-                        // Legacy registered-message path (kept for older
-                        // receivers) plus the WM_COPYDATA path our bridge reads.
-                        if let Err(err) =
-                            single_instance::send_payload(window, &String::from_utf8_lossy(&wire))
-                        {
-                            crate::diag::warn(format_args!(
-                                "single-instance handoff send: {err:?}"
-                            ));
-                        }
                         if let Err(err) = crate::win32::send_open_handoff(window, &wire) {
                             crate::diag::warn(format_args!("open handoff failed: {err}"));
                         }
@@ -3482,6 +3485,12 @@ pub fn run() {
                 },
                 Err(err) => crate::diag::warn(format_args!("startup argv: {err}")),
             }
+            return;
+        }
+        Ok(Instance::AlreadyStarting) => {
+            crate::diag::warn(format_args!(
+                "another Nova process is still starting; no second primary was opened"
+            ));
             return;
         }
         Ok(Instance::First(guard)) => Some(guard),
@@ -3495,7 +3504,6 @@ pub fn run() {
 
     let mut settings = Settings::load();
     Application::new().run(move |cx: &mut App| {
-        let _instance_guard = guard;
         let geometry = settings
             .window_geometry
             .filter(|[_, _, w, h]| *w >= 640 && *h >= 400)
@@ -3532,6 +3540,7 @@ pub fn run() {
         .unwrap();
         cx.activate(true);
     });
+    drop(guard);
 }
 
 #[cfg(test)]

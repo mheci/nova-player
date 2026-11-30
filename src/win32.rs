@@ -7,7 +7,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, ERROR_SUCCESS, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -31,12 +33,12 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, GetClassNameW,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, IsZoomed, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_COPYDATA, WM_NCHITTEST, WM_SETICON,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    IsWindowVisible, IsZoomed, LoadImageW, SendMessageTimeoutW, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_COPYDATA, WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -440,9 +442,8 @@ pub fn move_window_to(hwnd: HWND, x: f32, y: f32) {
     }
 }
 
-/// Deliver a `NOVA-OPEN/1` handoff to the main HWND. The message bridge listens
-/// for `WM_COPYDATA` with this tag; `single_instance::send_payload` uses its own
-/// registered message and is kept only for compatibility with older receivers.
+/// Deliver one `NOVA-OPEN/1` envelope over `WM_COPYDATA`. The receiver returns
+/// nonzero only after the bridge queues the open request.
 pub fn send_open_handoff(hwnd: HWND, wire: &[u8]) -> Result<(), String> {
     if wire.is_empty() || wire.len() > crate::desktop_core::MAX_HANDOFF_BYTES + 4 {
         return Err("open handoff payload has an invalid size".into());
@@ -453,14 +454,25 @@ pub fn send_open_handoff(hwnd: HWND, wire: &[u8]) -> Result<(), String> {
         lpData: wire.as_ptr() as *mut core::ffi::c_void,
     };
     unsafe {
-        let _ = SendMessageW(
+        SetLastError(ERROR_SUCCESS);
+        let result = SendMessageTimeoutW(
             hwnd,
             WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&mut data as *mut COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            2000,
             None,
-            Some(LPARAM(&mut data as *mut COPYDATASTRUCT as isize)),
         );
+        if result.0 != 0 {
+            return Ok(());
+        }
+        let error = GetLastError().0 as i32;
+        if error != ERROR_SUCCESS.0 as i32 {
+            return Err(std::io::Error::from_raw_os_error(error).to_string());
+        }
     }
-    Ok(())
+    Err("target window rejected the open handoff (queue full or unavailable)".into())
 }
 
 /// RAII owner of Nova's global media hotkeys: every successfully registered id
