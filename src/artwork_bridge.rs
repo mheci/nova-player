@@ -21,7 +21,7 @@ const MAX_EXPLICIT_CANDIDATES: usize = 16;
 const MAX_SIDECAR_CANDIDATES: usize = 8;
 const MAX_PROVIDER_IDS: usize = 4;
 const MAX_PROVIDER_PATH_LEN: usize = 512;
-const ALLOWED_IMAGE_HOSTS: &[&str] = &["image.tmdb.org"];
+pub(crate) const ALLOWED_IMAGE_HOSTS: &[&str] = &["image.tmdb.org"];
 
 /// `fanart` and TMDB `backdrop` are the same role; both accept either kind of
 /// sidecar. TMDB has no separate thumb image, so thumbs use poster paths/sizes.
@@ -266,7 +266,7 @@ pub fn local_cache_key(path: &Path) -> ArtworkKey {
     ArtworkKey::local(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-fn item_provider_key(
+pub(crate) fn item_provider_key(
     item: &LibraryItem,
     provider: Option<&ProviderMetadata>,
     role: ArtworkRole,
@@ -289,7 +289,10 @@ fn item_provider_key(
         })
 }
 
-fn provider_relative_path(provider: &ProviderMetadata, role: ArtworkRole) -> Option<&str> {
+pub(crate) fn provider_relative_path(
+    provider: &ProviderMetadata,
+    role: ArtworkRole,
+) -> Option<&str> {
     let path = match role {
         ArtworkRole::Poster | ArtworkRole::Thumb => provider.poster_path.as_deref(),
         ArtworkRole::Fanart => provider.backdrop_path.as_deref(),
@@ -301,7 +304,7 @@ fn valid_image_file(path: &Path) -> bool {
     path.is_file() && artwork_scan::is_image(path)
 }
 
-fn role_from_name(path: &Path) -> ArtworkRole {
+pub(crate) fn role_from_name(path: &Path) -> ArtworkRole {
     let stem = path
         .file_stem()
         .unwrap_or_default()
@@ -323,7 +326,7 @@ fn role_from_name(path: &Path) -> ArtworkRole {
     }
 }
 
-fn is_episode_sidecar(path: &Path) -> bool {
+pub(crate) fn is_episode_sidecar(path: &Path) -> bool {
     // Artwork names fuse the episode marker to a role suffix (`S01E01-poster`),
     // which `parse_name` alone reads as a movie title; test each token instead.
     path.file_stem()

@@ -4,6 +4,7 @@
 
 pub mod artwork;
 pub mod artwork_bridge;
+pub mod artwork_chooser;
 pub mod artwork_fetch;
 pub mod artwork_prefetch;
 pub mod artwork_scan;
