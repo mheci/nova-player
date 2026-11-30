@@ -14,6 +14,7 @@ pub mod audio_processing;
 pub mod command_palette;
 pub mod crash_recovery;
 pub mod credentials;
+pub mod cue_sheet;
 pub mod desktop_core;
 pub mod diag;
 pub mod diagnostics_bundle;
