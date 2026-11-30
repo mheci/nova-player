@@ -86,6 +86,7 @@ pub mod ui_magnet;
 pub mod ui_media_tools;
 pub mod ui_open_dialog;
 pub mod ui_playlist;
+pub mod ui_provider_config;
 pub mod ui_settings;
 pub mod ui_smb_browser;
 pub mod update_check;
