@@ -195,6 +195,17 @@ impl MpvBackend {
         hwnd: Option<HWND>,
         opts: &MpvOptions,
     ) -> Result<Self, String> {
+        let source = probe::normalize_source(path).map_err(|error| error.to_string())?;
+        Self::open_normalized(&source, exe, hwnd, opts)
+    }
+
+    pub(crate) fn open_normalized(
+        source: &probe::NormalizedSource,
+        exe: &Path,
+        hwnd: Option<HWND>,
+        opts: &MpvOptions,
+    ) -> Result<Self, String> {
+        let path = &source.path;
         if hwnd.is_some_and(|h| h.0.is_null()) {
             return Err("mpv backend needs a valid video window (null HWND)".into());
         }
@@ -305,7 +316,7 @@ impl MpvBackend {
         let info = opts
             .info_override
             .clone()
-            .unwrap_or_else(|| probe::probe(path));
+            .unwrap_or_else(|| probe::probe_checked_source(source, &[]).unwrap_or_default());
         if info.duration > 0.0 {
             duration.store(info.duration.to_bits(), Ordering::SeqCst);
         }
