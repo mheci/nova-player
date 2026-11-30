@@ -83,6 +83,7 @@ pub mod portable_mode;
 pub mod probe;
 pub mod probe_cache;
 pub mod provider_config;
+pub mod proxy_config;
 pub mod runtime;
 pub mod scan_scheduler;
 pub mod screenshot_gallery;
