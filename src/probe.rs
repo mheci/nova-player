@@ -130,11 +130,7 @@ pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
         let start = cursor + relative;
         output.push_str(&text[cursor..start]);
         let rest = &text[start..];
-        let end = rest
-            .find(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ']' | ')' | '}')
-            })
-            .unwrap_or(rest.len());
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         output.push_str(&redact_url(&rest[..end]));
         cursor = start + end;
     }
@@ -970,6 +966,23 @@ mod tests {
             redact_urls_in_text("plain ffmpeg diagnostic"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn diagnostics_redact_through_punctuation_inside_urls() {
+        for punctuation in [')', ']', '"', '\'', '`', '}'] {
+            let input = format!(
+                "GET https://alice:{punctuation}password@example.test/media.mp4?token={punctuation}secret failed"
+            );
+            let redacted = redact_urls_in_text(&input);
+            assert!(!redacted.contains("alice"), "{redacted}");
+            assert!(!redacted.contains("password"), "{redacted}");
+            assert!(!redacted.contains("secret"), "{redacted}");
+            assert!(
+                redacted.contains("https://example.test/…?<redacted>"),
+                "{redacted}"
+            );
+        }
     }
 
     #[test]
