@@ -3555,14 +3555,17 @@ name = "nova-player"
 version = "0.2.0"
 dependencies = [
  "ffmpeg-sidecar",
+ "fontdb 0.23.0",
  "gpui",
  "image",
  "rfd",
  "rodio",
  "roxmltree",
+ "rustybuzz 0.20.1",
  "serde",
  "serde_json",
  "smallvec",
+ "unicode-segmentation",
  "windows 0.62.2",
 ]
 
