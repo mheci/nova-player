@@ -25,7 +25,7 @@ pub const MAX_RULES: usize = 16;
 pub const MAX_RESULTS: usize = 1000;
 pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_VALUE_BYTES: usize = 1024;
-const MAX_JSON_BYTES: usize = 64 * 1024;
+pub const MAX_JSON_BYTES: usize = 64 * 1024;
 
 const LCG_MUL: u64 = 6_364_136_223_846_793_005;
 const LCG_ADD: u64 = 1_442_695_040_888_963_407;
