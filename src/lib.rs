@@ -13,6 +13,7 @@ pub mod audio_device;
 pub mod audio_processing;
 pub mod command_palette;
 pub mod crash_recovery;
+pub mod crash_store;
 pub mod credentials;
 pub mod cue_sheet;
 pub mod desktop_core;
