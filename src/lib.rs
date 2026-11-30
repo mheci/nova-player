@@ -103,6 +103,7 @@ pub mod runtime;
 pub mod scan_scheduler;
 pub mod screenshot_gallery;
 pub mod settings;
+pub mod settings_backup;
 pub mod settings_editor;
 pub mod settings_migration;
 pub mod settings_ui;
