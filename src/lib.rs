@@ -12,6 +12,7 @@ pub mod ass_layout;
 pub mod association_apply;
 pub mod audio_device;
 pub mod audio_processing;
+pub mod battery_policy;
 pub mod bookmarks;
 pub mod chapter_thumbnails;
 pub mod command_palette;
