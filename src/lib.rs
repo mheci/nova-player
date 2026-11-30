@@ -47,6 +47,7 @@ pub mod player;
 pub mod playlist_io;
 pub mod probe;
 pub mod runtime;
+pub mod scan_scheduler;
 pub mod settings;
 pub mod settings_editor;
 pub mod shell_integration;
