@@ -128,6 +128,7 @@ pub mod ui_continue_watching;
 pub mod ui_error_dialog;
 pub mod ui_keybindings;
 pub mod ui_library;
+pub mod ui_library_sources;
 pub mod ui_magnet;
 pub mod ui_media_tools;
 pub mod ui_metadata_edit;
