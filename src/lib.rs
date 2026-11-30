@@ -19,6 +19,7 @@ pub mod library_group;
 pub mod library_maintenance;
 pub mod library_scan;
 pub mod library_search;
+pub mod library_sources;
 pub mod library_ui;
 pub mod library_worker;
 pub mod match_model;
