@@ -37,6 +37,7 @@ pub mod net_webdav;
 pub mod network_auth;
 pub mod osd;
 pub mod playback;
+pub mod playback_session;
 pub mod player;
 pub mod playlist_io;
 pub mod probe;
