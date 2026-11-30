@@ -670,6 +670,29 @@ pub fn check(
     target: Target,
     preference: ReleasePreference,
 ) -> Result<CheckResult, UpdateError> {
+    check_at(
+        http,
+        RELEASES_URL,
+        &Version::current(),
+        policy,
+        now_unix_secs,
+        target,
+        preference,
+    )
+}
+
+/// Like [`check`], but the caller supplies the endpoint and the version being
+/// compared. Used by transports that choose `/releases/latest` for stable-only
+/// checks or compare against a version other than this build's.
+pub fn check_at(
+    http: &dyn HttpGet,
+    url: &str,
+    current: &Version,
+    policy: &CheckPolicy,
+    now_unix_secs: u64,
+    target: Target,
+    preference: ReleasePreference,
+) -> Result<CheckResult, UpdateError> {
     if !policy.should_check(now_unix_secs) {
         return Ok(CheckResult::Throttled {
             next_allowed_unix_secs: policy
@@ -678,21 +701,20 @@ pub fn check(
                 .saturating_add(CHECK_INTERVAL_SECS),
         });
     }
-    let response = http.get(RELEASES_URL).map_err(|_| UpdateError::Http)?;
+    let response = http.get(url).map_err(|_| UpdateError::Http)?;
     if !(200..300).contains(&response.status) {
         return Err(UpdateError::Http);
     }
     let releases = parse_releases(&response.body)?;
-    let current = Version::current();
     let Some((release, latest)) = select_release(&releases, preference, &policy.ignored_versions)
     else {
-        return Ok(CheckResult::Checked(no_update_plan(&current)));
+        return Ok(CheckResult::Checked(no_update_plan(current)));
     };
-    if latest <= current {
-        return Ok(CheckResult::Checked(no_update_plan(&current)));
+    if latest <= *current {
+        return Ok(CheckResult::Checked(no_update_plan(current)));
     }
     Ok(CheckResult::Checked(build_plan(
-        release, &latest, &current, target,
+        release, &latest, current, target,
     )?))
 }
 
