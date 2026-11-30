@@ -313,6 +313,19 @@ impl LibraryDb {
             .map_err(Error::from)
     }
 
+    /// Resolve a library path to its item id for enrichment storage. Paths are
+    /// unique per source; the lowest id wins if a stale duplicate survives.
+    pub fn item_id_for_path(&self, path: &str) -> Result<Option<i64>> {
+        self.connection
+            .query_row(
+                "SELECT id FROM items WHERE path = ?1 ORDER BY id LIMIT 1",
+                params![path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
     pub fn items(&self) -> Result<Vec<Item>> {
         let mut statement = self
             .connection

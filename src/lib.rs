@@ -18,6 +18,7 @@ pub mod desktop_core;
 pub mod diag;
 pub mod diagnostics_bundle;
 pub mod engine;
+pub mod enrichment_prod;
 pub mod enrichment_service;
 pub mod gpui_app;
 pub mod hls;
