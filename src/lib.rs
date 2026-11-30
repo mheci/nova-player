@@ -115,6 +115,7 @@ pub mod settings_migration;
 pub mod settings_ui;
 pub mod shell_integration;
 pub mod single_instance;
+pub mod smart_playlist_service;
 pub mod smart_playlists;
 pub mod smb_browser;
 pub mod smtc;
