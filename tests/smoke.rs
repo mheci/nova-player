@@ -958,7 +958,12 @@ fn native_settings_and_resume_position_are_honored() {
     match playback {
         Playback::Native(engine) => {
             assert!(!engine.hwdec);
-            assert_eq!(engine.volume, 0.25);
+            let expected_volume = if std::env::var_os("NOVA_MUTE").is_some() {
+                0.0
+            } else {
+                0.25
+            };
+            assert_eq!(engine.volume, expected_volume);
             assert!(engine.muted);
             assert_eq!(engine.speed, 2.0);
         }
