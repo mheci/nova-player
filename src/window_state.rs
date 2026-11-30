@@ -367,7 +367,8 @@ impl WindowState {
         Ok(state)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Shared validation hook for UI-free models that embed window geometry.
+    pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(format!(
                 "unsupported window-state schema {} (expected {})",
