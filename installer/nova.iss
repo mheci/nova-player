@@ -77,6 +77,7 @@ Name: "startmenu"; Description: "Create a &Start Menu shortcut"; GroupDescriptio
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts"; Flags: unchecked
 Name: "associate"; Description: "&Associate media files with Nova Player"; GroupDescription: "Shell integration"; Flags: unchecked
 Name: "contextmenu"; Description: "Add ""Play with Nova Player"" to supported files"; GroupDescription: "Shell integration"; Flags: unchecked
+Name: "startup"; Description: "Run Nova Player at &sign-in"; GroupDescription: "Startup"; Flags: unchecked
 Name: "bundledtools"; Description: "Install bundled &playback tools"; GroupDescription: "Runtime tools"
 
 [Files]
@@ -104,6 +105,20 @@ Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio"; ValueType: string; Value
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Nova Audio File"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist"; ValueType: string; ValueName: ""; ValueData: "Nova Playlist File"; Tasks: associate; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Nova Playlist File"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
+
+; The nova:// scheme uses the same quoted "%1" argv shape as file associations.
+Root: HKA; Subkey: "Software\Classes\nova"; ValueType: string; ValueName: ""; ValueData: "Nova Player URL"; Tasks: associate; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\nova"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\nova\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\nova\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
+
+; Optional per-user Run value. Root HKCU avoids an admin requirement and
+; uninsdeletevalue leaves other Run entries untouched.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NovaPlayer"; ValueData: """{app}\nova-player.exe"""; Tasks: startup; Flags: uninsdeletevalue
 
 ; Default Programs registration. Windows still asks the user to choose Nova in Settings.
 Root: HKA; Subkey: "Software\NovaPlayer"; ValueType: none; Tasks: associate; Flags: uninsdeletekeyifempty
@@ -138,8 +153,10 @@ Root: HKA; Subkey: "Software\Classes\.divx\OpenWithProgids"; ValueType: string; 
 Root: HKA; Subkey: "Software\Classes\.mxf\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.nut\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.m3u\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.m3u8\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
+
+; Playlist OpenWithProgids entries.
+Root: HKA; Subkey: "Software\Classes\.m3u\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Playlist"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.m3u8\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Playlist"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 ; Audio OpenWithProgids entries.
 Root: HKA; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Audio"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -187,8 +204,8 @@ Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueTyp
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mxf"; ValueData: "NovaPlayer.Video"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".nut"; ValueData: "NovaPlayer.Video"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".gif"; ValueData: "NovaPlayer.Video"; Tasks: associate
-Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u"; ValueData: "NovaPlayer.Video"; Tasks: associate
-Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "NovaPlayer.Video"; Tasks: associate
+Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u"; ValueData: "NovaPlayer.Playlist"; Tasks: associate
+Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "NovaPlayer.Playlist"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mp3"; ValueData: "NovaPlayer.Audio"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".flac"; ValueData: "NovaPlayer.Audio"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ogg"; ValueData: "NovaPlayer.Audio"; Tasks: associate
@@ -330,6 +347,8 @@ begin
     Notes := Notes + 'Bundled tools: FFmpeg {#FFmpegVersion} (GPL), mpv {#MpvVersion} (GPL), yt-dlp {#YtdlpVersion} (Unlicense), rqbit {#RqbitVersion} (Apache-2.0). Licenses and source offers are in ' + ExpandConstant('{app}\licenses') + '.' + #13#10;
   if WizardIsTaskSelected('associate') then
     Notes := Notes + 'Windows 10/11 may ask you to confirm Nova Player in Settings > Apps > Default apps. Existing defaults were not changed.' + #13#10;
+  if WizardIsTaskSelected('startup') then
+    Notes := Notes + 'Nova Player will run at sign-in. You can remove it in Settings > Apps > Startup.' + #13#10;
   Notes := Notes + #13#10 + 'See docs\INSTALLER.md for dependencies and default-app settings.';
 
   WizardForm.FinishedLabel.Caption := Notes;

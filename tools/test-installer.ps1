@@ -13,7 +13,8 @@
   passed. That optional check uses DISPLAY2 and isolated APPDATA/LOCALAPPDATA
   directories, then closes only the process it started. -Associate opts in to
   real HKCU association writes and requires that Nova's association keys are not
-  already registered.
+  already registered. -Startup opts in to the per-user Run value and requires
+  that no NovaPlayer Run value already exists.
 
 .PARAMETER Setup
   Path to NovaPlayer-Setup-<version>.exe.
@@ -36,6 +37,7 @@ param(
     [string]$ExpectedVersion,
 
     [switch]$Associate,
+    [switch]$Startup,
     [switch]$Launch
 )
 
@@ -53,6 +55,8 @@ $script:AssociationExtensions = @(
     '.mov', '.mp4', '.mpeg', '.mpg', '.mts', '.mxf', '.nut', '.ogv', '.rm', '.rmvb',
     '.ts', '.vob', '.webm', '.wmv', '.m3u', '.m3u8'
 ) + $script:AudioExtensions
+$script:PlaylistExtensions = @('.m3u', '.m3u8')
+$script:RunPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 function Write-Step {
     param([string]$Message)
@@ -203,13 +207,30 @@ function Get-RegistryValue {
     return $item.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 }
 
+function Get-NovaProgId {
+    param([string]$Extension)
+    if ($Extension -in $script:PlaylistExtensions) { return 'NovaPlayer.Playlist' }
+    if ($Extension -in $script:AudioExtensions) { return 'NovaPlayer.Audio' }
+    return 'NovaPlayer.Video'
+}
+
 function Get-AssociationSnapshot {
     $values = [ordered]@{}
-    foreach ($extension in @('.m3u', '.m3u8')) {
-        $values["OpenWithProgids/$extension"] = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name 'NovaPlayer.Video'
+    foreach ($extension in $script:PlaylistExtensions) {
+        $values["OpenWithProgids/$extension"] = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name 'NovaPlayer.Playlist'
+        $values["LegacyVideo/$extension"] = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name 'NovaPlayer.Video'
         $values["Capabilities/$extension"] = Get-RegistryValue -Path 'HKCU:\Software\NovaPlayer\Capabilities\FileAssociations' -Name $extension
     }
+    $values['PlaylistCommand'] = Get-RegistryValue -Path 'HKCU:\Software\Classes\NovaPlayer.Playlist\shell\open\command' -Name ''
+    $values['ProtocolCommand'] = Get-RegistryValue -Path 'HKCU:\Software\Classes\nova\shell\open\command' -Name ''
+    $values['ProtocolFlag'] = Get-RegistryValue -Path 'HKCU:\Software\Classes\nova' -Name 'URL Protocol'
     return [pscustomobject]$values
+}
+
+function Get-StartupSnapshot {
+    return [pscustomobject]@{
+        Run = Get-RegistryValue -Path $script:RunPath -Name 'NovaPlayer'
+    }
 }
 
 function Test-SameSnapshot {
@@ -272,6 +293,8 @@ function Test-NoNovaAssociationRegistration {
     $paths = @(
         'HKCU:\Software\Classes\NovaPlayer.Video',
         'HKCU:\Software\Classes\NovaPlayer.Audio',
+        'HKCU:\Software\Classes\NovaPlayer.Playlist',
+        'HKCU:\Software\Classes\nova',
         'HKCU:\Software\NovaPlayer'
     )
     foreach ($path in $paths) {
@@ -280,7 +303,7 @@ function Test-NoNovaAssociationRegistration {
     Assert-True ($null -eq (Get-RegistryValue -Path 'HKCU:\Software\RegisteredApplications' -Name 'NovaPlayer')) `
         '-Associate requires an unregistered Nova Player. HKCU RegisteredApplications already contains NovaPlayer.'
     foreach ($extension in $script:AssociationExtensions) {
-        $progId = if ($extension -in $script:AudioExtensions) { 'NovaPlayer.Audio' } else { 'NovaPlayer.Video' }
+        $progId = Get-NovaProgId -Extension $extension
         $value = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name $progId
         Assert-True ($null -eq $value) "-Associate requires an unregistered Nova Player. Existing OpenWithProgids entry: $extension\$progId"
     }
@@ -288,7 +311,7 @@ function Test-NoNovaAssociationRegistration {
 
 function Remove-NovaAssociationRegistration {
     foreach ($extension in $script:AssociationExtensions) {
-        $progId = if ($extension -in $script:AudioExtensions) { 'NovaPlayer.Audio' } else { 'NovaPlayer.Video' }
+        $progId = Get-NovaProgId -Extension $extension
         $path = "HKCU:\Software\Classes\$extension\OpenWithProgids"
         if (Test-Path -LiteralPath $path) {
             $item = Get-Item -LiteralPath $path
@@ -304,6 +327,8 @@ function Remove-NovaAssociationRegistration {
     foreach ($path in @(
         'HKCU:\Software\Classes\NovaPlayer.Video',
         'HKCU:\Software\Classes\NovaPlayer.Audio',
+        'HKCU:\Software\Classes\NovaPlayer.Playlist',
+        'HKCU:\Software\Classes\nova',
         'HKCU:\Software\NovaPlayer'
     )) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
@@ -321,20 +346,43 @@ function Assert-Associations {
     param([bool]$Expected, $Before)
     $after = Get-AssociationSnapshot
     if (-not $Expected) {
-        Test-SameSnapshot -Expected $Before -Actual $after -Label 'M3U/M3U8 associations'
-        Write-Host '  M3U/M3U8 associations unchanged.'
+        Test-SameSnapshot -Expected $Before -Actual $after -Label 'M3U/M3U8, playlist and protocol registrations'
+        Write-Host '  M3U/M3U8, playlist and protocol registrations unchanged.'
         return
     }
 
-    foreach ($extension in @('.m3u', '.m3u8')) {
-        $openWith = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name 'NovaPlayer.Video'
-        Assert-True ($null -ne $openWith) "Missing $extension OpenWithProgids value NovaPlayer.Video."
+    foreach ($extension in $script:PlaylistExtensions) {
+        $openWith = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name 'NovaPlayer.Playlist'
+        Assert-True ($null -ne $openWith) "Missing $extension OpenWithProgids value NovaPlayer.Playlist."
+        $legacy = Get-RegistryValue -Path "HKCU:\Software\Classes\$extension\OpenWithProgids" -Name 'NovaPlayer.Video'
+        Assert-True ($null -eq $legacy) "$extension must not use NovaPlayer.Video for playlists."
         $capability = Get-RegistryValue -Path 'HKCU:\Software\NovaPlayer\Capabilities\FileAssociations' -Name $extension
-        Assert-True ($capability -ceq 'NovaPlayer.Video') "Missing $extension capability mapping."
+        Assert-True ($capability -ceq 'NovaPlayer.Playlist') "Missing $extension playlist capability mapping."
     }
+    $playlistCommand = Get-RegistryValue -Path 'HKCU:\Software\Classes\NovaPlayer.Playlist\shell\open\command' -Name ''
+    Assert-True (($null -ne $playlistCommand) -and $playlistCommand.EndsWith('" "%1"')) `
+        'Missing quoted NovaPlayer.Playlist open command.'
+    $protocolCommand = Get-RegistryValue -Path 'HKCU:\Software\Classes\nova\shell\open\command' -Name ''
+    Assert-True (($null -ne $protocolCommand) -and $protocolCommand.EndsWith('" "%1"')) `
+        'Missing quoted nova:// open command.'
+    Assert-True ($null -ne (Get-RegistryValue -Path 'HKCU:\Software\Classes\nova' -Name 'URL Protocol')) `
+        'Missing nova:// URL Protocol value.'
     Assert-True ((Get-RegistryValue -Path 'HKCU:\Software\RegisteredApplications' -Name 'NovaPlayer') -ceq 'Software\NovaPlayer\Capabilities') `
         'NovaPlayer is missing from RegisteredApplications.'
-    Write-Host '  M3U/M3U8 associations registered.'
+    Write-Host '  M3U/M3U8, playlist ProgID and nova:// protocol registered.'
+}
+
+function Assert-Startup {
+    param([bool]$Expected, $Before, [string]$InstallDir)
+    $after = Get-StartupSnapshot
+    if (-not $Expected) {
+        Test-SameSnapshot -Expected $Before -Actual $after -Label 'Startup registration'
+        Write-Host '  Startup registration unchanged.'
+        return
+    }
+    $expectedValue = '"' + (Join-Path $InstallDir 'nova-player.exe') + '"'
+    Assert-True ($after.Run -ceq $expectedValue) "Startup Run value is '$($after.Run)', expected '$expectedValue'."
+    Write-Host '  Per-user startup Run value registered.'
 }
 
 function Add-LaunchNativeMethods {
@@ -433,6 +481,7 @@ $settingsExisted = $false
 $settingsBackup = $null
 $settingsBefore = $null
 $associationBefore = $null
+$startupBefore = $null
 $uninstallEntry = $null
 $failure = $null
 $exitCode = 1
@@ -460,6 +509,10 @@ try {
     $existingInstalls = @(Get-NovaUninstallEntries)
     Assert-True ($existingInstalls.Count -eq 0) ('An existing Nova Player installation is registered. Uninstall it before running this test: ' + (($existingInstalls | ForEach-Object Path) -join ', '))
     if ($Associate) { Test-NoNovaAssociationRegistration }
+    if ($Startup) {
+        Assert-True ($null -eq (Get-RegistryValue -Path $script:RunPath -Name 'NovaPlayer')) `
+            '-Startup requires an unregistered NovaPlayer Run value.'
+    }
 
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nova-installer-smoke-' + [guid]::NewGuid().ToString('N'))
     $installDir = Join-Path $tempRoot 'install'
@@ -467,6 +520,7 @@ try {
     $settingsDir = Join-Path $env:APPDATA 'nova-player'
     $settingsBackup = Join-Path $tempRoot 'settings-backup'
     $associationBefore = Get-AssociationSnapshot
+    $startupBefore = Get-StartupSnapshot
     $settingsExisted = Test-Path -LiteralPath $settingsDir -PathType Container
     $settingsBefore = Get-DirectoryFingerprint -Path $settingsDir
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -475,6 +529,7 @@ try {
 
     $tasks = 'bundledtools'
     if ($Associate) { $tasks += ',associate' }
+    if ($Startup) { $tasks += ',startup' }
     $arguments = @(
         '/CURRENTUSER',
         '/VERYSILENT',
@@ -518,6 +573,7 @@ try {
     Write-Host "  rqbit SHA256: $rqbitHash"
 
     Assert-Associations -Expected $Associate.IsPresent -Before $associationBefore
+    Assert-Startup -Expected $Startup.IsPresent -Before $startupBefore -InstallDir $installDir
     $uninstallEntries = @(Get-NovaUninstallEntries | Where-Object {
         [IO.Path]::GetFullPath([string]$_.InstallLocation).TrimEnd('\') -ieq $installDir.TrimEnd('\')
     })
@@ -550,6 +606,7 @@ try {
     }
     Write-Host "  Settings preserved: $settingsAfter"
     Assert-Associations -Expected $false -Before $associationBefore
+    Assert-Startup -Expected $false -Before $startupBefore -InstallDir $installDir
     if ($Associate) {
         Test-NoNovaAssociationRegistration
         Write-Host '  Nova association registration removed.'
@@ -579,6 +636,19 @@ finally {
         catch {
             Write-Warning "Association cleanup failed: $($_.Exception.Message)"
             $exitCode = 1
+        }
+    }
+
+    if ($Startup -and $installStarted -and $null -eq $startupBefore.Run) {
+        if ($null -ne (Get-RegistryValue -Path $script:RunPath -Name 'NovaPlayer')) {
+            try {
+                Remove-ItemProperty -LiteralPath $script:RunPath -Name 'NovaPlayer' -ErrorAction Stop
+                Write-Host '  Startup Run value removed during cleanup.'
+            }
+            catch {
+                Write-Warning "Startup cleanup failed: $($_.Exception.Message)"
+                $exitCode = 1
+            }
         }
     }
 
