@@ -116,6 +116,11 @@ impl ArtworkCache {
         self
     }
 
+    /// Root directory used for cached entries.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Decode and validate source bytes, then atomically cache a PNG thumbnail.
     pub fn store(&self, key: &ArtworkKey, bytes: &[u8]) -> Result<PathBuf, String> {
         if bytes.len() > self.limits.max_bytes {
