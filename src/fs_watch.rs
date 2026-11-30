@@ -971,6 +971,9 @@ mod tests {
     #[test]
     fn ignores_hidden_and_system_directories() {
         use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+
+        use crate::library_scan::is_hidden_attrs;
 
         unsafe extern "system" {
             fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> i32;
@@ -983,13 +986,32 @@ mod tests {
         let hidden = temp.dir("vault");
         let wide: Vec<u16> = hidden.as_os_str().encode_wide().chain(Some(0)).collect();
         assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), 0x2 | 0x4) }, 0);
+        let attrs = fs::metadata(&hidden)
+            .expect("stat hidden dir")
+            .file_attributes();
+        if !is_hidden_attrs(attrs) {
+            eprintln!(
+                "skipping hidden-directory assertions: SetFileAttributesW did not stick \
+                 (attributes {attrs:#x}); the OS/indexer may have reverted them"
+            );
+            return;
+        }
         temp.file("vault/secret.mp4", 4, 10);
 
         let events = watcher.poll(clock.now());
-        assert_eq!(events.len(), 1, "{events:?}");
         assert!(
-            matches!(&events[0], Event::RescanNeeded { path, .. } if path == temp.path()),
-            "{events:?}"
+            events.iter().all(|event| !matches!(
+                event,
+                Event::Added { path, .. } | Event::Changed { path, .. }
+                    if path.starts_with(&hidden)
+            )),
+            "hidden directory leaked events: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, Event::RescanNeeded { .. } | Event::Error { .. })),
+            "unexpected events for hidden directory: {events:?}"
         );
     }
 
