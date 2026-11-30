@@ -669,10 +669,16 @@ mod tests {
         assert!(!report.is_future());
         assert_eq!(
             maintenance.migration_plan().unwrap(),
-            vec![MigrationStep {
-                version: 1,
-                action: MigrationAction::Noop,
-            }]
+            vec![
+                MigrationStep {
+                    version: 1,
+                    action: MigrationAction::Noop,
+                },
+                MigrationStep {
+                    version: 2,
+                    action: MigrationAction::Noop,
+                },
+            ]
         );
 
         drop(maintenance);
@@ -692,6 +698,10 @@ mod tests {
                 },
                 MigrationStep {
                     version: 2,
+                    action: MigrationAction::Noop,
+                },
+                MigrationStep {
+                    version: 3,
                     action: MigrationAction::Future,
                 },
             ]
