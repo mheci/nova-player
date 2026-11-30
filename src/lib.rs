@@ -87,6 +87,7 @@ pub mod smb_browser;
 pub mod smtc;
 pub mod startup_task;
 pub mod subs;
+pub mod subtitle_provider;
 pub mod subtitle_search;
 pub mod subtitle_service;
 pub mod subtitle_style;

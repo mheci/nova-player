@@ -3587,6 +3587,7 @@ name = "nova-player"
 version = "0.2.0"
 dependencies = [
  "ffmpeg-sidecar",
+ "flate2",
  "fontdb 0.23.0",
  "gpui",
  "image",
