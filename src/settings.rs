@@ -20,10 +20,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::audio_device::{self, AudioDeviceInfo, OutputDescriptor};
+use crate::audio_eq::AudioEq;
+use crate::audio_processing::AudioProcessing;
 use crate::command_palette::RECENT_LIMIT;
 use crate::engine::Engine;
 use crate::keymap::{Action, Binding, Keymap};
+use crate::mouse_controls::MouseConfig;
 use crate::mpv_scripts::ScriptConfig;
+use crate::playback_limits::PlaybackLimits;
+use crate::proxy_config::ProxyConfig;
+use crate::subtitle_position::SubtitlePosition;
+use crate::subtitle_style::SubtitleStyle;
+use crate::video_color::VideoColor;
 use crate::ytdlp::{Quality, YtdlpConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -77,6 +85,24 @@ pub struct Settings {
     /// Last local playlist/session, as file or URL strings.
     pub last_playlist: Vec<String>,
     pub last_playlist_index: usize,
+    // ---- UI-free media models; persisted here and mapped to mpv before launch
+    #[serde(default)]
+    pub audio_eq: AudioEq,
+    #[serde(default)]
+    pub video_color: VideoColor,
+    #[serde(default)]
+    pub audio_processing: AudioProcessing,
+    #[serde(default)]
+    pub subtitle_position: SubtitlePosition,
+    #[serde(default)]
+    pub subtitle_style: SubtitleStyle,
+    #[serde(default)]
+    pub playback_limits: PlaybackLimits,
+    /// Credential key references only; never a password or token.
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub player_mouse: MouseConfig,
     pub window_transparent: bool,
     pub mica: bool,
     pub osc_autohide_secs: f32,
@@ -134,6 +160,14 @@ impl Default for Settings {
             resume_speeds: BTreeMap::new(),
             last_playlist: Vec::new(),
             last_playlist_index: 0,
+            audio_eq: AudioEq::default(),
+            video_color: VideoColor::default(),
+            audio_processing: AudioProcessing::default(),
+            subtitle_position: SubtitlePosition::default(),
+            subtitle_style: SubtitleStyle::default(),
+            playback_limits: PlaybackLimits::default(),
+            proxy: ProxyConfig::default(),
+            player_mouse: MouseConfig::default(),
             window_transparent: true,
             mica: true,
             osc_autohide_secs: 2.5,
@@ -242,6 +276,7 @@ impl Settings {
 
     fn sanitize(&mut self) {
         self.sanitize_audio_device();
+        self.sanitize_media_models();
         self.sanitize_keyboard_overrides();
         self.sanitize_recents();
         self.resume_positions
@@ -266,6 +301,58 @@ impl Settings {
         }
         self.last_playlist = saved;
         self.last_playlist_index = saved_index;
+    }
+
+    /// Each media model owns its bounds. An invalid saved object is replaced
+    /// wholesale so no half-valid configuration reaches mpv or disk.
+    fn sanitize_media_models(&mut self) {
+        let result = self.audio_eq.validate();
+        reset_if_invalid(&mut self.audio_eq, "audio_eq", result, AudioEq::default());
+        let result = self.video_color.validate();
+        reset_if_invalid(
+            &mut self.video_color,
+            "video_color",
+            result,
+            VideoColor::default(),
+        );
+        let result = self.audio_processing.validate();
+        reset_if_invalid(
+            &mut self.audio_processing,
+            "audio_processing",
+            result,
+            AudioProcessing::default(),
+        );
+        let result = self.subtitle_position.validate();
+        reset_if_invalid(
+            &mut self.subtitle_position,
+            "subtitle_position",
+            result,
+            SubtitlePosition::default(),
+        );
+        let result = self.subtitle_style.validate();
+        reset_if_invalid(
+            &mut self.subtitle_style,
+            "subtitle_style",
+            result,
+            SubtitleStyle::default(),
+        );
+        let result = self.playback_limits.validate();
+        reset_if_invalid(
+            &mut self.playback_limits,
+            "playback_limits",
+            result,
+            PlaybackLimits::default(),
+        );
+        // Proxy stores a credential-store key reference, never a password.
+        let result = self.proxy.validate();
+        reset_if_invalid(&mut self.proxy, "proxy", result, ProxyConfig::default());
+        let result = self.player_mouse.validate();
+        reset_if_invalid(
+            &mut self.player_mouse,
+            "player_mouse",
+            result,
+            MouseConfig::default(),
+        );
     }
 
     /// Trim and validate the saved id; empty or unsafe values clear the choice.
@@ -440,6 +527,32 @@ impl Settings {
             .map(|id| ("audio-device".to_owned(), id.clone()))
     }
 
+    /// Merge persisted media models into `mpv` before launching. A model at its
+    /// default is a no-op, so existing saved options are never overwritten by
+    /// untouched fields. Playback limits need the source, so that caller owns
+    /// `PlaybackLimits::mpv_options`.
+    pub fn apply_media_to_mpv(&mut self) {
+        if self.audio_eq != AudioEq::default() {
+            self.audio_eq.apply_to_mpv(&mut self.mpv);
+        }
+        if self.video_color != VideoColor::default() {
+            self.video_color.apply_to_mpv(&mut self.mpv);
+        }
+        if self.audio_processing != AudioProcessing::default() {
+            self.audio_processing.apply_to_mpv(&mut self.mpv);
+        }
+        if self.subtitle_style != SubtitleStyle::default() {
+            self.subtitle_style.apply_to_mpv(&mut self.mpv);
+        }
+        if self.subtitle_position != SubtitlePosition::default() {
+            self.subtitle_position
+                .apply_to_mpv(&mut self.mpv, &self.subtitle_style);
+        }
+        for (name, value) in self.proxy.launch().mpv {
+            self.mpv.insert(name, value);
+        }
+    }
+
     /// Apply everything the Rust engine supports. `mpv.*` keys without an engine
     /// mapping are retained in `self.mpv` untouched.
     pub fn apply_to_engine(&self, e: &mut Engine) {
@@ -534,6 +647,20 @@ fn dedupe_bounded(values: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn reset_if_invalid<T, E: std::fmt::Display>(
+    field: &mut T,
+    name: &str,
+    result: Result<(), E>,
+    default: T,
+) {
+    if let Err(error) = result {
+        crate::diag::warn(format_args!(
+            "invalid saved {name}: {error}; using defaults"
+        ));
+        *field = default;
+    }
+}
+
 /// Palette ids for files embed a path; drop credentialed URLs there too.
 fn safe_recent_command(id: String) -> Option<String> {
     for prefix in ["recent:", "library:"] {
@@ -570,9 +697,18 @@ fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::Settings;
     use crate::audio_device::{self, AudioDeviceInfo, AudioDeviceKind, OutputDescriptor};
+    use crate::audio_eq::{AudioEq, EqPreset};
+    use crate::audio_processing::{AudioProcessing, Preset as AudioPreset};
     use crate::command_palette::RECENT_LIMIT;
     use crate::keymap::{Action, Modifiers};
+    use crate::mouse_controls::MouseConfig;
+    use crate::playback_limits::{PlaybackLimits, Preset as LimitsPreset};
+    use crate::proxy_config::{ProxyConfig, ProxyMode};
+    use crate::subtitle_position::{AlignmentPreset, PositionIntent, SubtitlePosition};
+    use crate::subtitle_style::SubtitleStyle;
     use crate::update_notification::{NotificationPolicy, PersistedUpdateState, UpdateNotifier};
+    use crate::video_color::{ColorPreset, VideoColor};
+    use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1192,5 +1328,174 @@ mod tests {
             ..descriptor
         };
         assert_eq!(Settings::mpv_audio_device_option(&system_default), None);
+    }
+
+    #[test]
+    fn media_models_default_when_absent_from_old_json() {
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert_eq!(old.volume, 0.5);
+        assert_eq!(old.audio_eq, AudioEq::default());
+        assert_eq!(old.video_color, VideoColor::default());
+        assert_eq!(old.audio_processing, AudioProcessing::default());
+        assert_eq!(old.subtitle_position, SubtitlePosition::default());
+        assert_eq!(old.subtitle_style, SubtitleStyle::default());
+        assert_eq!(old.playback_limits, PlaybackLimits::default());
+        assert_eq!(old.proxy, ProxyConfig::default());
+        assert_eq!(old.player_mouse, MouseConfig::default());
+
+        // A partial object still means the model's documented default.
+        let partial: Settings =
+            serde_json::from_str(r#"{"audio_eq":{},"audio_processing":{}}"#).unwrap();
+        assert_eq!(partial.audio_eq, AudioEq::default());
+        assert_eq!(partial.audio_processing, AudioProcessing::default());
+
+        let dir = temp_dir("legacy-media-models");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"volume":0.5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5);
+        assert_eq!(loaded.audio_eq, AudioEq::default());
+        assert_eq!(loaded.proxy, ProxyConfig::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_models_round_trip_through_atomic_save_and_load() {
+        let mouse = MouseConfig {
+            double_click_ms: 250,
+            click_delay_ms: 300,
+            ..MouseConfig::default()
+        };
+        let settings = Settings {
+            audio_eq: AudioEq::preset(EqPreset::Rock),
+            video_color: VideoColor::preset(ColorPreset::Cinema),
+            audio_processing: AudioProcessing::preset(AudioPreset::Night),
+            subtitle_position: SubtitlePosition::default()
+                .apply(PositionIntent::SetPosition(50.0))
+                .apply(PositionIntent::SetPreset(AlignmentPreset::Top)),
+            playback_limits: PlaybackLimits::preset(LimitsPreset::DataSaver),
+            proxy: ProxyConfig {
+                mode: ProxyMode::Manual,
+                http: Some("http://proxy.example:8080".into()),
+                credential_key: Some("main".into()),
+                ..ProxyConfig::default()
+            },
+            player_mouse: mouse,
+            ..Settings::default()
+        };
+        let dir = temp_dir("media-roundtrip");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.audio_eq, settings.audio_eq);
+        assert_eq!(loaded.video_color, settings.video_color);
+        assert_eq!(loaded.audio_processing, settings.audio_processing);
+        assert_eq!(loaded.subtitle_position, settings.subtitle_position);
+        assert_eq!(loaded.subtitle_style, settings.subtitle_style);
+        assert_eq!(loaded.playback_limits, settings.playback_limits);
+        assert_eq!(loaded.proxy, settings.proxy);
+        assert_eq!(loaded.player_mouse, settings.player_mouse);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_media_models_are_reset_to_defaults_on_load_and_save() {
+        let dir = temp_dir("bad-media-models");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            json!({
+                "volume": 0.5,
+                "audio_eq": {"gains_db": [999.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                "video_color": {"brightness": 500.0},
+                "audio_processing": {"boost_db": 99.0},
+                "subtitle_position": {"position": 200.0, "font_scale": 1.0},
+                "subtitle_style": {"font_family": "sans-serif", "font_size": -1.0},
+                "playback_limits": {"max_height": 1},
+                "proxy": {"mode": "manual", "credential_key": "bad key"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5, "unrelated settings survive");
+        assert_eq!(loaded.audio_eq, AudioEq::default());
+        assert_eq!(loaded.video_color, VideoColor::default());
+        assert_eq!(loaded.audio_processing, AudioProcessing::default());
+        assert_eq!(loaded.subtitle_position, SubtitlePosition::default());
+        assert_eq!(loaded.subtitle_style, SubtitleStyle::default());
+        assert_eq!(loaded.playback_limits, PlaybackLimits::default());
+        assert_eq!(loaded.proxy, ProxyConfig::default());
+
+        let settings = Settings {
+            audio_eq: AudioEq {
+                gains_db: [999.0; 10],
+                ..AudioEq::default()
+            },
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).audio_eq, AudioEq::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_models_apply_to_mpv_only_when_non_default() {
+        let mut settings = Settings::default();
+        settings.mpv.insert("volume".into(), "50".into());
+        settings.mpv.insert("af".into(), "stale".into());
+        let before = settings.mpv.clone();
+        settings.apply_media_to_mpv();
+        assert_eq!(settings.mpv, before, "defaults leave saved options alone");
+
+        settings.audio_eq = AudioEq::preset(EqPreset::Rock);
+        settings.video_color = VideoColor::preset(ColorPreset::Cinema);
+        settings.audio_processing = AudioProcessing::preset(AudioPreset::Night);
+        settings.subtitle_style.font_family = "Consolas".into();
+        settings.subtitle_style.bold = true;
+        settings.subtitle_position =
+            SubtitlePosition::default().apply(PositionIntent::SetPosition(50.0));
+        settings.proxy = ProxyConfig {
+            mode: ProxyMode::Manual,
+            http: Some("http://proxy.example:8080".into()),
+            ..ProxyConfig::default()
+        };
+        settings.apply_media_to_mpv();
+        assert!(
+            settings.mpv["af"].starts_with("equalizer=f=31:"),
+            "{:?}",
+            settings.mpv["af"]
+        );
+        assert_eq!(settings.mpv["brightness"], "-2.0");
+        assert_eq!(settings.mpv["replaygain"], "track");
+        assert_eq!(settings.mpv["sub-font"], "Consolas");
+        assert_eq!(settings.mpv["sub-pos"], "50");
+        assert_eq!(settings.mpv["http-proxy"], "http://proxy.example:8080");
+        assert_eq!(settings.mpv["volume"], "50", "unrelated options survive");
+    }
+
+    #[test]
+    fn proxy_serializes_only_a_credential_key_reference() {
+        let settings = Settings {
+            proxy: ProxyConfig {
+                mode: ProxyMode::Manual,
+                http: Some("http://proxy.example:8080".into()),
+                credential_key: Some("main".into()),
+                ..ProxyConfig::default()
+            },
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"credential_key\":\"main\""));
+        for field in [
+            "credential_secret",
+            "credential_password",
+            "password",
+            "secret",
+        ] {
+            assert!(!json.contains(field), "settings serialized {field}");
+        }
+        let debug = format!("{:?}", settings.proxy);
+        assert!(!debug.contains("main"), "proxy Debug echoed the key name");
     }
 }

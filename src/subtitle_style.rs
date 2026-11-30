@@ -11,6 +11,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ass::{AssColor, AssStyle};
 
 /// Reference height behind mpv's "scaled pixel" subtitle sizes.
@@ -47,7 +49,8 @@ impl fmt::Display for StyleError {
 impl std::error::Error for StyleError {}
 
 /// ASS `BorderStyle` (mpv exposes the same choice as `sub-border-style`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum BorderStyle {
     #[default]
     OutlineAndShadow,
@@ -90,7 +93,8 @@ impl fmt::Display for BorderStyle {
 }
 
 /// mpv `sub-ass-override`: whether styled subtitles obey these style options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AssOverride {
     No,
     Yes,
@@ -130,7 +134,8 @@ impl fmt::Display for AssOverride {
 }
 
 /// Numpad alignment: digits match the ASS `Alignment` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Alignment {
     TopLeft = 1,
     TopCenter = 2,
@@ -200,7 +205,7 @@ impl Alignment {
 }
 
 /// Conventional RGBA colour. Alpha 0 is transparent, 255 is opaque.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -345,7 +350,8 @@ impl fmt::Display for Preset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubtitleStyle {
     pub font_family: String,
     /// Scaled pixels at a 720-high window, as in mpv.
