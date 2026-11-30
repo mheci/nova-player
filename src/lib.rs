@@ -180,6 +180,7 @@ pub mod watch_db_sync;
 pub mod watch_service;
 pub mod watch_state_ui;
 pub mod watch_store;
+pub mod watch_sync_host;
 pub mod webdav_browse;
 pub mod window_layouts;
 pub mod window_state;
