@@ -28,6 +28,7 @@ pub mod engine;
 pub mod enrichment_prod;
 pub mod enrichment_service;
 pub mod fs_watch;
+pub mod ftp_browse;
 pub mod gpui_app;
 pub mod hls;
 pub mod jump_list;
