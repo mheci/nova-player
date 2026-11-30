@@ -81,6 +81,7 @@ pub mod text_edit;
 pub mod thumbnail_service;
 pub mod torrent;
 pub mod track_model;
+pub mod ui_continue_watching;
 pub mod ui_library;
 pub mod ui_magnet;
 pub mod ui_media_tools;
