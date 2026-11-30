@@ -677,13 +677,12 @@ impl LibraryUi {
             } else {
                 Action::disabled(ActionKind::MarkUnwatched, "not watched")
             },
-            if playable {
-                Action::enabled(ActionKind::RefreshMetadata)
-            } else {
-                Action::disabled(ActionKind::RefreshMetadata, "no item to refresh")
-            },
+            Action::disabled(
+                ActionKind::RefreshMetadata,
+                "metadata providers are not connected",
+            ),
             if matchable {
-                Action::enabled(ActionKind::Match)
+                Action::disabled(ActionKind::Match, "metadata providers are not connected")
             } else {
                 Action::disabled(ActionKind::Match, "select one movie or episode file")
             },
@@ -1352,7 +1351,12 @@ mod tests {
         ui.select_current(SelectModifiers::default());
         let actions = by_kind(&ui);
         assert!(actions[&ActionKind::Play].enabled);
-        assert!(actions[&ActionKind::Match].enabled);
+        assert!(!actions[&ActionKind::RefreshMetadata].enabled);
+        assert!(!actions[&ActionKind::Match].enabled);
+        assert_eq!(
+            actions[&ActionKind::Match].reason,
+            Some("metadata providers are not connected")
+        );
         assert!(actions[&ActionKind::RevealInFolder].enabled);
         assert!(actions[&ActionKind::MarkWatched].enabled);
         assert!(!actions[&ActionKind::MarkUnwatched].enabled);

@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_F11, VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
     VK_MEDIA_STOP, VK_RIGHT, VK_UP, VK_VOLUME_MUTE,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, GetClassNameW,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
@@ -37,8 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT,
     ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
     SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_COPYDATA, WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_COPYDATA, WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -425,6 +426,37 @@ pub fn clipboard_text() -> Option<String> {
         })();
         let _ = CloseClipboard();
         text
+    }
+}
+
+/// Open a media file's parent folder in Explorer without selecting or deleting it.
+pub fn reveal_parent(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("folder is unavailable: {}", parent.display()));
+    }
+    let wide: Vec<u16> = parent
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let result = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        if result.0.is_null() {
+            Err("could not open Explorer".into())
+        } else {
+            Ok(())
+        }
     }
 }
 

@@ -37,6 +37,7 @@ const RECENT_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
 pub enum LibraryEvent {
     Play(Vec<PathBuf>),
     Scan(PathBuf),
+    ScanAll,
     CancelScan,
     ToggleWatched(Vec<PathBuf>),
     RefreshMetadata(Vec<PathBuf>),
@@ -85,6 +86,7 @@ pub struct LibraryView {
     search: TextEditState,
     searching: bool,
     loading: bool,
+    progress: Option<(usize, usize)>,
     error: Option<String>,
     empty: bool,
     events: Vec<LibraryEvent>,
@@ -110,6 +112,7 @@ impl LibraryView {
             ),
             searching: false,
             loading: false,
+            progress: None,
             error: None,
             empty: true,
             events: Vec::new(),
@@ -120,9 +123,58 @@ impl LibraryView {
     }
 
     pub fn set_items(&mut self, items: Vec<BrowserItem>) {
-        self.empty = items.is_empty();
-        self.items = items.clone();
-        self.ui.set_items(items);
+        self.items = items;
+        self.sync_items();
+    }
+
+    pub fn upsert_item(&mut self, item: BrowserItem, poster: Option<PathBuf>) {
+        let path = item.item.path.clone();
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|existing| existing.item.path == path)
+        {
+            *existing = item;
+        } else {
+            self.items.push(item);
+        }
+        if let Some(poster) = poster {
+            self.artwork.insert(path, poster);
+        } else {
+            self.artwork.remove(&path);
+        }
+        self.sync_items();
+    }
+
+    pub fn set_watched(&mut self, paths: &[PathBuf], watched: bool) {
+        let paths: BTreeSet<_> = paths.iter().collect();
+        for item in &mut self.items {
+            if paths.contains(&item.item.path) {
+                item.watched = watched;
+            }
+        }
+        self.sync_items();
+    }
+
+    pub fn next_watched_state(&self, paths: &[PathBuf]) -> bool {
+        paths.iter().any(|path| {
+            self.items
+                .iter()
+                .find(|item| item.item.path == *path)
+                .is_none_or(|item| !item.watched)
+        })
+    }
+
+    pub fn remove_paths(&mut self, paths: &[PathBuf]) {
+        let paths: BTreeSet<_> = paths.iter().collect();
+        self.items.retain(|item| !paths.contains(&item.item.path));
+        self.artwork.retain(|path, _| !paths.contains(path));
+        self.sync_items();
+    }
+
+    fn sync_items(&mut self) {
+        self.empty = self.items.is_empty();
+        self.ui.set_items(self.items.clone());
         self.groups = self.ui.groups().clone();
         self.context_open = false;
     }
@@ -143,6 +195,13 @@ impl LibraryView {
 
     pub fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
+        if !loading {
+            self.progress = None;
+        }
+    }
+
+    pub fn set_progress(&mut self, progress: Option<(usize, usize)>) {
+        self.progress = progress;
     }
 
     pub fn set_error(&mut self, error: Option<String>) {
@@ -320,6 +379,10 @@ impl LibraryView {
         self.events.push(LibraryEvent::Scan(path));
     }
 
+    fn scan_all(&mut self) {
+        self.events.push(LibraryEvent::ScanAll);
+    }
+
     fn cancel_scan(&mut self) {
         self.events.push(LibraryEvent::CancelScan);
     }
@@ -344,7 +407,7 @@ impl LibraryView {
                 "escape" | "esc" => {
                     self.search.cancel();
                     let _ = self.search.take_event();
-                    self.ui.set_search_text(self.search.text(), self.now_ms);
+                    self.set_search_text("", self.now_ms);
                     self.ui.flush_search();
                     self.searching = false;
                     return true;
@@ -630,13 +693,11 @@ impl LibraryView {
                 this.cancel_scan();
                 cx.notify();
             })))
-        } else if let Some(source) = self.sources.first().cloned() {
-            panel.child(
-                scan.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.scan(source.clone());
-                    cx.notify();
-                })),
-            )
+        } else if !self.sources.is_empty() {
+            panel.child(scan.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.scan_all();
+                cx.notify();
+            })))
         } else {
             panel.child(scan.bg(rgb(0x30303a)).text_color(rgb(MUTED)))
         }
@@ -749,23 +810,16 @@ impl LibraryView {
             LibraryStatus::Ready => self.browser(cx).into_any_element(),
             LibraryStatus::Loading => status_panel(
                 "Loading library",
-                "The host is refreshing the library snapshot.",
+                self.progress
+                    .map(|(indexed, found)| format!("Indexed {indexed} of {found} files."))
+                    .unwrap_or_else(|| "The host is refreshing the library snapshot.".to_owned()),
                 false,
             )
             .into_any_element(),
             LibraryStatus::Error(error) => {
                 status_panel("Library error", error.to_owned(), true).into_any_element()
             }
-            LibraryStatus::Empty => status_panel(
-                "No media yet",
-                if self.sources.is_empty() {
-                    "The host has not added any library sources."
-                } else {
-                    "Choose Scan to index a source."
-                },
-                false,
-            )
-            .into_any_element(),
+            LibraryStatus::Empty => self.empty_panel(cx).into_any_element(),
             LibraryStatus::NoMatches => status_panel(
                 "No matches",
                 "Try another filter or clear the search text.",
@@ -773,6 +827,47 @@ impl LibraryView {
             )
             .into_any_element(),
         }
+    }
+
+    fn empty_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        let body = if self.sources.is_empty() {
+            "The host has not added any library sources."
+        } else {
+            "Choose Scan to index your library folders."
+        };
+        let button = div()
+            .id("library-empty-scan")
+            .mt(px(8.0))
+            .h(px(32.0))
+            .px(px(14.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(if self.sources.is_empty() {
+                "No library folders configured"
+            } else {
+                "Scan library"
+            });
+        let panel = status_panel("No media yet", body, false).child(if self.sources.is_empty() {
+            button
+                .bg(rgb(0x30303a))
+                .text_color(rgb(MUTED))
+                .into_any_element()
+        } else {
+            button
+                .bg(rgb(ACCENT))
+                .text_color(rgb(0x101018))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.scan_all();
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        panel
     }
 
     fn browser(&self, cx: &Context<Self>) -> gpui::Div {
@@ -1392,30 +1487,30 @@ mod tests {
         let path = PathBuf::from("C:/library/Arrival.mkv");
         let mut view = make_view(vec![movie(path.to_str().unwrap(), "Arrival", false)]);
         view.scan(PathBuf::from("C:/library"));
+        view.scan_all();
         view.cancel_scan();
         view.select_current(SelectModifiers::default());
 
         assert!(view.handle_key(&key("enter")));
         for kind in [
             ActionKind::MarkWatched,
-            ActionKind::RefreshMetadata,
-            ActionKind::Match,
             ActionKind::RevealInFolder,
             ActionKind::RemoveFromLibrary,
         ] {
             assert!(view.activate_action(kind));
         }
+        assert!(!view.activate_action(ActionKind::RefreshMetadata));
+        assert!(!view.activate_action(ActionKind::Match));
         assert!(!view.activate_action(ActionKind::PlayNext));
 
         assert_eq!(
             view.events(),
             vec![
                 LibraryEvent::Scan(PathBuf::from("C:/library")),
+                LibraryEvent::ScanAll,
                 LibraryEvent::CancelScan,
                 LibraryEvent::Play(vec![path.clone()]),
                 LibraryEvent::ToggleWatched(vec![path.clone()]),
-                LibraryEvent::RefreshMetadata(vec![path.clone()]),
-                LibraryEvent::Match(vec![path.clone()]),
                 LibraryEvent::Reveal(path.clone()),
                 LibraryEvent::Remove(vec![path]),
             ]
@@ -1474,6 +1569,45 @@ mod tests {
         view.set_groups(groups);
         assert!(view.selected_keys().contains(&selected));
         assert_eq!(view.detail().title, "Blade Runner");
+    }
+
+    #[test]
+    fn host_updates_preserve_panel_owned_filter_and_search() {
+        let mut view = make_view(vec![
+            movie("C:/library/A.mkv", "Arrival", false),
+            movie("C:/library/B.mkv", "Blade Runner", false),
+        ]);
+        view.set_search_text("arrival", 1_000);
+        view.tick(1_150);
+        view.upsert_item(
+            movie("C:/library/A.mkv", "Arrival", true),
+            Some(PathBuf::from("C:/library/poster.jpg")),
+        );
+        assert_eq!(view.visible_rows().len(), 1);
+        assert!(view.visible_rows()[0].watched);
+        assert!(!view.next_watched_state(&[PathBuf::from("C:/library/A.mkv")]));
+
+        view.set_search_text("", 2_000);
+        view.tick(2_150);
+        view.set_watched(&[PathBuf::from("C:/library/B.mkv")], true);
+        view.remove_paths(&[PathBuf::from("C:/library/A.mkv")]);
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.visible_rows()[0].label, "Blade Runner");
+        assert!(view.artwork.is_empty());
+    }
+
+    #[test]
+    fn escape_clears_search_before_closing() {
+        let mut view = make_view(vec![movie("C:/library/A.mkv", "Arrival", false)]);
+        assert!(view.handle_key(&key("ctrl-f")));
+        for character in "arrival".chars() {
+            assert!(view.handle_key(&key(&character.to_string())));
+        }
+        assert!(view.handle_key(&key("escape")));
+        assert_eq!(view.search_text(), "");
+        assert_eq!(view.committed_search_text(), "");
+        assert!(view.handle_key(&key("escape")));
+        assert_eq!(view.events(), vec![LibraryEvent::Close]);
     }
 
     #[test]

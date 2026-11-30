@@ -184,7 +184,8 @@ impl TaskbarState {
                 Progress::ratio(*indexed as f64, *found as f64)
             }
             library_worker::Event::ItemIndexed { .. }
-            | library_worker::Event::ItemEnriched { .. } => return Self::default(),
+            | library_worker::Event::ItemEnriched { .. }
+            | library_worker::Event::Snapshot(_) => return Self::default(),
             library_worker::Event::EnrichProgress { found, enriched } => {
                 Progress::ratio(*enriched as f64, *found as f64)
             }
@@ -543,10 +544,8 @@ mod tests {
         assert_eq!(scan_progress(0, 2).progress, Some(Progress::Indeterminate));
         let started = TaskbarState::from_scan_event(&library_worker::Event::Started);
         assert_eq!(started.progress, Some(Progress::Indeterminate));
-        let indexed = TaskbarState::from_scan_event(&library_worker::Event::ItemIndexed {
-            path: "song.mp3".into(),
-        });
-        assert_eq!(indexed, TaskbarState::default());
+        let snapshot = TaskbarState::from_scan_event(&library_worker::Event::Snapshot(vec![]));
+        assert_eq!(snapshot, TaskbarState::default());
         let done = TaskbarState::from_scan_event(&library_worker::Event::Finished {
             stats: ScanStats::default(),
         });
