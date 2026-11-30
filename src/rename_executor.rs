@@ -626,7 +626,6 @@ mod tests {
     struct Entry {
         path: PathBuf,
         bytes: Vec<u8>,
-        volume: String,
         is_dir: bool,
     }
 
@@ -646,8 +645,10 @@ mod tests {
 
     impl FakeFs {
         fn new(default_volume: &str) -> Self {
-            let mut state = FakeState::default();
-            state.default_volume = default_volume.into();
+            let state = FakeState {
+                default_volume: default_volume.into(),
+                ..FakeState::default()
+            };
             Self(RefCell::new(state))
         }
 
@@ -657,7 +658,6 @@ mod tests {
                 Entry {
                     path: path.to_path_buf(),
                     bytes,
-                    volume: String::new(),
                     is_dir: false,
                 },
             );
@@ -670,7 +670,6 @@ mod tests {
                 Entry {
                     path: path.to_path_buf(),
                     bytes: Vec::new(),
-                    volume: String::new(),
                     is_dir: true,
                 },
             );
@@ -702,12 +701,6 @@ mod tests {
 
         fn log(&self) -> Vec<String> {
             self.0.borrow().log.clone()
-        }
-
-        fn fail_at(&self, index: usize) {
-            let mut state = self.0.borrow_mut();
-            state.fail_at = vec![index];
-            state.ticks = 0;
         }
 
         fn fail_at_ticks(&self, indices: &[usize]) {
@@ -824,7 +817,6 @@ mod tests {
                 Entry {
                     path: to.to_path_buf(),
                     bytes,
-                    volume: String::new(),
                     is_dir: false,
                 },
             );

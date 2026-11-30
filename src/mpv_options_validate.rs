@@ -636,8 +636,10 @@ mod tests {
 
     #[test]
     fn apply_writes_only_the_repaired_map() {
-        let mut settings = Settings::default();
-        settings.mpv = map(&[("made-up", "x"), ("audio-buffer", "0.25")]);
+        let mut settings = Settings {
+            mpv: map(&[("made-up", "x"), ("audio-buffer", "0.25")]),
+            ..Settings::default()
+        };
         let report = repair(
             &settings.mpv,
             RepairOptions {
