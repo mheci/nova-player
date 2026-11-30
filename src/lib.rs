@@ -163,6 +163,7 @@ pub mod url_prompt;
 pub mod video_adjust;
 pub mod video_color;
 pub mod watch_db_sync;
+pub mod watch_service;
 pub mod watch_state_ui;
 pub mod webdav_browse;
 pub mod window_layouts;
