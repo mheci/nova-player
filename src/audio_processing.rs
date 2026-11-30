@@ -12,6 +12,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::audio_device::sanitize_name;
 
 /// Bounds for the preamp and absent-tag fallback gains (dB).
@@ -68,7 +70,8 @@ impl fmt::Display for AudioProcessingError {
 impl std::error::Error for AudioProcessingError {}
 
 /// `no` / `track` / `album` as mpv's `replaygain` expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReplayGainMode {
     #[default]
     Off,
@@ -122,10 +125,12 @@ impl std::str::FromStr for ReplayGainMode {
 }
 
 /// `auto` keeps the source layout; the other choices downmix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChannelPolicy {
     Stereo,
     Mono,
+    #[default]
     Passthrough,
 }
 
@@ -180,8 +185,10 @@ impl fmt::Display for ChannelPolicy {
 }
 
 /// `0` is mpv's "keep source/device rate"; a fixed rate is bounded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SampleRatePolicy {
+    #[default]
     Auto,
     Fixed(u32),
 }
@@ -243,9 +250,11 @@ impl fmt::Display for SampleRatePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Preset {
     Off,
+    #[default]
     Normal,
     Night,
     Boost,
@@ -291,19 +300,24 @@ impl fmt::Display for Preset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioProcessing {
+    #[serde(default = "default_replay_gain")]
     pub replay_gain: ReplayGainMode,
     /// dB added to the computed ReplayGain value (or its fallback).
     pub preamp_db: f32,
     /// mpv's clipping prevention: soft-limit peaks instead of hard clipping.
+    #[serde(default = "default_clipping")]
     pub clipping_prevention: bool,
     /// Gain used when ReplayGain is on but the file has no tags.
+    #[serde(default = "default_fallback_db")]
     pub fallback_db: f32,
     /// User boost ceiling in dB; never above [`BOOST_MAX_DB`].
     pub boost_db: f32,
     pub channels: ChannelPolicy,
     pub sample_rate: SampleRatePolicy,
+    #[serde(default = "default_gapless")]
     pub gapless: bool,
     /// Native-side transition overlap in seconds; bounded to [`MAX_CROSSFADE_SECS`].
     pub crossfade_secs: f32,
@@ -313,6 +327,24 @@ impl Default for AudioProcessing {
     fn default() -> Self {
         Self::preset(Preset::Normal)
     }
+}
+
+// A partial saved object must still mean the documented Normal preset, not an
+// Off-like mix of type defaults that happens to pass validation.
+fn default_replay_gain() -> ReplayGainMode {
+    ReplayGainMode::Track
+}
+
+fn default_clipping() -> bool {
+    true
+}
+
+fn default_fallback_db() -> f32 {
+    -6.0
+}
+
+fn default_gapless() -> bool {
+    true
 }
 
 /// Plain values the native engine can consume. No engine field or settings
