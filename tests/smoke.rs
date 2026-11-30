@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use nova_player::engine::{Engine, EngineConfig, EngineErrorKind, EngineErrorSeverity};
+use nova_player::engine::{
+    Engine, EngineCommand, EngineConfig, EngineErrorKind, EngineErrorSeverity, EngineReply,
+    TrackSelection,
+};
 use nova_player::playback::Playback;
 use nova_player::settings::{BackendKind, Settings};
 
@@ -1282,4 +1285,249 @@ fn release_timing_open_and_frame_drain() {
             "Engine::open took {opened:?}, budget {budget} ms"
         );
     }
+}
+
+fn command_reply(
+    commands: &nova_player::engine::EngineCommands,
+    command: EngineCommand,
+) -> Result<(), nova_player::engine::EngineError> {
+    let receiver = commands.send(command).expect("queue engine command");
+    let reply = receiver
+        .recv_timeout(Duration::from_secs(15))
+        .expect("engine command reply");
+    match reply {
+        EngineReply::Command { result, .. } => result,
+        other => panic!("unexpected engine reply: {other:?}"),
+    }
+}
+
+#[test]
+fn native_audio_track_switch_runs_on_the_command_thread() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("audio-switch");
+    let path = tmp.join("two-audio.mkv");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=64x48:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=44100:duration=2.0",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ],
+        &path,
+    );
+    let engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    )
+    .expect("open two-audio media");
+    let tracks = engine.audio_tracks().to_vec();
+    assert_eq!(tracks.len(), 2, "expected two audio tracks");
+    let mut queue = engine.spawn_command_queue().expect("spawn command queue");
+    for track in &tracks {
+        command_reply(
+            queue.commands(),
+            EngineCommand::SelectAudioTrack(TrackSelection::Stream(track.index)),
+        )
+        .expect("select audio stream");
+    }
+    let error = command_reply(
+        queue.commands(),
+        EngineCommand::SelectAudioTrack(TrackSelection::Stream(9999)),
+    )
+    .expect_err("unknown stream must be rejected");
+    assert!(
+        error.message.contains("not present"),
+        "unclear rejection: {error}"
+    );
+    queue.shutdown();
+}
+
+#[test]
+fn native_subtitle_selection_extracts_embedded_text() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("subtitle-extract");
+    let srt = tmp.join("source.srt");
+    std::fs::write(
+        &srt,
+        b"1\n00:00:00,000 --> 00:00:01,000\nhello native subtitles\n",
+    )
+    .expect("write source subtitles");
+    let path = tmp.join("subtitled.mkv");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=64x48:rate=10",
+            "-i",
+            srt.to_str().expect("utf8 subtitle path"),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:0",
+            "-c:v",
+            "mpeg4",
+            "-c:s",
+            "srt",
+        ],
+        &path,
+    );
+    let engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+    )
+    .expect("open subtitled media");
+    let tracks = engine.subtitle_tracks().to_vec();
+    assert_eq!(tracks.len(), 1, "expected one subtitle track");
+    let mut queue = engine.spawn_command_queue().expect("spawn command queue");
+    command_reply(
+        queue.commands(),
+        EngineCommand::SelectSubtitleTrack(TrackSelection::Stream(tracks[0].index)),
+    )
+    .expect("extract embedded text subtitle");
+    command_reply(
+        queue.commands(),
+        EngineCommand::SelectSubtitleTrack(TrackSelection::Disabled),
+    )
+    .expect("disable subtitle");
+    queue.shutdown();
+}
+
+#[test]
+fn native_chapter_seek_rejects_out_of_range_without_wrapping() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("chapter-seek");
+    let meta = tmp.join("chapters.ffmeta");
+    std::fs::write(
+        &meta,
+        b";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=First\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Second\n",
+    )
+    .expect("write chapter metadata");
+    let path = tmp.join("chaptered.mkv");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=64x48:rate=10",
+            "-i",
+            meta.to_str().expect("utf8 metadata path"),
+            "-map",
+            "0:v:0",
+            "-map_metadata",
+            "1",
+            "-c:v",
+            "mpeg4",
+        ],
+        &path,
+    );
+    let engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+    )
+    .expect("open chaptered media");
+    assert_eq!(engine.chapters().len(), 2, "expected two chapters");
+    let mut queue = engine.spawn_command_queue().expect("spawn command queue");
+    command_reply(queue.commands(), EngineCommand::SeekChapter(1)).expect("seek second chapter");
+    command_reply(queue.commands(), EngineCommand::NextChapter).expect("next at last is a no-op");
+    command_reply(queue.commands(), EngineCommand::PreviousChapter).expect("previous chapter");
+    let error = command_reply(queue.commands(), EngineCommand::SeekChapter(9))
+        .expect_err("out-of-range chapter must be rejected");
+    assert!(
+        error.message.contains("does not exist"),
+        "unclear chapter error: {error}"
+    );
+    queue.shutdown();
+}
+
+#[test]
+fn stale_commands_are_rejected_after_media_replacement() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("stale-commands");
+    let first = tmp.join("first.mkv");
+    let second = tmp.join("second.mkv");
+    make_video(&first, 1.0);
+    make_video(&second, 1.0);
+    let cfg = EngineConfig {
+        hwdec: false,
+        video: true,
+        audio: false,
+    };
+    let engine = Engine::open(&first, cfg).expect("open first media");
+    let mut queue = engine.spawn_command_queue().expect("spawn command queue");
+
+    let media_rx = queue
+        .commands()
+        .replace_media(&second, cfg, Vec::new())
+        .expect("queue media replacement");
+    // Queued after the replacement but still carrying the pre-change generation.
+    let command_rx = queue
+        .commands()
+        .send(EngineCommand::SelectSubtitleTrack(TrackSelection::Disabled))
+        .expect("queue stale command");
+
+    match media_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("media reply")
+    {
+        EngineReply::MediaChanged {
+            generation,
+            result: Ok(_),
+        } => assert_eq!(generation, 2, "replacement must bump the generation"),
+        other => panic!("unexpected media reply: {other:?}"),
+    }
+    match command_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("stale command reply")
+    {
+        EngineReply::Command {
+            result: Err(error), ..
+        } => assert!(
+            error.message.contains("stale"),
+            "unclear stale rejection: {error}"
+        ),
+        other => panic!("stale command should have been rejected: {other:?}"),
+    }
+    queue.shutdown();
 }
