@@ -30,6 +30,7 @@ use crate::library_worker::{
 };
 use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
+use crate::mini_player::{MiniAction, MiniMode, MiniPlayer, RestoreSnapshot, TrayMenuItem};
 use crate::mpv::{MpvChapter, MpvTrack};
 use crate::osd::{self, OsdKind};
 use crate::playback::{self, Playback, Resolved};
@@ -41,11 +42,14 @@ use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
 use crate::single_instance::{self, Instance};
+use crate::smtc::Smtc;
 use crate::subs;
 use crate::subtitle_service::{self, Candidate};
+use crate::taskbar::{self, TaskbarController, TaskbarState};
 use crate::torrent::{self, TorrentServer, TorrentStream};
 use crate::track_model::SubtitleChoice;
 use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
+use crate::ui_ass::{self, AssOverlay};
 use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
 use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
 use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
@@ -58,6 +62,8 @@ use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView};
 use crate::video_adjust::MpvAdjustments;
 use crate::watch_state_ui::WatchEntry;
 use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
+use crate::win32_tray::{self, TrayEvent, TrayIcon};
+use crate::window_state::{DisplayState, Rect, WindowState};
 
 const SURFACE: u32 = 0x151518;
 const BORDER: u32 = 0x2a2a32;
@@ -260,6 +266,51 @@ fn open_requests_to_paths(requests: &[OpenRequest]) -> Vec<PathBuf> {
     paths
 }
 
+/// Add the mini-mode switch to the shared tray menu model. The model itself
+/// intentionally stays UI-free; the host owns this extra host-level item.
+fn mini_tray_menu(mini: &MiniPlayer) -> Vec<TrayMenuItem> {
+    let mut items = mini.tray_menu();
+    let index = items
+        .iter()
+        .position(|item| item.action == MiniAction::Hide)
+        .map_or(items.len(), |index| index + 1);
+    items.insert(
+        index,
+        TrayMenuItem {
+            action: MiniAction::ShowMini,
+            label: "Switch to mini mode",
+            enabled: mini.mode() != MiniMode::Mini,
+            checked: mini.mode() == MiniMode::Mini,
+        },
+    );
+    items
+}
+
+/// SMTC buttons share the media command set; seek buttons need the host's
+/// existing seek handler rather than a Win32 bridge action.
+fn smtc_media_action(command: MediaCommand) -> Option<MediaAction> {
+    Some(match command {
+        MediaCommand::PlayPause => MediaAction::PlayPause,
+        MediaCommand::Stop => MediaAction::Stop,
+        MediaCommand::Next => MediaAction::Next,
+        MediaCommand::Previous => MediaAction::Previous,
+        MediaCommand::VolumeUp => MediaAction::VolumeUp,
+        MediaCommand::VolumeDown => MediaAction::VolumeDown,
+        MediaCommand::Mute => MediaAction::Mute,
+        MediaCommand::SeekForward | MediaCommand::SeekBack | MediaCommand::Fullscreen => {
+            return None
+        }
+    })
+}
+
+fn display_state_for_bounds(bounds: WindowBounds) -> DisplayState {
+    match bounds {
+        WindowBounds::Windowed(_) => DisplayState::Normal,
+        WindowBounds::Maximized(_) => DisplayState::Maximized,
+        WindowBounds::Fullscreen(_) => DisplayState::Fullscreen,
+    }
+}
+
 pub struct GpuiPlayer {
     playback: Option<Playback>,
     /// The decoded source (resolved stream URL for magnets), not the queue key.
@@ -317,6 +368,21 @@ pub struct GpuiPlayer {
     message_bridge: Option<MessageBridge>,
     media_hotkeys: Option<crate::win32::MediaHotkeys>,
     last_media_action: Option<(MediaAction, Instant)>,
+    smtc: Option<Smtc>,
+    last_smtc_sync: Instant,
+    tray: Option<TrayIcon>,
+    tray_tried: bool,
+    app_icon: Option<crate::win32::AppIcon>,
+    tray_tooltip: String,
+    mini: MiniPlayer,
+    last_window_policy: Option<crate::mini_player::WindowPolicy>,
+    was_focused: bool,
+    taskbar: Option<TaskbarController>,
+    window_state: WindowState,
+    ass_overlay: Entity<AssOverlay>,
+    /// Document changes are queued here because subtitle loads happen deep in
+    /// the open path, which has no GPUI context.
+    ass_pending: Option<Option<crate::ass::AssDocument>>,
     osd: Entity<OsdView>,
     track_menu: Entity<TrackMenuView>,
     show_track_menu: bool,
@@ -344,7 +410,7 @@ impl Focusable for GpuiPlayer {
 }
 
 impl GpuiPlayer {
-    pub fn new(cx: &mut Context<Self>, settings: Settings) -> Self {
+    pub fn new(cx: &mut Context<Self>, settings: Settings, window_state: WindowState) -> Self {
         let library_sources = configured_library_sources(&settings);
         let source_paths = library_sources
             .visible()
@@ -362,6 +428,14 @@ impl GpuiPlayer {
         let about = cx.new(|cx| AboutView::new(cx, AboutInfo::new(env!("CARGO_PKG_VERSION"))));
         let palette = cx.new(|_| CommandPaletteView::new());
         let continue_watching = cx.new(|_| ContinueWatchingView::new());
+        let ass_overlay = cx.new(|_| AssOverlay::new());
+        let mut mini = MiniPlayer::default();
+        mini.set_always_on_top(window_state.main.always_on_top);
+        mini.observe_full(RestoreSnapshot::new(
+            window_state.main.normal_bounds,
+            window_state.main.display_state,
+            window_state.main.always_on_top,
+        ));
         let mut this = Self {
             playback: None,
             playing_source: None,
@@ -416,6 +490,19 @@ impl GpuiPlayer {
             message_bridge: None,
             media_hotkeys: None,
             last_media_action: None,
+            smtc: None,
+            last_smtc_sync: Instant::now(),
+            tray: None,
+            tray_tried: false,
+            app_icon: None,
+            tray_tooltip: String::new(),
+            mini,
+            last_window_policy: None,
+            was_focused: true,
+            taskbar: Some(TaskbarController::new(crate::win32::overlay_icons())),
+            window_state,
+            ass_overlay,
+            ass_pending: None,
             osd,
             track_menu,
             show_track_menu: false,
@@ -588,30 +675,39 @@ impl GpuiPlayer {
                     mpv.select_subtitle_track(None);
                 }
                 self.subtitles = None;
+                self.queue_ass(None);
             }
             SubtitleChoice::Embedded(index) => {
                 if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
                     mpv.select_subtitle_track(Some(index as i64));
                 }
                 self.subtitles = None;
+                self.queue_ass(None);
             }
             SubtitleChoice::External(id) => {
                 let source = self
                     .playing_source
                     .clone()
                     .or_else(|| self.playlist.get(self.playlist_index).cloned());
-                let loaded = source
+                let candidate = source
                     .as_deref()
                     .filter(|path| path.is_file())
                     .and_then(|path| {
                         subtitle_service::plan(path, &self.settings)
                             .into_iter()
                             .find(|candidate| candidate.id == id)
-                    })
+                    });
+                let loaded = candidate
+                    .as_ref()
                     .and_then(|candidate| subs::load(&candidate.path).ok());
                 match loaded {
                     Some(subtitles) => {
                         self.subtitles = Some(subtitles);
+                        self.queue_ass(
+                            candidate
+                                .as_ref()
+                                .and_then(|candidate| ui_ass::document_from_path(&candidate.path)),
+                        );
                         if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
                             mpv.select_subtitle_track(None);
                         }
@@ -1309,10 +1405,282 @@ impl GpuiPlayer {
                     ));
                 }
                 self.media_hotkeys = Some(crate::win32::register_media_hotkeys(hwnd));
+                // SMTC binds to the same HWND and must be constructed on its
+                // UI thread, right after the message bridge owns the subclass.
+                match Smtc::new(hwnd) {
+                    Ok(smtc) => self.smtc = Some(smtc),
+                    Err(err) => crate::diag::warn(format_args!("SMTC unavailable: {err}")),
+                }
             }
             Err(err) => crate::diag::error(format_args!(
                 "could not install the window message bridge: {err}"
             )),
+        }
+    }
+
+    fn ensure_tray(&mut self, hwnd: HWND) {
+        if self.tray_tried {
+            return;
+        }
+        self.tray_tried = true;
+        if self.app_icon.is_none() {
+            self.app_icon = crate::win32::AppIcon::load();
+        }
+        let Some(icon) = self.app_icon.as_ref() else {
+            crate::diag::warn("no application icon available for the tray");
+            return;
+        };
+        match TrayIcon::new(hwnd, icon.handle(), "Nova Player") {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.tray_tooltip = self.tooltip_text();
+                if let Some(tray) = self.tray.as_mut() {
+                    let _ = tray.update(icon.handle(), &self.tray_tooltip);
+                }
+            }
+            Err(err) => crate::diag::warn(format_args!("could not install tray icon: {err}")),
+        }
+    }
+
+    fn tooltip_text(&self) -> String {
+        let transport = self.mini.transport();
+        if transport.current_track.is_none() {
+            "Nova Player".to_owned()
+        } else {
+            format!(
+                "Nova Player\n{}\n{}",
+                transport.title_label(),
+                transport.time_label()
+            )
+        }
+    }
+
+    fn current_transport(&self) -> crate::mini_player::TransportState {
+        let mut transport = self.mini.transport().clone();
+        let track = self
+            .playing_source
+            .clone()
+            .or_else(|| self.playlist.get(self.playlist_index).cloned());
+        transport.set_track(track);
+        transport.title = self.title.to_string();
+        transport.playing = self.playback.is_some() && !self.paused;
+        transport.position_secs = self
+            .playback
+            .as_ref()
+            .map(Playback::position)
+            .unwrap_or(0.0);
+        transport.duration_secs = self
+            .playback
+            .as_ref()
+            .map(Playback::duration)
+            .unwrap_or(0.0);
+        transport.volume = self.settings.volume;
+        transport.muted = self.settings.muted;
+        transport
+    }
+
+    fn queue_ass(&mut self, document: Option<crate::ass::AssDocument>) {
+        self.ass_pending = Some(document);
+    }
+
+    fn sync_mini_transport(&mut self) {
+        let transport = self.current_transport();
+        *self.mini.transport_mut() = transport;
+        let tooltip = self.tooltip_text();
+        if tooltip == self.tray_tooltip {
+            return;
+        }
+        let icon = self.app_icon.as_ref().map(|icon| icon.handle());
+        if let (Some(tray), Some(icon)) = (self.tray.as_mut(), icon) {
+            if let Err(err) = tray.update(icon, &tooltip) {
+                crate::diag::warn(format_args!("tray tooltip update failed: {err}"));
+            }
+        }
+        self.tray_tooltip = tooltip;
+    }
+
+    fn observe_full_window(&mut self, window: &Window) {
+        let bounds = self
+            .hwnd
+            .and_then(crate::win32::window_geometry)
+            .map(|[x, y, w, h]| Rect::new(x, y, w, h))
+            .or(self.window_state.main.normal_bounds);
+        self.mini.observe_full(RestoreSnapshot::new(
+            bounds,
+            display_state_for_bounds(window.window_bounds()),
+            self.mini.always_on_top(),
+        ));
+    }
+
+    fn apply_mini_action(
+        &mut self,
+        action: MiniAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(action, MiniAction::Hide | MiniAction::ShowMini)
+            && self.mini.mode() == MiniMode::Full
+        {
+            self.observe_full_window(window);
+        }
+        let restore = self.mini.apply(action);
+        if let Some(hwnd) = self.hwnd {
+            let policy = self.mini.window_policy();
+            crate::win32::apply_window_policy(hwnd, policy);
+            self.last_window_policy = Some(policy);
+            match action {
+                MiniAction::Show | MiniAction::RestoreFull => {
+                    if let Some(snapshot) = restore.as_ref() {
+                        if let Some(bounds) = snapshot.bounds {
+                            crate::win32::set_window_geometry(
+                                hwnd,
+                                bounds.x,
+                                bounds.y,
+                                bounds.width,
+                                bounds.height,
+                            );
+                        }
+                    }
+                    // GPUI owns the fullscreen transition so winit keeps its
+                    // restore bounds; the snapshot only records the intent.
+                    if action == MiniAction::RestoreFull
+                        && restore
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.return_to_fullscreen)
+                        && !matches!(window.window_bounds(), WindowBounds::Fullscreen(_))
+                    {
+                        window.toggle_fullscreen();
+                    }
+                    window.focus(&self.focus);
+                    window.activate_window();
+                }
+                MiniAction::ShowMini => {
+                    let monitors = crate::win32::monitor_infos();
+                    if let Some(mini) = self
+                        .window_state
+                        .restore_mini(&monitors, crate::win32::system_scale())
+                    {
+                        let bounds = mini.bounds;
+                        crate::win32::set_window_geometry(
+                            hwnd,
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            bounds.height,
+                        );
+                    }
+                }
+                MiniAction::Hide => crate::win32::hide_window(hwnd),
+                _ => {}
+            }
+        }
+        match action {
+            MiniAction::PlayPause | MiniAction::Next | MiniAction::Previous | MiniAction::Mute => {
+                let media = match action {
+                    MiniAction::PlayPause => MediaAction::PlayPause,
+                    MiniAction::Next => MediaAction::Next,
+                    MiniAction::Previous => MediaAction::Previous,
+                    _ => MediaAction::Mute,
+                };
+                self.dispatch_media_action(media, window, cx);
+            }
+            MiniAction::OpenFile => self.open_file(window, cx),
+            MiniAction::Settings => self.show_settings = true,
+            MiniAction::Quit => {
+                self.remember_current();
+                cx.quit();
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn poll_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let event = match self.tray.as_mut() {
+            Some(tray) => match tray.poll() {
+                Ok(event) => event,
+                Err(err) => {
+                    crate::diag::warn(format_args!("tray poll failed: {err}"));
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        match event {
+            Some(TrayEvent::Activate) => self.apply_mini_action(MiniAction::Show, window, cx),
+            Some(TrayEvent::ContextMenu) => {
+                let menu = mini_tray_menu(&self.mini);
+                match win32_tray::show_context_menu(hwnd, &menu, None) {
+                    Ok(Some(action)) => self.apply_mini_action(action, window, cx),
+                    Ok(None) => {}
+                    Err(err) => crate::diag::warn(format_args!("tray context menu failed: {err}")),
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn sync_smtc(&mut self) {
+        let Some(smtc) = self.smtc.as_ref() else {
+            return;
+        };
+        if self.last_smtc_sync.elapsed() >= Duration::from_millis(500) {
+            let transport = self.current_transport();
+            smtc.update_transport(&transport, "", "");
+            self.last_smtc_sync = Instant::now();
+        }
+    }
+
+    fn drain_smtc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands: Vec<MediaCommand> = {
+            let Some(smtc) = self.smtc.as_ref() else {
+                return;
+            };
+            let mut commands = Vec::new();
+            while let Ok(command) = smtc.try_recv_command() {
+                commands.push(command);
+            }
+            commands
+        };
+        for command in commands {
+            if let Some(action) = smtc_media_action(command) {
+                self.dispatch_media_action(action, window, cx);
+            } else if command == MediaCommand::SeekForward {
+                self.seek_by(5.0, cx);
+            } else if command == MediaCommand::SeekBack {
+                self.seek_by(-5.0, cx);
+            }
+        }
+    }
+
+    fn save_window_state(&mut self, window: &Window) {
+        let bounds = window.window_bounds();
+        let display_state = display_state_for_bounds(bounds);
+        let always_on_top = self.mini.always_on_top();
+        let mut changed = self.window_state.main.display_state != display_state
+            || self.window_state.main.always_on_top != always_on_top;
+        if matches!(bounds, WindowBounds::Windowed(_)) {
+            if let Some([x, y, w, h]) = self.hwnd.and_then(crate::win32::window_geometry) {
+                let rect = Rect::new(x, y, w, h);
+                if self.window_state.main.normal_bounds != Some(rect) {
+                    self.window_state.main.normal_bounds = Some(rect);
+                    self.window_state.main.monitor = crate::win32::monitor_info_for_rect(rect);
+                    changed = true;
+                }
+            }
+        }
+        let scale = window.scale_factor();
+        if (self.window_state.main.dpi_scale - scale).abs() > f32::EPSILON {
+            self.window_state.main.dpi_scale = scale;
+            changed = true;
+        }
+        if changed {
+            self.window_state.main.display_state = display_state;
+            self.window_state.main.always_on_top = always_on_top;
+            self.window_state.save();
         }
     }
 
@@ -1384,7 +1752,7 @@ impl GpuiPlayer {
         }
     }
 
-    fn poll_library(&mut self, cx: &mut Context<Self>) {
+    fn poll_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         loop {
             let event = match self.library_worker.as_ref().map(|worker| worker.try_recv()) {
                 Some(Ok(event)) => event,
@@ -1398,7 +1766,7 @@ impl GpuiPlayer {
                     return;
                 }
             };
-            self.apply_library_worker_event(event, cx);
+            self.apply_library_worker_event(event, window, cx);
         }
     }
 
@@ -1445,7 +1813,27 @@ impl GpuiPlayer {
         }
     }
 
-    fn apply_library_worker_event(&mut self, event: LibraryWorkerEvent, cx: &mut Context<Self>) {
+    fn apply_library_worker_event(
+        &mut self,
+        event: LibraryWorkerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
+            taskbar.apply(hwnd, TaskbarState::from_scan_event(&event), Instant::now());
+        }
+        if matches!(
+            event,
+            LibraryWorkerEvent::Finished { .. }
+                | LibraryWorkerEvent::EnrichFinished { .. }
+                | LibraryWorkerEvent::Failed { .. }
+                | LibraryWorkerEvent::Cancelled
+        ) && !self.focus.is_focused(window)
+        {
+            if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
+                taskbar.flash_on_completion(hwnd, false, taskbar::MAX_FLASH_COUNT);
+            }
+        }
         match event {
             LibraryWorkerEvent::Started => self.library.update(cx, |view, _| {
                 view.set_error(None);
@@ -2034,6 +2422,11 @@ impl GpuiPlayer {
         } else {
             None
         };
+        self.queue_ass(if self.settings.subtitles {
+            ui_ass::document_for_media(path)
+        } else {
+            None
+        });
         self.title = title.into();
         self.paused = false;
         self.error = None;
@@ -2051,6 +2444,7 @@ impl GpuiPlayer {
         self.image = None;
         self.video_size = None;
         self.subtitles = None;
+        self.queue_ass(None);
         self.seek_preview = None;
         self.ab_loop_a = None;
         self.ab_loop_b = None;
@@ -4200,6 +4594,15 @@ impl GpuiPlayer {
 
 impl Drop for GpuiPlayer {
     fn drop(&mut self) {
+        // Explicit shutdown first: RAII alone would disable SMTC only after the
+        // rest of the view had already gone away.
+        if let Some(smtc) = self.smtc.take() {
+            smtc.shutdown();
+        }
+        if let Some(tray) = self.tray.as_mut() {
+            let _ = tray.delete();
+        }
+        self.window_state.save();
         if let Some(overlay) = self.overlay.take() {
             crate::win32::destroy_video_overlay(overlay);
         }
@@ -4483,9 +4886,32 @@ impl Render for GpuiPlayer {
         // the chrome path above.
         if let Some(hwnd) = self.hwnd {
             self.ensure_message_bridge(hwnd);
+            self.ensure_tray(hwnd);
         }
         self.drain_shell_messages(window, cx);
-        self.poll_library(cx);
+        self.drain_smtc(window, cx);
+        self.sync_smtc();
+        self.sync_mini_transport();
+        self.poll_tray(window, cx);
+        let policy = self.mini.window_policy();
+        if self.last_window_policy != Some(policy) {
+            if let Some(hwnd) = self.hwnd {
+                crate::win32::apply_window_policy(hwnd, policy);
+            }
+            self.last_window_policy = Some(policy);
+        }
+        let focused = self.focus.is_focused(window);
+        if focused && !self.was_focused {
+            if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
+                taskbar.stop_flash(hwnd);
+            }
+        }
+        self.was_focused = focused;
+        if let Some(document) = self.ass_pending.take() {
+            let ass = self.ass_overlay.clone();
+            ass.update(cx, |view, cx| view.set_document(document, cx));
+        }
+        self.poll_library(window, cx);
         self.drain_library_view_events(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
@@ -4563,6 +4989,21 @@ impl Render for GpuiPlayer {
         if live || (self.playback.as_ref().is_some_and(Playback::is_mpv) && !self.paused) {
             window.request_animation_frame();
         }
+        if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
+            let state = TaskbarState::from_playback(
+                self.playback.is_some() && !self.paused,
+                self.playback
+                    .as_ref()
+                    .map(Playback::position)
+                    .unwrap_or(0.0),
+                self.playback
+                    .as_ref()
+                    .map(Playback::duration)
+                    .unwrap_or(0.0),
+                self.error.is_some(),
+            );
+            taskbar.apply(hwnd, state, Instant::now());
+        }
         if !self.placed {
             if let (Some(hwnd), Some([x, y, w, h])) = (self.hwnd, self.settings.window_geometry) {
                 crate::win32::set_window_geometry(hwnd, x, y, w, h);
@@ -4570,11 +5011,9 @@ impl Render for GpuiPlayer {
                 self.placed = true;
             }
         }
-        if let WindowBounds::Windowed(_) = window.window_bounds() {
-            if let Some(hwnd) = self.hwnd {
-                if !crate::win32::is_maximized(hwnd)
-                    && self.last_geometry_save.elapsed().as_secs_f32() > 1.0
-                {
+        if self.last_geometry_save.elapsed().as_secs_f32() > 1.0 {
+            if let (WindowBounds::Windowed(_), Some(hwnd)) = (window.window_bounds(), self.hwnd) {
+                if !crate::win32::is_maximized(hwnd) {
                     if let Some(geometry) = crate::win32::window_geometry(hwnd) {
                         if self.last_geometry != Some(geometry) {
                             self.last_geometry = Some(geometry);
@@ -4584,6 +5023,9 @@ impl Render for GpuiPlayer {
                         }
                     }
                 }
+            }
+            if self.mini.mode() == MiniMode::Full {
+                self.save_window_state(window);
             }
         }
         let cue = if self.settings.subtitles {
@@ -4614,6 +5056,20 @@ impl Render for GpuiPlayer {
                     .filter(|(w, h)| *w > 0 && *h > 0)
             });
         let (video_x, video_y, video_w, video_h) = video_rect(video_area.0, video_area.1, video);
+        let ass = self.ass_overlay.clone();
+        ass.update(cx, |view, cx| {
+            view.set_frame(
+                ui_ass::frame_for_video(
+                    (video_x, video_y, video_w, video_h),
+                    menu_height,
+                    self.playback
+                        .as_ref()
+                        .map(Playback::position)
+                        .unwrap_or(0.0),
+                ),
+                cx,
+            );
+        });
         let overlay_blocked = self.torrent_status.is_some()
             || self.network_status.is_some()
             || self.show_queue
@@ -4690,6 +5146,8 @@ impl Render for GpuiPlayer {
                             .bg(rgb(0x000000))
                             .child(self.video_element((video_w, video_h))),
                     )
+                    // ASS text sits above the video but below every HUD panel.
+                    .child(self.ass_overlay.clone())
                     .when(
                         self.playback.is_none() && self.torrent_status.is_none(),
                         |this| this.child(self.empty_state(menu_height, cx)),
@@ -4894,23 +5352,56 @@ pub fn run() {
     };
 
     let mut settings = Settings::load();
+    let window_state = WindowState::load();
     Application::new().run(move |cx: &mut App| {
-        let geometry = settings
-            .window_geometry
-            .filter(|[_, _, w, h]| *w >= 640 && *h >= 400)
-            .or_else(|| crate::win32::initial_window_geometry(1280, 760));
-        if settings.window_geometry.is_none() {
-            settings.window_geometry = geometry;
-        }
+        // A saved WindowState takes over from the legacy settings geometry:
+        // restore_main already clamps to current monitors, DPI and work areas.
+        let restored =
+            window_state.restore_main(&crate::win32::monitor_infos(), crate::win32::system_scale());
+        let geometry = if window_state.main.normal_bounds.is_some() {
+            let [x, y, w, h] = [
+                restored.bounds.x,
+                restored.bounds.y,
+                restored.bounds.width,
+                restored.bounds.height,
+            ];
+            let physical = [x, y, w, h];
+            if settings.window_geometry.is_none() {
+                settings.window_geometry = Some(physical);
+            }
+            Some(physical)
+        } else {
+            let geometry = settings
+                .window_geometry
+                .filter(|[_, _, w, h]| *w >= 640 && *h >= 400)
+                .or_else(|| crate::win32::initial_window_geometry(1280, 760));
+            if settings.window_geometry.is_none() {
+                settings.window_geometry = geometry;
+            }
+            geometry
+        };
         let settings_for_view = settings.clone();
-        let bounds = geometry
-            .map(|[x, y, w, h]| {
-                WindowBounds::Windowed(Bounds {
-                    origin: point(px(x as f32), px(y as f32)),
-                    size: size(px(w as f32), px(h as f32)),
+        let bounds = if window_state.main.normal_bounds.is_some() {
+            let (x, y, w, h) = restored.bounds.to_logical(restored.dpi_scale);
+            let rect = Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(w), px(h)),
+            };
+            match restored.display_state {
+                DisplayState::Normal => WindowBounds::Windowed(rect),
+                DisplayState::Maximized => WindowBounds::Maximized(rect),
+                DisplayState::Fullscreen => WindowBounds::Fullscreen(rect),
+            }
+        } else {
+            geometry
+                .map(|[x, y, w, h]| {
+                    WindowBounds::Windowed(Bounds {
+                        origin: point(px(x as f32), px(y as f32)),
+                        size: size(px(w as f32), px(h as f32)),
+                    })
                 })
-            })
-            .unwrap_or_else(|| WindowBounds::centered(size(px(1280.0), px(760.0)), cx));
+                .unwrap_or_else(|| WindowBounds::centered(size(px(1280.0), px(760.0)), cx))
+        };
         let options = WindowOptions {
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
@@ -4923,7 +5414,8 @@ pub fn run() {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| GpuiPlayer::new(cx, settings_for_view.clone()));
+            let view =
+                cx.new(|cx| GpuiPlayer::new(cx, settings_for_view.clone(), window_state.clone()));
             let focus = view.read(cx).focus.clone();
             window.focus(&focus);
             view
@@ -5008,6 +5500,85 @@ mod source_tests {
         let (saved, index) = persisted_playlist(&playlist, 3);
         assert_eq!(saved, ["local.mp4", "https://example.test/public.mp4"]);
         assert_eq!(index, 1);
+    }
+}
+
+#[cfg(test)]
+mod integration_routing_tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_exposes_the_mini_mode_switch() {
+        let mut mini = MiniPlayer::default();
+        let menu = mini_tray_menu(&mini);
+        let switch = menu
+            .iter()
+            .find(|item| item.action == MiniAction::ShowMini)
+            .unwrap();
+        assert_eq!(switch.label, "Switch to mini mode");
+        assert!(switch.enabled);
+        assert!(!switch.checked);
+        assert_eq!(
+            menu.iter()
+                .filter(|item| item.action == MiniAction::ShowMini)
+                .count(),
+            1
+        );
+
+        mini.to_mini();
+        let switch = mini_tray_menu(&mini)
+            .into_iter()
+            .find(|item| item.action == MiniAction::ShowMini)
+            .unwrap();
+        assert!(!switch.enabled);
+        assert!(switch.checked);
+        assert_eq!(
+            win32_tray::action_for_command(win32_tray::command_id(MiniAction::ShowMini)),
+            Some(MiniAction::ShowMini)
+        );
+    }
+
+    #[test]
+    fn smtc_commands_route_to_existing_actions_or_seek() {
+        assert_eq!(
+            smtc_media_action(MediaCommand::PlayPause),
+            Some(MediaAction::PlayPause)
+        );
+        assert_eq!(
+            smtc_media_action(MediaCommand::Next),
+            Some(MediaAction::Next)
+        );
+        assert_eq!(
+            smtc_media_action(MediaCommand::Mute),
+            Some(MediaAction::Mute)
+        );
+        for unsupported in [
+            MediaCommand::SeekForward,
+            MediaCommand::SeekBack,
+            MediaCommand::Fullscreen,
+        ] {
+            assert_eq!(smtc_media_action(unsupported), None);
+        }
+    }
+
+    #[test]
+    fn window_bounds_map_to_persisted_display_state() {
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(760.0)),
+        };
+        assert_eq!(
+            display_state_for_bounds(WindowBounds::Windowed(bounds)),
+            DisplayState::Normal
+        );
+        assert_eq!(
+            display_state_for_bounds(WindowBounds::Maximized(bounds)),
+            DisplayState::Maximized
+        );
+        assert_eq!(
+            display_state_for_bounds(WindowBounds::Fullscreen(bounds)),
+            DisplayState::Fullscreen
+        );
     }
 }
 
