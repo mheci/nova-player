@@ -99,6 +99,7 @@ pub mod subtitle_provider;
 pub mod subtitle_search;
 pub mod subtitle_service;
 pub mod subtitle_style;
+pub mod subtitle_sync;
 pub mod taskbar;
 pub mod text_edit;
 pub mod thumbnail_service;
