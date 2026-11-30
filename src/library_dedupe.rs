@@ -1100,6 +1100,7 @@ mod tests {
                 ..Default::default()
             },
             metadata_issue: None,
+            sidecars: Default::default(),
         };
         let snapshot = DedupeItem::from_library(&local);
         assert_eq!(snapshot.title.as_deref(), Some("Movie"));

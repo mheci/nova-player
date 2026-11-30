@@ -493,6 +493,7 @@ mod tests {
                 ..Default::default()
             },
             metadata_issue: None,
+            sidecars: Default::default(),
         }
     }
 
