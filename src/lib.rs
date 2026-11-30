@@ -30,6 +30,7 @@ pub mod library_search;
 pub mod library_sources;
 pub mod library_ui;
 pub mod library_worker;
+pub mod magnet_ui;
 pub mod match_model;
 pub mod media_info_panel;
 pub mod media_keys;
