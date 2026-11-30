@@ -75,6 +75,7 @@ pub mod ui_library;
 pub mod update_check;
 pub mod url_prompt;
 pub mod video_adjust;
+pub mod watch_state_ui;
 pub mod window_state;
 pub mod ytdlp;
 
