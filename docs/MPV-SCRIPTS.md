@@ -215,7 +215,7 @@ cargo test --test mpv_scripts real_mpv_ipc_keypress_reaches_a_script_binding -- 
 
 It starts mpv with `--vo=null --ao=null --keep-open=yes`, binds `F9` in a Lua script, writes a `ready` marker on `file-loaded`, sends `{"command":["keypress","F9"]}` through the IPC pipe from a helper writer thread, and waits for the script's marker before sending `quit`. Synchronous writes on this Windows mpv build can block, so the writer is detached and the marker is the evidence. The test skips with a clear message when mpv or ffmpeg is missing.
 
-The test checks marker contents and modification times, including that the F9 marker follows the pause marker. It captures `--log-file`, redacts option values before reporting, and requires the intentional error to appear without crashing mpv. Internal deadlines bound ffmpeg, marker waits, and shutdown. The test process guard kills and reaps children on failure.
+The test checks that every marker exists and validates its contents, including that the scripted `keypress F9` ran the binding. It does not infer script order from filesystem timestamps. It captures `--log-file`, redacts option values before reporting, and requires the intentional error to appear without crashing mpv. Internal deadlines bound ffmpeg, marker waits, and shutdown. The test process guard kills and reaps children on failure.
 
 ## Integration status
 

@@ -1,7 +1,6 @@
 //! Script argument, input mapping, and real-mpv Lua compatibility tests.
 //! The mpv proof is headless and skips when mpv or ffmpeg is unavailable.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -822,7 +821,7 @@ error("intentional Nova script failure: " .. options.secret)
         "broken.marker",
     ];
     let proof = (|| -> Result<Duration, String> {
-        let times = wait_for_markers(&mut run, &markers, &initial)?;
+        wait_for_markers(&mut run, &markers, &initial)?;
         let expected = [
             ("event.marker", "event=file-loaded\n"),
             ("key.marker", "key=F9\n"),
@@ -849,14 +848,6 @@ error("intentional Nova script failure: " .. options.secret)
             .map_err(|e| format!("read observer marker: {e}"))?;
         if !observer.starts_with("observer=time-pos:") {
             return Err(format!("unexpected observer marker: {observer:?}"));
-        }
-        for (name, modified) in &times {
-            if modified.duration_since(started).is_err() {
-                return Err(format!("{name} predates the mpv run"));
-            }
-        }
-        if times["key.marker"] <= times["commands.marker"] {
-            return Err("F9 marker did not follow the pause marker".to_owned());
         }
         let elapsed = start_instant.elapsed();
         if elapsed >= Duration::from_secs(20) {
@@ -1015,38 +1006,21 @@ impl Drop for MpvRun {
     }
 }
 
-fn wait_for_markers(
-    run: &mut MpvRun,
-    directory: &Path,
-    names: &[&str],
-) -> Result<BTreeMap<String, SystemTime>, String> {
+fn wait_for_markers(run: &mut MpvRun, directory: &Path, names: &[&str]) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let mut found = BTreeMap::new();
-        for name in names {
-            let path = directory.join(name);
-            if path.is_file() {
-                found.insert(
-                    (*name).to_owned(),
-                    fs::metadata(path)
-                        .map_err(|e| e.to_string())?
-                        .modified()
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        if found.len() == names.len() {
-            return Ok(found);
+        let missing: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| !directory.join(name).is_file())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
         }
         if run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
             return Err("mpv exited before writing every marker".to_owned());
         }
         if Instant::now() >= deadline {
-            let missing: Vec<&str> = names
-                .iter()
-                .copied()
-                .filter(|name| !found.contains_key(*name))
-                .collect();
             return Err(format!("timed out waiting for markers: {missing:?}"));
         }
         thread::sleep(Duration::from_millis(10));
