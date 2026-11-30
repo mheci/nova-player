@@ -101,7 +101,13 @@ pub fn load_for(media: &Path) -> Option<Subtitles> {
 
 pub fn load(path: &Path) -> Result<Subtitles, String> {
     let bytes = read_bounded(path)?;
-    let cues = parse(&decode_text(&bytes));
+    from_text(path, &decode_text(&bytes))
+}
+
+/// Build subtitles from already-decoded text, for callers that own encoding
+/// detection (a bounded prefix decoder, for example).
+pub fn from_text(path: &Path, text: &str) -> Result<Subtitles, String> {
+    let cues = parse(text);
     if cues.is_empty() {
         return Err(format!("{}: no valid subtitle cues found", path.display()));
     }
