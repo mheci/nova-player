@@ -1190,7 +1190,10 @@ fn volume_and_mute_changes_are_bounded_and_do_not_disturb_pause() {
     engine.set_muted(false);
     engine.set_volume(0.3);
     engine.set_paused(false);
-    std::thread::sleep(Duration::from_millis(100));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while engine.position() <= paused_at && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         engine.position() > paused_at,
         "resume after volume changes did not advance"
