@@ -25,6 +25,7 @@ const MAX_DISK_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 512;
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Cache policy. `dir: None` disables disk persistence entirely.
 pub struct CacheConfig {
@@ -33,7 +34,10 @@ pub struct CacheConfig {
     pub ttl: Duration,
     /// Snapshot directory; `<dir>/probe-cache.json` is used when set.
     pub dir: Option<PathBuf>,
-    /// Injectable clock, primarily so TTL tests do not need to sleep.
+    /// Minimum time between automatic snapshot writes. `flush` and `Drop` always
+    /// write pending changes, so the final state is not tied to this interval.
+    pub save_interval: Duration,
+    /// Injectable clock, primarily so TTL and save-timing tests do not need to sleep.
     pub now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
@@ -46,6 +50,7 @@ impl Default for CacheConfig {
             dir: std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .map(|base| base.join("nova-player")),
+            save_interval: DEFAULT_SAVE_INTERVAL,
             now: Arc::new(SystemTime::now),
         }
     }
@@ -100,6 +105,12 @@ struct Flight {
     cv: Condvar,
 }
 
+#[derive(Default)]
+struct SaveState {
+    dirty: bool,
+    last_save: Option<SystemTime>,
+}
+
 impl Flight {
     fn new() -> Self {
         Self {
@@ -115,7 +126,7 @@ pub struct ProbeCache {
     config: CacheConfig,
     state: Mutex<State>,
     inflight: Mutex<HashMap<String, Arc<Flight>>>,
-    save_lock: Mutex<()>,
+    save_lock: Mutex<SaveState>,
 }
 
 impl Default for ProbeCache {
@@ -134,7 +145,7 @@ impl ProbeCache {
             config,
             state: Mutex::new(state),
             inflight: Mutex::new(HashMap::new()),
-            save_lock: Mutex::new(()),
+            save_lock: Mutex::new(SaveState::default()),
         }
     }
 
@@ -151,7 +162,7 @@ impl ProbeCache {
             let mut state = lock(&self.state);
             insert_entry(&mut state, &self.config, key, info, (self.config.now)());
         }
-        self.save_if_enabled();
+        self.mark_dirty();
     }
 
     /// Cache-aside helper. The closure runs at most once per key at a time; concurrent
@@ -212,7 +223,7 @@ impl ProbeCache {
         }
         lock(&self.inflight).remove(&key);
         if result.is_ok() {
-            self.save_if_enabled();
+            self.mark_dirty();
         }
         result
     }
@@ -231,7 +242,7 @@ impl ProbeCache {
         let removed = keys.iter().map(|key| remove_entry(&mut state, key)).sum();
         state.invalidations += removed as u64;
         drop(state);
-        self.save_if_enabled();
+        self.mark_dirty();
         removed
     }
 
@@ -244,7 +255,7 @@ impl ProbeCache {
         state.bytes = 0;
         state.invalidations += removed as u64;
         drop(state);
-        self.save_if_enabled();
+        self.mark_dirty();
         removed
     }
 
@@ -271,7 +282,7 @@ impl ProbeCache {
             })
             .sum();
         drop(state);
-        self.save_if_enabled();
+        self.mark_dirty();
         removed
     }
 
@@ -289,9 +300,13 @@ impl ProbeCache {
         }
     }
 
-    /// Write the current snapshot now. Mutations also save automatically.
+    /// Write the current snapshot now, even if the automatic interval has not elapsed.
     pub fn flush(&self) {
-        self.save_if_enabled();
+        let now = (self.config.now)();
+        let mut save = lock(&self.save_lock);
+        if save.dirty {
+            self.write_snapshot(&mut save, now);
+        }
     }
 
     fn lookup(&self, key: &str, now: SystemTime) -> Option<MediaInfo> {
@@ -316,11 +331,29 @@ impl ProbeCache {
         info
     }
 
-    fn save_if_enabled(&self) {
+    /// Record a pending change and write only when the save interval has elapsed,
+    /// so a burst of inserts coalesces into a single snapshot.
+    fn mark_dirty(&self) {
+        let now = (self.config.now)();
+        let mut save = lock(&self.save_lock);
+        save.dirty = true;
+        let due = match save.last_save {
+            Some(last) => now.duration_since(last).unwrap_or_default() >= self.config.save_interval,
+            None => true,
+        };
+        if due {
+            self.write_snapshot(&mut save, now);
+        }
+    }
+
+    fn write_snapshot(&self, save: &mut SaveState, now: SystemTime) {
+        // Rate-limit attempts as well as successes; a failed write stays dirty so
+        // `flush` or `Drop` can retry without waiting for another mutation.
+        save.last_save = Some(now);
         let Some(dir) = &self.config.dir else {
+            save.dirty = false;
             return;
         };
-        let _save_guard = lock(&self.save_lock);
         let snapshot: Vec<(String, u64, MediaInfo)> = {
             let state = lock(&self.state);
             state
@@ -357,7 +390,15 @@ impl ProbeCache {
             diag::warn(format_args!(
                 "probe cache: could not save snapshot: {error}"
             ));
+            return;
         }
+        save.dirty = false;
+    }
+}
+
+impl Drop for ProbeCache {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -695,8 +736,16 @@ mod tests {
             max_bytes: 64 * 1024,
             ttl: Duration::from_secs(60),
             dir,
+            save_interval: Duration::from_secs(60),
             now,
         }
+    }
+
+    fn read_snapshot(path: &Path) -> Vec<FileEntry> {
+        let bytes = fs::read(path).expect("snapshot exists");
+        serde_json::from_slice::<CacheFile>(&bytes)
+            .expect("valid snapshot")
+            .entries
     }
 
     #[test]
@@ -813,6 +862,77 @@ mod tests {
         assert!(cache.get(&a, &[]).is_none());
         assert!(cache.get(&b, &[]).is_some());
         assert_eq!(cache.stats().evictions, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_inserts_coalesce_into_one_snapshot() {
+        let dir = temp_dir("debounce");
+        let cache_dir = dir.join("cache");
+        let snapshot = cache_dir.join(FILE_NAME);
+        let (now, handle) = clock();
+        let mut policy = config(Some(cache_dir), now);
+        policy.max_entries = 64;
+        let cache = ProbeCache::new(policy);
+        for index in 0..20 {
+            let path = test_file(&dir, &format!("movie-{index}.mp4"), b"video");
+            cache.put(&path, &[], info(&format!("title-{index}")));
+        }
+        // The first insert writes; later inserts inside the interval stay dirty.
+        let saved = read_snapshot(&snapshot);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].info.title.as_deref(), Some("title-0"));
+
+        *lock(&handle) = base_time() + Duration::from_secs(60);
+        let late = test_file(&dir, "movie-20.mp4", b"video");
+        cache.put(&late, &[], info("title-20"));
+        assert_eq!(read_snapshot(&snapshot).len(), 21);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_persists_latest_entries() {
+        let dir = temp_dir("flush-latest");
+        let cache_dir = dir.join("cache");
+        let snapshot = cache_dir.join(FILE_NAME);
+        let first = test_file(&dir, "a.mp4", b"a");
+        let second = test_file(&dir, "b.mp4", b"b");
+        let (now, _) = clock();
+        let cache = ProbeCache::new(config(Some(cache_dir), now));
+        cache.put(&first, &[], info("first"));
+        cache.put(&second, &[], info("second"));
+        assert_eq!(read_snapshot(&snapshot).len(), 1);
+
+        cache.flush();
+        let saved = read_snapshot(&snapshot);
+        assert_eq!(saved.len(), 2);
+        assert!(saved
+            .iter()
+            .any(|entry| entry.info.title.as_deref() == Some("second")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_persists_pending_entries() {
+        let dir = temp_dir("drop-pending");
+        let cache_dir = dir.join("cache");
+        let snapshot = cache_dir.join(FILE_NAME);
+        let first = test_file(&dir, "a.mp4", b"a");
+        let second = test_file(&dir, "b.mp4", b"b");
+        let (now, _) = clock();
+        let cache = ProbeCache::new(config(Some(cache_dir.clone()), now.clone()));
+        cache.put(&first, &[], info("first"));
+        cache.put(&second, &[], info("second"));
+        assert_eq!(read_snapshot(&snapshot).len(), 1);
+
+        drop(cache);
+        assert_eq!(read_snapshot(&snapshot).len(), 2);
+        let restored = ProbeCache::new(config(Some(cache_dir), now));
+        assert_eq!(restored.stats().entries, 2);
+        assert_eq!(
+            restored.get(&second, &[]).unwrap().title.as_deref(),
+            Some("second")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
