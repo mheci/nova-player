@@ -21,6 +21,7 @@ pub mod settings;
 pub mod settings_editor;
 pub mod subs;
 pub mod torrent;
+pub mod url_prompt;
 pub mod ytdlp;
 
 #[cfg(windows)]
