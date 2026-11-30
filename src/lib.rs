@@ -5,6 +5,7 @@
 pub mod diag;
 pub mod engine;
 pub mod gpui_app;
+pub mod metadata;
 pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
