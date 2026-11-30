@@ -120,6 +120,7 @@ pub mod torrent;
 pub mod track_model;
 pub mod ui_about;
 pub mod ui_bookmarks;
+pub mod ui_collections;
 pub mod ui_command_palette;
 pub mod ui_continue_watching;
 pub mod ui_error_dialog;
