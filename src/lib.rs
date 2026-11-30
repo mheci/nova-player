@@ -56,6 +56,7 @@ pub mod subtitle_search;
 pub mod subtitle_service;
 pub mod subtitle_style;
 pub mod text_edit;
+pub mod thumbnail_service;
 pub mod torrent;
 pub mod track_model;
 pub mod ui_library;
