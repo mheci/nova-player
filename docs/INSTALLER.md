@@ -328,6 +328,17 @@ Add `-RemoveSettings` to the portable command only if you want to delete
 `%APPDATA%\nova-player` too. See [INSTALL.md](INSTALL.md) for the portable
 workflow.
 
+## Portable data mode (model only)
+
+`src/portable_mode.rs` can root mutable state under `<exe dir>/data` when a
+`nova-portable.ini` or `portable` marker sits beside the executable, or when
+`--portable-data <dir>` or `NOVA_PORTABLE_DATA` is supplied. The module only
+resolves paths; only the standalone health-check service consumes them.
+Settings, the SQLite
+library, cache and logs still use `%APPDATA%\nova-player`, so the portable
+archive is not yet self-contained. The portable ZIP and its helper
+install/uninstall flow are unchanged.
+
 ## Installer smoke test
 
 Run the reusable per-user install/uninstall check against a built Setup:
@@ -382,7 +393,10 @@ success and failure. No test artifacts are written to the repository.
 The Setup and application executable are unsigned. SmartScreen or Defender may
 show a warning on first run. Verify the SHA256 printed by the build or supplied
 by the publisher before running a downloaded copy. Code signing, dependency
-pinning in source and automatic updates are not implemented.
+pinning in source are not implemented. An update-check flow is merged as
+standalone modules but is not connected to the app shell, so the installer does
+not apply automatic updates; each new version is a manual Setup or portable
+replacement.
 
 The installer supports x64-compatible Windows only. Numeric `-Version` overrides
 must match the release being packaged. Default-app selection remains a Windows

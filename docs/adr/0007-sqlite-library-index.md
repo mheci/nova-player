@@ -8,6 +8,13 @@ single-owner database worker and WAL concurrency.
 
 **Status:** accepted
 
+## Implementation status
+
+The SQLite index and single-owner worker are wired into the GPUI shell at
+`%APPDATA%\nova-player\library.sqlite3`. Portable data mode resolves alternate
+paths but is not consumed by the app, so the database does not move into the
+portable `data/` root.
+
 **Consequences:**
 - `rusqlite` with `bundled` increases the binary size but removes a system
   SQLite dependency.
