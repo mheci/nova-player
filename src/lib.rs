@@ -72,6 +72,7 @@ pub mod thumbnail_service;
 pub mod torrent;
 pub mod track_model;
 pub mod ui_library;
+pub mod ui_open_dialog;
 pub mod update_check;
 pub mod url_prompt;
 pub mod video_adjust;
