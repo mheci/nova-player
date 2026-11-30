@@ -1,10 +1,11 @@
 //! UI-free Win32 message bridge for the main GPUI (`Zed::Window`) HWND.
 //!
-//! Subclasses the window with `SetWindowLongPtrW(GWLP_WNDPROC)` and turns
-//! single-instance, media-key and drag/drop messages into bounded channel
-//! events. Everything else is chained to the previous window proc, so GPUI /
-//! winit keeps seeing its own messages. No UI is created here and no shell
-//! command is ever executed: payloads are validated before they are emitted.
+//! Subclasses the window with `SetWindowSubclass` and turns single-instance,
+//! media-key and drag/drop messages into bounded channel events. Everything
+//! else is chained with `DefSubclassProc`, so GPUI / winit and any subclass
+//! installed later keep seeing their messages. No UI is created here and no
+//! shell command is ever executed: payloads are validated before they are
+//! emitted.
 //!
 //! Integration (not done here):
 //! 1. Keep the bridge next to the existing `hwnd` in `GpuiPlayer`; after
@@ -20,8 +21,9 @@
 //! 4. Register media hotkeys with ids the integrator maps in `MediaAction::Hotkey`.
 //!    `WM_APPCOMMAND` needs no registration.
 //!
-//! Dropping the bridge restores the original proc and disables every sender.
-//! Install/uninstall should happen on the window's own thread.
+//! Dropping the bridge removes only our subclass (by id) and disables every
+//! sender; `WM_NCDESTROY` drops the routing entry without touching foreign
+//! subclasses. Install/uninstall should happen on the window's own thread.
 
 #![cfg(windows)]
 
@@ -29,17 +31,18 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use windows::Win32::Foundation::{
-    GetLastError, SetLastError, ERROR_SUCCESS, HWND, LPARAM, LRESULT, WPARAM,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, RemoveWindowSubclass,
+    SetWindowSubclass, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, FAPPCOMMAND_MASK,
-    GWLP_WNDPROC, WM_APPCOMMAND, WM_COPYDATA, WM_DROPFILES, WM_HOTKEY, WNDPROC,
+    IsWindow, FAPPCOMMAND_MASK, WM_APPCOMMAND, WM_COPYDATA, WM_DROPFILES, WM_HOTKEY, WM_NCDESTROY,
 };
 
 use crate::desktop_core::{self, OpenRequest, MAX_HANDOFF_BYTES};
@@ -91,25 +94,19 @@ pub enum WindowMessage {
 }
 
 struct ActiveBridge {
-    // windows-rs HWND is a raw pointer and not Send; store the handle value so
-    // the global slot is Sync and can be read from any thread.
+    // HWND is not Send; store the handle value and look the route up by the
+    // unique subclass id, so a destroyed/reused HWND cannot misroute messages.
     hwnd: isize,
-    previous: WNDPROC,
-    sender: SyncSender<WindowMessage>,
+    sender: MessageSender,
 }
 
-static ACTIVE: Mutex<Option<ActiveBridge>> = Mutex::new(None);
+static ACTIVE: Mutex<Vec<(usize, ActiveBridge)>> = Mutex::new(Vec::new());
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
-fn active() -> MutexGuard<'static, Option<ActiveBridge>> {
+fn active() -> MutexGuard<'static, Vec<(usize, ActiveBridge)>> {
     ACTIVE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Convert the raw `GWLP_WNDPROC` value back into the function pointer type.
-fn as_wndproc(value: isize) -> WNDPROC {
-    // Both are pointer-sized on Windows.
-    unsafe { std::mem::transmute(value) }
 }
 
 /// Thread-safe sink for bridge events. Clones stop working when the bridge is
@@ -134,16 +131,17 @@ impl MessageSender {
     }
 }
 
-/// Owns the subclass. Dropping it restores the original window proc (if it is
-/// still ours) and disables all senders.
+/// Owns one `SetWindowSubclass` entry. Removal targets our unique id, so a
+/// subclass installed later is never unwound by this drop.
 pub struct MessageBridge {
     hwnd: HWND,
+    id: usize,
     receiver: Receiver<WindowMessage>,
     sender: MessageSender,
 }
 
 impl MessageBridge {
-    /// Subclass `hwnd`. Only one bridge can be active at a time.
+    /// Subclass `hwnd` with an id-private procedure. Only one bridge per HWND.
     pub fn install(hwnd: HWND) -> io::Result<Self> {
         if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return Err(io::Error::new(
@@ -151,55 +149,41 @@ impl MessageBridge {
                 "invalid window handle",
             ));
         }
-        let mut slot = active();
-        if slot.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "a Win32 message bridge is already installed",
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = sync_channel(MESSAGE_QUEUE_CAPACITY);
+        let sender = MessageSender {
+            inner: Arc::new(Mutex::new(Some(tx))),
+        };
+        {
+            let mut slot = active();
+            if slot.iter().any(|(_, state)| state.hwnd == hwnd.0 as isize) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a Win32 message bridge is already installed",
+                ));
+            }
+            slot.push((
+                id,
+                ActiveBridge {
+                    hwnd: hwnd.0 as isize,
+                    sender: sender.clone(),
+                },
             ));
         }
-
-        unsafe { SetLastError(ERROR_SUCCESS) };
-        let previous = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
-        let error = unsafe { GetLastError() };
-        if previous == 0 && error != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(error.0 as i32));
-        }
-
-        let (tx, rx) = sync_channel(MESSAGE_QUEUE_CAPACITY);
-        *slot = Some(ActiveBridge {
-            hwnd: hwnd.0 as isize,
-            previous: as_wndproc(previous),
-            sender: tx.clone(),
-        });
-
-        unsafe { SetLastError(ERROR_SUCCESS) };
-        let swapped = unsafe {
-            SetWindowLongPtrW(
-                hwnd,
-                GWLP_WNDPROC,
-                bridge_proc as *const () as usize as isize,
-            )
-        };
-        let error = unsafe { GetLastError() };
-        if swapped == 0 && error != ERROR_SUCCESS {
-            *slot = None;
-            return Err(io::Error::from_raw_os_error(error.0 as i32));
-        }
-        if swapped != previous {
-            if let Some(state) = slot.as_mut() {
-                state.previous = as_wndproc(swapped);
-            }
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(bridge_proc), id, hwnd.0 as usize) };
+        if !installed.as_bool() {
+            active().retain(|(entry, _)| *entry != id);
+            sender.stop();
+            return Err(io::Error::other("SetWindowSubclass failed"));
         }
         // WM_DROPFILES is only delivered after the window opts in.
         unsafe { DragAcceptFiles(hwnd, true) };
 
         Ok(Self {
             hwnd,
+            id,
             receiver: rx,
-            sender: MessageSender {
-                inner: Arc::new(Mutex::new(Some(tx))),
-            },
+            sender,
         })
     }
 
@@ -217,27 +201,13 @@ impl MessageBridge {
 impl Drop for MessageBridge {
     fn drop(&mut self) {
         self.sender.stop();
-        let mut slot = active();
-        let Some(state) = slot.as_ref() else {
-            return;
-        };
-        if state.hwnd != self.hwnd.0 as isize {
-            return;
-        }
+        active().retain(|(entry, _)| *entry != self.id);
         unsafe {
-            // Only undo our own subclass: someone may have replaced it since.
-            let current = GetWindowLongPtrW(self.hwnd, GWLP_WNDPROC);
-            if current == bridge_proc as *const () as usize as isize {
-                SetLastError(ERROR_SUCCESS);
-                let previous = state
-                    .previous
-                    .map_or(0, |f| f as *const () as usize as isize);
-                let _ = SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, previous);
-                let _ = GetLastError();
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = RemoveWindowSubclass(self.hwnd, Some(bridge_proc), self.id);
                 DragAcceptFiles(self.hwnd, false);
             }
         }
-        *slot = None;
     }
 }
 
@@ -246,30 +216,29 @@ unsafe extern "system" fn bridge_proc(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    id: usize,
+    _ref_data: usize,
 ) -> LRESULT {
-    let (previous, handled) = {
+    if msg == WM_NCDESTROY {
+        active().retain(|(entry, _)| *entry != id);
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+    let handled = {
         let slot = active();
-        match slot.as_ref() {
-            Some(state) if state.hwnd == hwnd.0 as isize => {
-                (state.previous, dispatch(state, msg, wparam, lparam))
-            }
-            _ => {
-                return windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
-                    hwnd, msg, wparam, lparam,
-                )
-            }
-        }
+        slot.iter()
+            .find(|(entry, state)| *entry == id && state.hwnd == hwnd.0 as isize)
+            .and_then(|(_, state)| dispatch(&state.sender, msg, wparam, lparam))
     };
     match handled {
         Some(result) => result,
-        None => unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) },
+        None => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
 }
 
 /// Return `Some(result)` only for a consumed message; `None` means chain.
-fn dispatch(state: &ActiveBridge, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+fn dispatch(sender: &MessageSender, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let emit = |event| {
-        let _ = state.sender.try_send(event);
+        let _ = sender.try_send(event);
     };
 
     match msg {

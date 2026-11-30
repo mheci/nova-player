@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, point, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds,
-    ClickEvent, Context, FocusHandle, Focusable, FontWeight, ImageSource, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    ClickEvent, Context, ExternalPaths, FocusHandle, Focusable, FontWeight, ImageSource,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use image::Frame;
 use smallvec::SmallVec;
@@ -93,6 +93,45 @@ struct PendingOpen {
     title: String,
 }
 
+/// Worker result for a remote open. `generation` is checked against the view's
+/// current generation so a stale result can never reopen a replaced queue.
+struct NetworkOpenResult {
+    generation: u64,
+    path: PathBuf,
+    title: String,
+    result: Result<Playback, String>,
+}
+
+struct TorrentOpenResult {
+    generation: u64,
+    result: Result<TorrentStream, String>,
+}
+
+/// OS hotkeys already suppress repeats for discrete commands; only duplicated
+/// APPCOMMAND events need our time gate. Held seek/volume must always repeat.
+fn repeat_policy(action: MediaAction, is_repeat: bool) -> bool {
+    match action {
+        MediaAction::Hotkey(_) | MediaAction::VolumeUp | MediaAction::VolumeDown => false,
+        _ => is_repeat,
+    }
+}
+
+/// Return the drop paths when they represent a fresh drop. Both the GPUI drop
+/// listener and the legacy WM_DROPFILES bridge can fire for one Explorer drop.
+fn fresh_drop(
+    last: Option<(Vec<PathBuf>, Instant)>,
+    paths: Vec<PathBuf>,
+    now: Instant,
+) -> Option<Vec<PathBuf>> {
+    if last.as_ref().is_some_and(|(previous, at)| {
+        *previous == paths && now.duration_since(*at) < Duration::from_millis(750)
+    }) {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
 /// HWND-free routing decision for one Win32 message. `apply_shell_route` is the
 /// only part that touches player state, so this enum is unit-testable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,8 +210,14 @@ pub struct GpuiPlayer {
     playlist: Vec<PathBuf>,
     playlist_index: usize,
     torrent_server: Option<TorrentServer>,
-    torrent_rx: Option<Receiver<Result<TorrentStream, String>>>,
+    torrent_rx: Option<Receiver<TorrentOpenResult>>,
     torrent_status: Option<SharedString>,
+    network_rx: Option<Receiver<NetworkOpenResult>>,
+    network_status: Option<SharedString>,
+    /// Incremented whenever the queue or playback target changes; workers
+    /// carry the value they were started with and stale results are dropped.
+    open_generation: u64,
+    last_drop: Option<(Vec<PathBuf>, Instant)>,
     open_menu: Option<MenuId>,
     show_queue: bool,
     show_help: bool,
@@ -226,6 +271,10 @@ impl GpuiPlayer {
             torrent_server: None,
             torrent_rx: None,
             torrent_status: None,
+            network_rx: None,
+            network_status: None,
+            open_generation: 0,
+            last_drop: None,
             open_menu: None,
             show_queue: false,
             show_help: false,
@@ -291,12 +340,14 @@ impl GpuiPlayer {
         // Save the outgoing item before the index or playlist changes;
         // `remember_current` keys positions by the playlist entry.
         self.remember_current();
-        self.cancel_torrent_fetch();
+        self.cancel_pending_opens();
         self.play_playlist_item(index);
     }
 
     /// Replace the queue with already-resolved entries and open the first one.
     fn start_queue(&mut self, paths: Vec<PathBuf>) {
+        // Replace the queue: nothing already in flight may reopen the old item.
+        self.cancel_pending_opens();
         // Expand local M3U playlists here; unreadable ones are opened as media
         // (a local HLS .m3u8 is a stream, not a queue).
         let mut queue = Vec::new();
@@ -335,6 +386,17 @@ impl GpuiPlayer {
         }
     }
 
+    /// Suppress the second delivery when both GPUI and WM_DROPFILES report
+    /// the same Explorer drop within a short window.
+    fn note_drop(&mut self, paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+        let now = Instant::now();
+        let fresh = fresh_drop(self.last_drop.clone(), paths.clone(), now);
+        if fresh.is_some() {
+            self.last_drop = Some((paths, now));
+        }
+        fresh
+    }
+
     fn apply_shell_route(
         &mut self,
         route: ShellRoute,
@@ -345,7 +407,11 @@ impl GpuiPlayer {
             ShellRoute::OpenRequests(requests) => {
                 self.start_queue(open_requests_to_paths(&requests))
             }
-            ShellRoute::OpenPaths(paths) => self.start_queue(paths),
+            ShellRoute::OpenPaths(paths) => {
+                if let Some(paths) = self.note_drop(paths) {
+                    self.start_queue(paths);
+                }
+            }
             ShellRoute::Media(action) => self.dispatch_media_action(action, window, cx),
         }
         cx.notify();
@@ -375,8 +441,14 @@ impl GpuiPlayer {
         // Held keys repeat; toggles/discrete skips must fire once per press.
         let now = Instant::now();
         let is_repeat = is_repeat_action(self.last_media_action, action, now);
-        self.last_media_action = Some((action, now));
-        if !command.should_dispatch(is_repeat) {
+        let gate = repeat_policy(action, is_repeat);
+        if matches!(action, MediaAction::Hotkey(_)) {
+            // OS non-repeat flags already handle discrete hotkeys.
+            self.last_media_action = None;
+        } else {
+            self.last_media_action = Some((action, now));
+        }
+        if !command.should_dispatch(gate) {
             return;
         }
         match command {
@@ -398,16 +470,22 @@ impl GpuiPlayer {
     }
 
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending_opens();
         self.remember_current();
         self.close_playback();
         self.paused = true;
         cx.notify();
     }
 
-    fn cancel_torrent_fetch(&mut self) {
-        if self.torrent_rx.take().is_some() {
-            self.torrent_status = None;
-        }
+    /// Invalidate every in-flight open. The generation makes it impossible for
+    /// a worker result to reopen media after a queue replacement or Stop.
+    fn cancel_pending_opens(&mut self) {
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.network_rx = None;
+        self.network_status = None;
+        self.torrent_rx = None;
+        self.torrent_status = None;
+        self.pending_open = None;
     }
 
     /// Open a queue entry without saving the outgoing item. Used after a new
@@ -428,7 +506,7 @@ impl GpuiPlayer {
     /// A user-opened file, magnet or playlist (dialog, drop, association).
     fn open_requested(&mut self, path: &Path) {
         self.remember_current();
-        self.cancel_torrent_fetch();
+        self.cancel_pending_opens();
         let text = path.to_string_lossy().into_owned();
         if text.starts_with("magnet:") {
             self.playlist = vec![path.to_owned()];
@@ -481,12 +559,22 @@ impl GpuiPlayer {
         } else {
             None
         };
-        let start_at = saved_pos.filter(|pos| {
-            *pos > 5.0 && {
-                let duration = playback::probe_duration(path);
-                duration <= 0.0 || *pos < duration - 5.0
-            }
-        });
+        let start_at = if playback::is_http_url(path) {
+            // Remote probing can take up to 15 s; the worker applies the
+            // duration guard once the metadata is available.
+            saved_pos.filter(|pos| *pos > 5.0)
+        } else {
+            saved_pos.filter(|pos| {
+                *pos > 5.0 && {
+                    let duration = playback::probe_duration(path);
+                    duration <= 0.0 || *pos < duration - 5.0
+                }
+            })
+        };
+        if playback::is_http_url(path) {
+            self.start_network_open(path, title, start_at, speed);
+            return;
+        }
 
         let resolved = playback::resolve_backend(&self.settings);
         if self.settings.backend == BackendKind::Auto
@@ -522,6 +610,108 @@ impl GpuiPlayer {
                 self.remember_current();
             }
             Err(err) => self.open_failed(path, title, start_at.unwrap_or(0.0), &err),
+        }
+    }
+
+    /// Probe and start a remote source off the UI thread. The HWND for the
+    /// mpv overlay is created here on the UI thread and only borrowed by the
+    /// worker as a raw handle value.
+    fn start_network_open(
+        &mut self,
+        path: &Path,
+        title: String,
+        start_at: Option<f64>,
+        speed: f32,
+    ) {
+        let resolved = playback::resolve_backend(&self.settings);
+        if self.settings.backend == BackendKind::Auto
+            && !self.fallback_asked
+            && matches!(resolved, Ok(Resolved::Native))
+        {
+            self.ask_fallback(
+                path,
+                title,
+                start_at.unwrap_or(0.0),
+                "mpv.exe was not found",
+            );
+            return;
+        }
+        let overlay = match &resolved {
+            Ok(Resolved::Mpv(_)) => match self.ensure_overlay() {
+                Ok(hwnd) => Some(hwnd),
+                Err(_) => {
+                    self.pending_open = Some(PendingOpen {
+                        path: path.to_owned(),
+                        title,
+                    });
+                    return;
+                }
+            },
+            _ => None,
+        };
+        let generation = self.open_generation;
+        let settings = self.settings.clone();
+        // HWND is not Send; carry the handle value across the thread boundary.
+        let overlay_raw = overlay.map(|handle| handle.0 as isize);
+        let source = path.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.network_rx = Some(rx);
+        self.network_status = Some("Opening remote stream...".into());
+        std::thread::spawn(move || {
+            // One probe supplies both the resume guard and mpv's metadata
+            // override, so the worker never probes the URL twice.
+            let info = crate::probe::probe(&source);
+            let at = start_at.filter(|pos| info.duration <= 0.0 || *pos < info.duration - 5.0);
+            let mut worker_settings = settings;
+            worker_settings.speed = speed;
+            let overlay = overlay_raw.map(|value| HWND(value as *mut core::ffi::c_void));
+            let result = Playback::open_with_headers_and_args(
+                &source,
+                &worker_settings,
+                overlay,
+                at,
+                Vec::new(),
+                Vec::new(),
+                Some(info),
+            );
+            let _ = tx.send(NetworkOpenResult {
+                generation,
+                path: source,
+                title,
+                result,
+            });
+        });
+    }
+
+    fn poll_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let received = self.network_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(result)) => {
+                self.network_rx = None;
+                self.network_status = None;
+                if result.generation != self.open_generation {
+                    return;
+                }
+                match result.result {
+                    Ok(playback) => {
+                        // Only the queue entry this worker was started for may
+                        // be replaced by the finished playback.
+                        if self.playlist.get(self.playlist_index) == Some(&result.path) {
+                            self.finish_open(playback, &result.path, result.title);
+                            self.remember_current();
+                        }
+                    }
+                    Err(err) => self.error = Some(err.into()),
+                }
+                cx.notify();
+            }
+            Some(Err(TryRecvError::Empty)) => window.request_animation_frame(),
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.network_rx = None;
+                self.network_status = None;
+                self.error = Some("remote open worker stopped".into());
+            }
+            None => {}
         }
     }
 
@@ -641,6 +831,7 @@ impl GpuiPlayer {
         match crate::win32::clipboard_text() {
             Some(text) if text.trim().starts_with("magnet:") => {
                 let magnet = text.trim().to_owned();
+                self.cancel_pending_opens();
                 self.remember_current();
                 self.playlist = vec![PathBuf::from(&magnet)];
                 self.playlist_index = 0;
@@ -678,25 +869,30 @@ impl GpuiPlayer {
             return;
         };
         let port = server.port();
+        let generation = self.open_generation;
         let (tx, rx) = std::sync::mpsc::channel();
         self.torrent_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(torrent::add_magnet(port, &magnet));
+            let _ = tx.send(TorrentOpenResult {
+                generation,
+                result: torrent::add_magnet(port, &magnet),
+            });
         });
     }
 
     fn poll_torrent(&mut self, window: &mut Window) {
         let received = self.torrent_rx.as_ref().map(|rx| rx.try_recv());
         match received {
-            Some(Ok(Ok(stream))) => {
+            Some(Ok(result)) => {
                 self.torrent_rx = None;
                 self.torrent_status = None;
-                self.open_media_titled(Path::new(&stream.url), stream.title);
-            }
-            Some(Ok(Err(err))) => {
-                self.torrent_rx = None;
-                self.torrent_status = None;
-                self.error = Some(err.into());
+                if result.generation != self.open_generation {
+                    return; // queue changed or playback was stopped meanwhile
+                }
+                match result.result {
+                    Ok(stream) => self.open_media_titled(Path::new(&stream.url), stream.title),
+                    Err(err) => self.error = Some(err.into()),
+                }
             }
             Some(Err(TryRecvError::Empty)) => window.request_animation_frame(),
             Some(Err(TryRecvError::Disconnected)) => {
@@ -2615,6 +2811,7 @@ impl GpuiPlayer {
         let status = self
             .torrent_status
             .clone()
+            .or_else(|| self.network_status.clone())
             .unwrap_or_else(|| "Fetching torrent metadata...".into());
         div()
             .absolute()
@@ -2966,6 +3163,7 @@ impl Render for GpuiPlayer {
             self.focused_once = true;
         }
         self.poll_torrent(window);
+        self.poll_network(window, cx);
         if self.hwnd.is_none() {
             self.hwnd = crate::win32::find_main_window();
             if let Some(hwnd) = self.hwnd {
@@ -3118,6 +3316,7 @@ impl Render for GpuiPlayer {
             });
         let (video_x, video_y, video_w, video_h) = video_rect(video_area.0, video_area.1, video);
         let overlay_blocked = self.torrent_status.is_some()
+            || self.network_status.is_some()
             || self.show_queue
             || self.show_settings
             || self.show_help
@@ -3153,6 +3352,13 @@ impl Render for GpuiPlayer {
             .font_family("Segoe UI")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let paths = paths.paths().to_vec();
+                if let Some(paths) = this.note_drop(paths) {
+                    this.start_queue(paths);
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -3220,9 +3426,10 @@ impl Render for GpuiPlayer {
                                 ),
                         )
                     })
-                    .when(self.torrent_status.is_some(), |this| {
-                        this.child(self.torrent_loading())
-                    })
+                    .when(
+                        self.torrent_status.is_some() || self.network_status.is_some(),
+                        |this| this.child(self.torrent_loading()),
+                    )
                     .when(self.show_queue, |this| this.child(self.queue_panel(cx)))
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
@@ -3401,6 +3608,30 @@ mod menu_tests {
 mod shell_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn duplicate_explorer_drops_are_suppressed() {
+        let paths = vec![PathBuf::from(r"C:\Media\A.mkv")];
+        let now = Instant::now();
+        let first = fresh_drop(None, paths.clone(), now);
+        assert_eq!(first, Some(paths.clone()));
+        let cached = Some((paths.clone(), now - Duration::from_millis(100)));
+        assert_eq!(fresh_drop(cached.clone(), paths.clone(), now), None);
+        assert_eq!(
+            fresh_drop(cached, paths, now + Duration::from_millis(800)),
+            Some(vec![PathBuf::from(r"C:\Media\A.mkv")])
+        );
+    }
+
+    #[test]
+    fn repeat_policy_keeps_held_actions_and_hotkeys_fresh() {
+        assert!(!repeat_policy(MediaAction::Hotkey(0x104), true));
+        assert!(!repeat_policy(MediaAction::VolumeUp, true));
+        assert!(!repeat_policy(MediaAction::VolumeDown, true));
+        assert!(repeat_policy(MediaAction::PlayPause, true));
+        assert!(repeat_policy(MediaAction::Next, true));
+        assert!(!repeat_policy(MediaAction::PlayPause, false));
+    }
 
     #[test]
     fn window_messages_route_to_player_actions() {
