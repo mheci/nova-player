@@ -1,0 +1,1260 @@
+//! Host-driven GPUI settings panel.
+//!
+//! The view owns only presentation, navigation and a draft; every durable
+//! effect is reported as a [`SettingsEvent`] for the host to perform. It never
+//! writes a settings file, touches the credential store, or holds an entity to
+//! the player. [`SettingsUiState`] stays the single source of row truth.
+
+use gpui::prelude::*;
+use gpui::{
+    div, px, rgb, App, ClickEvent, Context, ElementId, FontWeight, Keystroke, Render, Window,
+};
+
+use crate::keymap::Keymap;
+use crate::settings::Settings;
+use crate::settings_ui::{
+    CredentialPresence, PageId, PathKind, Row, RowId, RowKind, RowValue, SettingsUiState,
+};
+use crate::text_edit::{self, KeyEdit, TextEditState};
+
+const SURFACE: u32 = 0x151518;
+const BORDER: u32 = 0x2a2a32;
+const TEXT: u32 = 0xe8e8ec;
+const MUTED: u32 = 0x8b8b95;
+const ACCENT: u32 = 0x7aa2ff;
+const ERROR: u32 = 0xf0717d;
+const ICON_FONT: &str = "Segoe Fluent Icons";
+const ICON_SEARCH: &str = "\u{e721}";
+const ICON_CHEVRON: &str = "\u{e76c}";
+
+/// Effects the host must carry out. The view never performs them itself.
+// The host contract requires owned values in Apply; boxing would change it.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum SettingsEvent {
+    /// Persist this settings snapshot and keymap; the view has already committed them.
+    Apply(Settings, Keymap),
+    /// Restore application defaults (host-owned).
+    Reset,
+    /// Dismiss the panel.
+    Close,
+    /// Open the host's credential editor for this row id.
+    ConfigureCredential(RowId),
+    /// Remove the credential behind this row id from the host's store.
+    ClearCredential(RowId),
+    /// Open the host's file/folder picker for this path kind.
+    OpenPath(PathKind),
+}
+
+#[derive(Clone, Debug)]
+struct InlineEdit {
+    row: RowId,
+    field: TextEditState,
+}
+
+/// GPUI shell around [`SettingsUiState`].
+pub struct SettingsView {
+    state: SettingsUiState,
+    events: Vec<SettingsEvent>,
+    search: TextEditState,
+    searching: bool,
+    editing: Option<InlineEdit>,
+    edit_error: Option<String>,
+    confirm_close: bool,
+}
+
+impl SettingsView {
+    pub fn new(settings: &Settings, keymap: &Keymap) -> Self {
+        Self {
+            state: SettingsUiState::new(settings, keymap),
+            events: Vec::new(),
+            search: TextEditState::with_limits(
+                "Search settings",
+                text_edit::DEFAULT_MAX_BYTES,
+                text_edit::DEFAULT_MAX_CHARS,
+            ),
+            searching: false,
+            editing: None,
+            edit_error: None,
+            confirm_close: false,
+        }
+    }
+
+    pub fn state(&self) -> &SettingsUiState {
+        &self.state
+    }
+
+    /// Drain queued host effects in emission order.
+    pub fn events(&mut self) -> Vec<SettingsEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.state.is_dirty()
+    }
+
+    /// True after Escape on a dirty panel: a second Escape discards and closes.
+    pub fn confirming_close(&self) -> bool {
+        self.confirm_close
+    }
+
+    pub fn search_text(&self) -> &str {
+        self.search.text()
+    }
+
+    pub fn searching(&self) -> bool {
+        self.searching
+    }
+
+    pub fn editing_row(&self) -> Option<&str> {
+        self.editing.as_ref().map(|edit| edit.row.as_str())
+    }
+
+    /// Host-fed presence flags. Only booleans cross the credential boundary.
+    pub fn refresh_credentials(&mut self, presence: impl IntoIterator<Item = (RowId, bool)>) {
+        self.state.refresh_credentials(presence);
+    }
+
+    /// Host-fed keymap replacement; staged key edits are rebased onto it.
+    pub fn set_keymap(&mut self, keymap: &Keymap) {
+        self.state.update_keymap(keymap);
+        if self.editing.as_ref().is_some_and(|edit| {
+            self.state
+                .row(&edit.row)
+                .is_some_and(|row| row.kind == RowKind::Keybinding)
+        }) {
+            self.editing = None;
+            self.edit_error = None;
+        }
+    }
+
+    /// Commit staged changes. A clean or blocked panel is a no-op.
+    pub fn apply(&mut self) -> bool {
+        if !self.state.is_dirty()
+            || self
+                .state
+                .dirty_rows()
+                .iter()
+                .any(|id| self.state.validation_error(id).is_some())
+        {
+            return false;
+        }
+        let applied = self.state.apply_all();
+        if applied.is_empty() {
+            return false;
+        }
+        let Ok(keymap) = self.state.committed_keymap() else {
+            return false;
+        };
+        self.push(SettingsEvent::Apply(self.state.committed().clone(), keymap));
+        self.editing = None;
+        self.edit_error = None;
+        self.confirm_close = false;
+        true
+    }
+
+    /// Discard staged and applied changes back to the snapshot at construction.
+    pub fn revert(&mut self) {
+        self.state.revert_all();
+        self.editing = None;
+        self.edit_error = None;
+        self.confirm_close = false;
+    }
+
+    /// Ask the host to reset defaults; persistence stays host-side.
+    pub fn reset(&mut self) {
+        self.push(SettingsEvent::Reset);
+        self.confirm_close = false;
+    }
+
+    pub fn select_page(&mut self, page: PageId) {
+        self.state.select_page(page);
+        self.editing = None;
+    }
+
+    pub fn set_search_text(&mut self, query: &str) {
+        self.search.set_text(query);
+        self.state.set_query(query);
+    }
+
+    /// Stage the result of a host `OpenPath` picker on its path row.
+    pub fn set_row_path(&mut self, id: &RowId, path: &str) {
+        let _ = self.state.set_path(id, path);
+        self.touch();
+    }
+
+    /// `true` means the panel consumed the key and the host must not dispatch it.
+    pub fn handle_key(&mut self, keystroke: &Keystroke) -> bool {
+        let key = keystroke.key.as_str();
+        let ctrl = keystroke.modifiers.control;
+        let shift = keystroke.modifiers.shift;
+
+        if ctrl && !keystroke.modifiers.alt && key.eq_ignore_ascii_case("f") {
+            self.searching = true;
+            self.editing = None;
+            return true;
+        }
+
+        if self.editing.is_some() {
+            match key {
+                "escape" | "esc" => {
+                    self.cancel_edit();
+                    return true;
+                }
+                "enter" | "return" => {
+                    self.commit_edit();
+                    return true;
+                }
+                "up" | "down" | "pageup" | "pagedown" => {
+                    self.commit_edit();
+                }
+                _ => {
+                    let edit = text_edit::key_edit(&search_key(keystroke), ctrl, shift);
+                    if edit == KeyEdit::None
+                        || matches!(edit, KeyEdit::Copy | KeyEdit::Cut | KeyEdit::Paste)
+                    {
+                        return false;
+                    }
+                    if let Some(active) = &mut self.editing {
+                        active.field.apply(edit, "");
+                    }
+                    self.edit_error = None;
+                    return true;
+                }
+            }
+        }
+
+        if self.searching {
+            match key {
+                "escape" | "esc" => {
+                    self.search.cancel();
+                    let _ = self.search.take_event();
+                    self.state.set_query(self.search.text());
+                    self.searching = false;
+                    return true;
+                }
+                "enter" | "return" => {
+                    self.search.submit();
+                    let _ = self.search.take_event();
+                    self.state.set_query(self.search.text());
+                    self.searching = false;
+                    return true;
+                }
+                "up" | "down" | "pageup" | "pagedown" => {
+                    self.search.submit();
+                    let _ = self.search.take_event();
+                    self.state.set_query(self.search.text());
+                    self.searching = false;
+                }
+                _ => {
+                    let edit = text_edit::key_edit(&search_key(keystroke), ctrl, shift);
+                    if edit == KeyEdit::None
+                        || matches!(edit, KeyEdit::Copy | KeyEdit::Cut | KeyEdit::Paste)
+                    {
+                        return false;
+                    }
+                    self.search.apply(edit, "");
+                    self.state.set_query(self.search.text());
+                    self.touch();
+                    return true;
+                }
+            }
+        }
+
+        if key == "tab" {
+            if shift {
+                self.state.prev_page();
+            } else {
+                self.state.next_page();
+            }
+            self.editing = None;
+            return true;
+        }
+
+        match key {
+            "up" => {
+                self.state.move_up();
+                true
+            }
+            "down" => {
+                self.state.move_down();
+                true
+            }
+            "pageup" => {
+                self.state.page_up();
+                true
+            }
+            "pagedown" => {
+                self.state.page_down();
+                true
+            }
+            "enter" | "return" => {
+                if let Some(id) = self.state.focused_row() {
+                    self.activate_row(&id);
+                }
+                true
+            }
+            "space" => match self.focused_kind() {
+                Some(RowKind::Toggle) => {
+                    if let Some(id) = self.state.focused_row() {
+                        self.activate_row(&id);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            "left" | "right" => match self.focused_kind() {
+                Some(RowKind::Choice) => {
+                    if let Some(id) = self.state.focused_row() {
+                        self.cycle_choice(&id, if key == "right" { 1 } else { -1 });
+                    }
+                    true
+                }
+                _ => false,
+            },
+            "escape" | "esc" => {
+                self.request_close();
+                true
+            }
+            _ => self.type_to_edit(keystroke),
+        }
+    }
+
+    fn focused_kind(&self) -> Option<RowKind> {
+        self.state
+            .focused_row()
+            .and_then(|id| self.state.row(&id).map(|row| row.kind))
+    }
+
+    fn type_to_edit(&mut self, keystroke: &Keystroke) -> bool {
+        let Some(id) = self.state.focused_row() else {
+            return false;
+        };
+        if !matches!(
+            self.focused_kind(),
+            Some(RowKind::Text | RowKind::Number | RowKind::Path | RowKind::Keybinding)
+        ) {
+            return false;
+        }
+        if keystroke.modifiers.alt || keystroke.modifiers.platform {
+            return false;
+        }
+        let initial = keystroke
+            .key_char
+            .as_deref()
+            .and_then(|text| text.chars().next())
+            .or_else(|| keystroke.key.chars().next())
+            .filter(|c| !c.is_control() && keystroke.key.chars().count() == 1);
+        if let Some(c) = initial {
+            self.begin_edit(&id, Some(c));
+            return true;
+        }
+        false
+    }
+
+    fn request_close(&mut self) {
+        if self.state.is_dirty() && !self.confirm_close {
+            self.confirm_close = true;
+        } else {
+            self.push(SettingsEvent::Close);
+            self.confirm_close = false;
+        }
+    }
+
+    fn touch(&mut self) {
+        self.confirm_close = false;
+    }
+
+    fn push(&mut self, event: SettingsEvent) {
+        self.events.push(event);
+    }
+
+    fn activate_row(&mut self, id: &RowId) {
+        let Some(row) = self.state.row(id).cloned() else {
+            return;
+        };
+        match row.kind {
+            RowKind::Toggle => {
+                let on = matches!(self.state.value(id), Some(RowValue::Toggle(value)) if value);
+                self.touch();
+                let _ = self.state.set_toggle(id, !on);
+            }
+            RowKind::Choice => self.cycle_choice(id, 1),
+            RowKind::Path => {
+                let kind = row.path_rule.map(|rule| rule.kind).unwrap_or(PathKind::Any);
+                self.push(SettingsEvent::OpenPath(kind));
+            }
+            RowKind::Text | RowKind::Number | RowKind::Keybinding => {
+                self.begin_edit(id, None);
+            }
+            RowKind::Credential => {
+                let configured = matches!(
+                    self.state.value(id),
+                    Some(RowValue::Credential(CredentialPresence::Configured))
+                );
+                if configured {
+                    self.push(SettingsEvent::ClearCredential(id.clone()));
+                } else {
+                    self.push(SettingsEvent::ConfigureCredential(id.clone()));
+                }
+            }
+            RowKind::Action => {
+                if id == "general.restore_defaults" {
+                    self.push(SettingsEvent::Reset);
+                }
+                // scan/test rows have no host command in this event set.
+            }
+        }
+    }
+
+    fn cycle_choice(&mut self, id: &RowId, step: i32) {
+        let Some(row) = self.state.row(id).cloned() else {
+            return;
+        };
+        if row.choices.is_empty() {
+            return;
+        }
+        let current = match self.state.value(id) {
+            Some(RowValue::Choice(value)) => value,
+            _ => row.choices[0].clone(),
+        };
+        let index = row
+            .choices
+            .iter()
+            .position(|value| value == &current)
+            .unwrap_or(0);
+        let next = (index as i32 + step).rem_euclid(row.choices.len() as i32) as usize;
+        self.touch();
+        let _ = self.state.set_choice(id, &row.choices[next]);
+    }
+
+    fn begin_edit(&mut self, id: &RowId, initial: Option<char>) {
+        let seed = match self.state.value(id) {
+            Some(RowValue::Text(text))
+            | Some(RowValue::Path(text))
+            | Some(RowValue::Keybinding(text))
+            | Some(RowValue::Choice(text)) => text,
+            Some(RowValue::Number(number)) => format!("{number}"),
+            _ => String::new(),
+        };
+        let mut field = TextEditState::with_limits(
+            "",
+            text_edit::DEFAULT_MAX_BYTES,
+            text_edit::DEFAULT_MAX_CHARS,
+        );
+        field.set_text(&seed);
+        if matches!(
+            self.state.row(id).map(|row| row.kind),
+            Some(RowKind::Number | RowKind::Keybinding)
+        ) {
+            field.select_all();
+        }
+        if let Some(c) = initial {
+            field.insert_char(c);
+        }
+        self.editing = Some(InlineEdit {
+            row: id.clone(),
+            field,
+        });
+        self.edit_error = None;
+    }
+
+    fn cancel_edit(&mut self) {
+        self.editing = None;
+        self.edit_error = None;
+    }
+
+    fn commit_edit(&mut self) {
+        let Some(edit) = self.editing.as_ref() else {
+            return;
+        };
+        let id = edit.row.clone();
+        let text = edit.field.text().to_owned();
+        let kind = self.state.row(&id).map(|row| row.kind);
+        let number = if kind == Some(RowKind::Number) {
+            match text.trim().parse::<f64>() {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    self.edit_error = Some("Enter a number".into());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // The state records invalid or disabled values as per-row inline errors.
+        let _ = match kind {
+            Some(RowKind::Text) => self.state.set_text(&id, &text),
+            Some(RowKind::Path) => self.state.set_path(&id, &text),
+            Some(RowKind::Keybinding) => self.state.set_keybinding(&id, &text),
+            Some(RowKind::Number) => self.state.set_number(&id, number.unwrap_or(f64::NAN)),
+            _ => Ok(()),
+        };
+        self.cancel_edit();
+        self.touch();
+    }
+
+    fn sidebar(&self, cx: &Context<Self>) -> gpui::Div {
+        let mut column = div()
+            .w(px(178.0))
+            .flex_shrink_0()
+            .bg(rgb(SURFACE))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(10.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(8.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child("SETTINGS"),
+            );
+        let dirty = self.state.dirty_rows();
+        for &page in PageId::ALL {
+            let selected = self.state.navigation().page == page;
+            let page_dirty = dirty
+                .iter()
+                .any(|id| self.state.row(id).is_some_and(|row| row.page == page));
+            column = column.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("settings-page-{}", page.name()).into(),
+                    ))
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(if selected { rgb(TEXT) } else { rgb(0xb8b8c2) })
+                    .bg(if selected {
+                        rgb(0x232a3a)
+                    } else {
+                        rgb(SURFACE)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x1d1d24)))
+                    .child(page.label())
+                    .when(page_dirty, |this| {
+                        this.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_page(page);
+                        cx.notify();
+                    })),
+            );
+        }
+        column
+    }
+
+    fn search_bar(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let text = self.search.text();
+        let cursor = self.search.cursor();
+        let display = if self.searching && !text.is_empty() {
+            format!("{}|{}", &text[..cursor], &text[cursor..])
+        } else if text.is_empty() {
+            self.search.placeholder().to_owned()
+        } else {
+            text.to_owned()
+        };
+        let mut bar = div()
+            .id("settings-search")
+            .h(px(42.0))
+            .m(px(12.0))
+            .px(px(10.0))
+            .rounded_md()
+            .bg(rgb(0x1a1a20))
+            .border_1()
+            .border_color(if self.searching {
+                rgb(ACCENT)
+            } else {
+                rgb(BORDER)
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_text()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.searching = true;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .font_family(ICON_FONT)
+                    .text_size(px(13.0))
+                    .text_color(rgb(MUTED))
+                    .child(ICON_SEARCH),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(if text.is_empty() {
+                        rgb(MUTED)
+                    } else {
+                        rgb(TEXT)
+                    })
+                    .child(display),
+            );
+        if !text.is_empty() {
+            bar = bar.child(button(
+                "settings-search-clear".into(),
+                "x",
+                false,
+                cx,
+                |this, _| {
+                    this.search.set_text("");
+                    this.state.set_query("");
+                    this.searching = false;
+                },
+            ));
+        }
+        bar
+    }
+
+    fn warning(&self, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .mx(px(12.0))
+            .mb(px(8.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded_md()
+            .bg(rgb(0x2a2024))
+            .border_1()
+            .border_color(rgb(0x5a2228))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .text_size(px(11.0))
+            .text_color(rgb(0xf0a0a8))
+            .child("Unsaved changes. Press Esc again to close without applying.")
+            .child(button(
+                "settings-close-discard".into(),
+                "Discard",
+                false,
+                cx,
+                |this, _| {
+                    this.push(SettingsEvent::Close);
+                    this.confirm_close = false;
+                },
+            ))
+    }
+
+    fn rows(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let visible = self.state.visible_rows();
+        let focused = self.state.focused_row();
+        let dirty: Vec<RowId> = self.state.dirty_rows();
+        let errors = self.state.validation_errors();
+        let mut list = div()
+            .id("settings-rows")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .px(px(12.0))
+            .pb(px(12.0));
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(24.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(MUTED))
+                    .child("No matching settings"),
+            );
+        }
+        for id in visible {
+            let Some(row) = self.state.row(&id).cloned() else {
+                continue;
+            };
+            let error = if self.editing.as_ref().is_some_and(|edit| edit.row == id) {
+                self.edit_error
+                    .as_deref()
+                    .or_else(|| errors.get(&id).map(String::as_str))
+            } else {
+                errors.get(&id).map(String::as_str)
+            };
+            list = list.child(self.row_element(
+                &row,
+                focused.as_deref() == Some(id.as_str()),
+                dirty.contains(&id),
+                error,
+                cx,
+            ));
+        }
+        list
+    }
+
+    fn row_element(
+        &self,
+        row: &Row,
+        focused: bool,
+        dirty: bool,
+        error: Option<&str>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = row.id.clone();
+        let disabled = self.state.disabled_reason(&row.id);
+        let value = self.state.value(&row.id);
+        let mut label = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(if disabled.is_some() {
+                                rgb(MUTED)
+                            } else {
+                                rgb(TEXT)
+                            })
+                            .child(row.label.clone()),
+                    )
+                    .when(dirty, |this| {
+                        this.child(div().size(px(5.0)).rounded_full().bg(rgb(ACCENT)))
+                    }),
+            );
+        if let Some(message) = error {
+            label = label.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(ERROR))
+                    .child(message.to_owned()),
+            );
+        } else if let Some(reason) = disabled {
+            label = label.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x74747e))
+                    .child(reason),
+            );
+        }
+        div()
+            .id(ElementId::Name(format!("settings-row-{}", row.id).into()))
+            .min_h(px(46.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x232329))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .bg(if focused { rgb(0x1c1c23) } else { rgb(SURFACE) })
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0x1d1d24)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.state.focus_row(&id);
+                cx.notify();
+            }))
+            .child(label)
+            .child(self.control(row, value, cx))
+    }
+
+    fn control(&self, row: &Row, value: Option<RowValue>, cx: &Context<Self>) -> gpui::AnyElement {
+        let id = row.id.clone();
+        match row.kind {
+            RowKind::Toggle => {
+                let on = matches!(value, Some(RowValue::Toggle(value)) if value);
+                div()
+                    .id(ElementId::Name(
+                        format!("settings-toggle-{}", row.id).into(),
+                    ))
+                    .w(px(36.0))
+                    .h(px(20.0))
+                    .rounded_full()
+                    .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a44) })
+                    .p(px(2.0))
+                    .flex()
+                    .items_center()
+                    .when(on, |this| this.justify_end())
+                    .child(div().size(px(16.0)).rounded_full().bg(rgb(0xf2f2f4)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.activate_row(&id);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            RowKind::Choice => {
+                let current = match value {
+                    Some(RowValue::Choice(value)) => value,
+                    _ => row.choices.first().cloned().unwrap_or_default(),
+                };
+                div()
+                    .id(ElementId::Name(
+                        format!("settings-choice-{}", row.id).into(),
+                    ))
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded_md()
+                    .bg(rgb(0x24242b))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .child(div().text_size(px(11.5)).child(current))
+                    .child(
+                        div()
+                            .font_family(ICON_FONT)
+                            .text_size(px(10.0))
+                            .text_color(rgb(MUTED))
+                            .child(ICON_CHEVRON),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.cycle_choice(&id, 1);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            RowKind::Text | RowKind::Number | RowKind::Path | RowKind::Keybinding => {
+                let editing = self.editing.as_ref().filter(|edit| edit.row == row.id);
+                let display = if let Some(edit) = editing {
+                    let text = edit.field.text();
+                    let cursor = edit.field.cursor();
+                    format!("{}|{}", &text[..cursor], &text[cursor..])
+                } else {
+                    match &value {
+                        Some(RowValue::Text(text))
+                        | Some(RowValue::Path(text))
+                        | Some(RowValue::Keybinding(text)) => {
+                            if text.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                text.clone()
+                            }
+                        }
+                        Some(RowValue::Number(number)) => format!("{number}"),
+                        _ => "—".to_owned(),
+                    }
+                };
+                let active = editing.is_some();
+                let mut field = div()
+                    .id(ElementId::Name(format!("settings-field-{}", row.id).into()))
+                    .h(px(26.0))
+                    .min_w(px(120.0))
+                    .px(px(8.0))
+                    .rounded_md()
+                    .bg(rgb(0x1a1a20))
+                    .border_1()
+                    .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                    .flex()
+                    .items_center()
+                    .cursor_text()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(if active { rgb(TEXT) } else { rgb(0xc6c6cd) })
+                            .child(display),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.begin_edit(&id, None);
+                        cx.notify();
+                    }));
+                if row.kind == RowKind::Path {
+                    let kind = row.path_rule.map(|rule| rule.kind).unwrap_or(PathKind::Any);
+                    field = field.child(button(
+                        format!("settings-browse-{}", row.id),
+                        "Browse",
+                        false,
+                        cx,
+                        move |this, _| this.push(SettingsEvent::OpenPath(kind)),
+                    ));
+                }
+                field.into_any_element()
+            }
+            RowKind::Credential => {
+                let configured = matches!(
+                    value,
+                    Some(RowValue::Credential(CredentialPresence::Configured))
+                );
+                let key = id.clone();
+                let mut controls = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if configured { rgb(ACCENT) } else { rgb(MUTED) })
+                            .child(if configured { "Configured" } else { "Missing" }),
+                    )
+                    .child(button(
+                        format!("settings-credential-set-{}", row.id),
+                        if configured { "Change" } else { "Set" },
+                        false,
+                        cx,
+                        move |this, _| {
+                            this.push(SettingsEvent::ConfigureCredential(key.clone()));
+                        },
+                    ));
+                if configured {
+                    let clear = id.clone();
+                    controls = controls.child(button(
+                        format!("settings-credential-clear-{}", row.id),
+                        "Clear",
+                        false,
+                        cx,
+                        move |this, _| this.push(SettingsEvent::ClearCredential(clear.clone())),
+                    ));
+                }
+                controls.into_any_element()
+            }
+            RowKind::Action => button(
+                format!("settings-action-{}", row.id),
+                "Run",
+                false,
+                cx,
+                move |this, _| this.activate_row(&id),
+            )
+            .into_any_element(),
+        }
+    }
+
+    fn footer(&self, cx: &Context<Self>) -> gpui::Div {
+        let changes = self.state.diff().len();
+        let summary = if changes == 0 {
+            "No unsaved changes".to_owned()
+        } else {
+            format!(
+                "{changes} unsaved change{}",
+                if changes == 1 { "" } else { "s" }
+            )
+        };
+        div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if changes == 0 {
+                        rgb(MUTED)
+                    } else {
+                        rgb(ACCENT)
+                    })
+                    .child(summary),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(button(
+                        "settings-revert".into(),
+                        "Revert",
+                        false,
+                        cx,
+                        |this, _| {
+                            this.revert();
+                        },
+                    ))
+                    .child(button(
+                        "settings-reset".into(),
+                        "Reset",
+                        false,
+                        cx,
+                        |this, _| {
+                            this.reset();
+                        },
+                    ))
+                    .child(button(
+                        "settings-apply".into(),
+                        "Apply",
+                        true,
+                        cx,
+                        |this, _| {
+                            this.apply();
+                        },
+                    )),
+            )
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(0x0b0b0c))
+            .text_color(rgb(TEXT))
+            .font_family("Segoe UI")
+            .child(self.sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.search_bar(cx))
+                    .when(self.confirm_close, |this| this.child(self.warning(cx)))
+                    .child(self.rows(cx))
+                    .child(self.footer(cx)),
+            )
+    }
+}
+
+fn button(
+    id: String,
+    label: &'static str,
+    accent: bool,
+    cx: &Context<SettingsView>,
+    on_click: impl Fn(&mut SettingsView, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(ElementId::Name(id.into()))
+        .h(px(24.0))
+        .px(px(10.0))
+        .rounded_md()
+        .bg(if accent { rgb(0x2b3a5c) } else { rgb(0x24242b) })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .text_color(if accent { rgb(ACCENT) } else { rgb(0xc6c6cf) })
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .child(label)
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_click(this, cx);
+        }))
+}
+
+/// Prefer the typed character so shifted symbols reach the text editors.
+fn search_key(keystroke: &Keystroke) -> String {
+    if !keystroke.modifiers.control && !keystroke.modifiers.alt && !keystroke.modifiers.platform {
+        if let Some(key_char) = keystroke.key_char.as_deref() {
+            if key_char.chars().count() == 1 {
+                return key_char.to_owned();
+            }
+        }
+    }
+    keystroke.key.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::Action;
+
+    fn make_view() -> SettingsView {
+        SettingsView::new(&Settings::default(), &Keymap::new())
+    }
+
+    fn key(value: &str) -> Keystroke {
+        Keystroke::parse(value).unwrap()
+    }
+
+    #[test]
+    fn apply_emits_settings_and_keymap_only_when_dirty() {
+        let mut view = make_view();
+        assert!(!view.apply());
+        assert!(view.events().is_empty());
+
+        view.state.focus_row("playback.muted");
+        assert!(view.handle_key(&key("space")));
+        assert_eq!(
+            view.state().value("playback.muted"),
+            Some(RowValue::Toggle(true)),
+            "toggle checked"
+        );
+        assert!(view.apply());
+        let events = view.events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SettingsEvent::Apply(settings, keymap) => {
+                assert!(settings.muted);
+                assert_eq!(
+                    keymap.to_map(),
+                    Keymap::new().to_map(),
+                    "unrelated keymap unchanged"
+                );
+            }
+            other => panic!("expected Apply, got {other:?}"),
+        }
+        assert!(!view.is_dirty());
+        assert!(!view.apply());
+        assert!(view.events().is_empty());
+    }
+
+    #[test]
+    fn credentials_paths_and_reset_emit_host_events() {
+        let mut view = make_view();
+        view.state.select_page(crate::settings_ui::PageId::Library);
+        assert!(view.handle_key(&key("enter")));
+        assert!(matches!(
+            view.events().pop(),
+            Some(SettingsEvent::ConfigureCredential(id)) if id == "credential.tmdb"
+        ));
+
+        view.refresh_credentials([("credential.tmdb".to_owned(), true)]);
+        assert!(view.handle_key(&key("enter")));
+        assert!(matches!(
+            view.events().pop(),
+            Some(SettingsEvent::ClearCredential(id)) if id == "credential.tmdb"
+        ));
+
+        view.state.focus_row("general.mpv_path");
+        assert!(view.handle_key(&key("enter")));
+        assert!(matches!(
+            view.events().pop(),
+            Some(SettingsEvent::OpenPath(PathKind::File))
+        ));
+        view.set_row_path(&"general.mpv_path".to_owned(), "C:/mpv/mpv.exe");
+        assert_eq!(
+            view.state().value("general.mpv_path"),
+            Some(RowValue::Path("C:/mpv/mpv.exe".into()))
+        );
+        view.state.focus_row("video.screenshot_dir");
+        assert!(view.handle_key(&key("enter")));
+        assert!(matches!(
+            view.events().pop(),
+            Some(SettingsEvent::OpenPath(PathKind::Dir))
+        ));
+
+        view.reset();
+        assert!(matches!(view.events().pop(), Some(SettingsEvent::Reset)));
+    }
+
+    #[test]
+    fn navigation_cycles_pages_and_rows_and_survives_filtering() {
+        let mut view = make_view();
+        assert_eq!(
+            view.state().focused_row().as_deref(),
+            Some("general.backend")
+        );
+        assert!(view.handle_key(&key("down")));
+        assert_eq!(
+            view.state().focused_row().as_deref(),
+            Some("general.mpv_path")
+        );
+        assert!(view.handle_key(&key("up")));
+        assert_eq!(
+            view.state().focused_row().as_deref(),
+            Some("general.backend")
+        );
+        assert!(view.handle_key(&key("tab")));
+        assert_eq!(view.state().navigation().page, PageId::Playback);
+        assert!(view.handle_key(&key("shift-tab")));
+        assert_eq!(view.state().navigation().page, PageId::General);
+        assert!(view.handle_key(&key("pagedown")));
+        assert!(view.state().navigation().cursor > 0);
+
+        assert!(view.handle_key(&key("ctrl-f")));
+        for c in "mica".chars() {
+            assert!(view.handle_key(&key(&c.to_string())));
+        }
+        assert_eq!(view.search_text(), "mica");
+        assert_eq!(view.state().visible_rows(), vec!["general.mica".to_owned()]);
+        assert_eq!(view.state().focused_row().as_deref(), Some("general.mica"));
+        assert!(view.handle_key(&key("escape")));
+        assert_eq!(view.search_text(), "");
+        assert_eq!(view.state().visible_rows().len(), 9);
+    }
+
+    #[test]
+    fn escape_warns_once_then_closes_dirty_panel() {
+        let mut view = make_view();
+        assert!(view.handle_key(&key("escape")));
+        assert!(matches!(view.events().pop(), Some(SettingsEvent::Close)));
+        assert!(!view.confirming_close());
+
+        view.state.focus_row("general.always_on_top");
+        assert!(view.handle_key(&key("space")));
+        assert!(view.is_dirty());
+        assert!(view.handle_key(&key("escape")));
+        assert!(view.confirming_close());
+        assert!(view.events().is_empty(), "first escape only warns");
+        assert!(view.handle_key(&key("escape")));
+        assert!(matches!(view.events().pop(), Some(SettingsEvent::Close)));
+        assert!(!view.confirming_close());
+
+        view.revert();
+        assert!(view.handle_key(&key("escape")));
+        assert!(matches!(view.events().pop(), Some(SettingsEvent::Close)));
+    }
+
+    #[test]
+    fn disabled_and_reserved_rows_cannot_stage_edits() {
+        let mut view = make_view();
+        view.state.focus_row("general.backend");
+        assert!(view.handle_key(&key("right"))); // native disables mpv_path
+        assert_eq!(
+            view.state().value("general.backend"),
+            Some(RowValue::Choice("native".into()))
+        );
+        view.state.focus_row("general.mpv_path");
+        assert!(view.handle_key(&key("m")));
+        assert!(view.handle_key(&key("enter")));
+        assert!(!view
+            .state()
+            .dirty_rows()
+            .contains(&"general.mpv_path".to_owned()));
+        assert!(view.state().validation_error("general.mpv_path").is_some());
+
+        let mut reserved = make_view();
+        reserved.state.focus_row("mpv.osc");
+        assert!(reserved.handle_key(&key("right")));
+        assert!(reserved.state().validation_error("mpv.osc").is_some());
+        assert!(!reserved
+            .state()
+            .dirty_rows()
+            .contains(&"mpv.osc".to_owned()));
+        assert!(!reserved.apply());
+        assert!(reserved.events().is_empty());
+    }
+
+    #[test]
+    fn inline_number_and_keybinding_edits_stage_values() {
+        let mut view = make_view();
+        view.state.focus_row("playback.volume");
+        assert!(view.handle_key(&key("0")));
+        assert_eq!(view.editing_row(), Some("playback.volume"));
+        assert!(view.handle_key(&key(".")));
+        assert!(view.handle_key(&key("5")));
+        assert!(view.handle_key(&key("enter")));
+        assert_eq!(
+            view.state().value("playback.volume"),
+            Some(RowValue::Number(0.5))
+        );
+
+        view.state.focus_row("key.screenshot");
+        assert!(view.handle_key(&key("f")));
+        assert!(view.handle_key(&key("1")));
+        assert!(view.handle_key(&key("2")));
+        assert!(view.handle_key(&key("enter")));
+        assert_eq!(
+            view.state().value("key.screenshot"),
+            Some(RowValue::Keybinding("F12".into()))
+        );
+        assert!(view.apply());
+        match view.events().pop() {
+            Some(SettingsEvent::Apply(_, keymap)) => assert_eq!(
+                keymap.binding_for(Action::Screenshot).map(|b| b.format()),
+                Some("F12".to_owned())
+            ),
+            other => panic!("expected Apply, got {other:?}"),
+        }
+    }
+}
