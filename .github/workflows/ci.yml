@@ -57,6 +57,8 @@ jobs:
   test:
     name: Test (${{ matrix.profile }})
     runs-on: windows-latest
+    env:
+      NOVA_MUTE: "1"
     timeout-minutes: 60
     strategy:
       fail-fast: false

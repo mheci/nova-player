@@ -36,6 +36,11 @@ const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_TERMINATE_TIMEOUT: Duration = Duration::from_millis(500);
 const READER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ERROR_BYTES: usize = 8192;
+
+/// Headless test/QA runs set NOVA_MUTE so native audio never reaches the device.
+fn headless_muted() -> bool {
+    std::env::var_os("NOVA_MUTE").is_some()
+}
 const MAX_SUBTITLE_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 const SUBTITLE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const ENGINE_COMMAND_CAPACITY: usize = 16;
@@ -686,10 +691,11 @@ impl Engine {
         } else {
             30.0
         };
-        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 0));
+        let initial_volume = if headless_muted() { 0.0 } else { 1.0 };
+        let shared = Arc::new(Shared::new(false, 1.0, initial_volume, false, 0));
         let audio_volume = audio_out
             .as_ref()
-            .map(|output| AudioVolume::start(output.player.clone(), 1.0));
+            .map(|output| AudioVolume::start(output.player.clone(), initial_volume));
 
         let mut engine = Engine {
             info,
@@ -1522,7 +1528,11 @@ impl Engine {
         if !volume.is_finite() {
             return;
         }
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = if headless_muted() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0)
+        };
         self.shared
             .volume_bits
             .store(self.volume.to_bits() as u64, Ordering::SeqCst);

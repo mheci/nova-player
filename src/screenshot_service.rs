@@ -618,7 +618,9 @@ mod tests {
             service.delete_plan_for(std::slice::from_ref(path), false),
             Err(GalleryError::NotConfirmed)
         );
-        let plan = service.delete_plan_for(&[path.clone()], true).unwrap();
+        let plan = service
+            .delete_plan_for(std::slice::from_ref(path), true)
+            .unwrap();
         assert_eq!(plan.moves.len(), 1);
         assert_eq!(plan.moves[0].from, *path);
         assert!(path.is_file(), "planning must not delete the screenshot");
