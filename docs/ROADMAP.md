@@ -8,10 +8,22 @@ See `GLOSSARY.md` and `docs/adr/`.
 
 ## Current baseline
 
-- GPUI native-FFmpeg player with queue, resume, speeds, sidecar SRT/VTT,
-  M3U/HLS, magnet streaming and a tested release pipeline.
-- MPV backend, JSON IPC and overlay HWND exist but GPUI bypasses them.
-- No library, protocol clients, full desktop shell or Rust ASS renderer.
+- GPUI player with queue, resume, speeds, sidecar SRT/VTT, M3U/HLS, magnet
+  streaming and a tested release pipeline.
+- MPV playback surface merged: video-only overlay, track/chapter menus, delays,
+  A-B loop, frame-step, screenshot and media-info commands.
+- GPUI shell wiring merged: desktop_core argv startup, single-instance handoff,
+  Win32 message bridge (open/drop/media), media hotkeys and repeat gating.
+- Library foundation merged: NFO/filename metadata, scanner, SQLite index,
+  series grouping, search, background indexer, artwork discovery/cache and
+  optional TMDB transport. UI wiring is in progress.
+- Network foundations merged: SMB/UNC, FTP/SFTP/WebDAV, RTSP/RTMP/RTP/UDP,
+  UPnP discovery + bounded description fetch, and probe/engine/M3U ingress.
+- Power/desktop models merged: settings editor, media keys, keymap, OSD,
+  window state, video adjust, subtitle style/discovery, playlist I/O, update
+  check, credentials and diagnostics logging.
+- Rust ASS parser and native chapter/track groundwork merged; styled ASS layout
+  and native parity timing are in progress.
 
 ## Workstreams
 
