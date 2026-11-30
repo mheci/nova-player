@@ -14,10 +14,9 @@
 //!    existing `torrent_rx` and route `WindowMessage::Open` through
 //!    `desktop_core::expand`, `DropFiles` through the existing media/playlist
 //!    open path and `Media` through the transport actions.
-//! 3. To hand off from a second instance, build the wire with
-//!    `desktop_core::encode_handoff`, set `COPYDATASTRUCT.dwData` to
-//!    `COPYDATA_TAG_OPEN`, `cbData` to the wire length and `lpData` to the wire
-//!    bytes, then `SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&cds as *const _ as isize)))`.
+//! 3. To hand off from a second instance, call `win32::send_open_handoff`. It
+//!    sends the `desktop_core::encode_handoff` bytes over `WM_COPYDATA` with a
+//!    bounded timeout and treats a zero receiver result as rejection.
 //! 4. Register media hotkeys with ids the integrator maps in `MediaAction::Hotkey`.
 //!    `WM_APPCOMMAND` needs no registration.
 //!
@@ -49,7 +48,8 @@ use crate::desktop_core::{self, OpenRequest, MAX_HANDOFF_BYTES};
 
 /// `dwData` tag for a `NOVA-OPEN/1` handoff payload ("NOVA", little-endian).
 pub const COPYDATA_TAG_OPEN: usize = 0x4E4F_5641;
-/// Bounded event queue; events are dropped rather than blocking the UI thread.
+/// Bounded event queue. A full queue rejects an open handoff instead of
+/// silently dropping it or blocking the UI thread.
 pub const MESSAGE_QUEUE_CAPACITY: usize = 64;
 /// Bounds for `WM_DROPFILES` enumeration.
 pub const MAX_DROP_FILES: u32 = 256;
@@ -237,8 +237,12 @@ unsafe extern "system" fn bridge_proc(
 
 /// Return `Some(result)` only for a consumed message; `None` means chain.
 fn dispatch(sender: &MessageSender, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    let emit = |event| {
-        let _ = sender.try_send(event);
+    let emit = |event| match sender.try_send(event) {
+        Ok(()) => true,
+        Err(err) => {
+            crate::diag::warn(format_args!("Win32 message was not queued: {err:?}"));
+            false
+        }
     };
 
     match msg {
@@ -257,8 +261,7 @@ fn dispatch(sender: &MessageSender, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             let bytes = unsafe { std::slice::from_raw_parts(data.lpData as *const u8, len) };
             let requests = parse_copy_data(data.dwData, bytes)?;
-            emit(WindowMessage::Open(requests));
-            Some(LRESULT(0))
+            Some(LRESULT(emit(WindowMessage::Open(requests)) as isize))
         }
         WM_DROPFILES => {
             let hdrop = HDROP(lparam.0 as *mut c_void);
@@ -358,9 +361,12 @@ mod tests {
 
     #[test]
     fn copy_data_accepts_encoded_handoff_and_rejects_bad_inputs() {
-        let requests =
-            crate::desktop_core::parse_argv([r"C:\Media\Movie.mkv", "https://example.test/v.mp4"])
-                .unwrap();
+        let requests = crate::desktop_core::parse_argv([
+            r"C:\Media\Movie.mkv",
+            r"C:\媒体\clip 🎬.mkv",
+            "https://example.test/v.mp4",
+        ])
+        .unwrap();
         let wire = crate::desktop_core::encode_handoff(&requests).unwrap();
         assert_eq!(
             parse_copy_data(COPYDATA_TAG_OPEN, &wire),
@@ -377,6 +383,43 @@ mod tests {
         let mut bad = wire.clone();
         bad[4] = b'X';
         assert_eq!(parse_copy_data(COPYDATA_TAG_OPEN, &bad), None);
+    }
+
+    #[test]
+    fn copy_data_acknowledges_queued_opens_and_rejects_a_full_queue() {
+        let requests = crate::desktop_core::parse_argv([r"C:\Media\Movie.mkv"]).unwrap();
+        let wire = crate::desktop_core::encode_handoff(&requests).unwrap();
+        let mut data = COPYDATASTRUCT {
+            dwData: COPYDATA_TAG_OPEN,
+            cbData: wire.len() as u32,
+            lpData: wire.as_ptr() as *mut c_void,
+        };
+        let lparam = LPARAM(&mut data as *mut COPYDATASTRUCT as isize);
+        let (tx, rx) = sync_channel(1);
+        let sender = MessageSender {
+            inner: Arc::new(Mutex::new(Some(tx))),
+        };
+
+        assert_eq!(
+            dispatch(&sender, WM_COPYDATA, WPARAM(0), lparam),
+            Some(LRESULT(1))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            WindowMessage::Open(requests.clone())
+        );
+        sender
+            .try_send(WindowMessage::Media(MediaAction::Next))
+            .unwrap();
+        assert_eq!(
+            dispatch(&sender, WM_COPYDATA, WPARAM(0), lparam),
+            Some(LRESULT(0))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            WindowMessage::Media(MediaAction::Next)
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

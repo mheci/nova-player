@@ -1,9 +1,5 @@
-//! Windows single-instance foundation: a named mutex plus a bounded UTF-8
-//! WM_COPYDATA hand-off to an already-running Nova window.
-//!
-//! This module is deliberately self-contained: it owns no startup wiring.
-//! See the integration notes in the commit message / lead hand-off for how to
-//! call `acquire`, `send_payload` and `receive_payload` from `gpui_app::run`.
+//! Windows single-instance foundation: a named mutex and discovery of the
+//! primary Nova window. `gpui_app::run` owns startup wiring and handoff delivery.
 
 #![cfg(windows)]
 
@@ -11,59 +7,42 @@ use std::time::Duration;
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
+    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND,
+    LPARAM, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    RegisterWindowMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    EnumWindows, GetClassNameW, GetPropW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, SetPropW,
 };
 
-/// Upper bound for a hand-off payload, in UTF-8 bytes. Oversized input is
-/// rejected outright, never truncated, on both the send and receive paths.
-pub const MAX_PAYLOAD_BYTES: usize = 32 * 1024;
-
-/// Identifies our COPYDATASTRUCT so unrelated WM_COPYDATA traffic is ignored.
-const PAYLOAD_TAG: usize = 0x4E4F_5641; // "NOVA"
-
-/// Both processes derive the same runtime message id from this name.
-const MESSAGE_NAME: &str = "NovaPlayer.SingleInstance.CopyData.v1";
+/// Set only after the primary window has installed its message bridge.
+pub const MAIN_WINDOW_PROPERTY: &str = "NovaPlayer.SingleInstance.MainWindow.v1";
+const MAIN_WINDOW_TITLE: &str = "Nova Player";
+const MEDIA_WINDOW_TITLE_SUFFIX: &str = " - Nova Player";
 
 /// `Local\` scopes the mutex to the current session; different users do not
 /// block each other. The scope suffix is sanitized before it is appended.
 const MUTEX_NAME_PREFIX: &str = r"Local\NovaPlayer.SingleInstance.";
 const MAX_SCOPE_LEN: usize = 64;
 
-const SEND_TIMEOUT_MS: u32 = 2000;
-const STALE_PROBE_ATTEMPTS: u32 = 5;
-const STALE_PROBE_INTERVAL_MS: u64 = 50;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadError {
-    TooLarge { len: usize, max: usize },
-    InvalidUtf8,
-    NullData,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpcError {
-    MessageRegistrationFailed,
-    Payload(PayloadError),
-}
+const WINDOW_PROBE_ATTEMPTS: u32 = 5;
+const WINDOW_PROBE_INTERVAL_MS: u64 = 50;
 
 /// Result of the startup single-instance check.
 #[derive(Debug)]
 pub enum Instance {
-    /// We hold the named mutex and should start normally. This may be a
-    /// recovered stale mutex (previous owner had no live window).
+    /// We own the named mutex and should start normally. The previous owner may
+    /// have exited without releasing it, or released it while still alive.
     First(SingleInstanceGuard),
     /// A live Nova window in another process owns the mutex.
     AlreadyRunning { window: HWND },
+    /// Another process owns the mutex but has not exposed a ready window yet.
+    AlreadyStarting,
 }
 
-/// Keeps the named mutex alive for the lifetime of the process. The handle is
-/// not `Send`/`Sync` on purpose: keep it outside the GPUI `run` closure.
+/// Keeps the named mutex owned until dropped. Construct it only after creation
+/// or `WaitForSingleObject` grants this thread ownership.
 #[derive(Debug)]
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -99,40 +78,113 @@ pub fn mutex_name(scope: &str) -> String {
     format!("{MUTEX_NAME_PREFIX}{suffix}")
 }
 
+/// Mark the primary HWND after its message bridge is installed.
+pub fn mark_main_window(hwnd: HWND) -> windows::core::Result<()> {
+    let wide: Vec<u16> = MAIN_WINDOW_PROPERTY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let marker = HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>());
+    unsafe { SetPropW(hwnd, PCWSTR(wide.as_ptr()), Some(marker)) }
+}
+
+fn has_main_window_property(hwnd: HWND) -> bool {
+    let wide: Vec<u16> = MAIN_WINDOW_PROPERTY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    !unsafe { GetPropW(hwnd, PCWSTR(wide.as_ptr())) }.is_invalid()
+}
+
+fn close_mutex(handle: HANDLE) {
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
+fn try_acquire(handle: HANDLE) -> std::result::Result<bool, std::io::Error> {
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_FAILED => Err(std::io::Error::last_os_error()),
+        status => Err(std::io::Error::other(format!(
+            "unexpected mutex wait result: {status:?}"
+        ))),
+    }
+}
+
 /// Create (or open) the named mutex and decide whether to start or hand off.
 ///
-/// A mutex with no live Nova window is treated as stale: we keep its handle as
-/// our guard and start normally rather than sending to a dead process.
+/// Opening an existing mutex does not grant ownership. A live owner blocks a
+/// second primary even if its window is not ready yet. An abandoned or
+/// unowned mutex can be recovered by this process.
 pub fn acquire(scope: &str) -> windows::core::Result<Instance> {
     let name = mutex_name(scope);
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+    }
     let handle = unsafe { CreateMutexW(None, true, PCWSTR(wide.as_ptr()))? };
-    let guard = SingleInstanceGuard { handle };
-
-    // The API returns a valid handle both when it creates and when it merely
-    // opens the mutex, so the "already exists" signal is only in last-error.
     if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-        return Ok(Instance::First(guard));
+        return Ok(Instance::First(SingleInstanceGuard { handle }));
     }
 
-    // Another process created the mutex. It may have crashed before showing a
-    // window; only hand off if a window actually turns up.
-    // shortcut: bounded probe, still races a very slow second startup; upgrade
-    // to a longer wait if we observe double-start during QA.
-    for _ in 0..STALE_PROBE_ATTEMPTS {
+    let owns = match try_acquire(handle) {
+        Ok(owns) => owns,
+        Err(err) => {
+            close_mutex(handle);
+            return Err(err.into());
+        }
+    };
+    if owns {
+        return Ok(Instance::First(SingleInstanceGuard { handle }));
+    }
+
+    // Another process owns the mutex. Wait briefly for its tagged window, but
+    // never mistake a missing window for a stale mutex while that owner lives.
+    // shortcut: a startup slower than this bounded probe drops its open request;
+    // extend the probe if two-process QA shows slow primary launches.
+    for _ in 0..WINDOW_PROBE_ATTEMPTS {
         if let Some(window) = find_existing_window() {
+            close_mutex(handle);
             return Ok(Instance::AlreadyRunning { window });
         }
-        std::thread::sleep(Duration::from_millis(STALE_PROBE_INTERVAL_MS));
+        std::thread::sleep(Duration::from_millis(WINDOW_PROBE_INTERVAL_MS));
     }
-    Ok(Instance::First(guard))
+
+    match try_acquire(handle) {
+        Ok(true) => Ok(Instance::First(SingleInstanceGuard { handle })),
+        Ok(false) => {
+            close_mutex(handle);
+            Ok(Instance::AlreadyStarting)
+        }
+        Err(err) => {
+            close_mutex(handle);
+            Err(err.into())
+        }
+    }
 }
 
-/// Find a visible top-level GPUI window whose title names Nova, in another
-/// process. Our own windows are skipped so we never send to ourselves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowMatch {
+    Property,
+    TitleFallback,
+}
+
+/// Find a visible top-level Nova window in another process. The private
+/// property is authoritative; title matching is only a compatibility fallback.
 pub fn find_existing_window() -> Option<HWND> {
+    find_window(WindowMatch::Property).or_else(|| {
+        // shortcut: an untagged app can spoof this exact title; remove the
+        // fallback when older, untagged Nova primaries are no longer supported.
+        find_window(WindowMatch::TitleFallback)
+    })
+}
+
+fn find_window(match_by: WindowMatch) -> Option<HWND> {
     let mut state = FindState {
         pid: std::process::id(),
+        match_by,
         found: None,
     };
     unsafe {
@@ -146,7 +198,15 @@ pub fn find_existing_window() -> Option<HWND> {
 
 struct FindState {
     pid: u32,
+    match_by: WindowMatch,
     found: Option<HWND>,
+}
+
+fn is_main_window_title(title: &str) -> bool {
+    title == MAIN_WINDOW_TITLE
+        || title
+            .strip_suffix(MEDIA_WINDOW_TITLE_SUFFIX)
+            .is_some_and(|prefix| !prefix.trim().is_empty())
 }
 
 unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -164,12 +224,17 @@ unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if pid == state.pid {
         return BOOL(1);
     }
+    if state.match_by == WindowMatch::Property {
+        if !has_main_window_property(hwnd) {
+            return BOOL(1);
+        }
+        state.found = Some(hwnd);
+        return BOOL(0);
+    }
+
     let mut class = [0u16; 64];
     let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
-    if class_len <= 0 {
-        return BOOL(1);
-    }
-    if String::from_utf16_lossy(&class[..class_len as usize]) != "Zed::Window" {
+    if class_len <= 0 || String::from_utf16_lossy(&class[..class_len as usize]) != "Zed::Window" {
         return BOOL(1);
     }
     let mut title = [0u16; 256];
@@ -178,101 +243,11 @@ unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let title = String::from_utf16_lossy(&title[..title_len as usize]);
-    if !title.to_ascii_lowercase().contains("nova") {
+    if !is_main_window_title(&title) {
         return BOOL(1);
     }
     state.found = Some(hwnd);
     BOOL(0)
-}
-
-/// Runtime id of our registered message, or `None` if registration failed.
-pub fn registered_message() -> Option<u32> {
-    let wide: Vec<u16> = MESSAGE_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let id = unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) };
-    (id != 0).then_some(id)
-}
-
-pub fn encode_payload(payload: &str) -> Result<Vec<u8>, PayloadError> {
-    let bytes = payload.as_bytes();
-    if bytes.len() > MAX_PAYLOAD_BYTES {
-        return Err(PayloadError::TooLarge {
-            len: bytes.len(),
-            max: MAX_PAYLOAD_BYTES,
-        });
-    }
-    Ok(bytes.to_vec())
-}
-
-pub fn decode_payload(bytes: &[u8]) -> Result<String, PayloadError> {
-    if bytes.len() > MAX_PAYLOAD_BYTES {
-        return Err(PayloadError::TooLarge {
-            len: bytes.len(),
-            max: MAX_PAYLOAD_BYTES,
-        });
-    }
-    String::from_utf8(bytes.to_vec()).map_err(|_| PayloadError::InvalidUtf8)
-}
-
-/// Send a payload to `hwnd` with a bounded wait so a hung target cannot freeze
-/// startup. Delivery is best-effort: WM_COPYDATA receivers commonly return 0,
-/// so the LRESULT is not a success signal and is intentionally ignored.
-pub fn send_payload(hwnd: HWND, payload: &str) -> Result<(), IpcError> {
-    let msg = registered_message().ok_or(IpcError::MessageRegistrationFailed)?;
-    let bytes = encode_payload(payload).map_err(IpcError::Payload)?;
-    let mut data = COPYDATASTRUCT {
-        dwData: PAYLOAD_TAG,
-        cbData: bytes.len() as u32,
-        lpData: bytes.as_ptr() as *mut core::ffi::c_void,
-    };
-    unsafe {
-        let _ = SendMessageTimeoutW(
-            hwnd,
-            msg,
-            WPARAM(0),
-            LPARAM(&mut data as *mut COPYDATASTRUCT as isize),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            SEND_TIMEOUT_MS,
-            None,
-        );
-    }
-    Ok(())
-}
-
-/// Decode the `lParam` of our registered message in a window procedure.
-/// `None` means "not our message"; `Some(Err(..))` means a malformed payload
-/// that the caller should ignore.
-///
-/// # Safety
-///
-/// Call only for the registered message id, while the synchronous send is
-/// still in progress: `lParam` must point to a valid `COPYDATASTRUCT` whose
-/// `lpData` is readable for `cbData` bytes.
-pub unsafe fn receive_payload(lparam: LPARAM) -> Option<Result<String, PayloadError>> {
-    if lparam.0 == 0 {
-        return None;
-    }
-    let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-    if data.dwData != PAYLOAD_TAG {
-        return None;
-    }
-    if data.cbData == 0 {
-        return Some(Ok(String::new()));
-    }
-    if data.cbData as usize > MAX_PAYLOAD_BYTES {
-        return Some(Err(PayloadError::TooLarge {
-            len: data.cbData as usize,
-            max: MAX_PAYLOAD_BYTES,
-        }));
-    }
-    if data.lpData.is_null() {
-        return Some(Err(PayloadError::NullData));
-    }
-    let bytes =
-        unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) };
-    Some(decode_payload(bytes))
 }
 
 #[cfg(test)]
@@ -280,44 +255,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn payload_round_trips_utf8_including_multibyte() {
-        let text = "C:\\媒体\\clip 🎬.mkv\nsecond\tline";
-        let bytes = encode_payload(text).unwrap();
-        assert_eq!(bytes, text.as_bytes());
-        assert_eq!(decode_payload(&bytes).unwrap(), text);
-        assert_eq!(decode_payload(&[]).unwrap(), "");
+    fn main_window_property_name_is_stable() {
+        assert_eq!(
+            MAIN_WINDOW_PROPERTY,
+            "NovaPlayer.SingleInstance.MainWindow.v1"
+        );
+        assert!(!MAIN_WINDOW_PROPERTY.contains(['\\', '\0']));
     }
 
     #[test]
-    fn payload_enforces_byte_limit_not_char_count() {
-        let exact = "🎬".repeat(MAX_PAYLOAD_BYTES / 4);
-        assert_eq!(exact.len(), MAX_PAYLOAD_BYTES);
-        assert!(encode_payload(&exact).is_ok());
-        let over = format!("{exact}x");
-        assert_eq!(
-            encode_payload(&over),
-            Err(PayloadError::TooLarge {
-                len: MAX_PAYLOAD_BYTES + 1,
-                max: MAX_PAYLOAD_BYTES,
-            })
-        );
-        let raw = vec![b'x'; MAX_PAYLOAD_BYTES + 1];
-        assert!(matches!(
-            decode_payload(&raw),
-            Err(PayloadError::TooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn decode_rejects_invalid_utf8() {
-        assert_eq!(
-            decode_payload(&[0xF0, 0x28, 0x8C, 0x28]),
-            Err(PayloadError::InvalidUtf8)
-        );
-        assert_eq!(
-            decode_payload(&[0xFF, 0xFE]),
-            Err(PayloadError::InvalidUtf8)
-        );
+    fn title_fallback_requires_the_exact_player_suffix() {
+        for title in ["Nova Player", "Movie.mkv - Nova Player"] {
+            assert!(is_main_window_title(title), "{title}");
+        }
+        for title in [
+            "Nova",
+            "nova player",
+            "Nova Player backup",
+            "Innovation Nova Player",
+            "Movie - Nova Player - copy",
+            " - Nova Player",
+        ] {
+            assert!(!is_main_window_title(title), "{title}");
+        }
     }
 
     #[test]
@@ -344,9 +304,70 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual: requires a second live Nova window on this desktop"]
-    fn manual_send_to_existing_window() {
-        let hwnd = find_existing_window().expect("no existing Nova window found");
-        send_payload(hwnd, "C:\\media\\clip.mkv").expect("WM_COPYDATA send failed");
+    #[ignore = "manual: spawns a second process to check primary exclusion and abandoned recovery"]
+    fn manual_two_process_mutex_lifecycle() {
+        use std::io::{BufRead, Write};
+        use std::process::{Command, Stdio};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const CHILD_ENV: &str = "NOVA_PLAYER_MANUAL_MUTEX_CHILD";
+        let scope = format!(
+            "manual-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let Instance::First(_guard) = acquire(&scope).expect("child did not become primary")
+            else {
+                panic!("manual mutex was already owned");
+            };
+            println!("ready");
+            std::io::stdout().flush().unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "single_instance::tests::manual_two_process_mutex_lifecycle",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("could not start manual child process");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(
+                stdout.read_line(&mut line).unwrap_or(0) > 0,
+                "manual child exited before becoming ready"
+            );
+            if line.trim() == "ready" {
+                break;
+            }
+        }
+
+        let instance = acquire(&scope);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(
+                instance,
+                Ok(Instance::AlreadyRunning { .. } | Instance::AlreadyStarting)
+            ),
+            "a second primary started while the child owned the mutex: {instance:?}"
+        );
+        assert!(
+            matches!(acquire(&scope), Ok(Instance::First(_))),
+            "abandoned mutex was not recovered"
+        );
     }
 }
