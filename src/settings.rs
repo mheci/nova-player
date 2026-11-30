@@ -47,6 +47,10 @@ pub enum BackendKind {
 /// and are upgraded by [`crate::settings_migration`] before the next save.
 pub const SCHEMA_VERSION: u32 = 1;
 
+fn default_ui_text_scale() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -108,6 +112,8 @@ pub struct Settings {
     pub osc_autohide_secs: f32,
     pub subtitles: bool,
     pub subtitle_scale: f32,
+    #[serde(default = "default_ui_text_scale")]
+    pub ui_text_scale: f32,
     pub screenshot_dir: Option<PathBuf>,
     /// Last normal window outer rect: [x, y, width, height] in physical pixels.
     pub window_geometry: Option<[i32; 4]>,
@@ -173,6 +179,7 @@ impl Default for Settings {
             osc_autohide_secs: 2.5,
             subtitles: true,
             subtitle_scale: 1.0,
+            ui_text_scale: 1.0,
             screenshot_dir: None,
             window_geometry: None,
             library_enabled: true,
@@ -415,6 +422,11 @@ impl Settings {
             .filter_map(|path| crate::probe::session_source(Path::new(&path)))
             .collect();
         self.recent_files = dedupe_bounded(std::mem::take(&mut self.recent_files));
+        self.ui_text_scale = if self.ui_text_scale.is_finite() {
+            self.ui_text_scale.clamp(0.9, 1.3)
+        } else {
+            1.0
+        };
     }
 
     fn load_from(path: &Path) -> Self {
@@ -735,6 +747,24 @@ mod tests {
             channels: None,
             sample_rates: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ui_text_scale_clamps_to_supported_range() {
+        let mut settings = Settings {
+            ui_text_scale: 2.0,
+            ..Settings::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.ui_text_scale, 1.3);
+
+        settings.ui_text_scale = 0.1;
+        settings.sanitize();
+        assert_eq!(settings.ui_text_scale, 0.9);
+
+        settings.ui_text_scale = f32::NAN;
+        settings.sanitize();
+        assert_eq!(settings.ui_text_scale, 1.0);
     }
 
     #[test]
