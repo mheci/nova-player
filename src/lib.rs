@@ -135,6 +135,7 @@ pub mod video_adjust;
 pub mod video_color;
 pub mod watch_state_ui;
 pub mod webdav_browse;
+pub mod window_layouts;
 pub mod window_state;
 #[cfg(windows)]
 pub mod windows_power;
