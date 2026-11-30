@@ -33,6 +33,7 @@ pub mod net_smb;
 pub mod net_upnp;
 pub mod net_upnp_fetch;
 pub mod net_webdav;
+pub mod network_auth;
 pub mod osd;
 pub mod playback;
 pub mod player;
