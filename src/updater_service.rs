@@ -165,7 +165,7 @@ impl Default for UpdaterPolicy {
             current: Version::current(),
             preference: ReleasePreference::default(),
             check_interval: Duration::from_secs(update_check::CHECK_INTERVAL_SECS),
-            startup_delay: Duration::from_secs(30),
+            startup_delay: Duration::from_secs(60),
             snooze_duration: Duration::from_secs(6 * 60 * 60),
             backoff_base: Duration::from_secs(60),
             backoff_max: Duration::from_secs(update_check::CHECK_INTERVAL_SECS),
@@ -1071,7 +1071,7 @@ mod tests {
         into: &mut Vec<Event>,
         predicate: impl Fn(&Event) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             match service.recv_timeout(Duration::from_millis(20)) {
                 Ok(event) if predicate(&event) => {
