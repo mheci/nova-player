@@ -9,7 +9,7 @@
 //! every value is stored and round-tripped regardless. `mpv` keys unknown to the
 //! engine are kept verbatim.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::command_palette::RECENT_LIMIT;
 use crate::engine::Engine;
+use crate::keymap::{Action, Binding, Keymap};
 use crate::mpv_scripts::ScriptConfig;
 use crate::ytdlp::{Quality, YtdlpConfig};
 
@@ -76,6 +78,16 @@ pub struct Settings {
     pub forward_unmatched_keys: bool,
     /// Persisted update-notification state (ignored versions, snooze, backoff).
     pub update_notifications: crate::update_notification::PersistedUpdateState,
+    /// User keybinding overrides: action name -> chord strings. Only actions
+    /// listed here replace their defaults; everything else stays default.
+    #[serde(default)]
+    pub keyboard_overrides: BTreeMap<String, Vec<String>>,
+    /// Most recently executed palette command ids, newest first.
+    #[serde(default)]
+    pub recent_commands: Vec<String>,
+    /// Most recently opened palette files, newest first.
+    #[serde(default)]
+    pub recent_files: Vec<String>,
 }
 
 impl Default for Settings {
@@ -110,6 +122,9 @@ impl Default for Settings {
             scripts: ScriptConfig::default(),
             forward_unmatched_keys: false,
             update_notifications: crate::update_notification::PersistedUpdateState::default(),
+            keyboard_overrides: BTreeMap::new(),
+            recent_commands: Vec::new(),
+            recent_files: Vec::new(),
         }
     }
 }
@@ -129,6 +144,41 @@ impl Settings {
             },
             extra_args: Vec::new(),
         }
+    }
+
+    /// Resolve the saved overrides into a keymap. Invalid entries are dropped
+    /// when settings are loaded; a defensive fallback covers direct mutation.
+    pub fn keymap(&self) -> Keymap {
+        match Keymap::from_map(&self.keyboard_overrides) {
+            Ok(keymap) => keymap,
+            Err(error) => {
+                crate::diag::warn(format_args!(
+                    "could not apply saved keyboard overrides: {error}; using defaults"
+                ));
+                Keymap::new()
+            }
+        }
+    }
+
+    /// Reduce a keymap to the actions that differ from the defaults, for storage
+    /// in [`Self::keyboard_overrides`].
+    pub fn export_keyboard_overrides(keymap: &Keymap) -> BTreeMap<String, Vec<String>> {
+        let defaults = Keymap::new().to_map();
+        keymap
+            .to_map()
+            .into_iter()
+            .filter(|(name, chords)| defaults.get(name) != Some(chords))
+            .collect()
+    }
+
+    /// Remember one palette command id (newest first, deduped and bounded).
+    pub fn push_recent_command(&mut self, id: impl Into<String>) {
+        push_recent(&mut self.recent_commands, id);
+    }
+
+    /// Remember one palette file (newest first, deduped and bounded).
+    pub fn push_recent_file(&mut self, path: impl Into<String>) {
+        push_recent(&mut self.recent_files, path);
     }
 
     pub fn path() -> PathBuf {
@@ -155,7 +205,9 @@ impl Settings {
         self.save_to(&Self::path())
     }
 
-    fn sanitize_sources(&mut self) {
+    fn sanitize(&mut self) {
+        self.sanitize_keyboard_overrides();
+        self.sanitize_recents();
         self.resume_positions
             .retain(|key, _| !crate::probe::classify_source(Path::new(key)).is_remote());
         self.resume_speeds = std::mem::take(&mut self.resume_speeds)
@@ -180,11 +232,59 @@ impl Settings {
         self.last_playlist_index = saved_index;
     }
 
+    /// Keep only valid, canonical chords; unknown actions and bad chords are
+    /// ignored with a warning so one stale entry cannot break the whole map.
+    fn sanitize_keyboard_overrides(&mut self) {
+        let saved = std::mem::take(&mut self.keyboard_overrides);
+        for (name, chords) in saved {
+            let Some(action) = Action::from_name(&name) else {
+                crate::diag::warn(format_args!("ignoring unknown keyboard action: {name}"));
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            let mut valid = Vec::new();
+            for chord in chords {
+                match Binding::parse(action, &chord) {
+                    Ok(binding) => {
+                        let canonical = binding.format();
+                        if seen.insert(canonical.clone()) {
+                            valid.push(canonical);
+                        } else {
+                            crate::diag::warn(format_args!(
+                                "ignoring duplicate chord {chord} for {name}"
+                            ));
+                        }
+                    }
+                    Err(error) => crate::diag::warn(format_args!(
+                        "ignoring invalid chord {chord} for {name}: {error}"
+                    )),
+                }
+            }
+            if !valid.is_empty() {
+                self.keyboard_overrides.insert(name, valid);
+            }
+        }
+    }
+
+    /// Recents are newest-first, deduped, bounded and free of source secrets.
+    fn sanitize_recents(&mut self) {
+        self.recent_commands = std::mem::take(&mut self.recent_commands)
+            .into_iter()
+            .filter_map(safe_recent_command)
+            .collect();
+        self.recent_commands = dedupe_bounded(std::mem::take(&mut self.recent_commands));
+        self.recent_files = std::mem::take(&mut self.recent_files)
+            .into_iter()
+            .filter_map(|path| crate::probe::session_source(Path::new(&path)))
+            .collect();
+        self.recent_files = dedupe_bounded(std::mem::take(&mut self.recent_files));
+    }
+
     fn load_from(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(mut settings) => {
-                    settings.sanitize_sources();
+                    settings.sanitize();
                     settings
                 }
                 Err(e) => {
@@ -217,7 +317,7 @@ impl Settings {
     /// never see a half-written settings.json and a crash cannot truncate it.
     fn save_to(&self, path: &Path) -> Result<(), String> {
         let mut sanitized = self.clone();
-        sanitized.sanitize_sources();
+        sanitized.sanitize();
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| format!("serialize settings: {e}"))?;
         if let Some(parent) = path.parent() {
@@ -331,6 +431,33 @@ impl Settings {
     }
 }
 
+fn push_recent(list: &mut Vec<String>, value: impl Into<String>) {
+    let value = value.into();
+    list.retain(|old| old != &value);
+    list.insert(0, value);
+    list.truncate(RECENT_LIMIT);
+}
+
+fn dedupe_bounded(values: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    values
+        .into_iter()
+        .filter(|value| seen.insert(value.clone()))
+        .take(RECENT_LIMIT)
+        .collect()
+}
+
+/// Palette ids for files embed a path; drop credentialed URLs there too.
+fn safe_recent_command(id: String) -> Option<String> {
+    for prefix in ["recent:", "library:"] {
+        if let Some(path) = id.strip_prefix(prefix) {
+            return crate::probe::session_source(Path::new(path))
+                .map(|safe| format!("{prefix}{safe}"));
+        }
+    }
+    Some(id)
+}
+
 /// Keep unreadable JSON for the user instead of silently replacing it.
 fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
     let mut name = path.as_os_str().to_os_string();
@@ -355,6 +482,9 @@ fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+    use crate::command_palette::RECENT_LIMIT;
+    use crate::keymap::{Action, Modifiers};
+    use crate::update_notification::{NotificationPolicy, PersistedUpdateState, UpdateNotifier};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -619,5 +749,178 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.window_geometry, Some([2880, 361, 1280, 760]));
+    }
+
+    #[test]
+    fn new_fields_default_when_absent_from_old_json() {
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert_eq!(old.volume, 0.5);
+        assert!(old.keyboard_overrides.is_empty());
+        assert!(old.recent_commands.is_empty());
+        assert!(old.recent_files.is_empty());
+        assert_eq!(old.update_notifications, PersistedUpdateState::default());
+
+        let dir = temp_dir("legacy-new-fields");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"volume":0.5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5);
+        assert!(loaded.keyboard_overrides.is_empty());
+        assert!(loaded.recent_commands.is_empty());
+        assert!(loaded.recent_files.is_empty());
+        assert_eq!(loaded.update_notifications, PersistedUpdateState::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keyboard_overrides_resolve_to_keymap_and_export_only_changes() {
+        let mut settings = Settings::default();
+        settings
+            .keyboard_overrides
+            .insert("screenshot".into(), vec!["F12".into(), "Ctrl+F12".into()]);
+        settings
+            .keyboard_overrides
+            .insert("quit".into(), vec!["Ctrl+Q".into()]);
+        let keymap = settings.keymap();
+        assert_eq!(
+            keymap.action_for("F12", Modifiers::NONE),
+            Some(Action::Screenshot)
+        );
+        assert_eq!(
+            keymap.action_for("Q", Modifiers::ctrl()),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            keymap.action_for("Space", Modifiers::NONE),
+            Some(Action::PlayPause),
+            "untouched actions keep their defaults"
+        );
+        assert!(keymap.conflicts().is_empty());
+
+        let exported = Settings::export_keyboard_overrides(&keymap);
+        assert_eq!(exported, settings.keyboard_overrides);
+        assert!(!exported.contains_key("play_pause"));
+
+        let dir = temp_dir("keyboard-overrides");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.keyboard_overrides, settings.keyboard_overrides);
+        assert_eq!(loaded.keymap().to_map(), keymap.to_map());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_unknown_and_duplicate_overrides_are_ignored_on_load() {
+        let dir = temp_dir("bad-overrides");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{"keyboard_overrides":{
+                "unknown_action":["Q"],
+                "quit":["Ctrl+Q","Ctrl+Q","Ctrl","Meta+Q"],
+                "screenshot":["shift+F12","Shift+F12","Ctrl"]
+            }}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path);
+        assert!(!loaded.keyboard_overrides.contains_key("unknown_action"));
+        assert_eq!(
+            loaded.keyboard_overrides.get("quit"),
+            Some(&vec!["Ctrl+Q".to_owned()])
+        );
+        assert_eq!(
+            loaded.keyboard_overrides.get("screenshot"),
+            Some(&vec!["Shift+F12".to_owned()])
+        );
+        let keymap = loaded.keymap();
+        assert_eq!(
+            keymap.action_for("Q", Modifiers::ctrl()),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            keymap.action_for("F12", Modifiers::shift()),
+            Some(Action::Screenshot)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recents_are_bounded_deduped_and_redacted_on_load_and_save() {
+        let secret = "https://alice:top-secret@example.test/private.mp4?token=secret";
+        let mut commands: Vec<String> = (0..RECENT_LIMIT + 5)
+            .map(|index| format!("action:{index}"))
+            .collect();
+        commands.push("action:0".into());
+        commands.push(format!("recent:{secret}"));
+        let settings = Settings {
+            recent_commands: commands,
+            recent_files: vec![
+                "C:\\videos\\a.mkv".into(),
+                "C:\\videos\\a.mkv".into(),
+                secret.into(),
+                "https://example.test/public.mp4".into(),
+            ],
+            ..Settings::default()
+        };
+
+        let dir = temp_dir("recents");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        for needle in ["alice", "top-secret", "private.mp4", "token=secret"] {
+            assert!(!saved.contains(needle), "settings leaked {needle}");
+        }
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.recent_commands.len(), RECENT_LIMIT);
+        assert_eq!(loaded.recent_commands[0], "action:0");
+        let unique: std::collections::BTreeSet<&str> =
+            loaded.recent_commands.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), RECENT_LIMIT);
+        assert_eq!(
+            loaded.recent_files,
+            ["C:\\videos\\a.mkv", "https://example.test/public.mp4"]
+        );
+
+        let mut pushed = Settings::default();
+        for index in 0..RECENT_LIMIT + 3 {
+            pushed.push_recent_command(format!("action:{index}"));
+        }
+        pushed.push_recent_command("action:0");
+        assert_eq!(pushed.recent_commands.len(), RECENT_LIMIT);
+        assert_eq!(pushed.recent_commands[0], "action:0");
+        pushed.push_recent_file("C:\\videos\\b.mkv");
+        pushed.push_recent_file("C:\\videos\\b.mkv");
+        assert_eq!(pushed.recent_files, ["C:\\videos\\b.mkv"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_notification_snapshot_round_trips_and_defaults_when_absent() {
+        let persisted = PersistedUpdateState {
+            ignored_versions: vec!["v0.4.0".into()],
+            last_check_unix_secs: Some(1_700_000_000),
+            snooze_until_unix_secs: Some(1_700_000_600),
+            snoozed_version: Some("0.4.0".into()),
+            consecutive_failures: 3,
+        };
+        let notifier =
+            UpdateNotifier::with_persisted(NotificationPolicy::default(), persisted.clone());
+        assert_eq!(notifier.snapshot(), persisted);
+
+        let settings = Settings {
+            update_notifications: persisted.clone(),
+            ..Settings::default()
+        };
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back.update_notifications, persisted);
+
+        let partial: Settings = serde_json::from_str(r#"{"update_notifications":{}}"#).unwrap();
+        assert_eq!(
+            partial.update_notifications,
+            PersistedUpdateState::default()
+        );
     }
 }
