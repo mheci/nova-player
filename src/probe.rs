@@ -1586,7 +1586,6 @@ mod tests {
                 redacted.contains("https://example.test/…?<redacted>"),
                 "{redacted}"
             );
-            );
         }
     }
 
