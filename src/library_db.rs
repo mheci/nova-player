@@ -42,8 +42,8 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const SCHEMA_VERSION: i64 = 1;
-const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+pub(crate) const SCHEMA_VERSION: i64 = 1;
+pub(crate) const MIGRATIONS: &[&str] = &[SCHEMA_V1];
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sources (
