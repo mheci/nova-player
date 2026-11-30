@@ -320,6 +320,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
@@ -397,6 +398,79 @@ mod tests {
     }
 
     impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// Accepts one connection, counts it, signals the test, then deliberately
+    /// never completes the response. Counting on accept (rather than after
+    /// reading the request) keeps the observation if the client times out and
+    /// closes before the worker is scheduled.
+    struct StalledServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        accepted: mpsc::Receiver<()>,
+        stop: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl StalledServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (accepted_tx, accepted_rx) = mpsc::channel();
+            let worker_requests = Arc::clone(&requests);
+            let worker_stop = Arc::clone(&stop);
+            let worker = thread::Builder::new()
+                .name("tmdb-http-stall-test".into())
+                .spawn(move || {
+                    while !worker_stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((_stream, _)) => {
+                                worker_requests.lock().unwrap().push("accepted".to_owned());
+                                let _ = accepted_tx.send(());
+                                // Hold the connection open without writing a response.
+                                while !worker_stop.load(Ordering::SeqCst) {
+                                    thread::sleep(Duration::from_millis(5));
+                                }
+                                break;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .unwrap();
+            Self {
+                base_url,
+                requests,
+                accepted: accepted_rx,
+                stop,
+                worker: Some(worker),
+            }
+        }
+
+        fn wait_until_accepted(&self) {
+            self.accepted
+                .recv_timeout(Duration::from_secs(2))
+                .expect("mock server never accepted the request");
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for StalledServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
             if let Some(worker) = self.worker.take() {
@@ -649,9 +723,9 @@ mod tests {
 
     #[test]
     fn slow_response_returns_timeout() {
-        let mut response = MockResponse::json("{}");
-        response.delay = Duration::from_millis(250);
-        let server = MockServer::start(vec![response]);
+        // The body the mock server deliberately never sends; it must not leak.
+        const SECRET_BODY: &str = "secret-response-body-must-never-leak";
+        let server = StalledServer::start();
         let client = TmdbClient::build(
             server.base_url.clone(),
             API_KEY.to_owned(),
@@ -663,8 +737,17 @@ mod tests {
         let error = client.configuration().unwrap_err();
         assert_eq!(error, TmdbError::Timeout);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_error_redacted(&error, API_KEY);
+
+        // The server signals only after it has accepted and counted the
+        // connection, so the assertion cannot race the client's short timeout.
+        server.wait_until_accepted();
         assert_eq!(server.requests().len(), 1);
+
+        assert_error_redacted(&error, API_KEY);
+        assert!(!format!("{error:?}").contains(&server.base_url));
+        assert!(!error.to_string().contains(&server.base_url));
+        assert!(!format!("{error:?}").contains(SECRET_BODY));
+        assert!(!error.to_string().contains(SECRET_BODY));
     }
 
     #[test]
