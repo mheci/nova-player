@@ -544,8 +544,8 @@ impl GpuiPlayer {
         let key = self
             .playlist
             .get(self.playlist_index)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            .map(|p| crate::probe::source_key(p))
+            .unwrap_or_else(|| crate::probe::source_key(path));
         let speed = self
             .settings
             .resume_speeds
@@ -554,7 +554,9 @@ impl GpuiPlayer {
             .unwrap_or(self.settings.speed)
             .clamp(0.05, 16.0);
         self.settings.speed = speed;
-        let saved_pos = if self.settings.remember_position {
+        let saved_pos = if self.settings.remember_position
+            && !crate::probe::classify_source(path).is_remote()
+        {
             self.settings.resume_positions.get(&key).copied()
         } else {
             None
@@ -907,27 +909,26 @@ impl GpuiPlayer {
     fn remember_current(&mut self) {
         if let Some(playback) = &self.playback {
             if let Some(path) = self.playlist.get(self.playlist_index) {
-                let key = path.to_string_lossy().into_owned();
+                let key = crate::probe::source_key(path);
+                let remote = crate::probe::classify_source(path).is_remote();
                 let pos = playback.position();
                 let duration = playback.duration();
                 if self.settings.remember_position
+                    && !remote
                     && pos > 5.0
                     && (duration <= 0.0 || pos < duration - 5.0)
                 {
                     self.settings.resume_positions.insert(key.clone(), pos);
-                } else if pos > 0.0 && duration > 0.0 && pos >= duration - 5.0 {
+                } else if !remote && pos > 0.0 && duration > 0.0 && pos >= duration - 5.0 {
                     self.settings.resume_positions.remove(&key);
                 }
                 self.settings.resume_speeds.insert(key, playback.speed());
             }
         }
         if self.settings.remember_position {
-            self.settings.last_playlist = self
-                .playlist
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            self.settings.last_playlist_index = self.playlist_index;
+            let (playlist, index) = persisted_playlist(&self.playlist, self.playlist_index);
+            self.settings.last_playlist = playlist;
+            self.settings.last_playlist_index = index;
         }
         self.settings.save();
         self.last_session_save = Instant::now();
@@ -2992,7 +2993,21 @@ fn hover_switch(open: Option<MenuId>, hovered: MenuId) -> Option<MenuId> {
 
 fn session_entry_available(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    text.starts_with("magnet:") || crate::probe::is_http_url(path) || path.is_file()
+    text.starts_with("magnet:") || crate::probe::classify_source(path).is_remote() || path.is_file()
+}
+
+fn persisted_playlist(playlist: &[PathBuf], current: usize) -> (Vec<String>, usize) {
+    let mut saved = Vec::new();
+    let mut saved_index = 0;
+    for (index, path) in playlist.iter().enumerate() {
+        if let Some(source) = crate::probe::session_source(path) {
+            if index == current {
+                saved_index = saved.len();
+            }
+            saved.push(source);
+        }
+    }
+    (saved, saved_index)
 }
 
 /// Prefer the saved queue index; if that file moved or was deleted, scan
@@ -3073,6 +3088,12 @@ fn entry_label(path: &Path) -> String {
     let text = path.to_string_lossy();
     if text.starts_with("magnet:") {
         return "Magnet stream".into();
+    }
+    if matches!(
+        crate::probe::classify_source(path),
+        crate::probe::SourceProtocol::Smb | crate::probe::SourceProtocol::Unc
+    ) {
+        return crate::net_smb::display_source(path);
     }
     if let Some((_, rest)) = text.split_once("://") {
         let path_start = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
@@ -3540,6 +3561,23 @@ mod label_tests {
     use std::path::Path;
 
     #[test]
+    fn smb_labels_redact_credentials_and_paths() {
+        for (source, expected) in [
+            (
+                "smb://alice:secret@Server/Share/Private/Movie.mkv",
+                "smb://Server/…",
+            ),
+            (r"\\Server\Share\Private\Movie.mkv", r"\\Server\…"),
+            (r"\\alice:secret@server\share\Movie.mkv", r"\\server\…"),
+        ] {
+            let label = entry_label(Path::new(source));
+            assert_eq!(label, expected, "{source}");
+            assert!(!label.contains("alice") && !label.contains("secret"));
+            assert!(!label.contains("Private") && !label.contains("Movie.mkv"));
+        }
+    }
+
+    #[test]
     fn url_labels_use_only_the_last_path_segment() {
         for url in [
             "https://alice:password@example.test",
@@ -3557,6 +3595,40 @@ mod label_tests {
             )),
             "clip.mp4"
         );
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::{persisted_playlist, session_entry_available};
+    use std::path::PathBuf;
+
+    #[test]
+    fn every_remote_protocol_is_available_without_a_local_file() {
+        for source in [
+            "https://example.test/a.mp4?token=secret",
+            "webdav://example.test/a.mp4",
+            "ftp://example.test/a.mp4",
+            "rtsp://example.test/live",
+            "smb://server/share/a.mp4",
+            r"\\server\share\a.mp4",
+        ] {
+            assert!(session_entry_available(&PathBuf::from(source)), "{source}");
+        }
+        assert!(!session_entry_available(&PathBuf::from("missing.mp4")));
+    }
+
+    #[test]
+    fn session_persistence_omits_secret_urls_and_remaps_the_index() {
+        let playlist = vec![
+            PathBuf::from("local.mp4"),
+            PathBuf::from("https://alice:secret@example.test/private?token=secret"),
+            PathBuf::from("smb://alice:secret@server/share/private"),
+            PathBuf::from("https://example.test/public.mp4"),
+        ];
+        let (saved, index) = persisted_playlist(&playlist, 3);
+        assert_eq!(saved, ["local.mp4", "https://example.test/public.mp4"]);
+        assert_eq!(index, 1);
     }
 }
 

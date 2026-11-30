@@ -323,38 +323,104 @@ pub(crate) fn normalize_source(path: &Path) -> Result<NormalizedSource, ProbeErr
     })
 }
 
-/// Local paths are shown verbatim; URLs never expose userinfo, paths or tokens.
+/// Local paths are shown verbatim; remote sources never expose userinfo, paths or tokens.
 pub(crate) fn source_display(path: &Path) -> String {
-    let protocol = classify_source(path);
-    match path.to_str() {
-        Some(url) if protocol.is_remote() && protocol != SourceProtocol::Unc => redact_url(url),
+    match classify_source(path) {
+        SourceProtocol::Smb | SourceProtocol::Unc => net_smb::display_source(path),
+        protocol if protocol.is_remote() => path
+            .to_str()
+            .map(redact_url)
+            .unwrap_or_else(|| INVALID_MEDIA_URL.to_owned()),
         _ => path.display().to_string(),
     }
 }
 
+/// Stable settings key that never contains remote userinfo, paths, queries or fragments.
+pub(crate) fn source_key(path: &Path) -> String {
+    if classify_source(path).is_remote() {
+        source_display(path)
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Session entries must remain playable after restart, so omit URLs carrying credentials or tokens.
+pub(crate) fn session_source(path: &Path) -> Option<String> {
+    let protocol = classify_source(path);
+    if !protocol.is_remote() {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    let text = path.to_str()?;
+    if protocol == SourceProtocol::Unc {
+        let rest = &text[2..];
+        let authority_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+        return (!rest[..authority_end].contains('@')
+            && !rest[authority_end..].contains(['?', '#']))
+        .then(|| text.to_owned());
+    }
+    let (_, rest) = text.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    (!rest[..authority_end].contains('@') && !rest[authority_end..].contains(['?', '#']))
+        .then(|| text.to_owned())
+}
+
 /// Remove userinfo, path, query and fragment from a supported network URL.
 pub(crate) fn redact_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return "<invalid media URL>".to_owned();
+    let Some((scheme, _)) = url.split_once("://") else {
+        return INVALID_MEDIA_URL.to_owned();
     };
-    if SourceProtocol::from_scheme(scheme).is_none() {
-        return "<invalid media URL>".to_owned();
+    let Some(protocol) = SourceProtocol::from_scheme(scheme) else {
+        return INVALID_MEDIA_URL.to_owned();
+    };
+    match protocol {
+        SourceProtocol::Http | SourceProtocol::Https => {
+            if validate_http_url(url).is_err() {
+                return INVALID_MEDIA_URL.to_owned();
+            }
+            let rest = url.split_once("://").expect("checked scheme").1;
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            let sensitive_suffix = if rest[authority_end..].contains(['?', '#']) {
+                "?<redacted>"
+            } else {
+                ""
+            };
+            format!(
+                "{}://{host}/…{sensitive_suffix}",
+                scheme.to_ascii_lowercase()
+            )
+        }
+        SourceProtocol::Ftp
+        | SourceProtocol::Ftps
+        | SourceProtocol::Sftp
+        | SourceProtocol::Webdav
+        | SourceProtocol::Webdavs => net_webdav::NetUrl::parse(url)
+            .map(|parsed| parsed.safe_display())
+            .unwrap_or_else(|_| INVALID_MEDIA_URL.to_owned()),
+        SourceProtocol::Rtsp
+        | SourceProtocol::Rtsps
+        | SourceProtocol::Rtmp
+        | SourceProtocol::Rtmps
+        | SourceProtocol::Rtp
+        | SourceProtocol::Udp => net_rtsp::NetUrl::parse(url)
+            .map(|parsed| parsed.redacted())
+            .unwrap_or_else(|_| INVALID_MEDIA_URL.to_owned()),
+        SourceProtocol::Smb => {
+            let display = net_smb::display_source(Path::new(url));
+            if display.starts_with("<invalid") {
+                INVALID_MEDIA_URL.to_owned()
+            } else {
+                display
+            }
+        }
+        SourceProtocol::Local | SourceProtocol::Unc => INVALID_MEDIA_URL.to_owned(),
     }
-    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    let host = if host.is_empty() { "<invalid>" } else { host };
-    let suffix = &rest[authority_end..];
-    let sensitive_suffix = if suffix.contains(['?', '#']) {
-        "?<redacted>"
-    } else {
-        ""
-    };
-    format!(
-        "{}://{host}/…{sensitive_suffix}",
-        scheme.to_ascii_lowercase()
-    )
 }
+
+const INVALID_MEDIA_URL: &str = "<invalid media URL>";
 
 const NET_URL_PREFIXES: [&[u8]; 14] = [
     b"http://",
@@ -1185,9 +1251,10 @@ fn terminate(mut child: std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_remote_failure, classify_source, normalize_source, parse_probe,
-        redact_urls_in_text, run_output, validate_http_headers, validate_streams, ChapterInfo,
-        MediaInfo, ProbeErrorKind, SourceProtocol, PROBE_TIMEOUT, URL_PROBE_TIMEOUT,
+        classify_remote_failure, classify_source, normalize_source, parse_probe, redact_url,
+        redact_urls_in_text, run_output, session_source, source_display, source_key,
+        validate_http_headers, validate_streams, ChapterInfo, MediaInfo, ProbeErrorKind,
+        SourceProtocol, PROBE_TIMEOUT, URL_PROBE_TIMEOUT,
     };
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -1586,6 +1653,84 @@ mod tests {
                 redacted.contains("https://example.test/…?<redacted>"),
                 "{redacted}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_authorities_fail_closed_in_direct_and_diagnostic_redaction() {
+        for url in [
+            "https://alice:pa/ss@example.test/private?token=secret",
+            "https://alice:secret@extra@example.test/private?token=secret",
+            "https://alice:se%zzcret@example.test/private",
+            "https://alice:secret@example.test:bad/private",
+            "ftp://alice:se%zzcret@example.test/private",
+            "rtsp://alice:secret@extra@example.test/live",
+            "smb://alice:se%zzcret@server/share",
+        ] {
+            assert_eq!(redact_url(url), "<invalid media URL>", "{url}");
+            let diagnostic = format!("GET {url} failed");
+            assert_eq!(
+                redact_urls_in_text(&diagnostic),
+                "GET <invalid media URL> failed",
+                "{diagnostic}"
+            );
+            for secret in ["alice", "secret", "private", "token"] {
+                assert!(!redact_url(url).contains(secret), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_urls_and_unc_credentials_are_redacted_in_labels_and_keys() {
+        for (url, expected) in [
+            (
+                "https://alice:secret@example.test/private.mp4?token=secret#part",
+                "https://example.test/…?<redacted>",
+            ),
+            (
+                "webdav://alice:secret@example.test/private.mp4?token=secret",
+                "webdav://example.test/…?<redacted>",
+            ),
+            (
+                "rtsp://alice:secret@example.test/private?token=secret",
+                "rtsp://example.test/…?<redacted>",
+            ),
+            (
+                "smb://alice:secret@server/share/private.mp4?token=secret",
+                "smb://server/…?<redacted>",
+            ),
+        ] {
+            assert_eq!(redact_url(url), expected, "{url}");
+            assert_eq!(source_display(Path::new(url)), expected, "{url}");
+            assert_eq!(source_key(Path::new(url)), expected, "{url}");
+            for secret in ["alice", "secret", "private.mp4"] {
+                assert!(!source_key(Path::new(url)).contains(secret), "{url}");
+            }
+        }
+        let normalized = normalize_source(Path::new("smb://alice:secret@server/share/private.mp4"))
+            .expect("SMB source");
+        assert_eq!(source_display(&normalized.path), r"\\server\…");
+        let unc = Path::new(r"\\alice:secret@server\share\private.mp4");
+        assert_eq!(source_display(unc), r"\\server\…");
+        assert!(!source_key(unc).contains("alice"));
+        assert!(!source_key(unc).contains("private.mp4"));
+        assert_eq!(source_key(Path::new("local.mp4")), "local.mp4");
+    }
+
+    #[test]
+    fn session_sources_keep_plain_urls_and_omit_credentials_or_tokens() {
+        assert_eq!(
+            session_source(Path::new("https://example.test/public.mp4")),
+            Some("https://example.test/public.mp4".to_owned())
+        );
+        for source in [
+            "https://alice:secret@example.test/private.mp4",
+            "https://example.test/private.mp4?token=secret",
+            "https://example.test/private.mp4#secret",
+            "smb://alice:secret@server/share/private.mp4",
+            r"\\alice:secret@server\share\private.mp4",
+        ] {
+            assert_eq!(session_source(Path::new(source)), None, "{source}");
         }
     }
 
