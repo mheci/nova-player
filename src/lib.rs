@@ -130,6 +130,7 @@ pub mod ui_command_palette;
 pub mod ui_continue_watching;
 pub mod ui_error_dialog;
 pub mod ui_first_run;
+pub mod ui_health;
 pub mod ui_keybindings;
 pub mod ui_library;
 pub mod ui_library_sources;
