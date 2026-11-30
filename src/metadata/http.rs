@@ -242,7 +242,11 @@ fn search_query(
     if !(1..=MAX_PAGE).contains(&page) {
         return Err(TmdbError::InvalidPage);
     }
-    let mut query = vec![("query", title.to_owned()), ("page", page.to_string())];
+    let mut query = vec![
+        ("query", title.to_owned()),
+        ("page", page.to_string()),
+        ("include_adult", "false".to_owned()),
+    ];
     if let Some(year) = year {
         query.push((year_parameter, year.to_string()));
     }
