@@ -5,6 +5,9 @@ Nova Player releases are built and published by
 (`version = "0.1.0"`). A release tag must match it: `v0.1.0`, or a
 pre-release such as `v0.1.0-rc.1`.
 
+The first automated stable release is **v0.2.0**:
+<https://github.com/mheci/nova-player/releases/tag/v0.2.0>.
+
 ## One-click stable release (recommended)
 
 Everything can be done from the Actions tab:

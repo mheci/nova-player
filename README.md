@@ -218,9 +218,12 @@ Stored in `%APPDATA%\nova-player\settings.json`.
   queue panel with current-item accent, the settings modal and the empty state.
   The titlebar reads exactly `Nova Player` when no media is loaded. Menu hover
   switching is covered by a unit test.
-- The `Installer (manual)` workflow built the bundled Setup from `01921fa`
-  (SHA256 `A790A17C...8786B35`). A silent install produced 41 files /
-  638,298,162 bytes with `tools\rqbit.exe` matching the pinned digest; the
+- The tag-driven `Release` workflow cut **v0.2.0** from a manual minor bump:
+  it bumped `Cargo.toml`/`Cargo.lock`, verified and packaged the bumped tree,
+  committed `Release v0.2.0`, tagged it, and published
+  [the stable release](https://github.com/mheci/nova-player/releases/tag/v0.2.0).
+  The Setup SHA256 is `8DE2F01C...3B02B8`. A silent install produced 42 files /
+  638,306,289 bytes with `tools\rqbit.exe` matching the pinned digest; the
   installed EXE streamed a magnet without `NOVA_RQBIT` and removed its rqbit
   child on close. Silent uninstall exited 0. Details:
   [docs/INSTALLER.md](docs/INSTALLER.md).
