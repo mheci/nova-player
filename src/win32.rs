@@ -5,7 +5,6 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Mutex;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -28,6 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_F11, VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
     VK_MEDIA_STOP, VK_RIGHT, VK_UP, VK_VOLUME_MUTE,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, GetClassNameW,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
@@ -193,36 +193,31 @@ pub fn place_video_overlay(
 /// mpv embeds its VO as a child of the overlay. Make those children click-
 /// through too, so Nova (never mpv) receives every mouse event.
 pub fn harden_overlay_children(hwnd: HWND) {
-    static SUBCLASSED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    // A fixed subclass id makes this idempotent: calling it every frame
+    // replaces our own ref data instead of stacking handlers, and Windows
+    // removes the entry when the child HWND dies. No HWND cache to go stale.
+    const CHILD_SUBCLASS_ID: usize = 0x4E56_4348;
     unsafe extern "system" fn child_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
+        _id: usize,
+        _ref: usize,
     ) -> LRESULT {
         if msg == WM_NCHITTEST {
             return LRESULT(HTTRANSPARENT as isize);
         }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
-    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+    unsafe extern "system" fn each(child: HWND, _: LPARAM) -> BOOL {
         unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
             let wanted = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
             if ex & wanted != wanted {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | wanted);
+                let _ = SetWindowLongPtrW(child, GWL_EXSTYLE, ex | wanted);
             }
-            let key = hwnd.0 as isize;
-            if let Ok(mut done) = SUBCLASSED.lock() {
-                if !done.contains(&key) {
-                    done.push(key);
-                    let _ = SetWindowLongPtrW(
-                        hwnd,
-                        GWLP_WNDPROC,
-                        child_proc as *const () as usize as isize,
-                    );
-                }
-            }
+            let _ = SetWindowSubclass(child, Some(child_proc), CHILD_SUBCLASS_ID, child.0 as usize);
         }
         BOOL(1)
     }
@@ -485,25 +480,33 @@ impl Drop for MediaHotkeys {
     }
 }
 
-/// Register Ctrl+Alt media hotkeys. Failures are logged individually and never
-/// stop startup: another app may already own a combination.
+/// Register Ctrl+Alt media hotkeys. Discrete commands use `MOD_NOREPEAT`;
+/// seek/volume keys deliberately omit it so holding them keeps repeating.
+/// Failures are logged individually and never stop startup.
 pub fn register_media_hotkeys(hwnd: HWND) -> MediaHotkeys {
     use crate::media_keys::MediaHotkey;
-    let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
-    let bindings: [(MediaHotkey, u16); 10] = [
+    let discrete = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
+    let held = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0);
+    let discrete_bindings: [(MediaHotkey, u16); 6] = [
         (MediaHotkey::PlayPause, VK_MEDIA_PLAY_PAUSE.0),
         (MediaHotkey::Stop, VK_MEDIA_STOP.0),
         (MediaHotkey::Next, VK_MEDIA_NEXT_TRACK.0),
         (MediaHotkey::Previous, VK_MEDIA_PREV_TRACK.0),
+        (MediaHotkey::Mute, VK_VOLUME_MUTE.0),
+        (MediaHotkey::Fullscreen, VK_F11.0),
+    ];
+    let held_bindings: [(MediaHotkey, u16); 4] = [
         (MediaHotkey::SeekForward, VK_RIGHT.0),
         (MediaHotkey::SeekBack, VK_LEFT.0),
         (MediaHotkey::VolumeUp, VK_UP.0),
         (MediaHotkey::VolumeDown, VK_DOWN.0),
-        (MediaHotkey::Mute, VK_VOLUME_MUTE.0),
-        (MediaHotkey::Fullscreen, VK_F11.0),
     ];
     let mut ids = Vec::new();
-    for (hotkey, key) in bindings {
+    for ((hotkey, key), mods) in discrete_bindings
+        .into_iter()
+        .map(|binding| (binding, discrete))
+        .chain(held_bindings.into_iter().map(|binding| (binding, held)))
+    {
         match unsafe { RegisterHotKey(Some(hwnd), hotkey.id(), mods, key as u32) } {
             Ok(()) => ids.push(hotkey.id()),
             Err(err) => crate::diag::warn(format_args!(
