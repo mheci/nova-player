@@ -82,6 +82,7 @@ pub mod thumbnail_service;
 pub mod torrent;
 pub mod track_model;
 pub mod ui_library;
+pub mod ui_magnet;
 pub mod ui_media_tools;
 pub mod ui_open_dialog;
 pub mod ui_playlist;
