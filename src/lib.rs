@@ -47,6 +47,7 @@ pub mod library_report;
 pub mod library_scan;
 pub mod library_search;
 pub mod library_sources;
+pub mod library_suggestions;
 pub mod library_ui;
 pub mod library_worker;
 pub mod magnet_ui;
