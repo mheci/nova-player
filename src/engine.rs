@@ -19,8 +19,8 @@ use ffmpeg_sidecar::command::FfmpegCommand;
 
 use crate::probe::{
     check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, normalize_source,
-    probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo, ProbeError,
-    ProbeErrorKind, SourceProtocol, TrackInfo,
+    probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
+    NormalizedSource, ProbeError, ProbeErrorKind, SourceProtocol, TrackInfo,
 };
 
 pub const AUDIO_RATE: u32 = 48_000;
@@ -373,15 +373,24 @@ impl Engine {
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
     ) -> Result<Engine, String> {
-        Self::open_inner(path, cfg, http_headers).map_err(|error| error.message.to_string())
+        let source = normalize_source(path).map_err(|error| error.to_string())?;
+        Self::open_normalized(&source, cfg, http_headers)
+    }
+
+    pub(crate) fn open_normalized(
+        source: &NormalizedSource,
+        cfg: EngineConfig,
+        http_headers: Vec<(String, String)>,
+    ) -> Result<Engine, String> {
+        Self::open_inner(source.clone(), cfg, http_headers)
+            .map_err(|error| error.message.to_string())
     }
 
     fn open_inner(
-        path: &Path,
+        source: NormalizedSource,
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
     ) -> Result<Engine, EngineError> {
-        let source = normalize_source(path)?;
         check_ffmpeg()?;
         let http_headers = if source.protocol.is_http_family() {
             http_headers.into_boxed_slice()

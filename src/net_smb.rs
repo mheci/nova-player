@@ -105,16 +105,25 @@ fn normalize_url(text: &str) -> Result<PathBuf, SmbError> {
     let authority_end = rest.find(['/', '\\']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let tail = &rest[authority_end..];
-    let host = match authority.split_once('@') {
+    let host = valid_url_authority(authority).ok_or(SmbError::InvalidInput)?;
+    build_unc(host, tail, true)
+}
+
+fn valid_url_authority(authority: &str) -> Option<&str> {
+    let host = match authority.rsplit_once('@') {
         Some((userinfo, host)) => {
-            if userinfo.is_empty() || userinfo.starts_with(':') || userinfo.contains('@') {
-                return Err(SmbError::InvalidInput);
+            if userinfo.is_empty()
+                || userinfo.starts_with(':')
+                || userinfo.contains('@')
+                || !valid_percent_encoding(userinfo)
+            {
+                return None;
             }
             host
         }
         None => authority,
     };
-    build_unc(host, tail, true)
+    valid_host(host).then_some(host)
 }
 
 fn normalize_unc(text: &str) -> Result<PathBuf, SmbError> {
@@ -198,6 +207,25 @@ fn valid_path_component(component: &str) -> bool {
             .any(|ch| ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
+fn valid_percent_encoding(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if bytes
+                .get(index + 1..=index + 2)
+                .is_none_or(|digits| !digits.iter().all(u8::is_ascii_hexdigit))
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
 fn percent_decode(path: &str) -> Result<String, SmbError> {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -237,10 +265,9 @@ fn redact_url(text: &str) -> String {
     };
     let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    if !valid_host(host) {
+    let Some(host) = valid_url_authority(authority) else {
         return "<invalid SMB URL>".to_owned();
-    }
+    };
     let suffix = &rest[authority_end..];
     let mut redacted = format!("smb://{host}/…");
     if suffix.contains(['?', '#']) {
@@ -332,7 +359,11 @@ mod tests {
         );
         assert_eq!(
             displayed("smb://alice:secret@evil@server/share?token=secret"),
-            "smb://server/…?<redacted>"
+            "<invalid SMB URL>"
+        );
+        assert_eq!(
+            displayed("smb://alice:se%zzcret@server/share?token=secret"),
+            "<invalid SMB URL>"
         );
         assert_eq!(
             displayed(r"\\alice:secret@server\share\Movie.mkv"),
@@ -404,6 +435,7 @@ mod tests {
             "smb://@server/share",
             "smb://:secret@server/share",
             "smb://alice@extra@server/share",
+            "smb://alice:se%zzcret@server/share",
             "smb://server",
             "smb://server///",
         ] {
