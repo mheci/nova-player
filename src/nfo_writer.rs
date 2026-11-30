@@ -1,14 +1,14 @@
 //! UI-free Kodi-compatible NFO writer for local media sidecars.
 //!
-//! The element set mirrors what [`crate::library::parse_nfo_text`] reads so a
-//! written file round-trips through the library parser. Additional Kodi fields
-//! (original title, outline, ratings, studio, premiered, ids, actors) are
-//! emitted for other consumers but are ignored by that parser.
+//! The element set mirrors what the `library` NFO parsers read so a written
+//! file round-trips: [`crate::library::parse_nfo_text`] for movie/episode,
+//! [`crate::library::parse_nfo_tvshow_text`] for shows and
+//! [`crate::library::parse_nfo_season_text`] for seasons. All four roots share
+//! the same escaping, field bounds, size cap and atomic write path.
 //!
-//! The parser rejects `<tvshow>` roots, so no TV-show variant is produced.
 //! Unknown fields from an existing NFO are **not** preserved on rewrite: call
-//! [`serialize_nfo`] from a complete [`NfoMetadata`] value instead of patching
-//! an existing document.
+//! the serializer from a complete value instead of patching an existing
+//! document. Embedded `<episode>` elements are not written for shows.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -58,6 +58,8 @@ pub struct NfoMetadata {
     pub premiered: Option<String>,
     /// Episode air date (`<aired>`); `premiered` is used for movies.
     pub aired: Option<String>,
+    /// Show status (`<status>`), e.g. `Continuing` or `Ended`.
+    pub status: Option<String>,
     /// Seconds, matching `LocalMetadata::runtime_secs`; written as minutes.
     pub runtime_secs: Option<u64>,
     pub studio: Option<String>,
@@ -86,6 +88,7 @@ impl Default for NfoMetadata {
             outline: None,
             premiered: None,
             aired: None,
+            status: None,
             runtime_secs: None,
             studio: None,
             genres: Vec::new(),
@@ -96,6 +99,80 @@ impl Default for NfoMetadata {
             thumbnails: Vec::new(),
             posters: Vec::new(),
             fanart: Vec::new(),
+        }
+    }
+}
+
+/// A `<tvshow>` NFO document; fields map to [`crate::library::LocalTvShow`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TvShowNfo {
+    pub title: Option<String>,
+    pub original_title: Option<String>,
+    pub year: Option<u32>,
+    pub plot: Option<String>,
+    pub outline: Option<String>,
+    pub premiered: Option<String>,
+    pub studio: Option<String>,
+    pub status: Option<String>,
+    /// Seconds; written as minutes, bounded like the movie/episode field.
+    pub runtime_secs: Option<u64>,
+    pub genres: Vec<String>,
+    pub ratings: Vec<NfoRating>,
+    pub ids: Vec<String>,
+    pub uniqueids: Vec<(String, String)>,
+    pub actors: Vec<NfoActor>,
+    pub thumbnails: Vec<String>,
+    pub posters: Vec<String>,
+    pub fanart: Vec<String>,
+}
+
+/// A `<season>` NFO document; fields map to [`crate::library::LocalSeason`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SeasonNfo {
+    /// Optional season number, bounded to 1..=99 when present.
+    pub season: Option<u32>,
+    pub title: Option<String>,
+    pub plot: Option<String>,
+    pub thumbnails: Vec<String>,
+    pub posters: Vec<String>,
+    pub fanart: Vec<String>,
+}
+
+impl From<&TvShowNfo> for NfoMetadata {
+    fn from(show: &TvShowNfo) -> Self {
+        Self {
+            title: show.title.clone(),
+            original_title: show.original_title.clone(),
+            year: show.year,
+            plot: show.plot.clone(),
+            outline: show.outline.clone(),
+            premiered: show.premiered.clone(),
+            studio: show.studio.clone(),
+            status: show.status.clone(),
+            runtime_secs: show.runtime_secs,
+            genres: show.genres.clone(),
+            ratings: show.ratings.clone(),
+            ids: show.ids.clone(),
+            uniqueids: show.uniqueids.clone(),
+            actors: show.actors.clone(),
+            thumbnails: show.thumbnails.clone(),
+            posters: show.posters.clone(),
+            fanart: show.fanart.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<&SeasonNfo> for NfoMetadata {
+    fn from(season: &SeasonNfo) -> Self {
+        Self {
+            season: season.season,
+            title: season.title.clone(),
+            plot: season.plot.clone(),
+            thumbnails: season.thumbnails.clone(),
+            posters: season.posters.clone(),
+            fanart: season.fanart.clone(),
+            ..Default::default()
         }
     }
 }
@@ -114,13 +191,27 @@ pub fn nfo_path_for_media(media: &Path) -> Result<PathBuf, String> {
     Ok(media.with_extension("nfo"))
 }
 
-/// Serialize a bounded, XML-escaped Kodi NFO document.
+/// Serialize a bounded, XML-escaped Kodi movie/episode NFO document.
 pub fn serialize_nfo(metadata: &NfoMetadata) -> Result<String, String> {
     let root = match metadata.kind {
         MediaKind::Movie => "movie",
         MediaKind::Episode => "episodedetails",
         MediaKind::Other => return Err("unsupported NFO kind: Other".into()),
     };
+    serialize_document(root, metadata)
+}
+
+/// Serialize a bounded, XML-escaped `<tvshow>` NFO document.
+pub fn serialize_tvshow(show: &TvShowNfo) -> Result<String, String> {
+    serialize_document("tvshow", &NfoMetadata::from(show))
+}
+
+/// Serialize a bounded, XML-escaped `<season>` NFO document.
+pub fn serialize_season(season: &SeasonNfo) -> Result<String, String> {
+    serialize_document("season", &NfoMetadata::from(season))
+}
+
+fn serialize_document(root: &str, metadata: &NfoMetadata) -> Result<String, String> {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push('<');
     out.push_str(root);
@@ -135,6 +226,7 @@ pub fn serialize_nfo(metadata: &NfoMetadata) -> Result<String, String> {
     let premiered = date(&metadata.premiered, "premiered")?;
     let aired = date(&metadata.aired, "aired")?;
     let studio = text(&metadata.studio, "studio")?;
+    let status = text(&metadata.status, "status")?;
     let genres = clean_list(&metadata.genres, "genre")?;
     let ids = clean_list(&metadata.ids, "id")?;
     let thumbnails = clean_list(&metadata.thumbnails, "thumb")?;
@@ -150,6 +242,7 @@ pub fn serialize_nfo(metadata: &NfoMetadata) -> Result<String, String> {
         ("premiered", premiered.as_deref()),
         ("aired", aired.as_deref()),
         ("studio", studio.as_deref()),
+        ("status", status.as_deref()),
     ] {
         if let Some(value) = value {
             element(&mut out, "  ", name, value);
@@ -281,6 +374,24 @@ pub fn serialize_nfo(metadata: &NfoMetadata) -> Result<String, String> {
 /// Atomically write `metadata` to a caller-supplied `*.nfo` path. Existing
 /// files are replaced only when `overwrite` is true.
 pub fn write_nfo(path: &Path, metadata: &NfoMetadata, overwrite: bool) -> Result<(), String> {
+    write_document(path, overwrite, || serialize_nfo(metadata))
+}
+
+/// Atomically write a `<tvshow>` NFO sidecar.
+pub fn write_tvshow_nfo(path: &Path, show: &TvShowNfo, overwrite: bool) -> Result<(), String> {
+    write_document(path, overwrite, || serialize_tvshow(show))
+}
+
+/// Atomically write a `<season>` NFO sidecar.
+pub fn write_season_nfo(path: &Path, season: &SeasonNfo, overwrite: bool) -> Result<(), String> {
+    write_document(path, overwrite, || serialize_season(season))
+}
+
+fn write_document(
+    path: &Path,
+    overwrite: bool,
+    serialize: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
     let raw = path_text(path)?;
     if raw.chars().any(char::is_control)
         || path
@@ -305,7 +416,7 @@ pub fn write_nfo(path: &Path, metadata: &NfoMetadata, overwrite: bool) -> Result
     if path.exists() && !overwrite {
         return Err(format!("refusing to overwrite {}", path.display()));
     }
-    let xml = serialize_nfo(metadata)?;
+    let xml = serialize()?;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -461,7 +572,7 @@ fn escape_xml(value: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::parse_nfo;
+    use crate::library::{parse_nfo, parse_nfo_season, parse_nfo_tvshow};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -741,5 +852,234 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "left {leftovers:?}");
         assert!(path.is_dir());
+    }
+
+    fn tvshow_metadata() -> TvShowNfo {
+        TvShowNfo {
+            title: Some("Tom & Jerry < > \" ' — 日本語 😀".into()),
+            original_title: Some("Tom & Jerry (original)".into()),
+            year: Some(2022),
+            plot: Some("A & B < C > D".into()),
+            outline: Some("Cats & mice".into()),
+            premiered: Some("2022-02-18".into()),
+            studio: Some("Studio \"One\"".into()),
+            status: Some("Continuing".into()),
+            runtime_secs: Some(3000),
+            genres: vec!["Comedy".into(), "Drama".into()],
+            ratings: vec![NfoRating {
+                name: Some("imdb".into()),
+                value: 7.9,
+                max: Some(10.0),
+                default: true,
+            }],
+            ids: vec!["tt11280740".into()],
+            uniqueids: vec![
+                ("tmdb".into(), "95396".into()),
+                ("imdb & \"x\"".into(), "tt<1>'2".into()),
+            ],
+            actors: vec![NfoActor {
+                name: "Amy <Adams> & Friends".into(),
+                role: Some("Louise".into()),
+                thumb: Some("amy.jpg".into()),
+            }],
+            thumbnails: vec!["poster.jpg".into()],
+            posters: vec!["art/cover.jpg".into()],
+            fanart: vec!["fanart.jpg".into()],
+        }
+    }
+
+    #[test]
+    fn tvshow_roundtrips_all_parsed_fields_and_escapes_xml() {
+        let temp = TempDir::new("tvshow");
+        let path = temp.0.join("tvshow.nfo");
+        write_tvshow_nfo(&path, &tvshow_metadata(), false).unwrap();
+
+        let show = parse_nfo_tvshow(&path).unwrap();
+        assert_eq!(
+            show.title.as_deref(),
+            Some("Tom & Jerry < > \" ' — 日本語 😀")
+        );
+        assert_eq!(
+            show.original_title.as_deref(),
+            Some("Tom & Jerry (original)")
+        );
+        assert_eq!(show.year, Some(2022));
+        assert_eq!(show.plot.as_deref(), Some("A & B < C > D"));
+        assert_eq!(show.outline.as_deref(), Some("Cats & mice"));
+        assert_eq!(show.premiered.as_deref(), Some("2022-02-18"));
+        assert_eq!(show.studio.as_deref(), Some("Studio \"One\""));
+        assert_eq!(show.status.as_deref(), Some("Continuing"));
+        assert_eq!(show.runtime_secs, Some(3000));
+        assert_eq!(show.genres, vec!["Comedy", "Drama"]);
+        assert_eq!(show.ids, vec!["tt11280740"]);
+        assert_eq!(
+            show.provider_ids,
+            vec![
+                ("tmdb".to_owned(), "95396".to_owned()),
+                ("imdb & \"x\"".to_owned(), "tt<1>'2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            show.artwork,
+            vec![
+                temp.0.join("poster.jpg"),
+                temp.0.join("art/cover.jpg"),
+                temp.0.join("fanart.jpg"),
+            ]
+        );
+        assert_eq!(
+            show.ratings,
+            vec![crate::library::LocalNfoRating {
+                name: Some("imdb".into()),
+                value: 7.9,
+                max: 10.0,
+                default: true,
+            }]
+        );
+        assert_eq!(
+            show.actors,
+            vec![crate::library::LocalNfoActor {
+                name: "Amy <Adams> & Friends".into(),
+                role: Some("Louise".into()),
+                thumb: Some("amy.jpg".into()),
+            }]
+        );
+
+        let xml = fs::read_to_string(&path).unwrap();
+        for fragment in [
+            "Tom &amp; Jerry &lt; &gt; &quot; &apos; — 日本語 😀",
+            "A &amp; B &lt; C &gt; D",
+            "Studio &quot;One&quot;",
+            "<status>Continuing</status>",
+            "<rating name=\"imdb\" max=\"10\" default=\"true\">7.9</rating>",
+            "Amy &lt;Adams&gt; &amp; Friends",
+        ] {
+            assert!(xml.contains(fragment), "missing {fragment}");
+        }
+    }
+
+    #[test]
+    fn season_roundtrips_number_title_plot_and_artwork() {
+        let temp = TempDir::new("season");
+        let path = temp.0.join("season.nfo");
+        write_season_nfo(
+            &path,
+            &SeasonNfo {
+                season: Some(2),
+                title: Some("Season & Two".into()),
+                plot: Some("More <trouble>".into()),
+                thumbnails: vec!["season2.jpg".into()],
+                posters: vec!["art/season2.jpg".into()],
+                fanart: vec!["fanart.jpg".into()],
+            },
+            false,
+        )
+        .unwrap();
+
+        let season = parse_nfo_season(&path).unwrap();
+        assert_eq!(season.season, Some(2));
+        assert_eq!(season.title.as_deref(), Some("Season & Two"));
+        assert_eq!(season.plot.as_deref(), Some("More <trouble>"));
+        assert_eq!(
+            season.artwork,
+            vec![
+                temp.0.join("season2.jpg"),
+                temp.0.join("art/season2.jpg"),
+                temp.0.join("fanart.jpg"),
+            ]
+        );
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("<season>2</season>"));
+    }
+
+    #[test]
+    fn tvshow_and_season_missing_fields_parse_as_empty() {
+        let temp = TempDir::new("tvshow-empty");
+        let show_path = temp.0.join("tvshow.nfo");
+        write_tvshow_nfo(&show_path, &TvShowNfo::default(), false).unwrap();
+        assert_eq!(
+            parse_nfo_tvshow(&show_path).unwrap(),
+            crate::library::LocalTvShow::default()
+        );
+        let season_path = temp.0.join("season.nfo");
+        write_season_nfo(&season_path, &SeasonNfo::default(), false).unwrap();
+        assert_eq!(
+            parse_nfo_season(&season_path).unwrap(),
+            crate::library::LocalSeason::default()
+        );
+    }
+
+    #[test]
+    fn tvshow_and_season_bounds_paths_and_overwrite_are_enforced() {
+        let temp = TempDir::new("tvshow-reject");
+        let path = temp.0.join("tvshow.nfo");
+        let mut show = tvshow_metadata();
+        show.year = Some(10_000);
+        assert!(serialize_tvshow(&show)
+            .unwrap_err()
+            .contains("year out of range"));
+        show = tvshow_metadata();
+        show.runtime_secs = Some(u64::MAX);
+        assert!(serialize_tvshow(&show).unwrap_err().contains("runtime"));
+        show = tvshow_metadata();
+        show.premiered = Some("not-a-date".into());
+        assert!(serialize_tvshow(&show).unwrap_err().contains("premiered"));
+        show = tvshow_metadata();
+        show.title = Some("bad\u{1}title".into());
+        assert!(serialize_tvshow(&show).unwrap_err().contains("invalid XML"));
+        show = tvshow_metadata();
+        show.ratings[0].value = f64::NAN;
+        assert!(serialize_tvshow(&show)
+            .unwrap_err()
+            .contains("invalid rating"));
+        show = tvshow_metadata();
+        show.genres = vec!["g".into(); MAX_LIST_ITEMS + 1];
+        assert!(serialize_tvshow(&show)
+            .unwrap_err()
+            .contains("genre exceeds"));
+        show = tvshow_metadata();
+        show.thumbnails = (0..100)
+            .map(|i| format!("{}thumb{i:03}", "x".repeat(MAX_FIELD_BYTES - 8)))
+            .collect();
+        assert!(serialize_tvshow(&show).unwrap_err().contains("byte limit"));
+
+        let mut season = SeasonNfo {
+            season: Some(100),
+            ..Default::default()
+        };
+        assert!(serialize_season(&season)
+            .unwrap_err()
+            .contains("season out of range"));
+        season.season = Some(0);
+        assert!(serialize_season(&season)
+            .unwrap_err()
+            .contains("season out of range"));
+        season.season = None;
+        assert!(serialize_season(&season).is_ok());
+
+        assert!(
+            write_tvshow_nfo(&temp.0.join("..\\escape.nfo"), &tvshow_metadata(), false)
+                .unwrap_err()
+                .contains("unsafe NFO path")
+        );
+        assert!(
+            write_season_nfo(&temp.0.join("season.txt"), &SeasonNfo::default(), false)
+                .unwrap_err()
+                .contains("unsafe NFO path")
+        );
+
+        write_tvshow_nfo(&path, &tvshow_metadata(), false).unwrap();
+        assert!(write_tvshow_nfo(&path, &TvShowNfo::default(), false)
+            .unwrap_err()
+            .contains("refusing to overwrite"));
+        assert!(write_season_nfo(&path, &SeasonNfo::default(), false)
+            .unwrap_err()
+            .contains("refusing to overwrite"));
+        write_tvshow_nfo(&path, &TvShowNfo::default(), true).unwrap();
+        assert_eq!(
+            parse_nfo_tvshow(&path).unwrap(),
+            crate::library::LocalTvShow::default()
+        );
     }
 }
