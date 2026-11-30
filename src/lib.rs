@@ -20,6 +20,7 @@ pub mod gpui_app;
 pub mod keymap;
 pub mod library;
 pub mod library_db;
+pub mod library_dedupe;
 pub mod library_group;
 pub mod library_maintenance;
 pub mod library_scan;

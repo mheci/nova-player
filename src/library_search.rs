@@ -322,7 +322,7 @@ fn field_score(field: &[String], token: &str) -> u32 {
 }
 
 /// Split on non-alphanumerics, case-fold and strip common Latin diacritics.
-fn normalize_tokens(text: &str) -> Vec<String> {
+pub(crate) fn normalize_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in text.chars().flat_map(char::to_lowercase).map(fold_char) {
