@@ -110,6 +110,7 @@ pub mod settings;
 pub mod settings_editor;
 pub mod settings_migration;
 pub mod settings_ui;
+pub mod settings_writer;
 pub mod shell_integration;
 pub mod single_instance;
 pub mod smart_playlists;
