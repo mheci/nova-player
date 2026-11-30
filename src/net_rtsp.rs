@@ -413,10 +413,20 @@ pub fn redact_url(url: &str) -> String {
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let display = parse_endpoint(host_port)
-        .map(|endpoint| endpoint.to_string())
-        .unwrap_or_else(|_| "<invalid>".to_owned());
+    let (host_port, valid_userinfo) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => (
+            host_port,
+            !userinfo.is_empty() && !userinfo.contains('@') && valid_percent_encoding(userinfo),
+        ),
+        None => (authority, true),
+    };
+    let display = if valid_userinfo {
+        parse_endpoint(host_port)
+            .map(|endpoint| endpoint.to_string())
+            .unwrap_or_else(|_| "<invalid>".to_owned())
+    } else {
+        "<invalid>".to_owned()
+    };
     let suffix = &rest[authority_end..];
     let sensitive_suffix = if suffix.contains(['?', '#']) {
         "?<redacted>"
@@ -450,7 +460,7 @@ pub fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
         let start = cursor + relative;
         output.push_str(&text[cursor..start]);
         let rest = &text[start..];
-        let end = url_token_end(rest);
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         output.push_str(&redact_url(&rest[..end]));
         cursor = start + end;
     }
@@ -467,22 +477,6 @@ fn next_url_offset(text: &str) -> Option<usize> {
                 .position(|window| window.eq_ignore_ascii_case(prefix))
         })
         .min()
-}
-
-fn url_token_end(text: &str) -> usize {
-    let mut in_brackets = false;
-    for (index, ch) in text.char_indices() {
-        if ch.is_whitespace() || ch.is_control() {
-            return index;
-        }
-        match ch {
-            '[' => in_brackets = true,
-            ']' if in_brackets => in_brackets = false,
-            '"' | '\'' | '<' | '>' | '`' | ')' | '}' | ']' => return index,
-            _ => {}
-        }
-    }
-    text.len()
 }
 
 #[cfg(test)]
@@ -689,6 +683,11 @@ mod tests {
                 "rtsps://camera.test/…?<redacted>",
             ),
             ("rtsp://user:password@", "rtsp://<invalid>/…"),
+            ("rtsp://user:password@extra@", "rtsp://<invalid>/…"),
+            (
+                "rtsp://user:pass%0dword@camera.test/live",
+                "rtsp://<invalid>/…",
+            ),
             ("rtsp://user:password", "rtsp://<invalid>/…"),
             (
                 "rtsp://user:password@camera.test:bad/private?token=secret",
@@ -715,7 +714,7 @@ mod tests {
         let redacted = redacted.as_ref();
         assert_eq!(
             redacted,
-            "GET [rtsp://[2001:db8::1]:554/…?<redacted>] failed; udp://[ff02::1]:5004/…?<redacted> refused"
+            "GET [rtsp://[2001:db8::1]:554/…?<redacted> failed; udp://[ff02::1]:5004/…?<redacted> refused"
         );
         for secret in ["user", "pass", "private", "one", "two"] {
             assert!(!redacted.contains(secret));
@@ -724,6 +723,52 @@ mod tests {
             redact_urls_in_text("plain ffmpeg diagnostic"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn signed_url_redaction_consumes_punctuation_and_trailing_delimiters() {
+        for punctuation in [')', ']', '"', '\'', '`'] {
+            let url = format!(
+                "RTSP://alice:{punctuation}password@camera.test:8554/private/live?token={punctuation}secret"
+            );
+            let expected = "rtsp://camera.test:8554/…?<redacted>";
+            assert_eq!(redact_url(&url), expected);
+
+            let parsed = NetUrl::parse(&url).unwrap();
+            for shown in [parsed.redacted(), format!("{parsed:?}")] {
+                assert!(!shown.contains("alice"), "{shown}");
+                assert!(!shown.contains("password"), "{shown}");
+                assert!(!shown.contains("private"), "{shown}");
+                assert!(!shown.contains("secret"), "{shown}");
+            }
+
+            let invalid = format!(
+                "rtsp://alice:{punctuation}password@camera.test:bad/private?token={punctuation}secret"
+            );
+            let error = NetUrl::parse(&invalid).unwrap_err().to_string();
+            assert!(!error.contains("alice") && !error.contains("password"));
+            assert!(!error.contains("private") && !error.contains("secret"));
+
+            let diagnostic = format!("GET ({url}), failed");
+            assert_eq!(
+                redact_urls_in_text(&diagnostic),
+                format!("GET ({expected} failed")
+            );
+        }
+
+        for trailing in [")", "]", "\"", "'", "`", ",", ".", ";"] {
+            let diagnostic = format!(
+                "GET rtsp://alice:password@camera.test/private/live?token=secret{trailing} failed"
+            );
+            let redacted = redact_urls_in_text(&diagnostic);
+            assert_eq!(
+                redacted, "GET rtsp://camera.test/…?<redacted> failed",
+                "{diagnostic}"
+            );
+            for secret in ["alice", "password", "private", "secret"] {
+                assert!(!redacted.contains(secret), "{redacted}");
+            }
+        }
     }
 
     #[test]
