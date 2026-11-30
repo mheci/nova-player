@@ -55,6 +55,7 @@ pub mod playlist_ui;
 pub mod probe;
 pub mod provider_config;
 pub mod runtime;
+pub mod scan_scheduler;
 pub mod screenshot_gallery;
 pub mod settings;
 pub mod settings_editor;
