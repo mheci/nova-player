@@ -47,6 +47,7 @@ pub mod settings;
 pub mod settings_editor;
 pub mod shell_integration;
 pub mod single_instance;
+pub mod smb_browser;
 pub mod subs;
 pub mod subtitle_search;
 pub mod subtitle_style;
