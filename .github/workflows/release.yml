@@ -110,21 +110,6 @@ jobs:
             throw 'ISCC.exe is still unavailable after installing Inno Setup.'
           }
 
-      - name: Verify source
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { throw 'cargo fmt check failed.' }
-          cargo check --locked --all-targets
-          if ($LASTEXITCODE -ne 0) { throw 'cargo check failed.' }
-          cargo clippy --locked --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
-          cargo test --locked
-          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
-          cargo test --locked --release
-          if ($LASTEXITCODE -ne 0) { throw 'cargo test --release failed.' }
-
       - name: Prepare release version
         id: identity
         shell: pwsh
@@ -227,6 +212,21 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "draft=$draft"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "prerelease=$pre"
           Write-Host "Release tag: $tag (version $version, changed=$changed, dry=$dry, draft=$draft, prerelease=$pre)"
+
+      - name: Verify source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fmt check failed.' }
+          cargo check --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { throw 'cargo check failed.' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
+          cargo test --locked --release
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test --release failed.' }
 
       - name: Build Setup and portable archive
         shell: pwsh
