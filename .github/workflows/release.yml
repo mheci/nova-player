@@ -404,7 +404,7 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
-            $notes = 'Unsigned Windows x64 build. Verify SHA256SUMS.txt before running. See docs/INSTALLER.md for dependencies and SmartScreen notes.'
+            $notes = 'Unsigned Windows x64 build. Verify SHA256SUMS.txt before running. See README.md for dependencies and SmartScreen notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
               '--target', $env:RELEASE_TARGET,

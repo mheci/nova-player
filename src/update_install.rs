@@ -1153,7 +1153,7 @@ mod tests {
         let entries = vec![
             "nova-player.exe".to_owned(),
             "tools/ffmpeg.exe".to_owned(),
-            "docs/".to_owned(),
+            "assets/".to_owned(),
         ];
         let root = r"%LOCALAPPDATA%\nova-player\updates\0.3.0\extracted";
         let planned = plan_extraction(root, &entries).unwrap();

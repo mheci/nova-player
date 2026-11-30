@@ -5,13 +5,9 @@ on:
     branches: [main, master]
     paths-ignore:
       - '**/*.md'
-      - 'docs/**'
-      - 'assets/branding/**'
   pull_request:
     paths-ignore:
       - '**/*.md'
-      - 'docs/**'
-      - 'assets/branding/**'
   workflow_dispatch:
 
 permissions:

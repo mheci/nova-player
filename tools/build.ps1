@@ -8,8 +8,7 @@
 
   No admin rights. No installer. No signing. No network access.
   Code signing, an installer/MSIX and publishing are out of scope.
-  The app icon is not embedded in the binary yet; see docs/BRAND.md
-  for the one-line ViewportBuilder::with_icon integration.
+  The app icon is loaded from assets\nova.ico at runtime.
 
 .EXAMPLE
   pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1
@@ -106,17 +105,13 @@ try {
     Copy-Item -LiteralPath (Join-Path $root 'NOTICE') -Destination (Join-Path $stage 'NOTICE')
     Add-Content -LiteralPath (Join-Path $stage 'LICENSE.txt') -Value "`r`nThird-party components and external tools keep their own licenses; see THIRD-PARTY.md.`r`nThis archive is unsigned and has no installer." -Encoding UTF8
 
-    if (Test-Path -LiteralPath (Join-Path $root 'docs\THIRD-PARTY.md')) {
-        Copy-Item -LiteralPath (Join-Path $root 'docs\THIRD-PARTY.md') -Destination (Join-Path $stage 'THIRD-PARTY.md')
-    }
-    foreach ($dir in @('assets', 'docs')) {
-        $src = Join-Path $root $dir
-        $dest = Join-Path $stage $dir
-        if (Test-Path -LiteralPath $src) {
-            # Destination must exist first, or Copy-Item creates a *file* named assets/docs.
-            New-Item -ItemType Directory -Path $dest -Force | Out-Null
-            Copy-Item -Path (Join-Path $src '*') -Destination $dest -Recurse -Force
-        }
+    Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY.md') -Destination (Join-Path $stage 'THIRD-PARTY.md')
+    $assets = Join-Path $root 'assets'
+    if (Test-Path -LiteralPath $assets) {
+        $dest = Join-Path $stage 'assets'
+        # Destination must exist first, or Copy-Item creates a *file* named assets.
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Copy-Item -Path (Join-Path $assets '*') -Destination $dest -Recurse -Force
     }
 
     Write-Host "==> Zipping $zip"

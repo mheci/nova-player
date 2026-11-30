@@ -378,7 +378,7 @@ fn is_reserved(name: &str) -> bool {
 }
 
 /// Canonicalize a logical key name to the lowercase form GPUI reports.
-/// Aliases cover the spellings used in `docs/KEYBOARD.md` and the HUD.
+/// Aliases cover alternate spellings reported by GPUI and the HUD.
 pub fn normalize_key(raw: &str) -> Result<String, KeyError> {
     let key = raw.trim().to_ascii_lowercase();
     if key.is_empty() {
@@ -470,9 +470,9 @@ const DEFAULT_CHORDS: &[(Action, &str)] = &[
     (Action::CloseOverlay, "Esc"),
 ];
 
-/// Bindings that reproduce `docs/KEYBOARD.md` and `GpuiPlayer::handle_key`.
-/// Actions without a documented shortcut (tracks, chapters, library search,
-/// screenshot, stop) are intentionally unbound.
+/// Default bindings surface the HUD shortcuts and `GpuiPlayer::handle_key`.
+/// Actions without a shortcut (tracks, chapters, library search, screenshot,
+/// stop) are intentionally unbound.
 pub fn default_bindings() -> Vec<Binding> {
     DEFAULT_CHORDS
         .iter()
