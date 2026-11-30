@@ -57,19 +57,21 @@ The portable archive remains `dist\NovaPlayer-<version>.zip`. The Setup uses
 Expect a large installer because Gyan's static FFmpeg full build dominates the
 payload. Use the actual output file size when planning release hosting.
 
-Verified Setup (2026-11-30, GPUI shell with bundled rqbit):
+Latest automated release (v0.2.0, 2026-11-30):
 
 | Artifact | Size | SHA256 |
 | --- | ---: | --- |
-| `dist\NovaPlayer-Setup-0.1.0.exe` | 189,943,634 bytes (181.1 MiB) | `A790A17CC382A8295E9A9FBB051A0ED0A671B1DC95DCE7162E83FF45E8786B35` |
-| `dist\NovaPlayer-0.1.0.zip` (portable) | 3,539,801 bytes (3.4 MiB) | `52EA8185AE68B637A34F0FDD7C957DF82AA13EE563CFAA92570595F6CBE54DC3` |
+| `NovaPlayer-Setup-0.2.0.exe` | 189,964,920 bytes (181.2 MiB) | `8DE2F01C04A3E29840E4AD414C13778011960A2E9326F66520BBFA9AD93B02B8` |
+| `NovaPlayer-0.2.0.zip` (portable) | 3,541,742 bytes (3.4 MiB) | `53DFE50C5D8C11790DC23A91DAB4632F444FEF87A86CEF16654433108D1466B7` |
 
-Built by the `Installer (manual)` workflow from commit `01921fa` with
-`/TASKS=bundledtools`; no administrator rights and no admin install were used.
-The build run is <https://github.com/mheci/nova-player/actions/runs/46318952435>.
+Built by the `Release` workflow (run
+<https://github.com/mheci/nova-player/actions/runs/46337088825>) from commit
+`6725034` with `/TASKS=bundledtools`; no administrator rights and no admin
+install were used. The release is
+<https://github.com/mheci/nova-player/releases/tag/v0.2.0>.
 
-- Silent install to a temp directory succeeded (exit 0): 41 files /
-  638,298,162 bytes including `nova-player.exe`, `tools\ffmpeg.exe`,
+- Silent install to a temp directory succeeded (exit 0): 42 files /
+  638,306,289 bytes including `nova-player.exe`, `tools\ffmpeg.exe`,
   `ffprobe.exe`, `mpv.exe`, `yt-dlp.exe`, `rqbit.exe` and the
   license/source-offer files.
 - The installed `tools\rqbit.exe` SHA256 is
@@ -113,8 +115,8 @@ Validated on 2026-11-28/29:
 | yt-dlp | `2026.11.23` | 23,627,865 | `622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c` |
 | rqbit | `9.1.0` | 12,760,064 | `9fb0c0dbe63ea7ca04611039e0244e570d115e79d3a0d4ac2bba22b9d80f3cbc` |
 
-The installed payload above is 638,298,162 bytes across 41 files, including
-the four runtime tools and their licenses. These are snapshot measurements,
+The installed payload above is 638,306,289 bytes across 42 files, including
+the four runtime tools, their licenses and the handover document. These are snapshot measurements,
 not promises about future "latest" releases; re-run the installer workflow
 and publish fresh hashes/counts for each release.
 
