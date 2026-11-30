@@ -41,7 +41,8 @@ use windows::Win32::UI::Shell::{
     SetWindowSubclass, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindow, FAPPCOMMAND_MASK, WM_APPCOMMAND, WM_COPYDATA, WM_DROPFILES, WM_HOTKEY, WM_NCDESTROY,
+    IsWindow, PostMessageW, FAPPCOMMAND_MASK, WM_APPCOMMAND, WM_COPYDATA, WM_DROPFILES, WM_HOTKEY,
+    WM_NCDESTROY, WM_NULL,
 };
 
 use crate::desktop_core::{self, OpenRequest, MAX_HANDOFF_BYTES};
@@ -114,13 +115,20 @@ fn active() -> MutexGuard<'static, Vec<(usize, ActiveBridge)>> {
 #[derive(Clone)]
 pub struct MessageSender {
     inner: Arc<Mutex<Option<SyncSender<WindowMessage>>>>,
+    pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MessageSender {
     pub fn try_send(&self, message: WindowMessage) -> Result<(), TrySendError<WindowMessage>> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(sender) => sender.try_send(message),
+            Some(sender) => {
+                let result = sender.try_send(message);
+                if result.is_ok() {
+                    self.pending.store(true, Ordering::Release);
+                }
+                result
+            }
             None => Err(TrySendError::Disconnected(message)),
         }
     }
@@ -128,6 +136,14 @@ impl MessageSender {
     fn stop(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn clear_pending(&self) {
+        self.pending.store(false, Ordering::Release);
     }
 }
 
@@ -153,6 +169,7 @@ impl MessageBridge {
         let (tx, rx) = sync_channel(MESSAGE_QUEUE_CAPACITY);
         let sender = MessageSender {
             inner: Arc::new(Mutex::new(Some(tx))),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         {
             let mut slot = active();
@@ -196,6 +213,14 @@ impl MessageBridge {
     pub fn sender(&self) -> MessageSender {
         self.sender.clone()
     }
+
+    pub fn has_pending(&self) -> bool {
+        self.sender.has_pending()
+    }
+
+    pub fn clear_pending(&self) {
+        self.sender.clear_pending();
+    }
 }
 
 impl Drop for MessageBridge {
@@ -227,7 +252,7 @@ unsafe extern "system" fn bridge_proc(
         let slot = active();
         slot.iter()
             .find(|(entry, state)| *entry == id && state.hwnd == hwnd.0 as isize)
-            .and_then(|(_, state)| dispatch(&state.sender, msg, wparam, lparam))
+            .and_then(|(_, state)| dispatch(hwnd, &state.sender, msg, wparam, lparam))
     };
     match handled {
         Some(result) => result,
@@ -236,9 +261,20 @@ unsafe extern "system" fn bridge_proc(
 }
 
 /// Return `Some(result)` only for a consumed message; `None` means chain.
-fn dispatch(sender: &MessageSender, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+fn dispatch(
+    hwnd: HWND,
+    sender: &MessageSender,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
     let emit = |event| match sender.try_send(event) {
-        Ok(()) => true,
+        Ok(()) => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+            true
+        }
         Err(err) => {
             crate::diag::warn(format_args!("Win32 message was not queued: {err:?}"));
             false
@@ -398,10 +434,17 @@ mod tests {
         let (tx, rx) = sync_channel(1);
         let sender = MessageSender {
             inner: Arc::new(Mutex::new(Some(tx))),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         assert_eq!(
-            dispatch(&sender, WM_COPYDATA, WPARAM(0), lparam),
+            dispatch(
+                HWND(std::ptr::null_mut()),
+                &sender,
+                WM_COPYDATA,
+                WPARAM(0),
+                lparam
+            ),
             Some(LRESULT(1))
         );
         assert_eq!(
@@ -412,7 +455,13 @@ mod tests {
             .try_send(WindowMessage::Media(MediaAction::Next))
             .unwrap();
         assert_eq!(
-            dispatch(&sender, WM_COPYDATA, WPARAM(0), lparam),
+            dispatch(
+                HWND(std::ptr::null_mut()),
+                &sender,
+                WM_COPYDATA,
+                WPARAM(0),
+                lparam
+            ),
             Some(LRESULT(0))
         );
         assert_eq!(
