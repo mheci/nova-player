@@ -3,7 +3,10 @@
 //! to f32 PCM and fed to a rodio sink. Playlist, seeking, speed, pause, volume,
 //! loop and option mapping are reimplemented here in Rust.
 //!
-//! Limitation: frame pacing is wall-clock based; there is no PTS-driven A/V sync.
+//! Video frames carry PTS from the decoder (`showinfo`) and are presented
+//! against the played-sample audio clock when audio exists, or a wall-clock
+//! PTS clock otherwise. Without PTS (for example a filter that hides them),
+//! pacing falls back to the probed frame rate.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
@@ -18,6 +21,9 @@ use std::time::{Duration, Instant};
 use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 
+use crate::clock::{
+    frame_action, FrameAction, PlaybackClock, FRAME_LATE_LIMIT, PACE_CHECK, STARTUP_PREROLL,
+};
 use crate::probe::{
     check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, normalize_source,
     probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
@@ -39,6 +45,13 @@ const MAX_ERROR_BYTES: usize = 8192;
 const MAX_SUBTITLE_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 const SUBTITLE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const ENGINE_COMMAND_CAPACITY: usize = 16;
+/// PTS values are queued alongside decoded frames; capacity bounds memory while
+/// still absorbing stderr/stdout scheduling jitter.
+const PTS_QUEUE_CAPACITY: usize = 256;
+/// If played samples stop for this long, pacing falls back to the PTS clock
+/// rather than freezing video forever, and a recoverable underrun is reported.
+const AUDIO_UNDERRUN_LIMIT: Duration = Duration::from_millis(400);
+const AUDIO_CLOCK_POLL: Duration = Duration::from_millis(10);
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct VideoFrame {
@@ -459,6 +472,20 @@ struct Shared {
     pipeline_stop: [AtomicBool; 2],
     pipeline_generation: [AtomicU64; 2],
     finished: [AtomicBool; 2],
+    /// Maps media PTS to wall time. Rebased on seek/speed/pause and, while
+    /// audio plays, on each sample-clock poll.
+    clock: Mutex<PlaybackClock>,
+    /// Samples handed to the audio sink; played samples are this minus
+    /// `Player::len()` and are the audio master clock.
+    audio_appended_samples: AtomicU64,
+    /// Media position where the current audio pipeline started (seek base).
+    audio_base_media_bits: AtomicU64,
+    /// Wall time of the last audio append, for underrun detection.
+    last_audio_append_nanos: AtomicU64,
+    /// Whether an audio pipeline is producing samples.
+    audio_present: AtomicBool,
+    /// Audio player used to estimate queued (unplayed) samples.
+    audio_player: Mutex<Option<Arc<rodio::Player>>>,
 }
 
 impl Shared {
@@ -478,7 +505,58 @@ impl Shared {
             pipeline_stop: std::array::from_fn(|_| AtomicBool::new(false)),
             pipeline_generation: std::array::from_fn(|_| AtomicU64::new(0)),
             finished: std::array::from_fn(|_| AtomicBool::new(false)),
+            clock: Mutex::new(PlaybackClock::new(Instant::now(), 0.0, speed as f64, false)),
+            audio_appended_samples: AtomicU64::new(0),
+            audio_base_media_bits: AtomicU64::new(0.0f64.to_bits()),
+            last_audio_append_nanos: AtomicU64::new(0),
+            audio_present: AtomicBool::new(false),
+            audio_player: Mutex::new(None),
         }
+    }
+
+    fn clock_snapshot(&self) -> PlaybackClock {
+        *self.clock.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn rebase_clock(&self, now: Instant, media: f64, speed: f64, audio_master: bool) {
+        if let Ok(mut clock) = self.clock.lock() {
+            clock.rebase(now, media, speed, audio_master);
+        }
+    }
+
+    fn audio_base_media(&self) -> f64 {
+        f64::from_bits(self.audio_base_media_bits.load(Ordering::SeqCst))
+    }
+
+    fn set_audio_base_media(&self, at: f64) {
+        self.audio_base_media_bits
+            .store(at.to_bits(), Ordering::SeqCst);
+    }
+
+    fn audio_played_media(&self, speed: f64) -> Option<f64> {
+        let player = self
+            .audio_player
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        let pos = player.get_pos().as_secs_f64();
+        let media = self.audio_base_media() + pos / speed.clamp(0.05, 16.0);
+        Some(if media.is_finite() {
+            media.max(0.0)
+        } else {
+            0.0
+        })
+    }
+
+    fn sync_audio_clock(&self, now: Instant, speed: f64) -> bool {
+        if !self.audio_present.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(media) = self.audio_played_media(speed) else {
+            return false;
+        };
+        self.rebase_clock(now, media, speed, true);
+        true
     }
 }
 
@@ -1052,7 +1130,20 @@ impl Engine {
         for pipeline in [Pipeline::Video, Pipeline::Audio] {
             shared.pipeline_generation[pipeline.index()].store(generation, Ordering::SeqCst);
         }
+        shared.audio_present.store(false, Ordering::SeqCst);
+        shared.audio_appended_samples.store(0, Ordering::SeqCst);
+        shared.last_audio_append_nanos.store(0, Ordering::SeqCst);
+        shared.set_audio_base_media(at);
+        if let Ok(mut player) = shared.audio_player.lock() {
+            *player = None;
+        }
         self.shared = shared.clone();
+        shared.rebase_clock(Instant::now(), at, speed as f64, false);
+        if self.paused {
+            if let Ok(mut clock) = shared.clock.lock() {
+                clock.set_paused(Instant::now(), at, true);
+            }
+        }
         if !self.info.duration.is_finite() || self.info.duration <= 0.0 {
             let source_kind = if self.source_protocol.allows_unknown_duration() {
                 "live source "
@@ -1128,7 +1219,15 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|volume| volume.worker.is_some());
             match self.spawn_audio_pipeline(&seek, speed, player, shared.clone(), manage_volume) {
-                Ok(()) => audio_running = true,
+                Ok(()) => {
+                    audio_running = true;
+                    if let Some(audio) = &self.audio {
+                        if let Ok(mut slot) = shared.audio_player.lock() {
+                            *slot = Some(audio.player.clone());
+                        }
+                        shared.audio_present.store(true, Ordering::SeqCst);
+                    }
+                }
                 Err(error) => {
                     finish_pipeline(&shared, Pipeline::Audio);
                     failures.push(error.message.clone());
@@ -1181,10 +1280,13 @@ impl Engine {
         shared: Arc<Shared>,
     ) -> Result<(), EngineError> {
         let generation = shared.pipeline_generation[Pipeline::Video.index()].load(Ordering::SeqCst);
+        let (pts_tx, pts_rx) = sync_channel(PTS_QUEUE_CAPACITY);
         let w = self.info.width.max(1);
         let h = self.info.height.max(1);
         let mut cmd = FfmpegCommand::new();
-        cmd.args(["-v", "error", "-nostdin", "-hide_banner"]);
+        // showinfo logs at info level; keep ffmpeg's level prefix so the
+        // diagnostics reader can separate frame timestamps from errors.
+        cmd.args(["-v", "level+info", "-nostdin", "-hide_banner"]);
         if let Some(headers) = self.source_protocol.http_headers_arg(&self.http_headers) {
             cmd.args(["-headers", &headers]);
         }
@@ -1201,6 +1303,8 @@ impl Engine {
         // final scale guarantees the probed (possibly swapped) canvas size.
         let mut filters = self.video_filters.clone();
         filters.push(format!("scale={w}:{h}"));
+        // showinfo emits one pts_time line per decoded frame to stderr.
+        filters.push("showinfo".to_owned());
         for a in &self.extra_args {
             cmd.arg(a);
         }
@@ -1234,6 +1338,7 @@ impl Engine {
                 Pipeline::Video,
                 &self.path,
                 generation,
+                Some(pts_tx.clone()),
             );
         }
 
@@ -1269,6 +1374,7 @@ impl Engine {
                         frame_size,
                         fps,
                         generation,
+                        pts: Some(pts_rx),
                     },
                     reader_shared,
                     tx,
@@ -1353,6 +1459,7 @@ impl Engine {
                 Pipeline::Audio,
                 &self.path,
                 generation,
+                None,
             );
         }
 
@@ -1500,11 +1607,16 @@ impl Engine {
         if paused == self.paused {
             return;
         }
+        let now = Instant::now();
+        let pos = self.position();
         if paused {
             self.paused_accum = self.position() - self.position_base;
             self.shared.paused.store(true, Ordering::SeqCst);
             if let Some(audio) = &self.audio {
                 audio.player.pause();
+            }
+            if let Ok(mut clock) = self.shared.clock.lock() {
+                clock.set_paused(now, pos, true);
             }
         } else {
             self.position_base += self.paused_accum; // fold paused time back in
@@ -1513,6 +1625,9 @@ impl Engine {
             self.shared.paused.store(false, Ordering::SeqCst);
             if let Some(audio) = &self.audio {
                 audio.player.play();
+            }
+            if let Ok(mut clock) = self.shared.clock.lock() {
+                clock.set_paused(now, pos, false);
             }
         }
         self.paused = paused;
@@ -1586,10 +1701,29 @@ impl Engine {
         } else {
             1.0
         };
-        let raw = if self.shared.paused.load(Ordering::SeqCst) {
+        let wall_raw = if self.shared.paused.load(Ordering::SeqCst) {
             self.position_base + self.paused_accum
         } else {
             self.position_base + self.started_at.elapsed().as_secs_f64() * speed + self.paused_accum
+        };
+        let raw = if self.shared.audio_present.load(Ordering::SeqCst) {
+            if let Some(media) = self.shared.audio_played_media(speed) {
+                let stalled = !self.shared.paused.load(Ordering::SeqCst)
+                    && self.started_at.elapsed() > Duration::from_secs(1)
+                    && (media <= self.shared.audio_base_media() + 0.01 || media + 0.5 < wall_raw);
+                if stalled {
+                    wall_raw
+                } else {
+                    if !self.shared.paused.load(Ordering::SeqCst) {
+                        self.shared.sync_audio_clock(Instant::now(), speed);
+                    }
+                    media
+                }
+            } else {
+                wall_raw
+            }
+        } else {
+            wall_raw
         };
         let position = self.clamp_position(raw);
         let pending = self.shared.pending.load(Ordering::SeqCst);
@@ -1784,8 +1918,11 @@ struct VideoFormat {
     width: u32,
     height: u32,
     frame_size: usize,
+    /// Fallback frame rate when the decoder supplies no PTS.
     fps: f64,
     generation: u64,
+    /// PTS in seconds, one per decoded frame, captured from `showinfo`.
+    pts: Option<Receiver<f64>>,
 }
 
 fn video_reader(
@@ -1801,6 +1938,7 @@ fn video_reader(
         frame_size,
         fps: native_fps,
         generation,
+        pts: pts_rx,
     } = format;
     let report = |shared: &Shared, error: &EngineError| {
         if generation_current(shared, Pipeline::Video, generation) {
@@ -1813,16 +1951,21 @@ fn video_reader(
         }
     };
     let mut last = Instant::now();
+    let mut last_audio_sync = Instant::now();
+    let mut last_audio_advance = Instant::now();
+    let mut last_audio_media = f64::NAN;
+    let mut audio_master_active = false;
+    let mut no_pts_fallback = pts_rx.is_none();
+    let mut pts_offset: Option<f64> = None;
+    let mut prerolled = !shared.audio_present.load(Ordering::SeqCst);
 
     while !shared.stop.load(Ordering::SeqCst) && !shared.pipeline_stop[0].load(Ordering::SeqCst) {
         if shared.paused.load(Ordering::SeqCst) {
-            // while paused ffmpeg blocks on a full pipe anyway; sleep instead of spinning
             std::thread::sleep(Duration::from_millis(10));
             last = Instant::now();
             continue;
         }
-        // Read straight into the buffer we hand to the UI: no second allocation
-        // and no full-frame copy per frame.
+
         let mut rgba = Vec::new();
         if rgba.try_reserve_exact(frame_size).is_err() {
             report(
@@ -1874,44 +2017,205 @@ fn video_reader(
             break;
         }
 
-        // pace frames to real time at native fps / speed
         let raw_speed = f32::from_bits(shared.speed_bits.load(Ordering::SeqCst) as u32) as f64;
         let speed = if raw_speed.is_finite() {
             raw_speed.clamp(0.05, 16.0)
         } else {
             1.0
         };
-        let fps = if native_fps.is_finite() {
-            native_fps.max(1.0)
+
+        let pts = if let Some(rx) = &pts_rx {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(pts) if pts.is_finite() => Some(pts),
+                Ok(_) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if shared.stop.load(Ordering::SeqCst)
+                        || shared.pipeline_stop[0].load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    None
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    no_pts_fallback = true;
+                    None
+                }
+            }
         } else {
-            30.0
+            None
         };
-        let frame_dt = 1.0 / fps / speed;
-        let elapsed = last.elapsed().as_secs_f64();
-        if elapsed < frame_dt {
-            std::thread::sleep(Duration::from_secs_f64(frame_dt - elapsed));
+
+        let presented = false;
+        if !no_pts_fallback {
+            if let Some(raw_pts) = pts {
+                let base = *pts_offset.get_or_insert(raw_pts);
+                let media_pts = shared.audio_base_media() + (raw_pts - base).max(0.0);
+                // Sync audio master clock periodically or when starting.
+                let now = Instant::now();
+                if shared.audio_present.load(Ordering::SeqCst)
+                    && (!audio_master_active
+                        || now.duration_since(last_audio_sync) >= AUDIO_CLOCK_POLL)
+                {
+                    if let Some(m) = shared.audio_played_media(speed) {
+                        let advanced =
+                            last_audio_media.is_nan() || (m - last_audio_media).abs() > 0.0005;
+                        if advanced {
+                            last_audio_media = m;
+                            last_audio_advance = now;
+                        }
+                        if advanced || !audio_master_active {
+                            shared.rebase_clock(now, m, speed, true);
+                            audio_master_active = true;
+                            last_audio_sync = now;
+                        }
+                        if !advanced
+                            && now.duration_since(last_audio_advance) >= AUDIO_UNDERRUN_LIMIT
+                        {
+                            let clock = shared.clock_snapshot();
+                            shared.rebase_clock(now, clock.at(now), speed, false);
+                            audio_master_active = false;
+                            last_audio_sync = now;
+                        }
+                    } else if audio_master_active
+                        && now.duration_since(last_audio_sync) >= AUDIO_UNDERRUN_LIMIT
+                    {
+                        let clock = shared.clock_snapshot();
+                        shared.rebase_clock(now, clock.at(now), speed, false);
+                        audio_master_active = false;
+                        last_audio_sync = now;
+                    }
+                } else if !shared.audio_present.load(Ordering::SeqCst) {
+                    audio_master_active = false;
+                }
+
+                if !prerolled {
+                    prerolled = true;
+                    if shared.audio_present.load(Ordering::SeqCst) {
+                        std::thread::sleep(STARTUP_PREROLL);
+                    }
+                }
+                let mut dropped_late = false;
+                loop {
+                    if shared.stop.load(Ordering::SeqCst)
+                        || shared.pipeline_stop[0].load(Ordering::SeqCst)
+                    {
+                        finish(&shared);
+                        return;
+                    }
+                    if shared.paused.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                        last = Instant::now();
+                        continue;
+                    }
+                    // Refresh audio master while waiting.
+                    let now = Instant::now();
+                    if shared.audio_present.load(Ordering::SeqCst)
+                        && now.duration_since(last_audio_sync) >= AUDIO_CLOCK_POLL
+                    {
+                        if let Some(m) = shared.audio_played_media(speed) {
+                            let advanced =
+                                last_audio_media.is_nan() || (m - last_audio_media).abs() > 0.0005;
+                            if advanced {
+                                last_audio_media = m;
+                                last_audio_advance = now;
+                            }
+                            if advanced || !audio_master_active {
+                                shared.rebase_clock(now, m, speed, true);
+                                audio_master_active = true;
+                                last_audio_sync = now;
+                            }
+                            if !advanced
+                                && now.duration_since(last_audio_advance) >= AUDIO_UNDERRUN_LIMIT
+                            {
+                                let clock = shared.clock_snapshot();
+                                shared.rebase_clock(now, clock.at(now), speed, false);
+                                audio_master_active = false;
+                                last_audio_sync = now;
+                            }
+                        } else if audio_master_active
+                            && now.duration_since(last_audio_sync) >= AUDIO_UNDERRUN_LIMIT
+                        {
+                            let clock = shared.clock_snapshot();
+                            shared.rebase_clock(now, clock.at(now), speed, false);
+                            audio_master_active = false;
+                            last_audio_sync = now;
+                        }
+                    }
+                    let clock = shared.clock_snapshot();
+                    match frame_action(&clock, Instant::now(), media_pts, FRAME_LATE_LIMIT) {
+                        FrameAction::Show => break,
+                        FrameAction::Wait(d) => std::thread::sleep(d.min(PACE_CHECK)),
+                        FrameAction::Drop => {
+                            dropped_late = true;
+                            break;
+                        }
+                    }
+                }
+                if dropped_late {
+                    continue;
+                }
+                last = Instant::now();
+                let mut frame = VideoFrame {
+                    width: w,
+                    height: h,
+                    rgba,
+                };
+                loop {
+                    match tx.try_send(frame) {
+                        Ok(()) => break,
+                        Err(TrySendError::Full(returned)) => frame = returned,
+                        Err(TrySendError::Disconnected(_)) => {
+                            finish(&shared);
+                            return;
+                        }
+                    }
+                    if shared.stop.load(Ordering::SeqCst)
+                        || shared.pipeline_stop[0].load(Ordering::SeqCst)
+                    {
+                        finish(&shared);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                continue;
+            }
         }
-        last = Instant::now();
-        let mut frame = VideoFrame {
-            width: w,
-            height: h,
-            rgba,
-        };
-        loop {
-            match tx.try_send(frame) {
-                Ok(()) => break,
-                Err(TrySendError::Full(returned)) => frame = returned,
-                Err(TrySendError::Disconnected(_)) => {
+
+        if !presented {
+            // Fallback: pace frames to real time at native fps / speed.
+            let fps = if native_fps.is_finite() {
+                native_fps.max(1.0)
+            } else {
+                30.0
+            };
+            let frame_dt = 1.0 / fps / speed;
+            let elapsed = last.elapsed().as_secs_f64();
+            if elapsed < frame_dt {
+                std::thread::sleep(Duration::from_secs_f64(frame_dt - elapsed));
+            }
+            last = Instant::now();
+            let mut frame = VideoFrame {
+                width: w,
+                height: h,
+                rgba,
+            };
+            loop {
+                match tx.try_send(frame) {
+                    Ok(()) => break,
+                    Err(TrySendError::Full(returned)) => frame = returned,
+                    Err(TrySendError::Disconnected(_)) => {
+                        finish(&shared);
+                        return;
+                    }
+                }
+                if shared.stop.load(Ordering::SeqCst)
+                    || shared.pipeline_stop[0].load(Ordering::SeqCst)
+                {
                     finish(&shared);
                     return;
                 }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            if shared.stop.load(Ordering::SeqCst) || shared.pipeline_stop[0].load(Ordering::SeqCst)
-            {
-                finish(&shared);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
         }
     }
     finish(&shared);
@@ -1988,6 +2292,7 @@ fn audio_reader(
                     ),
                 );
             }
+            let sample_count = (samples.len() / AUDIO_CHANNELS as usize) as u64;
             let source = rodio::buffer::SamplesBuffer::new(channels, rate, samples);
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.append(source)))
                 .is_err()
@@ -2004,6 +2309,10 @@ fn audio_reader(
                 );
                 break;
             }
+            shared
+                .audio_appended_samples
+                .fetch_add(sample_count, Ordering::SeqCst);
+            shared.audio_present.store(true, Ordering::SeqCst);
         }
         if trailing > 0 {
             report(
@@ -2117,6 +2426,15 @@ fn decode_pcm(bytes: &[u8]) -> (Vec<f32>, usize, usize) {
     (decoded, bytes.len() - used_bytes, invalid)
 }
 
+fn parse_showinfo_pts(line: &str) -> Option<f64> {
+    let idx = line.find("pts_time:")?;
+    let rest = &line[idx + "pts_time:".len()..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ']')
+        .unwrap_or(rest.len());
+    rest[..end].trim().parse().ok()
+}
+
 fn finish_pipeline(shared: &Shared, pipeline: Pipeline) {
     let index = pipeline.index();
     if shared.finished[index].swap(true, Ordering::SeqCst) {
@@ -2165,19 +2483,27 @@ fn spawn_stderr_reader(
     pipeline: Pipeline,
     path: &Path,
     generation: u64,
+    pts_tx: Option<SyncSender<f64>>,
 ) {
     let role = pipeline.label();
     let path = path.to_owned();
     if std::thread::Builder::new()
         .name(format!("nova-{role}-stderr"))
-        .spawn(move || stderr_reader(stderr, shared, role, &path, generation))
+        .spawn(move || stderr_reader(stderr, shared, role, &path, generation, pts_tx))
         .is_err()
     {
         eprintln!("nova: could not start {role} stderr reader; diagnostics will be unavailable");
     }
 }
 
-fn stderr_reader(stderr: impl Read, shared: Arc<Shared>, role: &str, path: &Path, generation: u64) {
+fn stderr_reader(
+    stderr: impl Read,
+    shared: Arc<Shared>,
+    role: &str,
+    path: &Path,
+    generation: u64,
+    pts_tx: Option<SyncSender<f64>>,
+) {
     // ffmpeg-sidecar enables level-prefixed info logs; `-v error` normally
     // removes them, but ignore any that still appear and retain all error-level lines.
     let mut stderr = BufReader::new(stderr);
@@ -2194,13 +2520,21 @@ fn stderr_reader(stderr: impl Read, shared: Arc<Shared>, role: &str, path: &Path
             }
         }
         let line = redact_urls_in_text(&line);
+        if let Some(tx) = &pts_tx {
+            if let Some(pts) = parse_showinfo_pts(&line) {
+                let _ = tx.try_send(pts);
+            }
+        }
         let trimmed = line.trim_start();
-        if trimmed.is_empty()
-            || trimmed.starts_with("[info]")
+        let info_level = trimmed.starts_with("[info]")
             || trimmed.starts_with("[debug]")
             || trimmed.starts_with("[warning]")
-            || error.len() >= MAX_ERROR_BYTES
-        {
+            || trimmed.starts_with("[verbose]")
+            || trimmed.contains("] [info]")
+            || trimmed.contains("] [debug]")
+            || trimmed.contains("] [warning]")
+            || trimmed.contains("] [verbose]");
+        if trimmed.is_empty() || info_level || error.len() >= MAX_ERROR_BYTES {
             continue;
         }
         let remaining = MAX_ERROR_BYTES - error.len();
@@ -2927,6 +3261,7 @@ mod tests {
             "video",
             Path::new("stale.mp4"),
             6,
+            None,
         );
         assert!(shared.stderr.lock().unwrap().is_none());
         stderr_reader(
@@ -2935,6 +3270,7 @@ mod tests {
             "video",
             Path::new("stale.mp4"),
             7,
+            None,
         );
         assert!(shared.stderr.lock().unwrap().is_some());
     }
@@ -3022,6 +3358,7 @@ mod tests {
             "video",
             std::path::Path::new("video.mp4"),
             0,
+            None,
         );
         let stored = shared.stderr.lock().unwrap().clone();
         assert_eq!(
@@ -3040,6 +3377,7 @@ mod tests {
             "video",
             std::path::Path::new("https://user:password@example.test/media.mp4?token=top-secret"),
             0,
+            None,
         );
         let stored = shared.stderr.lock().unwrap().clone().expect("403 error");
         assert_eq!(stored.kind, EngineErrorKind::UrlExpired);
@@ -3058,6 +3396,7 @@ mod tests {
             "audio",
             Path::new(url),
             0,
+            None,
         );
         let stored = shared
             .stderr
@@ -3231,6 +3570,7 @@ mod tests {
                         // Effectively no pacing: this exercises the buffer path only.
                         fps: 60_000.0,
                         generation: 0,
+                        pts: None,
                     },
                     shared,
                     tx,
@@ -3280,6 +3620,7 @@ mod tests {
                         frame_size,
                         fps: 60_000.0,
                         generation: 0,
+                        pts: None,
                     },
                     shared,
                     tx,
