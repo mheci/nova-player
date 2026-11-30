@@ -3,6 +3,7 @@
 //! Native Windows titlebar (no custom-drawn caption), native window controls,
 //! GPU-rendered video via `RenderImage`, and a compact solid HUD.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, point, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds,
-    ClickEvent, Context, ExternalPaths, FocusHandle, Focusable, FontWeight, ImageSource,
+    ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
@@ -20,6 +21,11 @@ use windows::Win32::Foundation::HWND;
 
 use crate::desktop_core::{self, OpenRequest};
 use crate::engine::VideoFrame;
+use crate::library_sources::{SourceDraft, SourceList};
+use crate::library_ui::BrowserItem;
+use crate::library_worker::{
+    Command as LibraryCommand, Event as LibraryWorkerEvent, LibraryEntry, LibraryWorker,
+};
 use crate::media_keys::MediaCommand;
 use crate::mpv::{MpvChapter, MpvTrack};
 use crate::playback::{self, Playback, Resolved};
@@ -28,6 +34,7 @@ use crate::settings::{BackendKind, Settings};
 use crate::single_instance::{self, Instance};
 use crate::subs;
 use crate::torrent::{self, TorrentServer, TorrentStream};
+use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
 
 const SURFACE: u32 = 0x151518;
@@ -91,6 +98,38 @@ struct FallbackRequest {
 struct PendingOpen {
     path: PathBuf,
     title: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LibraryHostAction {
+    Play(Vec<PathBuf>),
+    Scan(PathBuf),
+    ScanAll,
+    Cancel,
+    SetWatched(Vec<PathBuf>, bool),
+    Reveal(PathBuf),
+    Hide(Vec<PathBuf>),
+    Close,
+    Unavailable(&'static str),
+}
+
+fn library_event_action(event: LibraryEvent, watched: bool) -> LibraryHostAction {
+    match event {
+        LibraryEvent::Play(paths) => LibraryHostAction::Play(paths),
+        LibraryEvent::Scan(path) => LibraryHostAction::Scan(path),
+        LibraryEvent::ScanAll => LibraryHostAction::ScanAll,
+        LibraryEvent::CancelScan => LibraryHostAction::Cancel,
+        LibraryEvent::ToggleWatched(paths) => LibraryHostAction::SetWatched(paths, watched),
+        LibraryEvent::RefreshMetadata(_) => {
+            LibraryHostAction::Unavailable("metadata providers are not connected")
+        }
+        LibraryEvent::Match(_) => {
+            LibraryHostAction::Unavailable("metadata matching is not connected")
+        }
+        LibraryEvent::Reveal(path) => LibraryHostAction::Reveal(path),
+        LibraryEvent::Remove(paths) => LibraryHostAction::Hide(paths),
+        LibraryEvent::Close => LibraryHostAction::Close,
+    }
 }
 
 /// Worker result for a remote open. `generation` is checked against the view's
@@ -164,6 +203,22 @@ fn route_shell_message(message: WindowMessage) -> Option<ShellRoute> {
     }
 }
 
+fn configured_library_sources(settings: &Settings) -> SourceList {
+    let mut sources = SourceList::new();
+    for path in &settings.library_folders {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let _ = sources.add(SourceDraft {
+            path: path.clone(),
+            name,
+            ..SourceDraft::default()
+        });
+    }
+    sources
+}
+
 /// Resolve parsed startup/handoff requests into the queue entries the player
 /// already understands. Directories expand through the existing playlist
 /// helper; a failed directory read is logged and skipped.
@@ -220,6 +275,13 @@ pub struct GpuiPlayer {
     last_drop: Option<(Vec<PathBuf>, Instant)>,
     open_menu: Option<MenuId>,
     show_queue: bool,
+    show_library: bool,
+    library: Entity<LibraryView>,
+    library_worker: Option<LibraryWorker>,
+    library_sources: SourceList,
+    library_hidden: BTreeSet<PathBuf>,
+    library_watched: BTreeMap<PathBuf, bool>,
+    library_scans_pending: usize,
     show_help: bool,
     notice: Option<SharedString>,
     volume_drag: bool,
@@ -244,6 +306,13 @@ impl Focusable for GpuiPlayer {
 
 impl GpuiPlayer {
     pub fn new(cx: &mut Context<Self>, settings: Settings) -> Self {
+        let library_sources = configured_library_sources(&settings);
+        let source_paths = library_sources
+            .visible()
+            .into_iter()
+            .map(|source| source.path.clone())
+            .collect();
+        let library = cx.new(|_| LibraryView::new(source_paths));
         let mut this = Self {
             playback: None,
             playing_source: None,
@@ -277,6 +346,13 @@ impl GpuiPlayer {
             last_drop: None,
             open_menu: None,
             show_queue: false,
+            show_library: false,
+            library,
+            library_worker: None,
+            library_sources,
+            library_hidden: BTreeSet::new(),
+            library_watched: BTreeMap::new(),
+            library_scans_pending: 0,
             show_help: false,
             notice: None,
             volume_drag: false,
@@ -313,6 +389,7 @@ impl GpuiPlayer {
         } else {
             this.start_queue(queue);
         }
+        this.start_library(cx);
         this
     }
 
@@ -334,6 +411,264 @@ impl GpuiPlayer {
                 "could not install the window message bridge: {err}"
             )),
         }
+    }
+
+    fn start_library(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.library_enabled {
+            self.library.update(cx, |view, _| {
+                view.set_error(Some("Library is disabled in settings.".into()));
+            });
+            return;
+        }
+        let worker = match LibraryWorker::spawn(crate::library_worker::db_path(), &self.settings) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.library.update(cx, |view, _| {
+                    view.set_error(Some(format!("Could not start library worker: {error}")));
+                });
+                return;
+            }
+        };
+        self.library_worker = Some(worker);
+        if !self.send_library_command(LibraryCommand::Load, cx) {
+            return;
+        }
+        let paths: Vec<_> = self
+            .library_sources
+            .visible()
+            .into_iter()
+            .filter(|source| source.enabled)
+            .map(|source| source.path.clone())
+            .collect();
+        for path in paths {
+            self.scan_library_path(path, cx);
+        }
+    }
+
+    fn send_library_command(&mut self, command: LibraryCommand, cx: &mut Context<Self>) -> bool {
+        let result = self
+            .library_worker
+            .as_ref()
+            .map(|worker| worker.send(command));
+        match result {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                let message = match error {
+                    std::sync::mpsc::TrySendError::Full(_) => "Library command queue is full.",
+                    std::sync::mpsc::TrySendError::Disconnected(_) => "Library worker stopped.",
+                };
+                self.library.update(cx, |view, _| {
+                    view.set_error(Some(message.into()));
+                });
+                false
+            }
+            None => {
+                self.library.update(cx, |view, _| {
+                    view.set_error(Some("Library worker is not running.".into()));
+                });
+                false
+            }
+        }
+    }
+
+    fn scan_library_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.send_library_command(LibraryCommand::Scan(path), cx) {
+            self.library_scans_pending = self.library_scans_pending.saturating_add(1);
+            self.library.update(cx, |view, _| {
+                view.set_error(None);
+                view.set_loading(true);
+            });
+        }
+    }
+
+    fn poll_library(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let event = match self.library_worker.as_ref().map(|worker| worker.try_recv()) {
+                Some(Ok(event)) => event,
+                Some(Err(TryRecvError::Empty)) | None => return,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.library_worker = None;
+                    self.library.update(cx, |view, _| {
+                        view.set_loading(false);
+                        view.set_error(Some("Library worker stopped.".into()));
+                    });
+                    return;
+                }
+            };
+            self.apply_library_worker_event(event, cx);
+        }
+    }
+
+    fn library_browser_item(&self, entry: &LibraryEntry) -> BrowserItem {
+        let watched = self
+            .library_watched
+            .get(&entry.item.path)
+            .copied()
+            .unwrap_or(entry.watched);
+        BrowserItem::new(entry.item.clone(), watched, entry.last_played_at)
+    }
+
+    fn apply_library_worker_event(&mut self, event: LibraryWorkerEvent, cx: &mut Context<Self>) {
+        match event {
+            LibraryWorkerEvent::Started => self.library.update(cx, |view, _| {
+                view.set_error(None);
+                view.set_loading(true);
+            }),
+            LibraryWorkerEvent::Progress { found, indexed } => {
+                self.library.update(cx, |view, _| {
+                    view.set_progress(Some((indexed, found)));
+                })
+            }
+            LibraryWorkerEvent::ItemIndexed { entry } => {
+                let entry = *entry;
+                self.library_watched
+                    .entry(entry.item.path.clone())
+                    .or_insert(entry.watched);
+                if self.library_hidden.contains(&entry.item.path) {
+                    return;
+                }
+                let poster = entry.poster.clone();
+                let item = self.library_browser_item(&entry);
+                self.library.update(cx, |view, _| {
+                    view.set_error(None);
+                    view.upsert_item(item, poster);
+                });
+            }
+            LibraryWorkerEvent::Snapshot(entries) => {
+                for entry in &entries {
+                    self.library_watched
+                        .entry(entry.item.path.clone())
+                        .or_insert(entry.watched);
+                }
+                let mut artwork = BTreeMap::new();
+                let items: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| !self.library_hidden.contains(&entry.item.path))
+                    .map(|entry| {
+                        if let Some(poster) = &entry.poster {
+                            artwork.insert(entry.item.path.clone(), poster.clone());
+                        }
+                        self.library_browser_item(entry)
+                    })
+                    .collect();
+                self.library_scans_pending = 0;
+                self.library.update(cx, |view, _| {
+                    view.set_items(items);
+                    view.set_artwork(artwork);
+                    view.set_progress(None);
+                    view.set_loading(false);
+                    view.set_error(None);
+                });
+            }
+            LibraryWorkerEvent::Finished { stats } => {
+                self.library_scans_pending = 0;
+                self.library.update(cx, |view, _| {
+                    view.set_progress(None);
+                    view.set_loading(false);
+                });
+                if stats.found == 0 {
+                    self.notice = Some("Library folder has no media files.".into());
+                }
+            }
+            LibraryWorkerEvent::Failed { message } => {
+                self.library_scans_pending = 0;
+                self.library.update(cx, |view, _| {
+                    view.set_loading(false);
+                    view.set_error(Some(message.clone()));
+                });
+            }
+            LibraryWorkerEvent::Cancelled => {
+                self.library_scans_pending = 0;
+                self.library.update(cx, |view, _| {
+                    view.set_loading(false);
+                    view.set_progress(None);
+                });
+                self.notice = Some("Library scan cancelled".into());
+            }
+            LibraryWorkerEvent::ItemEnriched { .. }
+            | LibraryWorkerEvent::EnrichProgress { .. }
+            | LibraryWorkerEvent::EnrichFinished { .. } => {}
+        }
+        cx.notify();
+    }
+
+    fn drain_library_view_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.library.update(cx, |view, _| view.events());
+        for event in events {
+            let watched = match &event {
+                LibraryEvent::ToggleWatched(paths) => self
+                    .library
+                    .update(cx, |view, _| view.next_watched_state(paths)),
+                _ => false,
+            };
+            let action = library_event_action(event, watched);
+            self.apply_library_host_action(action, cx);
+        }
+    }
+
+    fn apply_library_host_action(&mut self, action: LibraryHostAction, cx: &mut Context<Self>) {
+        match action {
+            LibraryHostAction::Play(paths) => {
+                if !paths.is_empty() {
+                    self.start_queue(paths);
+                    self.show_library = false;
+                    self.show_queue = false;
+                }
+            }
+            LibraryHostAction::Scan(path) => self.scan_library_path(path, cx),
+            LibraryHostAction::ScanAll => {
+                let paths: Vec<_> = self
+                    .library_sources
+                    .visible()
+                    .into_iter()
+                    .filter(|source| source.enabled)
+                    .map(|source| source.path.clone())
+                    .collect();
+                for path in paths {
+                    self.scan_library_path(path, cx);
+                }
+            }
+            LibraryHostAction::Cancel => {
+                if self.send_library_command(LibraryCommand::Cancel, cx) {
+                    self.library_scans_pending = 0;
+                    self.library.update(cx, |view, _| {
+                        view.set_loading(false);
+                        view.set_progress(None);
+                    });
+                    self.notice = Some("Library scan cancelled".into());
+                }
+            }
+            LibraryHostAction::SetWatched(paths, watched) => {
+                for path in &paths {
+                    self.library_watched.insert(path.clone(), watched);
+                }
+                self.library.update(cx, |view, _| {
+                    view.set_watched(&paths, watched);
+                });
+                self.notice = Some("Watch state changed for this session only.".into());
+            }
+            LibraryHostAction::Reveal(path) => {
+                if let Err(error) = crate::win32::reveal_parent(&path) {
+                    self.notice = Some(error.into());
+                }
+            }
+            LibraryHostAction::Hide(paths) => {
+                if paths.is_empty() {
+                    return;
+                }
+                self.library_hidden.extend(paths.iter().cloned());
+                self.library.update(cx, |view, _| view.remove_paths(&paths));
+                self.notice = Some("Hidden from the library view; files were not deleted.".into());
+            }
+            LibraryHostAction::Close => {
+                self.show_library = false;
+                self.show_queue = false;
+            }
+            LibraryHostAction::Unavailable(reason) => {
+                self.notice = Some(reason.into());
+            }
+        }
+        cx.notify();
     }
 
     fn restore_session(&mut self) {
@@ -1159,6 +1494,16 @@ impl GpuiPlayer {
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.show_library {
+            let consumed = self
+                .library
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_library_view_events(cx);
+            if consumed {
+                cx.notify();
+                return;
+            }
+        }
         match key {
             "space" | "p" | "k" => self.toggle_play(cx),
             "left" => self.seek_by(
@@ -1615,6 +1960,26 @@ impl GpuiPlayer {
             }
             MenuId::View => {
                 panel = panel
+                    .child(self.menu_item(
+                        "mi-library",
+                        if self.show_library {
+                            ICON_CHECK
+                        } else {
+                            ICON_BLANK
+                        },
+                        "Library",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if !this.settings.library_enabled {
+                                this.notice = Some("Library is disabled in settings.".into());
+                            } else {
+                                this.show_library = !this.show_library;
+                                this.show_queue = false;
+                            }
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
                     .child(self.menu_item(
                         "mi-queue",
                         if self.show_queue {
@@ -2781,7 +3146,23 @@ impl GpuiPlayer {
             )
     }
 
-    fn empty_state(&self, top: f32) -> impl IntoElement {
+    fn library_panel(&self, top: f32) -> impl IntoElement {
+        div()
+            .absolute()
+            .top(px(top))
+            .left_0()
+            .right_0()
+            .bottom(px(VIDEO_BOTTOM_RESERVE))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .overflow_hidden()
+            .occlude()
+            .child(self.library.clone())
+    }
+
+    fn empty_state(&self, top: f32, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .absolute()
             .top(px(top))
@@ -2828,6 +3209,29 @@ impl GpuiPlayer {
                     .child("O  Open")
                     .child("T  Torrent")
                     .child("Ctrl+S  Settings"),
+            )
+            .child(
+                div()
+                    .id("empty-library")
+                    .mt(px(4.0))
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded_md()
+                    .bg(rgb(0x24242b))
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xc6c6cf))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x2d2d37)).text_color(rgb(TEXT)))
+                    .child("Browse library")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if !this.settings.library_enabled {
+                            this.notice = Some("Library is disabled in settings.".into());
+                        } else {
+                            this.show_library = true;
+                            this.show_queue = false;
+                        }
+                        cx.notify();
+                    })),
             )
     }
 
@@ -3226,6 +3630,8 @@ impl Render for GpuiPlayer {
             self.ensure_message_bridge(hwnd);
         }
         self.drain_shell_messages(window, cx);
+        self.poll_library(cx);
+        self.drain_library_view_events(cx);
         // WndProc messages do not wake GPUI by themselves; keep a frame pending
         // so bridge events are picked up even while playback is paused.
         if self.message_bridge.is_some() {
@@ -3352,6 +3758,7 @@ impl Render for GpuiPlayer {
         let overlay_blocked = self.torrent_status.is_some()
             || self.network_status.is_some()
             || self.show_queue
+            || self.show_library
             || self.show_settings
             || self.show_help
             || self.show_media_info
@@ -3426,7 +3833,7 @@ impl Render for GpuiPlayer {
                     )
                     .when(
                         self.playback.is_none() && self.torrent_status.is_none(),
-                        |this| this.child(self.empty_state(menu_height)),
+                        |this| this.child(self.empty_state(menu_height, cx)),
                     )
                     .when(self.playback.is_some(), |this| {
                         this.child(
@@ -3465,6 +3872,9 @@ impl Render for GpuiPlayer {
                         |this| this.child(self.torrent_loading()),
                     )
                     .when(self.show_queue, |this| this.child(self.queue_panel(cx)))
+                    .when(self.show_library, |this| {
+                        this.child(self.library_panel(menu_height))
+                    })
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
                     })
@@ -3681,6 +4091,52 @@ mod menu_tests {
         assert_eq!(
             hover_switch(Some(MenuId::View), MenuId::Help),
             Some(MenuId::Help)
+        );
+    }
+}
+
+#[cfg(test)]
+mod library_host_tests {
+    use super::*;
+
+    #[test]
+    fn library_events_map_to_host_actions() {
+        let movie = PathBuf::from("C:/Media/Movie.mkv");
+        assert_eq!(
+            library_event_action(LibraryEvent::Play(vec![movie.clone()]), false),
+            LibraryHostAction::Play(vec![movie.clone()])
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::Scan(movie.clone()), false),
+            LibraryHostAction::Scan(movie.clone())
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::CancelScan, false),
+            LibraryHostAction::Cancel
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::ToggleWatched(vec![movie.clone()]), true),
+            LibraryHostAction::SetWatched(vec![movie.clone()], true)
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::Reveal(movie.clone()), false),
+            LibraryHostAction::Reveal(movie.clone())
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::Remove(vec![movie]), false),
+            LibraryHostAction::Hide(vec![PathBuf::from("C:/Media/Movie.mkv")])
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::RefreshMetadata(vec![]), false),
+            LibraryHostAction::Unavailable("metadata providers are not connected")
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::Match(vec![]), false),
+            LibraryHostAction::Unavailable("metadata matching is not connected")
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::Close, false),
+            LibraryHostAction::Close
         );
     }
 }
