@@ -616,70 +616,76 @@ fn redact_value(value: &mut Value) {
 }
 
 fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if lower == "ytdlp_cookies_from_browser" {
+    // Normalise spelling variants (`api-key`, `access token`, `API_KEY`) so a
+    // denylist of bare suffixes catches them all.
+    let normalized: String = key
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | '_' | ' '))
+        .collect();
+    // Bare `key` is a mpv script-option name; the other two are credential
+    // references, not secrets themselves.
+    if matches!(
+        normalized.as_str(),
+        "key" | "ydlpcookiesfrombrowser" | "credentialkey"
+    ) {
         return false;
     }
-    // Exact names and common suffixes only: object keys in bookmarks and
-    // collections are user data (media keys, names), not config fields.
+    // Suffixes only: object keys in bookmarks and collections are user data
+    // (media keys, names), not config fields.
     [
         "password",
         "passwd",
         "secret",
         "token",
-        "api_key",
         "apikey",
         "credential",
         "cookie",
         "authorization",
+        "auth",
+        "key",
     ]
     .iter()
-    .any(|name| lower == *name)
-        || [
-            "_password",
-            "_passwd",
-            "_secret",
-            "_token",
-            "_api_key",
-            "_credential",
-            "_cookie",
-        ]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
+    .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn redact_string(text: &str) -> String {
-    if let Some(marker) = text.find("://") {
-        let start = text[..marker]
-            .rfind(char::is_whitespace)
-            .map_or(0, |index| index + 1);
-        let end = text[start..]
-            .find(char::is_whitespace)
-            .map_or(text.len(), |index| start + index);
-        let token = &text[start..end];
-        let rest = &token[marker - start + 3..];
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        // Keep the separator byte-for-byte; only the preceding token is redacted.
+        let token_end = chunk
+            .char_indices()
+            .next_back()
+            .filter(|(_, ch)| ch.is_whitespace())
+            .map_or(chunk.len(), |(index, _)| index);
+        out.push_str(&redact_token(&chunk[..token_end]));
+        out.push_str(&chunk[token_end..]);
+    }
+    out
+}
+
+fn redact_token(token: &str) -> String {
+    if let Some(marker) = token.find("://") {
+        let rest = &token[marker + 3..];
         let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let host = rest[..authority_end].rsplit('@').next().unwrap_or("");
         let tail = &rest[authority_end..];
         let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-        let clean = format!(
-            "{}://{}{}",
-            &token[..marker - start],
-            host,
-            &tail[..path_end]
-        );
-        return format!("{}{}{}", &text[..start], clean, &text[end..]);
+        return format!("{}://{}{}", &token[..marker], host, &tail[..path_end]);
     }
-    if text.starts_with("magnet:") {
+    if token.starts_with("magnet:") {
         return "magnet:".to_owned();
     }
-    if let Some(rest) = text.strip_prefix("\\\\") {
-        let end = rest.find(['\\', '/']).unwrap_or(rest.len());
-        if rest[..end].contains('@') {
-            return format!("\\\\{}", &rest[end..]);
+    for prefix in ["\\\\", "//"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            let end = rest.find(['\\', '/']).unwrap_or(rest.len());
+            if rest[..end].contains('@') {
+                let host = rest[..end].rsplit('@').next().unwrap_or("");
+                return format!("{prefix}{host}{}", &rest[end..]);
+            }
         }
     }
-    text.to_owned()
+    token.to_owned()
 }
 
 fn analyze(
@@ -1282,6 +1288,7 @@ mod tests {
             "https://alice:hunter2@secret.test/v.mp4?token=abc#frag",
             "magnet:?xt=urn:btih:secret",
             "\\\\alice:hunter2@server\\private\\clip.mkv",
+            "//alice:hunter2@server/share/clip.mkv",
             "plain.mkv",
         ] {
             let once = redact_string(raw);
@@ -1290,5 +1297,95 @@ mod tests {
             assert!(!once.contains("token="));
             assert!(!once.contains("btih:secret"));
         }
+    }
+
+    #[test]
+    fn every_whitespace_separated_credential_is_redacted() {
+        let raw = r"https://alice:hunter2@one.test/a.mp4?token=one magnet:?xt=urn:btih:secret&dn=movie \\bob:pw@server\private\clip.mkv //carol:pass@files.test/share/plain.mkv https://plain.test/public.mp4";
+        let clean = redact_string(raw);
+        assert_eq!(
+            clean,
+            r"https://one.test/a.mp4 magnet: \\server\private\clip.mkv //files.test/share/plain.mkv https://plain.test/public.mp4"
+        );
+        for needle in [
+            "hunter2",
+            "token=one",
+            "btih:secret",
+            "bob:pw",
+            "carol:pass",
+        ] {
+            assert!(!clean.contains(needle), "leaked {needle}");
+        }
+        assert_eq!(redact_string(&clean), clean);
+
+        // Separators survive byte-for-byte.
+        let spaced = "a  https://u:p@host.test/x\nb";
+        assert_eq!(redact_string(spaced), "a  https://host.test/x\nb");
+    }
+
+    #[test]
+    fn secret_key_spelling_variants_drop_the_whole_entry() {
+        let value = serde_json::json!({
+            "api-token": "leak-api-token",
+            "Access Token": "leak-access-token",
+            "auth_token": "leak-auth-token",
+            "AUTH": "leak-auth",
+            "api_key": "leak-api-key",
+            "secret-key": "leak-secret-key",
+            "COOKIE": "leak-cookie",
+            "x_PASSWORD": "leak-password",
+            "ytdlp_cookies_from_browser": "chrome",
+            "credential_key": "proxy-ref",
+            "nested": {"proxy-authorization": "leak-nested", "volume": 0.5},
+            "volume": 0.5,
+        });
+        let redacted = redacted_value(value);
+        let text = redacted.to_string();
+        for needle in [
+            "leak-api-token",
+            "leak-access-token",
+            "leak-auth-token",
+            "leak-auth",
+            "leak-api-key",
+            "leak-secret-key",
+            "leak-cookie",
+            "leak-password",
+            "leak-nested",
+            "api-token",
+            "Access Token",
+            "proxy-authorization",
+        ] {
+            assert!(!text.contains(needle), "bundle leaked {needle}");
+        }
+        assert_eq!(redacted["ytdlp_cookies_from_browser"], "chrome");
+        assert_eq!(redacted["credential_key"], "proxy-ref");
+        assert_eq!(redacted["nested"]["volume"], 0.5);
+    }
+
+    #[test]
+    fn multiple_urls_and_forward_slash_unc_are_redacted_in_a_bundle() {
+        let mut input = full_input();
+        let mut settings = settings(0.5);
+        settings.last_playlist = vec![
+            r"https://alice:hunter2@one.test/a.mp4?token=one".into(),
+            r"//bob:pw@server/share/clip.mkv".into(),
+            r"magnet:?xt=urn:btih:secret&dn=movie".into(),
+        ];
+        input.settings = Some(settings);
+
+        let text = export(&input).unwrap();
+        for needle in ["hunter2", "token=one", "bob:pw", "btih:secret", "dn=movie"] {
+            assert!(!text.contains(needle), "bundle leaked {needle}");
+        }
+        let value = parse_bundle(&text);
+        assert_eq!(
+            value["settings"]["last_playlist"][0],
+            "https://one.test/a.mp4"
+        );
+        assert_eq!(
+            value["settings"]["last_playlist"][1],
+            "//server/share/clip.mkv"
+        );
+        assert_eq!(value["settings"]["last_playlist"][2], "magnet:");
     }
 }

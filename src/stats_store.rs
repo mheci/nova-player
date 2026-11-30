@@ -550,6 +550,37 @@ mod tests {
     }
 
     #[test]
+    fn hostile_net_key_is_hashed_on_save_and_load_and_safe_hashes_are_idempotent() {
+        let temp = TempDir::new("hostile-net");
+        let store = FileStatsStore::with_dir(&temp.path);
+        let path = temp.path.join(STATS_FILE_NAME);
+        let hostile = "net:https://user:hunter2@secret.example.com/video?token=abc123#frag";
+        let clean = safe_key(hostile);
+
+        assert!(clean.starts_with("net:"));
+        assert_eq!(clean.len(), "net:".len() + 16);
+        assert!(!clean.contains("hunter2"));
+        assert!(!clean.contains("secret.example.com"));
+        assert_eq!(safe_key(&clean), clean, "an already-safe hash must survive");
+
+        store.save(&snapshot(hostile, 1, 100, 200)).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        for needle in ["hunter2", "token=abc123", "secret.example.com"] {
+            assert!(!json.contains(needle), "disk file leaked {needle}");
+        }
+        assert!(json.contains(&clean));
+
+        // The same hostile key arriving from disk is hashed before it is used.
+        fs::write(
+            &path,
+            serde_json::to_vec(&snapshot(hostile, 1, 100, 200)).unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.items[0].0, clean);
+    }
+
+    #[test]
     fn offers_are_throttled_and_shutdown_writes_the_latest() {
         let store = FakeStore::default();
         let mut persister = StatsPersister::with_config(store, FlushConfig { throttle_secs: 10 });
