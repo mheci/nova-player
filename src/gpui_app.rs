@@ -1398,7 +1398,8 @@ impl GpuiPlayer {
                             .text_size(px(11.5))
                             .text_color(rgb(MUTED))
                             .child(format!(
-                                "Nova Player 0.1.0  |  Native FFmpeg  |  {} mpv options stored\nTorrents stream through a local rqbit sidecar while they download.",
+                                "Nova Player {}  |  Native FFmpeg  |  {} mpv options stored\nTorrents stream through a local rqbit sidecar while they download.",
+                                env!("CARGO_PKG_VERSION"),
                                 crate::mpv_options::MPV_OPTIONS.len()
                             )),
                     ),

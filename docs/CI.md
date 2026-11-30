@@ -14,8 +14,9 @@ runs on `windows-latest`. All workflows use `actions/checkout@v4`,
 
 `CI` and `Package` use `contents: read`. `Release` uses `contents: write`
 because it creates or updates a GitHub Release. `Installer` is read-only and
-uploads its artifacts to the workflow run. `Release` and the manual workflows
-never cancel an in-progress build.
+uploads its artifacts to the workflow run. `Release` never cancels an
+in-progress publish (`cancel-in-progress: false`); the CI and manual debugging
+workflows do cancel superseded runs.
 
 ## ci.yml
 
@@ -30,23 +31,33 @@ Cargo registry, git checkouts and `target/` are cached, keyed on
 
 ## release.yml
 
-Triggered by a tag matching `v*`, or by `workflow_dispatch` with `tag`,
-`draft`, `prerelease` and `dry_run` inputs. The default manual run is a dry
-run.
+Triggered by a tag matching `v*`, or by `workflow_dispatch` with `bump`,
+`version`, `tag`, `draft`, `prerelease` and `dry_run` inputs. The default
+manual run is a dry run.
 
-1. **Identity** reads the version from `Cargo.toml`, derives the tag, rejects
-   `v0.1.1` against a `0.1.0` manifest, and allows `v0.1.0-*` pre-release
-   suffixes. The chosen tag/draft/pre-release state is written to step outputs.
+1. **Prepare version** reads `Cargo.toml`, applies an explicit `version` or a
+   `patch`/`minor`/`major` bump, updates `Cargo.toml` and `Cargo.lock`, derives
+   the tag, and rejects a tag that does not match the version. A bump uses
+   exactly `v<version>` and refuses to reuse an existing tag. On a tag push the
+   manifest version is the source of truth.
 2. **Verify** runs `cargo fmt --check`, `cargo check --locked --all-targets`,
    `cargo clippy --locked --all-targets -- -D warnings`,
-   `cargo test --locked` and `cargo test --locked --release`.
+   `cargo test --locked` and `cargo test --locked --release` against the bumped
+   tree.
 3. **Build** runs `tools\build-installer.ps1 -SkipTests`. That script fetches
    the pinned vendor tools, builds the release EXE, stages the portable ZIP and
    compiles the Inno Setup installer.
 4. **Checksums** writes `dist\SHA256SUMS.txt` for the Setup and ZIP.
 5. **Upload** stores Setup, ZIP and checksums as a 30-day workflow artifact.
-6. **Publish** (skipped in a dry run) creates the release with generated notes
-   or edits/uploads to an existing release with `--clobber`.
+6. **Commit/tag** (only for a non-dry bump) commits `Cargo.toml` and
+   `Cargo.lock`, creates the annotated tag, pushes the branch and tag, and
+   records the new commit SHA as the release target.
+7. **Publish** (skipped in a dry run) creates the release with generated notes
+   or edits/uploads to an existing release with `--clobber`, targeting the
+   recorded commit.
+
+A dry-run bump edits the files only in the runner, so the same version can be
+built again. A tag push does not edit files or commit.
 
 The Setup and portable ZIP are unsigned. Publishing does not sign, notarize or
 upload a source archive; SmartScreen caveats and third-party licensing are in
@@ -96,3 +107,9 @@ Inno Setup 6 and downloads the verified vendor tools on the first run.
   [INSTALLER.md](INSTALLER.md).
 - **Pre-release tags** must use a `vMAJOR.MINOR.PATCH-<suffix>` shape; they are
   automatically marked as pre-releases on a tag push.
+- **Direct-push protection** can block the one-click bump commit/tag. The
+  workflow needs permission to push the release commit and tag to the selected
+  branch; otherwise use a tag push or allow the release bot in the ruleset.
+- **One-click stable release** is `bump=patch|minor|major`, `dry_run=false`,
+  `draft=false`, `prerelease=false`; no local version edit, commit or tag is
+  required.

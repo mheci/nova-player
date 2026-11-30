@@ -7,7 +7,9 @@ archive does not contain these tools.
 
 The installer supports Windows 10 and 11 on x64-compatible systems. Mica still
 requires Windows 11 22H2 or newer. Inno Setup 6.3 or newer is required because the
-script uses the `x64compatible` architecture identifier.
+script uses the `x64compatible` architecture identifier. Tag-driven releases run
+this same script through `.github/workflows/release.yml`; see
+[RELEASE.md](RELEASE.md).
 
 ## Build
 

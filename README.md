@@ -109,19 +109,20 @@ publishing is automated from version tags.
 
 ## Releasing
 
-The `Release` workflow (`.github/workflows/release.yml`) runs on a `v*` tag. It
-verifies the source, builds the Setup and portable ZIP, writes
-`SHA256SUMS.txt`, and publishes a GitHub Release:
+A stable release can be cut entirely from GitHub Actions with no local build or
+tag:
 
-```powershell
-git tag v0.1.0
-git push origin v0.1.0
-```
+1. Open **Actions -> Release -> Run workflow**.
+2. Choose `bump`: `patch`, `minor` or `major` (or set an explicit `version`).
+3. Set `dry_run` **off** and `draft` **off**.
+4. Run it.
 
-The tag must match `Cargo.toml` (`v0.1.0` or a `v0.1.0-<suffix>` pre-release).
-Manual runs default to a dry run that builds and uploads artifacts without
-touching a release; uncheck `dry_run` to create a draft. See
-[docs/RELEASE.md](docs/RELEASE.md) and [docs/CI.md](docs/CI.md).
+The workflow edits `Cargo.toml` and `Cargo.lock`, verifies the source, builds
+and checksums the Setup and portable ZIP, commits `Release vX.Y.Z`, creates the
+tag, pushes both, and publishes the GitHub Release. A tag push (`v*`) runs the
+same verify/package/publish path; manual runs default to a safe dry run that
+does not commit, tag or publish. See [docs/RELEASE.md](docs/RELEASE.md) and
+[docs/CI.md](docs/CI.md).
 
 ## Controls
 
