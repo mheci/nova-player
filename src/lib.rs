@@ -13,6 +13,7 @@ pub mod association_apply;
 pub mod audio_device;
 pub mod audio_eq;
 pub mod audio_processing;
+pub mod autoplay_next;
 pub mod battery_policy;
 pub mod bookmarks;
 pub mod chapter_thumbnails;
