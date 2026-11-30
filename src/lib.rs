@@ -36,6 +36,7 @@ pub mod health_check;
 pub mod hls;
 pub mod jump_list;
 pub mod keymap;
+pub mod known_folders;
 pub mod library;
 pub mod library_backup;
 pub mod library_collections;
