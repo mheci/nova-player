@@ -141,6 +141,55 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// The seam callers use to obtain ffprobe JSON. Keeping it a trait lets the
+/// library worker be tested without spawning ffprobe.
+pub trait Prober: Send + Sync {
+    fn probe_json(&self, path: &Path, timeout: Duration) -> Result<String, ProbeError>;
+}
+
+/// Real, local-file-only prober. Remote sources are rejected so enrichment
+/// never reaches the network.
+pub struct FfprobeProber;
+
+impl Prober for FfprobeProber {
+    fn probe_json(&self, path: &Path, timeout: Duration) -> Result<String, ProbeError> {
+        probe_json(path, timeout)
+    }
+}
+
+/// Run ffprobe once for one local file and return its raw JSON, bounded by
+/// `timeout`. Metadata parsing is left to `media_tags`.
+pub fn probe_json(path: &Path, timeout: Duration) -> Result<String, ProbeError> {
+    let source = normalize_source(path)?;
+    if source.protocol.is_remote() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Unsupported,
+            "library probe-enrichment supports local files only",
+        ));
+    }
+    check_local_file(&source.path)?;
+    let description = format!("ffprobe for {}", source_display(&source.path));
+    let mut command = ffprobe_command();
+    command.arg(&source.path);
+    let out = run_output(command, &description, timeout)?;
+    if !out.status.success() {
+        return Err(ffprobe_failure(&out, &source.path, false));
+    }
+    let json = String::from_utf8(out.stdout).map_err(|_| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMetadata,
+            format!("ffprobe returned non-UTF-8 metadata for {description}"),
+        )
+    })?;
+    serde_json::from_str::<serde_json::Value>(&json).map_err(|error| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMetadata,
+            format!("ffprobe returned invalid metadata for {description}: {error}"),
+        )
+    })?;
+    Ok(json)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceProtocol {
     Local,
@@ -583,31 +632,11 @@ pub(crate) fn probe_checked_source(
     if source.protocol.is_http_family() {
         validate_http_headers(http_headers)?;
     } else if !remote {
-        let metadata = fs::metadata(path).map_err(|e| {
-            ProbeError::new(
-                ProbeErrorKind::Io,
-                format!("ffprobe cannot access media file {}: {e}", path.display()),
-            )
-        })?;
-        if !metadata.is_file() {
-            return Err(ProbeError::new(
-                ProbeErrorKind::Io,
-                format!("media path {} is not a regular file", path.display()),
-            ));
-        }
+        check_local_file(path)?;
     }
 
     let description = format!("ffprobe for {}", source_display(path));
-    let mut command = Command::new(ffprobe_path());
-    command.args([
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        "-show_chapters",
-    ]);
+    let mut command = ffprobe_command();
     if let Some(headers) = source.protocol.http_headers_arg(http_headers) {
         command.args(["-headers", &headers]);
     }
@@ -617,30 +646,7 @@ pub(crate) fn probe_checked_source(
     command.arg(path);
     let out = run_output(command, &description, source.probe_timeout())?;
     if !out.status.success() {
-        let stderr_text = String::from_utf8_lossy(&out.stderr);
-        let diagnostic = redact_urls_in_text(&stderr_text);
-        let detail = brief_detail(&diagnostic);
-        let kind = if remote {
-            classify_remote_failure(detail)
-        } else {
-            classify_local_failure(detail)
-        };
-        let hint = remote_error_hint(kind);
-        return Err(ProbeError::new(
-            kind,
-            if detail.is_empty() {
-                format!(
-                    "ffprobe could not read {} (exit status {}). {hint}",
-                    source_display(path),
-                    out.status
-                )
-            } else {
-                format!(
-                    "ffprobe could not read {}: {detail}. {hint}",
-                    source_display(path)
-                )
-            },
-        ));
+        return Err(ffprobe_failure(&out, path, remote));
     }
     let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).map_err(|e| {
         ProbeError::new(
@@ -654,6 +660,66 @@ pub(crate) fn probe_checked_source(
     let info = parse_probe(json);
     validate_streams(&info, path)?;
     Ok(info)
+}
+
+fn check_local_file(path: &Path) -> Result<(), ProbeError> {
+    let metadata = fs::metadata(path).map_err(|error| {
+        ProbeError::new(
+            ProbeErrorKind::Io,
+            format!(
+                "ffprobe cannot access media file {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Io,
+            format!("media path {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn ffprobe_command() -> Command {
+    let mut command = Command::new(ffprobe_path());
+    command.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-show_chapters",
+    ]);
+    command
+}
+
+fn ffprobe_failure(out: &Output, path: &Path, remote: bool) -> ProbeError {
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    let diagnostic = redact_urls_in_text(&stderr_text);
+    let detail = brief_detail(&diagnostic);
+    let kind = if remote {
+        classify_remote_failure(detail)
+    } else {
+        classify_local_failure(detail)
+    };
+    let hint = remote_error_hint(kind);
+    ProbeError::new(
+        kind,
+        if detail.is_empty() {
+            format!(
+                "ffprobe could not read {} (exit status {}). {hint}",
+                source_display(path),
+                out.status
+            )
+        } else {
+            format!(
+                "ffprobe could not read {}: {detail}. {hint}",
+                source_display(path)
+            )
+        },
+    )
 }
 
 fn classify_local_failure(detail: &str) -> ProbeErrorKind {

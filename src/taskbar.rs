@@ -183,10 +183,14 @@ impl TaskbarState {
             library_worker::Event::Progress { found, indexed } => {
                 Progress::ratio(*indexed as f64, *found as f64)
             }
-            library_worker::Event::ItemIndexed { .. } => return Self::default(),
-            library_worker::Event::Finished { .. } | library_worker::Event::Cancelled => {
-                Progress::None
+            library_worker::Event::ItemIndexed { .. }
+            | library_worker::Event::ItemEnriched { .. } => return Self::default(),
+            library_worker::Event::EnrichProgress { found, enriched } => {
+                Progress::ratio(*enriched as f64, *found as f64)
             }
+            library_worker::Event::Finished { .. }
+            | library_worker::Event::EnrichFinished { .. }
+            | library_worker::Event::Cancelled => Progress::None,
             library_worker::Event::Failed { .. } => Progress::Error,
         };
         let overlay = match event {
