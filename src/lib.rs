@@ -68,6 +68,7 @@ pub mod nfo_writer;
 pub mod osd;
 pub mod playback;
 pub mod playback_errors;
+pub mod playback_limits;
 pub mod playback_session;
 pub mod player;
 pub mod playlist_io;
