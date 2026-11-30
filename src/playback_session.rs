@@ -62,8 +62,13 @@ impl QueueItem {
     pub fn safe_key(&self) -> String {
         match self {
             QueueItem::Local(path) => path.to_string_lossy().into_owned(),
-            QueueItem::Net(url) if url.starts_with(NET_KEY_PREFIX) => url.clone(),
-            QueueItem::Net(url) => format!("{NET_KEY_PREFIX}{:016x}", fnv1a(&redact_net(url))),
+            QueueItem::Net(url) if is_safe_net_key(url) => url.clone(),
+            QueueItem::Net(url) => {
+                // A `net:` prefix alone is not proof of a hash: a hostile file
+                // can smuggle a raw URL (and its credentials) behind it.
+                let location = url.strip_prefix(NET_KEY_PREFIX).unwrap_or(url);
+                format!("{NET_KEY_PREFIX}{:016x}", fnv1a(&redact_net(location)))
+            }
         }
     }
 
@@ -91,6 +96,12 @@ fn redact_net(text: &str) -> String {
     let tail = &rest[authority_end..];
     let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
     format!("{}{}{}", &text[..scheme_end], host, &tail[..path_end])
+}
+
+/// Only a 16-hex-digit suffix is a safe, already-hashed network key.
+fn is_safe_net_key(text: &str) -> bool {
+    text.strip_prefix(NET_KEY_PREFIX)
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn fnv1a(text: &str) -> u64 {
