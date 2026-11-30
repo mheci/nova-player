@@ -14,6 +14,7 @@ pub mod library;
 pub mod library_db;
 pub mod library_group;
 pub mod library_scan;
+pub mod library_search;
 pub mod media_keys;
 pub mod media_tools;
 pub mod metadata;
