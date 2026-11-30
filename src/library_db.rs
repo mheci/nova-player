@@ -42,8 +42,14 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const SCHEMA_VERSION: i64 = 1;
-const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+const SCHEMA_VERSION: i64 = 2;
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+
+/// A file the indexer could not find on its latest scan stays in `items` so its
+/// watch state and manual matches survive a move or a temporarily unplugged disk.
+const SCHEMA_V2: &str = r#"
+ALTER TABLE items ADD COLUMN missing INTEGER NOT NULL DEFAULT 0 CHECK (missing IN (0, 1));
+"#;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sources (
@@ -287,6 +293,26 @@ impl LibraryDb {
             .connection
             .execute("DELETE FROM items WHERE id = ?1", params![id])?;
         Ok(changed != 0)
+    }
+
+    /// Flag an item as missing or present again instead of deleting it.
+    pub fn set_item_missing(&self, id: i64, missing: bool) -> Result<bool> {
+        let changed = self.connection.execute(
+            "UPDATE items SET missing = ?2, updated_at = unixepoch() WHERE id = ?1",
+            params![id, missing],
+        )?;
+        Ok(changed != 0)
+    }
+
+    pub fn is_item_missing(&self, id: i64) -> Result<Option<bool>> {
+        self.connection
+            .query_row(
+                "SELECT missing FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0).map(|value| value != 0),
+            )
+            .optional()
+            .map_err(Error::from)
     }
 
     pub fn save_watch_state(&self, item_id: i64, state: &WatchState) -> Result<()> {
