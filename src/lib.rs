@@ -48,6 +48,7 @@ pub mod subtitle_style;
 pub mod text_edit;
 pub mod torrent;
 pub mod track_model;
+pub mod ui_library;
 pub mod url_prompt;
 pub mod video_adjust;
 pub mod window_state;
