@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::audio_device::{self, AudioDeviceInfo, OutputDescriptor};
 use crate::command_palette::RECENT_LIMIT;
@@ -34,9 +35,19 @@ pub enum BackendKind {
     Mpv,
 }
 
+/// Schema version written by this build. Files without the field parse as 0
+/// and are upgraded by [`crate::settings_migration`] before the next save.
+pub const SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Version of the persisted shape; absent in legacy files (0).
+    #[serde(default)]
+    pub schema_version: u32,
+    /// Unknown and legacy keys, retained verbatim across load and save.
+    #[serde(flatten)]
+    pub extras: BTreeMap<String, Value>,
     // ---- backend
     pub backend: BackendKind,
     /// Explicit mpv.exe path; empty = auto-detect.
@@ -98,6 +109,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            schema_version: SCHEMA_VERSION,
+            extras: BTreeMap::new(),
             backend: BackendKind::Auto,
             mpv_path: String::new(),
             ytdlp_path: String::new(),
