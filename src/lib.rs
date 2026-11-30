@@ -78,6 +78,7 @@ pub mod playback;
 pub mod playback_errors;
 pub mod playback_limits;
 pub mod playback_session;
+pub mod playback_stats;
 pub mod player;
 pub mod playlist_io;
 pub mod playlist_pls;
