@@ -1350,6 +1350,7 @@ mod tests {
                     ..Default::default()
                 },
                 metadata_issue: None,
+                sidecars: Default::default(),
             },
             watched,
             Some(2_000_000_000),
@@ -1369,6 +1370,7 @@ mod tests {
                     ..Default::default()
                 },
                 metadata_issue: None,
+                sidecars: Default::default(),
             },
             false,
             None,
