@@ -84,6 +84,22 @@ fn base_id(name: &str) -> String {
     }
 }
 
+/// Validate a persisted device id. Nova ids are the lowercase name-derived
+/// slugs from [`discover`] (plus a duplicate suffix); control characters,
+/// whitespace, URLs and other secret-like values are rejected rather than stored.
+pub fn sanitize_device_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ID_CHARS + 8 {
+        return None;
+    }
+    let id: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    (id.len() == trimmed.len()).then_some(id)
+}
+
 /// Unfiltered device facts, as supplied by a [`DeviceSource`] or a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawAudioDevice {
@@ -375,6 +391,30 @@ mod tests {
         assert!(!clean.chars().any(char::is_control));
         assert!(!clean.contains('\u{202e}'));
         assert!(!clean.contains('\u{2066}'));
+    }
+
+    #[test]
+    fn sanitize_device_id_trims_and_rejects_unsafe_values() {
+        assert_eq!(
+            sanitize_device_id("  USB-Headset  ").as_deref(),
+            Some("usb-headset")
+        );
+        assert_eq!(
+            sanitize_device_id("speakers-2").as_deref(),
+            Some("speakers-2")
+        );
+        let too_long = "x".repeat(MAX_ID_CHARS + 9);
+        for bad in [
+            "",
+            "   ",
+            "a b",
+            "a/b",
+            "a\nb",
+            "https://alice:secret@example.test/?token=secret",
+            too_long.as_str(),
+        ] {
+            assert_eq!(sanitize_device_id(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

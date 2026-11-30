@@ -2616,6 +2616,10 @@ fn wait_child_bounded(
     }
 }
 
+/// Native audio always opens rodio's default sink. A persisted
+/// `Settings::audio_device_id` is resolved and mapped to mpv's `audio-device`
+/// option for the mpv backend, but this engine cannot open a device-specific
+/// sink; playback behaviour is intentionally unchanged here.
 fn spawn_audio_output() -> Result<Box<AudioOut>, String> {
     let stream = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| {
         format!("no audio output device is available ({e}); check Windows audio output or disable audio")
