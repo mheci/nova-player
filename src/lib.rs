@@ -2,17 +2,26 @@
 
 #![cfg(windows)]
 
+pub mod artwork;
+pub mod artwork_scan;
 pub mod ass;
+pub mod credentials;
 pub mod desktop_core;
 pub mod diag;
 pub mod engine;
 pub mod gpui_app;
 pub mod library;
+pub mod library_db;
 pub mod library_group;
+pub mod library_scan;
+pub mod media_keys;
 pub mod media_tools;
+pub mod metadata;
 pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
+pub mod net_rtsp;
+pub mod net_smb;
 pub mod net_upnp;
 pub mod net_webdav;
 pub mod playback;
@@ -21,6 +30,7 @@ pub mod probe;
 pub mod runtime;
 pub mod settings;
 pub mod settings_editor;
+pub mod single_instance;
 pub mod subs;
 pub mod torrent;
 pub mod ytdlp;

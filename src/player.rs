@@ -111,10 +111,10 @@ impl Playlist {
     }
 }
 
-/// Case-normalized identity for playlist dedup. On Windows, `components()` also folds
+/// Case-normalized identity for dedup and ordering. On Windows, `components()` also folds
 /// repeated separators, `.` segments and slash style; UNC/verbatim prefixes stay distinct
 /// but are compared case-insensitively.
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     #[cfg(windows)]
     {
         path.components()
