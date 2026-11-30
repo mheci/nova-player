@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_device::{self, AudioDeviceInfo, OutputDescriptor};
 use crate::command_palette::RECENT_LIMIT;
 use crate::engine::Engine;
 use crate::keymap::{Action, Binding, Keymap};
@@ -54,6 +55,10 @@ pub struct Settings {
     pub loop_file: bool,
     pub always_on_top: bool,
     pub preferred_audio_language: String,
+    /// Stable, sanitized id of the chosen output device. `None` = system
+    /// default. Only ids are stored: never names, paths or secrets.
+    #[serde(default)]
+    pub audio_device_id: Option<String>,
     pub preferred_subtitle_language: String,
     pub remember_position: bool,
     pub resume_positions: BTreeMap<String, f64>, // per-file resume points (seconds)
@@ -105,6 +110,7 @@ impl Default for Settings {
             loop_file: false,
             always_on_top: false,
             preferred_audio_language: String::new(),
+            audio_device_id: None,
             preferred_subtitle_language: String::new(),
             remember_position: true,
             resume_positions: BTreeMap::new(),
@@ -127,6 +133,16 @@ impl Default for Settings {
             recent_files: Vec::new(),
         }
     }
+}
+
+/// Outcome of resolving the persisted device choice against a device list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceResolution<'a> {
+    /// Selected output, or `None` when the list is empty (system default).
+    pub device: Option<&'a AudioDeviceInfo>,
+    /// Set when a saved id was present but no longer matches any device.
+    /// Callers should surface it; resolution itself still falls back.
+    pub warning: Option<String>,
 }
 
 impl Settings {
@@ -206,6 +222,7 @@ impl Settings {
     }
 
     fn sanitize(&mut self) {
+        self.sanitize_audio_device();
         self.sanitize_keyboard_overrides();
         self.sanitize_recents();
         self.resume_positions
@@ -230,6 +247,20 @@ impl Settings {
         }
         self.last_playlist = saved;
         self.last_playlist_index = saved_index;
+    }
+
+    /// Trim and validate the saved id; empty or unsafe values clear the choice.
+    fn sanitize_audio_device(&mut self) {
+        let Some(raw) = self.audio_device_id.take() else {
+            return;
+        };
+        if raw.trim().is_empty() {
+            return;
+        }
+        match audio_device::sanitize_device_id(&raw) {
+            Some(id) => self.audio_device_id = Some(id),
+            None => crate::diag::warn("ignoring an invalid saved audio device id"),
+        }
     }
 
     /// Keep only valid, canonical chords; unknown actions and bad chords are
@@ -351,6 +382,43 @@ impl Settings {
             let _ = fs::remove_file(&tmp);
         }
         result
+    }
+
+    /// Resolve the saved id, falling back to the system default and then the
+    /// most preferred device. A stale id reports a warning instead of failing.
+    pub fn resolve_audio_device<'a>(
+        &self,
+        devices: &'a [AudioDeviceInfo],
+    ) -> AudioDeviceResolution<'a> {
+        let saved = self.audio_device_id.as_deref();
+        let device = audio_device::select_device(devices, saved);
+        let warning = saved
+            .filter(|id| !id.is_empty() && !devices.iter().any(|d| d.id.as_str() == *id))
+            .map(|id| {
+                format!(
+                    "saved audio device '{id}' is no longer available; using the system default"
+                )
+            });
+        AudioDeviceResolution { device, warning }
+    }
+
+    /// Persist a device id after trimming/validation. Invalid or empty input
+    /// clears the choice (`None` = system default); returns true when saved.
+    pub fn set_audio_device(&mut self, id: &str) -> bool {
+        self.audio_device_id = audio_device::sanitize_device_id(id);
+        self.audio_device_id.is_some()
+    }
+
+    /// Map an engine-facing output choice to mpv's `audio-device` option. mpv
+    /// exposes both the option (`--audio-device=<id>` at launch) and the
+    /// `audio-device` property, so no custom launch argument is needed. A
+    /// system-default choice emits nothing. The native engine ignores this:
+    /// rodio opens only the default sink, and playback there is unchanged.
+    pub fn mpv_audio_device_option(descriptor: &OutputDescriptor) -> Option<(String, String)> {
+        descriptor
+            .device_id
+            .as_ref()
+            .map(|id| ("audio-device".to_owned(), id.clone()))
     }
 
     /// Apply everything the Rust engine supports. `mpv.*` keys without an engine
@@ -482,6 +550,7 @@ fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+    use crate::audio_device::{self, AudioDeviceInfo, AudioDeviceKind, OutputDescriptor};
     use crate::command_palette::RECENT_LIMIT;
     use crate::keymap::{Action, Modifiers};
     use crate::update_notification::{NotificationPolicy, PersistedUpdateState, UpdateNotifier};
@@ -500,6 +569,17 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn device(id: &str, name: &str, is_default: bool, kind: AudioDeviceKind) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+            kind,
+            channels: None,
+            sample_rates: Vec::new(),
+        }
     }
 
     #[test]
@@ -922,5 +1002,172 @@ mod tests {
             partial.update_notifications,
             PersistedUpdateState::default()
         );
+    }
+
+    #[test]
+    fn audio_device_id_round_trips_and_defaults_to_system_default() {
+        assert_eq!(Settings::default().audio_device_id, None);
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.audio_device_id, None);
+
+        let settings = Settings {
+            audio_device_id: Some("headphones".into()),
+            ..Settings::default()
+        };
+        let dir = temp_dir("audio-device-roundtrip");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.audio_device_id.as_deref(), Some("headphones"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["audio_device_id"], "headphones");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_audio_device_trims_validates_and_clears() {
+        let mut settings = Settings::default();
+        assert!(settings.set_audio_device("  Speakers-2  "));
+        assert_eq!(settings.audio_device_id.as_deref(), Some("speakers-2"));
+        assert!(settings.set_audio_device("headphones"));
+        assert_eq!(settings.audio_device_id.as_deref(), Some("headphones"));
+        for bad in ["", "   ", "a b", "https://alice:secret@example.test"] {
+            assert!(!settings.set_audio_device(bad), "{bad:?}");
+            assert_eq!(settings.audio_device_id, None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn missing_saved_device_falls_back_and_reports_a_warning() {
+        let devices = vec![
+            device("speakers", "Speakers", false, AudioDeviceKind::Speakers),
+            device(
+                "headphones",
+                "Headphones",
+                true,
+                AudioDeviceKind::Headphones,
+            ),
+        ];
+        let stale = Settings {
+            audio_device_id: Some("usb".into()),
+            ..Settings::default()
+        };
+        let resolved = stale.resolve_audio_device(&devices);
+        assert_eq!(resolved.device.map(|d| d.id.as_str()), Some("headphones"));
+        assert!(resolved
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("usb")));
+
+        let saved = Settings {
+            audio_device_id: Some("speakers".into()),
+            ..Settings::default()
+        };
+        let resolved = saved.resolve_audio_device(&devices);
+        assert_eq!(resolved.device.map(|d| d.id.as_str()), Some("speakers"));
+        assert_eq!(resolved.warning, None);
+
+        let empty: Vec<AudioDeviceInfo> = Vec::new();
+        let resolved = stale.resolve_audio_device(&empty);
+        assert_eq!(resolved.device, None);
+        assert!(resolved.warning.is_some());
+    }
+
+    #[test]
+    fn changed_default_follows_the_fallback_when_saved_device_is_gone() {
+        let settings = Settings {
+            audio_device_id: Some("gone".into()),
+            ..Settings::default()
+        };
+        let before = vec![
+            device("a", "Speakers", true, AudioDeviceKind::Speakers),
+            device("b", "Headphones", false, AudioDeviceKind::Headphones),
+        ];
+        assert_eq!(
+            settings.resolve_audio_device(&before).device.unwrap().id,
+            "a"
+        );
+        let after = vec![
+            device("a", "Speakers", false, AudioDeviceKind::Speakers),
+            device("b", "Headphones", true, AudioDeviceKind::Headphones),
+        ];
+        assert_eq!(
+            settings.resolve_audio_device(&after).device.unwrap().id,
+            "b"
+        );
+    }
+
+    #[test]
+    fn invalid_and_blank_audio_device_ids_are_cleared_on_load() {
+        let dir = temp_dir("bad-audio-device");
+        let path = dir.join("settings.json");
+        for raw in [
+            "",
+            "   ",
+            "bad id",
+            "a/b",
+            "https://alice:secret@example.test/?token=secret",
+            "a\u{202e}b",
+        ] {
+            let json = format!(
+                "{{\"audio_device_id\":{}}}",
+                serde_json::to_string(raw).unwrap()
+            );
+            fs::write(&path, json).unwrap();
+            let loaded = Settings::load_from(&path);
+            assert_eq!(loaded.audio_device_id, None, "{raw:?}");
+        }
+        fs::write(&path, r#"{"audio_device_id":null}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).audio_device_id, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audio_device_id_never_serializes_secrets() {
+        let settings = Settings {
+            audio_device_id: Some("https://alice:top-secret@example.test/?token=secret".into()),
+            ..Settings::default()
+        };
+        let dir = temp_dir("audio-device-secrets");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        for needle in ["alice", "top-secret", "example.test", "token=secret"] {
+            assert!(!saved.contains(needle), "settings leaked {needle}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mpv_audio_device_option_maps_descriptor_to_launch_arg() {
+        let descriptor = OutputDescriptor {
+            device_id: Some("usb-headset".into()),
+            name: "USB Headset".into(),
+            sample_rate: Some(48_000),
+            channels: Some(2),
+        };
+        let (name, value) = Settings::mpv_audio_device_option(&descriptor).unwrap();
+        assert_eq!(name, "audio-device");
+        assert_eq!(value, "usb-headset");
+        assert_eq!(format!("--{name}={value}"), "--audio-device=usb-headset");
+
+        let devices = vec![device(
+            "speakers",
+            "Speakers",
+            true,
+            AudioDeviceKind::Speakers,
+        )];
+        let chosen = audio_device::output_descriptor(&devices, Some("speakers"));
+        assert_eq!(
+            Settings::mpv_audio_device_option(&chosen),
+            Some(("audio-device".into(), "speakers".into()))
+        );
+
+        let system_default = OutputDescriptor {
+            device_id: None,
+            ..descriptor
+        };
+        assert_eq!(Settings::mpv_audio_device_option(&system_default), None);
     }
 }
