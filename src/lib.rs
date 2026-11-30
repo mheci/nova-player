@@ -17,6 +17,7 @@ pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
 pub mod net_rtsp;
+pub mod net_smb;
 pub mod net_upnp;
 pub mod net_webdav;
 pub mod playback;
