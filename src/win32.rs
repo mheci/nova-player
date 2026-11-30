@@ -18,18 +18,23 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, COPYDATASTRUCT,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    VK_DOWN, VK_F11, VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_STOP, VK_RIGHT, VK_UP, VK_VOLUME_MUTE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, GetClassNameW,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, IsZoomed, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WM_SETICON,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_COPYDATA, WM_NCHITTEST, WM_SETICON,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
@@ -438,4 +443,74 @@ pub fn move_window_to(hwnd: HWND, x: f32, y: f32) {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
+}
+
+/// Deliver a `NOVA-OPEN/1` handoff to the main HWND. The message bridge listens
+/// for `WM_COPYDATA` with this tag; `single_instance::send_payload` uses its own
+/// registered message and is kept only for compatibility with older receivers.
+pub fn send_open_handoff(hwnd: HWND, wire: &[u8]) -> Result<(), String> {
+    if wire.is_empty() || wire.len() > crate::desktop_core::MAX_HANDOFF_BYTES + 4 {
+        return Err("open handoff payload has an invalid size".into());
+    }
+    let mut data = COPYDATASTRUCT {
+        dwData: crate::win32_message::COPYDATA_TAG_OPEN,
+        cbData: wire.len() as u32,
+        lpData: wire.as_ptr() as *mut core::ffi::c_void,
+    };
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            None,
+            Some(LPARAM(&mut data as *mut COPYDATASTRUCT as isize)),
+        );
+    }
+    Ok(())
+}
+
+/// RAII owner of Nova's global media hotkeys: every successfully registered id
+/// is unregistered when the view drops.
+pub struct MediaHotkeys {
+    hwnd: HWND,
+    ids: Vec<i32>,
+}
+
+impl Drop for MediaHotkeys {
+    fn drop(&mut self) {
+        unsafe {
+            for id in &self.ids {
+                let _ = UnregisterHotKey(Some(self.hwnd), *id);
+            }
+        }
+    }
+}
+
+/// Register Ctrl+Alt media hotkeys. Failures are logged individually and never
+/// stop startup: another app may already own a combination.
+pub fn register_media_hotkeys(hwnd: HWND) -> MediaHotkeys {
+    use crate::media_keys::MediaHotkey;
+    let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
+    let bindings: [(MediaHotkey, u16); 10] = [
+        (MediaHotkey::PlayPause, VK_MEDIA_PLAY_PAUSE.0),
+        (MediaHotkey::Stop, VK_MEDIA_STOP.0),
+        (MediaHotkey::Next, VK_MEDIA_NEXT_TRACK.0),
+        (MediaHotkey::Previous, VK_MEDIA_PREV_TRACK.0),
+        (MediaHotkey::SeekForward, VK_RIGHT.0),
+        (MediaHotkey::SeekBack, VK_LEFT.0),
+        (MediaHotkey::VolumeUp, VK_UP.0),
+        (MediaHotkey::VolumeDown, VK_DOWN.0),
+        (MediaHotkey::Mute, VK_VOLUME_MUTE.0),
+        (MediaHotkey::Fullscreen, VK_F11.0),
+    ];
+    let mut ids = Vec::new();
+    for (hotkey, key) in bindings {
+        match unsafe { RegisterHotKey(Some(hwnd), hotkey.id(), mods, key as u32) } {
+            Ok(()) => ids.push(hotkey.id()),
+            Err(err) => crate::diag::warn(format_args!(
+                "could not register media hotkey {:?}: {err}",
+                hotkey
+            )),
+        }
+    }
+    MediaHotkeys { hwnd, ids }
 }
