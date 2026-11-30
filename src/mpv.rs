@@ -22,7 +22,8 @@ use windows::Win32::Foundation::HWND;
 use crate::probe;
 
 /// Options owned by Nova's embedding/control layer; user values must not override them.
-const RESERVED: &[&str] = &[
+/// Shared with the settings editor so validation and launch agree on one list.
+pub const RESERVED: &[&str] = &[
     "wid",
     "input-ipc-server",
     "input-terminal",
