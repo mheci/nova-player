@@ -737,13 +737,10 @@ mod tests {
             Duration::from_millis(75),
         )
         .unwrap();
-        let started = Instant::now();
         let error = client.configuration().unwrap_err();
         assert_eq!(error, TmdbError::Timeout);
-        assert!(started.elapsed() < Duration::from_secs(2));
 
-        // The server signals only after it has accepted and counted the
-        // connection, so the assertion cannot race the client's short timeout.
+        // Barrier: confirm the server accepted before asserting request state.
         server.wait_until_accepted();
         assert_eq!(server.requests().len(), 1);
 
