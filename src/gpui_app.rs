@@ -18,13 +18,17 @@ use image::Frame;
 use smallvec::SmallVec;
 use windows::Win32::Foundation::HWND;
 
+use crate::desktop_core::{self, OpenRequest};
 use crate::engine::VideoFrame;
+use crate::media_keys::MediaCommand;
 use crate::mpv::{MpvChapter, MpvTrack};
 use crate::playback::{self, Playback, Resolved};
 use crate::player;
 use crate::settings::{BackendKind, Settings};
+use crate::single_instance::{self, Instance};
 use crate::subs;
 use crate::torrent::{self, TorrentServer, TorrentStream};
+use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
 
 const SURFACE: u32 = 0x151518;
 const BORDER: u32 = 0x2a2a32;
@@ -89,6 +93,58 @@ struct PendingOpen {
     title: String,
 }
 
+/// HWND-free routing decision for one Win32 message. `apply_shell_route` is the
+/// only part that touches player state, so this enum is unit-testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellRoute {
+    OpenRequests(Vec<OpenRequest>),
+    OpenPaths(Vec<PathBuf>),
+    Media(MediaAction),
+}
+
+/// A repeated discrete command within 250 ms is a held key, not a new press.
+fn is_repeat_action(
+    last: Option<(MediaAction, Instant)>,
+    action: MediaAction,
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(last, at)| {
+        last == action && now.duration_since(at) < Duration::from_millis(250)
+    })
+}
+
+fn route_shell_message(message: WindowMessage) -> Option<ShellRoute> {
+    match message {
+        WindowMessage::Open(requests) if !requests.is_empty() => {
+            Some(ShellRoute::OpenRequests(requests))
+        }
+        WindowMessage::DropFiles(paths) if !paths.is_empty() => Some(ShellRoute::OpenPaths(paths)),
+        WindowMessage::Media(action) => Some(ShellRoute::Media(action)),
+        // Empty handoffs/drops carry no actionable command.
+        _ => None,
+    }
+}
+
+/// Resolve parsed startup/handoff requests into the queue entries the player
+/// already understands. Directories expand through the existing playlist
+/// helper; a failed directory read is logged and skipped.
+fn open_requests_to_paths(requests: &[OpenRequest]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for request in requests {
+        match request {
+            OpenRequest::Directory(folder) => {
+                let mut playlist = player::Playlist::default();
+                match playlist.add_folder(folder) {
+                    Ok(_) => paths.extend(std::mem::take(&mut playlist.items)),
+                    Err(err) => crate::diag::warn(err),
+                }
+            }
+            other => paths.extend(desktop_core::expand(other)),
+        }
+    }
+    paths
+}
+
 pub struct GpuiPlayer {
     playback: Option<Playback>,
     /// The decoded source (resolved stream URL for magnets), not the queue key.
@@ -130,6 +186,9 @@ pub struct GpuiPlayer {
     last_mpv_sync: Instant,
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
+    message_bridge: Option<MessageBridge>,
+    media_hotkeys: Option<crate::win32::MediaHotkeys>,
+    last_media_action: Option<(MediaAction, Instant)>,
 }
 
 impl Focusable for GpuiPlayer {
@@ -180,31 +239,27 @@ impl GpuiPlayer {
             last_mpv_sync: Instant::now(),
             ab_loop_a: None,
             ab_loop_b: None,
+            message_bridge: None,
+            media_hotkeys: None,
+            last_media_action: None,
         };
         // The platform window already exists when the root view is built, so
         // the overlay owner is available before the first media open.
         this.hwnd = crate::win32::find_main_window();
-        // Command-line and Explorer "Open with" arguments: expand local M3U
-        // playlists, keep magnets and URLs, and treat unreadable playlists as
-        // media (a local HLS .m3u8 is a stream, not a queue).
-        let mut queue = Vec::new();
-        for arg in std::env::args().skip(1) {
-            let path = PathBuf::from(&arg);
-            if path.is_file() && player::is_playlist(&path) {
-                match player::parse_m3u(&path) {
-                    Ok(items) => queue.extend(items),
-                    Err(_) => queue.push(path),
-                }
-            } else {
-                queue.push(path);
+        // Command-line and Explorer "Open with" arguments go through the same
+        // validated conversion as single-instance handoffs and drag/drop.
+        let requests = desktop_core::parse_argv(std::env::args().skip(1)).ok();
+        let queue = requests
+            .as_deref()
+            .map(open_requests_to_paths)
+            .unwrap_or_default();
+        if queue.is_empty() {
+            if let Err(err) = desktop_core::parse_argv(std::env::args().skip(1)) {
+                crate::diag::warn(format_args!("startup open arguments ignored: {err}"));
             }
-        }
-        if !queue.is_empty() {
-            this.playlist = queue;
-            this.playlist_index = 0;
-            this.open_playlist_item(0);
-        } else {
             this.restore_session();
+        } else {
+            this.start_queue(queue);
         }
         this
     }
@@ -238,6 +293,115 @@ impl GpuiPlayer {
         self.remember_current();
         self.cancel_torrent_fetch();
         self.play_playlist_item(index);
+    }
+
+    /// Replace the queue with already-resolved entries and open the first one.
+    fn start_queue(&mut self, paths: Vec<PathBuf>) {
+        // Expand local M3U playlists here; unreadable ones are opened as media
+        // (a local HLS .m3u8 is a stream, not a queue).
+        let mut queue = Vec::new();
+        for path in paths {
+            if path.is_file() && player::is_playlist(&path) {
+                match player::parse_m3u(&path) {
+                    Ok(items) => queue.extend(items),
+                    Err(_) => queue.push(path),
+                }
+            } else {
+                queue.push(path);
+            }
+        }
+        if queue.is_empty() {
+            self.restore_session();
+            return;
+        }
+        self.playlist = queue;
+        self.playlist_index = 0;
+        self.open_playlist_item(0);
+    }
+
+    /// Drain the Win32 bridge without holding an immutable borrow of `self`
+    /// while dispatching actions that need `&mut self`.
+    fn drain_shell_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut messages = Vec::new();
+        if let Some(bridge) = &self.message_bridge {
+            while let Ok(message) = bridge.receiver().try_recv() {
+                messages.push(message);
+            }
+        }
+        for message in messages {
+            if let Some(route) = route_shell_message(message) {
+                self.apply_shell_route(route, window, cx);
+            }
+        }
+    }
+
+    fn apply_shell_route(
+        &mut self,
+        route: ShellRoute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match route {
+            ShellRoute::OpenRequests(requests) => {
+                self.start_queue(open_requests_to_paths(&requests))
+            }
+            ShellRoute::OpenPaths(paths) => self.start_queue(paths),
+            ShellRoute::Media(action) => self.dispatch_media_action(action, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn dispatch_media_action(
+        &mut self,
+        action: MediaAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = match action {
+            MediaAction::Hotkey(id) => MediaCommand::from_hotkey_id(id),
+            MediaAction::PlayPause | MediaAction::Play | MediaAction::Pause => {
+                Some(MediaCommand::PlayPause)
+            }
+            MediaAction::Stop => Some(MediaCommand::Stop),
+            MediaAction::Next => Some(MediaCommand::Next),
+            MediaAction::Previous => Some(MediaCommand::Previous),
+            MediaAction::VolumeUp => Some(MediaCommand::VolumeUp),
+            MediaAction::VolumeDown => Some(MediaCommand::VolumeDown),
+            MediaAction::Mute => Some(MediaCommand::Mute),
+        };
+        let Some(command) = command else {
+            return;
+        };
+        // Held keys repeat; toggles/discrete skips must fire once per press.
+        let now = Instant::now();
+        let is_repeat = is_repeat_action(self.last_media_action, action, now);
+        self.last_media_action = Some((action, now));
+        if !command.should_dispatch(is_repeat) {
+            return;
+        }
+        match command {
+            MediaCommand::PlayPause => match action {
+                MediaAction::Play if !self.paused => {}
+                MediaAction::Pause if self.paused => {}
+                _ => self.toggle_play(cx),
+            },
+            MediaCommand::Stop => self.stop_playback(cx),
+            MediaCommand::Next => self.next_media(cx),
+            MediaCommand::Previous => self.prev_media(cx),
+            MediaCommand::SeekForward => self.seek_by(5.0, cx),
+            MediaCommand::SeekBack => self.seek_by(-5.0, cx),
+            MediaCommand::VolumeUp => self.set_volume(0.05, cx),
+            MediaCommand::VolumeDown => self.set_volume(-0.05, cx),
+            MediaCommand::Mute => self.toggle_mute(cx),
+            MediaCommand::Fullscreen => window.toggle_fullscreen(),
+        }
+    }
+
+    fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.remember_current();
+        self.close_playback();
+        self.paused = true;
+        cx.notify();
     }
 
     fn cancel_torrent_fetch(&mut self) {
@@ -2814,6 +2978,27 @@ impl Render for GpuiPlayer {
                 }
             }
         }
+        // `new()` may have found the HWND already, so install independently of
+        // the chrome path above.
+        if let Some(hwnd) = self.hwnd {
+            if self.message_bridge.is_none() {
+                match MessageBridge::install(hwnd) {
+                    Ok(bridge) => {
+                        self.message_bridge = Some(bridge);
+                        self.media_hotkeys = Some(crate::win32::register_media_hotkeys(hwnd));
+                    }
+                    Err(err) => crate::diag::error(format_args!(
+                        "could not install the window message bridge: {err}"
+                    )),
+                }
+            }
+        }
+        self.drain_shell_messages(window, cx);
+        // WndProc messages do not wake GPUI by themselves; keep a frame pending
+        // so bridge events are picked up even while playback is paused.
+        if self.message_bridge.is_some() {
+            window.request_animation_frame();
+        }
         // A first-render command-line open may have waited for the HWND.
         if self.hwnd.is_some() {
             if let Some(pending) = self.pending_open.take() {
@@ -3061,10 +3246,49 @@ impl Render for GpuiPlayer {
 }
 
 pub fn run() {
-    crate::runtime::prepend_bundled_tools_to_path();
     crate::diag::init();
+    crate::runtime::prepend_bundled_tools_to_path();
+
+    // The mutex guard is captured by the 'static run closure and stays alive
+    // until the application exits. Hand off this process's argv to the live
+    // window instead of starting a second player.
+    let guard = match single_instance::acquire("nova-player") {
+        Ok(Instance::AlreadyRunning { window }) => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            match desktop_core::parse_argv(&args) {
+                Ok(requests) => match desktop_core::encode_handoff(&requests) {
+                    Ok(wire) => {
+                        // Legacy registered-message path (kept for older
+                        // receivers) plus the WM_COPYDATA path our bridge reads.
+                        if let Err(err) =
+                            single_instance::send_payload(window, &String::from_utf8_lossy(&wire))
+                        {
+                            crate::diag::warn(format_args!(
+                                "single-instance handoff send: {err:?}"
+                            ));
+                        }
+                        if let Err(err) = crate::win32::send_open_handoff(window, &wire) {
+                            crate::diag::warn(format_args!("open handoff failed: {err}"));
+                        }
+                    }
+                    Err(err) => crate::diag::warn(format_args!("open handoff encode: {err}")),
+                },
+                Err(err) => crate::diag::warn(format_args!("startup argv: {err}")),
+            }
+            return;
+        }
+        Ok(Instance::First(guard)) => Some(guard),
+        Err(err) => {
+            crate::diag::warn(format_args!(
+                "single-instance check failed, continuing as primary: {err}"
+            ));
+            None
+        }
+    };
+
     let mut settings = Settings::load();
     Application::new().run(move |cx: &mut App| {
+        let _instance_guard = guard;
         let geometry = settings
             .window_geometry
             .filter(|[_, _, w, h]| *w >= 640 && *h >= 400)
@@ -3170,5 +3394,71 @@ mod menu_tests {
             hover_switch(Some(MenuId::View), MenuId::Help),
             Some(MenuId::Help)
         );
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn window_messages_route_to_player_actions() {
+        let requests = desktop_core::parse_argv([r"C:\Media\clip.mkv"]).unwrap();
+        assert_eq!(
+            route_shell_message(WindowMessage::Open(requests.clone())),
+            Some(ShellRoute::OpenRequests(requests))
+        );
+        assert_eq!(
+            route_shell_message(WindowMessage::DropFiles(vec![PathBuf::from("a.mp4")])),
+            Some(ShellRoute::OpenPaths(vec![PathBuf::from("a.mp4")]))
+        );
+        assert_eq!(
+            route_shell_message(WindowMessage::Media(MediaAction::Next)),
+            Some(ShellRoute::Media(MediaAction::Next))
+        );
+        assert_eq!(route_shell_message(WindowMessage::Open(vec![])), None);
+        assert_eq!(route_shell_message(WindowMessage::DropFiles(vec![])), None);
+    }
+
+    #[test]
+    fn open_requests_convert_to_existing_queue_entries() {
+        let requests = desktop_core::parse_argv([
+            r"C:\Media\clip.mkv",
+            "magnet:?xt=urn:btih:abc",
+            "https://example.test/v.mp4",
+        ])
+        .unwrap();
+        assert_eq!(
+            open_requests_to_paths(&requests),
+            vec![
+                PathBuf::from(r"C:\Media\clip.mkv"),
+                PathBuf::from("magnet:?xt=urn:btih:abc"),
+                PathBuf::from("https://example.test/v.mp4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_discrete_media_actions_are_gated() {
+        let now = Instant::now();
+        let action = MediaAction::PlayPause;
+        assert!(!is_repeat_action(None, action, now));
+        assert!(is_repeat_action(
+            Some((action, now - Duration::from_millis(50))),
+            action,
+            now
+        ));
+        assert!(!is_repeat_action(
+            Some((action, now - Duration::from_millis(400))),
+            action,
+            now
+        ));
+        // A different command is always a fresh press.
+        assert!(!is_repeat_action(
+            Some((MediaAction::Next, now)),
+            action,
+            now
+        ));
     }
 }
