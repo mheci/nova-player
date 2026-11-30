@@ -19,12 +19,14 @@ use image::Frame;
 use smallvec::SmallVec;
 use windows::Win32::Foundation::HWND;
 
+use crate::bookmarks::BookmarkStore;
 use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::credentials::CredentialStore;
 use crate::desktop_core::{self, OpenRequest};
 use crate::engine::{TrackSelection, VideoFrame};
 use crate::keymap::Action as KeymapAction;
 use crate::library::{self, LocalMetadata, MediaKind};
+use crate::library_collections::CollectionLibrary;
 use crate::library_sources::{SourceDraft, SourceList};
 use crate::library_ui::BrowserItem;
 use crate::library_worker::{
@@ -47,6 +49,7 @@ use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
 use crate::single_instance::{self, Instance};
+use crate::smart_playlists::{self, SmartItem, SmartPlaylist, WatchMetadata};
 use crate::smtc::Smtc;
 use crate::subs;
 use crate::subtitle_service::{self, Candidate};
@@ -55,18 +58,34 @@ use crate::torrent::{self, TorrentServer, TorrentStream};
 use crate::track_model::SubtitleChoice;
 use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
 use crate::ui_ass::{self, AssOverlay};
+use crate::ui_auth::{AuthEvent, AuthPromptView};
+use crate::ui_bookmarks::{BookmarksEvent, BookmarksView};
+use crate::ui_collections::{CollectionsEvent, CollectionsView};
 use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
 use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
 use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
+use crate::ui_first_run::{FirstRunEvent, FirstRunView};
+use crate::ui_health::{HealthEvent, HealthView};
+use crate::ui_keybindings::{KeybindingEvent, KeybindingsView};
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_library_sources::{SourceEvent, SourceListView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
 use crate::ui_metadata_edit::{MetadataEditEvent, MetadataEditView};
+use crate::ui_mini::{MiniEvent, MiniView};
 use crate::ui_osd::OsdView;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
+use crate::ui_playlist_save::{
+    PlaylistDialogMode, PlaylistFormat, PlaylistSaveEvent, PlaylistSaveView,
+};
 use crate::ui_provider_config::{ProviderConfigView, ProviderEvent};
 use crate::ui_settings::{SettingsEvent, SettingsView};
+use crate::ui_smart_rules::{PreviewCounts, SmartRuleEvent, SmartRulesView};
+use crate::ui_smb_browser::{SmbBrowserEvent, SmbBrowserView};
+use crate::ui_subtitle_search::{SubtitleSearchEvent, SubtitleSearchView};
+use crate::ui_subtitle_sync::{SubtitleSyncEvent, SubtitleSyncView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView};
+use crate::ui_update_banner::{UpdateBannerEvent, UpdateBannerView};
+use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
 use crate::video_adjust::MpvAdjustments;
 use crate::watch_state_ui::WatchEntry;
 use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
@@ -262,6 +281,14 @@ fn persisted_source_paths(list: &SourceList) -> Vec<PathBuf> {
         .filter(|source| source.enabled)
         .map(|source| source.path.clone())
         .collect()
+}
+
+fn preview_counts(preview: &smart_playlists::Preview) -> PreviewCounts {
+    PreviewCounts {
+        total: preview.total,
+        matched: preview.matched,
+        returned: preview.returned,
+    }
 }
 
 /// Translate the sanitised editor plan into the sidecar model. Kept pure so the
@@ -465,6 +492,36 @@ pub struct GpuiPlayer {
     provider_view: Entity<ProviderConfigView>,
     provider_config: ProviderConfig,
     show_providers: bool,
+    collections_view: Entity<CollectionsView>,
+    collection_library: CollectionLibrary,
+    show_collections: bool,
+    smart_rules_view: Entity<SmartRulesView>,
+    show_smart_rules: bool,
+    bookmarks_view: Entity<BookmarksView>,
+    bookmark_store: BookmarkStore,
+    show_bookmarks: bool,
+    subtitle_sync_view: Entity<SubtitleSyncView>,
+    show_subtitle_sync: bool,
+    subtitle_search_view: Entity<SubtitleSearchView>,
+    show_subtitle_search: bool,
+    smb_browser_view: Entity<SmbBrowserView>,
+    show_smb_browser: bool,
+    upnp_browser_view: Entity<UpnpBrowserView>,
+    show_upnp_browser: bool,
+    playlist_save_view: Entity<PlaylistSaveView>,
+    show_playlist_save: bool,
+    health_view: Entity<HealthView>,
+    show_health: bool,
+    keybindings_view: Entity<KeybindingsView>,
+    show_keybindings: bool,
+    auth_view: Entity<AuthPromptView>,
+    show_auth: bool,
+    mini_view: Entity<MiniView>,
+    show_mini: bool,
+    update_banner_view: Entity<UpdateBannerView>,
+    show_update_banner: bool,
+    first_run_view: Entity<FirstRunView>,
+    show_first_run: bool,
     show_help: bool,
     notice: Option<SharedString>,
     volume_drag: bool,
@@ -543,8 +600,33 @@ impl GpuiPlayer {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
         let provider_view = cx.new(|_| ProviderConfigView::new(&provider_config));
+        let collection_library: CollectionLibrary = settings
+            .extras
+            .get("collections")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let collections_view = cx.new(|_| CollectionsView::new());
+        let smart_rules_view = cx.new(|_| SmartRulesView::new(SmartPlaylist::default()));
+        let bookmarks_view = cx.new(|_| BookmarksView::new());
+        let subtitle_sync_view = cx.new(|_| SubtitleSyncView::new());
+        let subtitle_search_view = cx.new(|_| SubtitleSearchView::new());
+        let smb_browser_view = cx.new(|_| SmbBrowserView::new());
+        let upnp_browser_view = cx.new(|_| UpnpBrowserView::new());
+        let playlist_save_view = cx.new(|_| PlaylistSaveView::new());
+        let health_view = cx.new(HealthView::new);
+        let auth_view = cx.new(AuthPromptView::new);
+        let mini_view = cx.new(MiniView::new);
+        let update_banner_view = cx.new(UpdateBannerView::new);
+        let first_run_view = cx.new(|cx| {
+            FirstRunView::new(
+                cx,
+                crate::first_run::FLOW_VERSION,
+                crate::first_run::Health::detect(),
+            )
+        });
         let metadata_view = cx.new(|_| MetadataEditView::new(LocalMetadata::default(), 0));
         let keymap = settings.keymap();
+        let keybindings_view = cx.new(|_| KeybindingsView::new(&keymap));
         let osd = cx.new(|_| OsdView::new());
         let track_menu = cx.new(|_| TrackMenuView::new());
         let playlist_view = cx.new(|_| PlaylistView::new());
@@ -555,6 +637,7 @@ impl GpuiPlayer {
         let palette = cx.new(|_| CommandPaletteView::new());
         let continue_watching = cx.new(|_| ContinueWatchingView::new());
         let ass_overlay = cx.new(|_| AssOverlay::new());
+        let bookmark_store = BookmarkStore::new();
         let mut mini = MiniPlayer::default();
         mini.set_always_on_top(window_state.main.always_on_top);
         mini.observe_full(RestoreSnapshot::new(
@@ -611,6 +694,36 @@ impl GpuiPlayer {
             provider_view,
             provider_config,
             show_providers: false,
+            collections_view,
+            collection_library,
+            show_collections: false,
+            smart_rules_view,
+            show_smart_rules: false,
+            bookmarks_view,
+            bookmark_store,
+            show_bookmarks: false,
+            subtitle_sync_view,
+            show_subtitle_sync: false,
+            subtitle_search_view,
+            show_subtitle_search: false,
+            smb_browser_view,
+            show_smb_browser: false,
+            upnp_browser_view,
+            show_upnp_browser: false,
+            playlist_save_view,
+            show_playlist_save: false,
+            health_view,
+            show_health: false,
+            keybindings_view,
+            show_keybindings: false,
+            auth_view,
+            show_auth: false,
+            mini_view,
+            show_mini: false,
+            update_banner_view,
+            show_update_banner: false,
+            first_run_view,
+            show_first_run: false,
             show_help: false,
             notice: None,
             volume_drag: false,
@@ -948,19 +1061,6 @@ impl GpuiPlayer {
         });
     }
 
-    fn save_playlist(&mut self, entries: Vec<M3uEntry>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("M3U playlist", &["m3u8", "m3u"])
-            .save_file()
-        else {
-            return;
-        };
-        match playlist_io::export_m3u8(&path, &entries) {
-            Ok(()) => self.notice = Some(format!("Saved playlist to {}", path.display()).into()),
-            Err(error) => self.error = Some(error.into()),
-        }
-    }
-
     fn drain_playlist_events(&mut self, cx: &mut Context<Self>) {
         let events = self.playlist_view.update(cx, |view, _| view.events());
         for event in events {
@@ -1037,23 +1137,568 @@ impl GpuiPlayer {
                     self.playlist_shuffle = !self.playlist_shuffle;
                 }
                 PlaylistEvent::SaveAs => {
-                    let entries = self
-                        .playlist_view
-                        .update(cx, |view, _| view.playlist_entries());
-                    self.save_playlist(entries);
+                    self.open_playlist_save_dialog(cx);
                 }
                 PlaylistEvent::Load => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Media and playlists", player::MEDIA_EXTS)
-                        .pick_file()
-                    {
-                        self.open_requested(&path);
-                        self.settings.push_recent_file(path.to_string_lossy());
-                        self.settings.save();
-                        self.feed_playlist(cx);
-                    }
+                    self.open_playlist_load_dialog(cx);
                 }
                 PlaylistEvent::Close => self.show_queue = false,
+            }
+        }
+    }
+
+    // ---- playlist save/load dialog ------------------------------------------
+
+    fn playlist_save_entries(&self) -> Vec<M3uEntry> {
+        self.playlist
+            .iter()
+            .map(|path| M3uEntry {
+                location: path.clone(),
+                title: path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                duration: -1.0,
+            })
+            .collect()
+    }
+
+    fn open_playlist_save_dialog(&mut self, cx: &mut Context<Self>) {
+        let entries = self.playlist_save_entries();
+        self.playlist_save_view.update(cx, |view, cx| {
+            view.set_mode(PlaylistDialogMode::Save);
+            view.set_entry_count(entries.len());
+            view.set_overwrite_warning(false);
+            view.set_import_summary(crate::ui_playlist_save::ImportSummary {
+                entries: 0,
+                duplicates: 0,
+            });
+            cx.notify();
+        });
+        self.show_playlist_save = true;
+        cx.notify();
+    }
+
+    fn open_playlist_load_dialog(&mut self, cx: &mut Context<Self>) {
+        self.playlist_save_view.update(cx, |view, cx| {
+            view.set_mode(PlaylistDialogMode::Load);
+            view.set_overwrite_warning(false);
+            cx.notify();
+        });
+        self.show_playlist_save = true;
+        cx.notify();
+    }
+
+    fn drain_playlist_save_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.playlist_save_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                PlaylistSaveEvent::Save {
+                    path,
+                    format,
+                    relative: _,
+                } => {
+                    let entries = self.playlist_save_entries();
+                    let result = match format {
+                        PlaylistFormat::Pls => {
+                            let pls_entries: Vec<crate::playlist_pls::PlsEntry> = entries
+                                .iter()
+                                .map(|e| crate::playlist_pls::PlsEntry {
+                                    location: e.location.clone(),
+                                    title: e.title.clone(),
+                                    duration: if e.duration > 0.0 {
+                                        e.duration as i64
+                                    } else {
+                                        -1
+                                    },
+                                })
+                                .collect();
+                            crate::playlist_pls::export_pls(&path, &pls_entries)
+                        }
+                        PlaylistFormat::M3u8 => playlist_io::export_m3u8(&path, &entries),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.notice =
+                                Some(format!("Saved playlist to {}", path.display()).into());
+                            self.show_playlist_save = false;
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                PlaylistSaveEvent::Load { path } => {
+                    let loaded = if crate::playlist_pls::is_pls(&path) {
+                        crate::playlist_pls::import_pls(&path)
+                    } else {
+                        playlist_io::import_m3u(&path)
+                    };
+                    match loaded {
+                        Ok(paths) => {
+                            let count = paths.len();
+                            let mut duplicates = 0usize;
+                            for p in paths {
+                                if self.playlist.contains(&p) {
+                                    duplicates += 1;
+                                    continue;
+                                }
+                                self.playlist.push(p);
+                            }
+                            self.feed_playlist(cx);
+                            self.playlist_save_view.update(cx, |view, cx| {
+                                view.set_import_summary(crate::ui_playlist_save::ImportSummary {
+                                    entries: count,
+                                    duplicates,
+                                });
+                                cx.notify();
+                            });
+                            self.notice = Some(format!("Loaded {} entries", count).into());
+                            self.show_playlist_save = false;
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                PlaylistSaveEvent::Browse => {
+                    let mode = self.playlist_save_view.read(cx).mode();
+                    match mode {
+                        PlaylistDialogMode::Save => {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Playlists", &["m3u8", "m3u", "pls"])
+                                .save_file()
+                            {
+                                self.playlist_save_view.update(cx, |view, cx| {
+                                    view.set_path(&path);
+                                    if let Some(fmt) = crate::ui_playlist_save::detect_format(&path)
+                                    {
+                                        view.set_format(fmt);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        PlaylistDialogMode::Load => {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Playlists", &["m3u8", "m3u", "pls"])
+                                .pick_file()
+                            {
+                                self.playlist_save_view.update(cx, |view, cx| {
+                                    view.set_path(&path);
+                                    if let Some(fmt) = crate::ui_playlist_save::detect_format(&path)
+                                    {
+                                        view.set_format(fmt);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                }
+                PlaylistSaveEvent::ConfirmOverwrite => {
+                    // Confirmed by view; next Save event carries the action.
+                }
+                PlaylistSaveEvent::Cancel => self.show_playlist_save = false,
+            }
+        }
+    }
+
+    // ---- bookmarks ----------------------------------------------------------
+
+    fn open_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.refresh_bookmarks(cx);
+        self.show_bookmarks = true;
+        cx.notify();
+    }
+
+    fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        let media = self
+            .playing_source
+            .as_ref()
+            .map(|p| crate::bookmarks::media_key(&crate::player::path_key(p)));
+        let position = self.playback.as_ref().map_or(0.0, Playback::position);
+        let duration = self.playback_duration();
+        let chapters = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|m| {
+                m.chapters()
+                    .iter()
+                    .map(|c| crate::bookmarks::Chapter {
+                        title: c.title.clone(),
+                        start_seconds: c.time.max(0.0),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let store = self.bookmark_store.clone();
+        self.bookmarks_view.update(cx, |view, cx| {
+            view.set_state(media.as_ref(), &store, position, duration, chapters);
+            cx.notify();
+        });
+    }
+
+    fn drain_bookmarks_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.bookmarks_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                BookmarksEvent::Seek(position) => {
+                    self.seek_fraction_in_duration(position, cx);
+                }
+                BookmarksEvent::Add { label } => {
+                    if let Some(path) = self.playing_source.clone() {
+                        let key = crate::bookmarks::media_key(&crate::player::path_key(&path));
+                        let position = self.playback.as_ref().map_or(0.0, Playback::position);
+                        let input = crate::bookmarks::AddBookmark {
+                            position_seconds: position,
+                            duration_seconds: Some(self.playback_duration()).filter(|d| *d > 0.0),
+                            label: Some(label).filter(|l| !l.trim().is_empty()),
+                            created_at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0),
+                            chapter: None,
+                        };
+                        match self.bookmark_store.add(&key, input) {
+                            Ok(_) => self.refresh_bookmarks(cx),
+                            Err(error) => self.error = Some(error.to_string().into()),
+                        }
+                    }
+                }
+                BookmarksEvent::Rename { id, label } => {
+                    if let Some(path) = self.playing_source.clone() {
+                        let key = crate::bookmarks::media_key(&crate::player::path_key(&path));
+                        match self.bookmark_store.rename(&key, id, &label) {
+                            Ok(()) => self.refresh_bookmarks(cx),
+                            Err(error) => self.error = Some(error.to_string().into()),
+                        }
+                    }
+                }
+                BookmarksEvent::Delete(id) => {
+                    if let Some(path) = self.playing_source.clone() {
+                        let key = crate::bookmarks::media_key(&crate::player::path_key(&path));
+                        match self.bookmark_store.delete(&key, id) {
+                            Ok(_) => self.refresh_bookmarks(cx),
+                            Err(error) => self.error = Some(error.to_string().into()),
+                        }
+                    }
+                }
+                BookmarksEvent::Export => match self.bookmark_store.to_json() {
+                    Ok(json) => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .save_file()
+                        {
+                            if let Err(error) = std::fs::write(&path, json) {
+                                self.error = Some(format!("Export failed: {error}").into());
+                            } else {
+                                self.notice = Some("Bookmarks exported".into());
+                            }
+                        }
+                    }
+                    Err(error) => self.error = Some(error.to_string().into()),
+                },
+                BookmarksEvent::Import => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => match self.bookmark_store.merge_json(&text) {
+                                Ok(_) => {
+                                    self.refresh_bookmarks(cx);
+                                    self.notice = Some("Bookmarks imported".into());
+                                }
+                                Err(error) => self.error = Some(error.to_string().into()),
+                            },
+                            Err(error) => {
+                                self.error = Some(format!("Import failed: {error}").into())
+                            }
+                        }
+                    }
+                }
+                BookmarksEvent::Close => self.show_bookmarks = false,
+            }
+        }
+    }
+
+    fn seek_fraction_in_duration(&mut self, position_secs: f64, cx: &mut Context<Self>) {
+        if let Some(playback) = &mut self.playback {
+            playback.seek(position_secs.max(0.0));
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    // ---- subtitle sync/search -----------------------------------------------
+
+    fn open_subtitle_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(subs) = &self.subtitles {
+            let cues = subs.cues.clone();
+            self.subtitle_sync_view.update(cx, |view, cx| {
+                let _ = view.set_cues(&cues);
+                view.set_current_time(self.playback.as_ref().map_or(0.0, Playback::position));
+                cx.notify();
+            });
+        }
+        self.show_subtitle_sync = true;
+        cx.notify();
+    }
+
+    fn drain_subtitle_sync_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.subtitle_sync_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SubtitleSyncEvent::Apply => {
+                    let cues = self.subtitle_sync_view.read(cx).cues().to_vec();
+                    let path = self
+                        .subtitles
+                        .as_ref()
+                        .map(|s| s.path.clone())
+                        .unwrap_or_default();
+                    if let Ok(editor) = crate::subtitle_sync::SubtitleSync::new(&cues) {
+                        let text = editor.export_srt();
+                        if let Ok(new_subs) = crate::subs::from_text(&path, &text) {
+                            self.subtitles = Some(new_subs);
+                            self.notice = Some("Subtitle timing applied".into());
+                        }
+                    }
+                }
+                SubtitleSyncEvent::Export(format) => {
+                    let cues = self.subtitle_sync_view.read(cx).cues().to_vec();
+                    let ext = match format {
+                        crate::subtitle_search::SubtitleFormat::Srt => "srt",
+                        crate::subtitle_search::SubtitleFormat::Ass => "ass",
+                        crate::subtitle_search::SubtitleFormat::Vtt => "vtt",
+                    };
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Subtitles", &[ext])
+                        .save_file()
+                    {
+                        if let Ok(editor) = crate::subtitle_sync::SubtitleSync::new(&cues) {
+                            let text = match format {
+                                crate::subtitle_search::SubtitleFormat::Srt => editor.export_srt(),
+                                crate::subtitle_search::SubtitleFormat::Ass => editor.export_ass(),
+                                crate::subtitle_search::SubtitleFormat::Vtt => editor.export_vtt(),
+                            };
+                            if let Err(error) = std::fs::write(&path, text) {
+                                self.error = Some(format!("Export failed: {error}").into());
+                            } else {
+                                self.notice = Some("Subtitles exported".into());
+                            }
+                        }
+                    }
+                }
+                SubtitleSyncEvent::Close => self.show_subtitle_sync = false,
+                _ => {}
+            }
+        }
+    }
+
+    fn open_subtitle_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.playing_source.clone() {
+            self.subtitle_search_view.update(cx, |view, cx| {
+                view.set_media_path(&path);
+                if let Some(name) = path.file_name() {
+                    view.set_filename(&name.to_string_lossy());
+                }
+                cx.notify();
+            });
+        }
+        self.show_subtitle_search = true;
+        cx.notify();
+    }
+
+    fn drain_subtitle_search_events(&mut self, cx: &mut Context<Self>) {
+        let events = self
+            .subtitle_search_view
+            .update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SubtitleSearchEvent::Close => self.show_subtitle_search = false,
+                SubtitleSearchEvent::Download(result) => {
+                    self.notice = Some(format!("Subtitle selected: {}", result).into());
+                }
+                SubtitleSearchEvent::Search(_) => {
+                    self.subtitle_search_view.update(cx, |view, cx| {
+                        view.set_loading(false);
+                        view.set_error(Some(
+                            "Subtitle search service is not wired in this build.".to_string(),
+                        ));
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- SMB / UPnP browsers ------------------------------------------------
+
+    fn open_smb_browser(&mut self, cx: &mut Context<Self>) {
+        self.show_smb_browser = true;
+        cx.notify();
+    }
+
+    fn drain_smb_browser_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.smb_browser_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SmbBrowserEvent::Open(path) => {
+                    self.open_requested(&path);
+                    self.show_smb_browser = false;
+                }
+                SmbBrowserEvent::Cancel => self.show_smb_browser = false,
+                SmbBrowserEvent::SetRoot(root) => {
+                    self.notice = Some(format!("SMB browsing not wired ({root}).").into());
+                }
+                SmbBrowserEvent::EnterDirectory(_)
+                | SmbBrowserEvent::GoUp
+                | SmbBrowserEvent::Back
+                | SmbBrowserEvent::Forward
+                | SmbBrowserEvent::Refresh => {}
+            }
+        }
+    }
+
+    fn open_upnp_browser(&mut self, cx: &mut Context<Self>) {
+        self.show_upnp_browser = true;
+        cx.notify();
+    }
+
+    fn drain_upnp_browser_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.upnp_browser_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                UpnpBrowserEvent::Play(url) => {
+                    let path = PathBuf::from(url);
+                    self.open_requested(&path);
+                    self.show_upnp_browser = false;
+                }
+                UpnpBrowserEvent::Close => self.show_upnp_browser = false,
+                UpnpBrowserEvent::SelectDevice(_)
+                | UpnpBrowserEvent::FetchDescription { .. }
+                | UpnpBrowserEvent::Browse { .. }
+                | UpnpBrowserEvent::Enter { .. }
+                | UpnpBrowserEvent::GoUp { .. }
+                | UpnpBrowserEvent::Refresh { .. } => {
+                    self.notice = Some("UPnP browsing not wired in this build.".into());
+                }
+            }
+        }
+    }
+
+    // ---- health / keybindings -----------------------------------------------
+
+    fn open_health(&mut self, cx: &mut Context<Self>) {
+        self.health_view.update(cx, |view, cx| {
+            view.state_mut().set_loading();
+            cx.notify();
+        });
+        self.show_health = true;
+        cx.notify();
+    }
+
+    fn drain_health_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.health_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                HealthEvent::Close => self.show_health = false,
+                HealthEvent::Rerun
+                | HealthEvent::OpenSetting(_)
+                | HealthEvent::ExportBundle
+                | HealthEvent::CopySummary => {
+                    self.notice = Some("Health action not wired in this build.".into());
+                }
+            }
+        }
+    }
+
+    fn open_keybindings(&mut self, cx: &mut Context<Self>) {
+        let keymap = self.settings.keymap();
+        self.keybindings_view.update(cx, |view, cx| {
+            view.set_keymap(&keymap);
+            cx.notify();
+        });
+        self.show_keybindings = true;
+        cx.notify();
+    }
+
+    fn drain_keybindings_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.keybindings_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                KeybindingEvent::Save => {
+                    let payload = self.keybindings_view.read(cx).save_payload();
+                    self.settings.keyboard_overrides = payload;
+                    self.settings.save();
+                    self.notice = Some("Keybindings saved".into());
+                }
+                KeybindingEvent::Reset(_)
+                | KeybindingEvent::ResetAll
+                | KeybindingEvent::Set { .. }
+                | KeybindingEvent::Cancel => {
+                    let payload = self.keybindings_view.read(cx).save_payload();
+                    self.settings.keyboard_overrides = payload;
+                    self.settings.save();
+                }
+                KeybindingEvent::Close => self.show_keybindings = false,
+            }
+        }
+    }
+
+    // ---- auth / mini / update / first-run -----------------------------------
+
+    fn drain_auth_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.auth_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                AuthEvent::Submit { .. } | AuthEvent::Cancel => {
+                    self.show_auth = false;
+                }
+            }
+        }
+    }
+
+    fn drain_mini_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.mini_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MiniEvent::Close | MiniEvent::Expand | MiniEvent::Hide => self.show_mini = false,
+                MiniEvent::PlayPause => self.toggle_play(cx),
+                MiniEvent::Next => self.next_media(cx),
+                MiniEvent::Prev => self.prev_media(cx),
+                MiniEvent::Seek(secs) => self.seek_fraction_in_duration(secs, cx),
+                MiniEvent::Volume(v) => {
+                    self.settings.volume = (v as f32).clamp(0.0, 1.0);
+                    if let Some(playback) = &mut self.playback {
+                        playback.set_volume(self.settings.volume);
+                    }
+                }
+                MiniEvent::Mute => self.toggle_mute(cx),
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_update_banner_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.update_banner_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                UpdateBannerEvent::Hidden | UpdateBannerEvent::AutoDismissed => {
+                    self.show_update_banner = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_first_run_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.first_run_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                FirstRunEvent::Close | FirstRunEvent::Complete(_) => {
+                    self.show_first_run = false;
+                }
+                _ => {}
             }
         }
     }
@@ -1472,6 +2117,8 @@ impl GpuiPlayer {
                 self.show_sources = false;
                 self.show_metadata = false;
                 self.show_providers = false;
+                self.show_collections = false;
+                self.show_smart_rules = false;
                 self.close_menus();
             }
             KeymapAction::Screenshot => self.screenshot(cx),
@@ -2398,6 +3045,245 @@ impl GpuiPlayer {
                     self.notice = Some("Provider configuration saved".into());
                 }
                 ProviderEvent::Close => self.show_providers = false,
+            }
+        }
+    }
+
+    // ---- collections and smart playlists ------------------------------------
+
+    fn library_browser_items(&self) -> Vec<BrowserItem> {
+        self.watch_entries
+            .iter()
+            .filter_map(|entry| {
+                let path = PathBuf::from(&entry.key);
+                let item = library::local_item(&path).ok()?;
+                let watched = self
+                    .library_watched
+                    .get(&path)
+                    .copied()
+                    .unwrap_or(entry.completed);
+                Some(BrowserItem::new(
+                    item,
+                    watched,
+                    (entry.last_played_at > 0).then_some(entry.last_played_at as u64),
+                ))
+            })
+            .collect()
+    }
+
+    fn smart_library_items(&self) -> Vec<SmartItem> {
+        self.watch_entries
+            .iter()
+            .filter_map(|entry| {
+                let item = library::local_item(Path::new(&entry.key)).ok()?;
+                Some(SmartItem::from_library(
+                    &item,
+                    WatchMetadata {
+                        watched: self
+                            .library_watched
+                            .get(&PathBuf::from(&entry.key))
+                            .copied()
+                            .unwrap_or(entry.completed),
+                        last_played: (entry.last_played_at > 0).then_some(entry.last_played_at),
+                        ..WatchMetadata::default()
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn save_collection_library(&mut self) {
+        match serde_json::to_value(&self.collection_library) {
+            Ok(value) => {
+                self.settings.extras.insert("collections".into(), value);
+                self.settings.save();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not persist collections: {error}").into());
+            }
+        }
+    }
+
+    fn feed_collections(&mut self, cx: &mut Context<Self>) {
+        let collections = self.collection_library.collections().to_vec();
+        let items = self.library_browser_items();
+        let selected = self.collections_view.read(cx).selected_collection();
+        let members = selected
+            .and_then(|id| self.collection_library.get(id))
+            .map(|collection| collection.items.clone())
+            .unwrap_or_default();
+        self.collections_view.update(cx, |view, cx| {
+            view.set_collections(collections);
+            view.set_library_items(items);
+            if let Some(id) = selected {
+                view.select(id);
+                view.set_collection_items(id, members);
+            }
+            cx.notify();
+        });
+    }
+
+    fn open_collections(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.library_enabled {
+            self.notice = Some("Library is disabled in settings.".into());
+            return;
+        }
+        self.feed_collections(cx);
+        self.show_collections = true;
+        self.show_queue = false;
+        cx.notify();
+    }
+
+    fn drain_collections_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.collections_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                CollectionsEvent::Create(name) => {
+                    match self.collection_library.create(&name, "", "", "") {
+                        Ok(id) => {
+                            self.save_collection_library();
+                            self.feed_collections(cx);
+                            self.collections_view.update(cx, |view, _| view.select(id));
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                CollectionsEvent::Rename { id, name } => {
+                    if let Err(error) = self.collection_library.rename(id, &name) {
+                        self.error = Some(error.into());
+                    } else {
+                        self.save_collection_library();
+                        self.feed_collections(cx);
+                    }
+                }
+                CollectionsEvent::Delete(id) => {
+                    self.collection_library.delete(id);
+                    self.save_collection_library();
+                    self.feed_collections(cx);
+                }
+                CollectionsEvent::Duplicate(id) => match self.collection_library.duplicate(id) {
+                    Ok(_) => {
+                        self.save_collection_library();
+                        self.feed_collections(cx);
+                    }
+                    Err(error) => self.error = Some(error.into()),
+                },
+                CollectionsEvent::Select(id) => {
+                    let members = self
+                        .collection_library
+                        .get(id)
+                        .map(|collection| collection.items.clone())
+                        .unwrap_or_default();
+                    self.collections_view.update(cx, |view, cx| {
+                        view.set_collection_items(id, members);
+                        cx.notify();
+                    });
+                }
+                CollectionsEvent::AddItems { collection, paths } => {
+                    for path in &paths {
+                        if let Err(error) = self.collection_library.add_item(collection, path) {
+                            self.error = Some(error.into());
+                            break;
+                        }
+                    }
+                    self.save_collection_library();
+                    self.feed_collections(cx);
+                }
+                CollectionsEvent::RemoveItems { collection, paths } => {
+                    for path in &paths {
+                        self.collection_library.remove_item(collection, path);
+                    }
+                    self.save_collection_library();
+                    self.feed_collections(cx);
+                }
+                CollectionsEvent::Reorder {
+                    collection,
+                    from,
+                    to,
+                } => {
+                    if let Err(error) = self.collection_library.reorder_item(collection, from, to) {
+                        self.error = Some(error.into());
+                    } else {
+                        self.save_collection_library();
+                        self.feed_collections(cx);
+                    }
+                }
+                CollectionsEvent::Play(paths) => {
+                    if !paths.is_empty() {
+                        self.start_queue(paths);
+                        self.show_collections = false;
+                    }
+                }
+                CollectionsEvent::Close => self.show_collections = false,
+            }
+        }
+    }
+
+    fn saved_smart_playlists(&self) -> Vec<SmartPlaylist> {
+        self.settings
+            .extras
+            .get("smart_playlists")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_smart_playlist(&mut self, definition: SmartPlaylist) {
+        let mut all = self.saved_smart_playlists();
+        all.retain(|saved| saved.name != definition.name);
+        all.push(definition);
+        match serde_json::to_value(all) {
+            Ok(value) => {
+                self.settings.extras.insert("smart_playlists".into(), value);
+                self.settings.save();
+                self.notice = Some("Smart playlist saved".into());
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not persist smart playlist: {error}").into());
+            }
+        }
+    }
+
+    fn open_smart_rules(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.library_enabled {
+            self.notice = Some("Library is disabled in settings.".into());
+            return;
+        }
+        let definition = self
+            .saved_smart_playlists()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        self.smart_rules_view.update(cx, |view, cx| {
+            view.set_definition(definition);
+            cx.notify();
+        });
+        self.show_smart_rules = true;
+        self.show_queue = false;
+        cx.notify();
+    }
+
+    fn drain_smart_rule_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.smart_rules_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SmartRuleEvent::Save(definition) => self.save_smart_playlist(definition),
+                SmartRuleEvent::Preview(definition) => {
+                    let items = self.smart_library_items();
+                    match smart_playlists::preview(&items, &definition) {
+                        Ok(result) => self.smart_rules_view.update(cx, |view, cx| {
+                            view.set_preview(Some(preview_counts(&result)));
+                            cx.notify();
+                        }),
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                SmartRuleEvent::Close => self.show_smart_rules = false,
+                SmartRuleEvent::AddRule(_)
+                | SmartRuleEvent::RemoveRule(_)
+                | SmartRuleEvent::UpdateRule { .. }
+                | SmartRuleEvent::SetMatchMode(_)
+                | SmartRuleEvent::SetSort { .. }
+                | SmartRuleEvent::SetLimit(_) => {}
             }
         }
     }
@@ -3335,6 +4221,25 @@ impl GpuiPlayer {
             self.drain_about_events(cx);
             return true;
         }
+        if self.show_auth {
+            let _ = self.auth_view.update(cx, |view, _| view.handle_key(key));
+            self.drain_auth_events(cx);
+            return true;
+        }
+        if self.show_first_run {
+            let _ = self
+                .first_run_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_first_run_events(cx);
+            return true;
+        }
+        if self.show_update_banner {
+            let _ = self
+                .update_banner_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_update_banner_events(cx);
+            return true;
+        }
         if self.show_settings {
             let _ = self
                 .settings_view
@@ -3366,6 +4271,79 @@ impl GpuiPlayer {
                 .provider_view
                 .update(cx, |view, _| view.handle_key(key));
             self.drain_provider_events(cx);
+            return true;
+        }
+        if self.show_collections {
+            let _ = self
+                .collections_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_collections_events(cx);
+            return true;
+        }
+        if self.show_smart_rules {
+            let _ = self
+                .smart_rules_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_smart_rule_events(cx);
+            return true;
+        }
+        if self.show_bookmarks {
+            let _ = self
+                .bookmarks_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_bookmarks_events(cx);
+            return true;
+        }
+        if self.show_subtitle_sync {
+            let _ = self
+                .subtitle_sync_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_subtitle_sync_events(cx);
+            return true;
+        }
+        if self.show_subtitle_search {
+            let _ = self
+                .subtitle_search_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_subtitle_search_events(cx);
+            return true;
+        }
+        if self.show_smb_browser {
+            let _ = self
+                .smb_browser_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_smb_browser_events(cx);
+            return true;
+        }
+        if self.show_upnp_browser {
+            let _ = self
+                .upnp_browser_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_upnp_browser_events(cx);
+            return true;
+        }
+        if self.show_playlist_save {
+            let _ = self
+                .playlist_save_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_playlist_save_events(cx);
+            return true;
+        }
+        if self.show_health {
+            let _ = self.health_view.update(cx, |view, _| view.handle_key(key));
+            self.drain_health_events(cx);
+            return true;
+        }
+        if self.show_keybindings {
+            let _ = self
+                .keybindings_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_keybindings_events(cx);
+            return true;
+        }
+        if self.show_mini {
+            let _ = self.mini_view.update(cx, |view, _| view.handle_key(key));
+            self.drain_mini_events(cx);
             return true;
         }
         false
@@ -3467,6 +4445,24 @@ impl GpuiPlayer {
                 self.show_error_dialog = false;
                 self.show_about = false;
                 self.show_continue = false;
+                self.show_bookmarks = false;
+                self.show_subtitle_sync = false;
+                self.show_subtitle_search = false;
+                self.show_smb_browser = false;
+                self.show_upnp_browser = false;
+                self.show_playlist_save = false;
+                self.show_health = false;
+                self.show_keybindings = false;
+                self.show_auth = false;
+                self.show_mini = false;
+                self.show_update_banner = false;
+                self.show_first_run = false;
+                self.show_collections = false;
+                self.show_smart_rules = false;
+                self.show_sources = false;
+                self.show_metadata = false;
+                self.show_providers = false;
+                self.show_library = false;
                 self.palette.update(cx, |view, _| view.close());
                 self.open_menu = None;
                 self.open_submenu = None;
@@ -3631,6 +4627,52 @@ impl GpuiPlayer {
                         "T",
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.open_clipboard_magnet(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(menu_separator())
+                    .child(self.menu_item(
+                        "mi-smb",
+                        ICON_BLANK,
+                        "Open network share...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_smb_browser(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-upnp",
+                        ICON_BLANK,
+                        "Open UPnP device...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_upnp_browser(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(menu_separator())
+                    .child(self.menu_item(
+                        "mi-save-playlist",
+                        ICON_BLANK,
+                        "Save playlist...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_playlist_save_dialog(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-load-playlist",
+                        ICON_BLANK,
+                        "Load playlist...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_playlist_load_dialog(cx);
                             this.open_menu = None;
                             cx.notify();
                         }),
@@ -3864,6 +4906,39 @@ impl GpuiPlayer {
                         }),
                     ))
                     .child(self.menu_item(
+                        "mi-bookmarks",
+                        ICON_BLANK,
+                        "Bookmarks...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_bookmarks(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-subtitle-sync",
+                        ICON_BLANK,
+                        "Subtitle timing...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_subtitle_sync(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-subtitle-search",
+                        ICON_BLANK,
+                        "Subtitle search...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_subtitle_search(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
                         "mi-media-info",
                         ICON_BLANK,
                         "Media information",
@@ -3912,6 +4987,26 @@ impl GpuiPlayer {
                                 this.show_queue = false;
                                 cx.notify();
                             }
+                            this.open_menu = None;
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-collections",
+                        ICON_BLANK,
+                        "Collections...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_collections(cx);
+                            this.open_menu = None;
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-smart-rules",
+                        ICON_BLANK,
+                        "Smart playlists...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_smart_rules(cx);
                             this.open_menu = None;
                         }),
                     ))
@@ -3975,6 +5070,28 @@ impl GpuiPlayer {
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.feed_media_tools(cx);
                             this.show_media_tools = true;
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-health",
+                        ICON_BLANK,
+                        "Health check...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_health(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-keybindings",
+                        ICON_BLANK,
+                        "Keybindings...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_keybindings(cx);
                             this.open_menu = None;
                             cx.notify();
                         }),
@@ -5435,6 +6552,20 @@ impl Render for GpuiPlayer {
         self.drain_sources_events(cx);
         self.drain_metadata_events(cx);
         self.drain_provider_events(cx);
+        self.drain_collections_events(cx);
+        self.drain_smart_rule_events(cx);
+        self.drain_bookmarks_events(cx);
+        self.drain_subtitle_sync_events(cx);
+        self.drain_subtitle_search_events(cx);
+        self.drain_smb_browser_events(cx);
+        self.drain_upnp_browser_events(cx);
+        self.drain_playlist_save_events(cx);
+        self.drain_health_events(cx);
+        self.drain_keybindings_events(cx);
+        self.drain_auth_events(cx);
+        self.drain_mini_events(cx);
+        self.drain_update_banner_events(cx);
+        self.drain_first_run_events(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
             window.request_animation_frame();
@@ -5599,6 +6730,20 @@ impl Render for GpuiPlayer {
             || self.show_sources
             || self.show_metadata
             || self.show_providers
+            || self.show_collections
+            || self.show_smart_rules
+            || self.show_bookmarks
+            || self.show_subtitle_sync
+            || self.show_subtitle_search
+            || self.show_smb_browser
+            || self.show_upnp_browser
+            || self.show_playlist_save
+            || self.show_health
+            || self.show_keybindings
+            || self.show_auth
+            || self.show_mini
+            || self.show_update_banner
+            || self.show_first_run
             || self.show_settings
             || self.show_help
             || self.show_media_info
@@ -5766,6 +6911,52 @@ impl Render for GpuiPlayer {
                     })
                     .when(self.show_providers, |this| {
                         this.child(centered_modal(self.provider_view.clone(), 720.0, 0.82))
+                    })
+                    .when(self.show_collections, |this| {
+                        this.child(centered_modal(self.collections_view.clone(), 900.0, 0.86))
+                    })
+                    .when(self.show_smart_rules, |this| {
+                        this.child(centered_modal(self.smart_rules_view.clone(), 760.0, 0.86))
+                    })
+                    .when(self.show_bookmarks, |this| {
+                        this.child(centered_modal(self.bookmarks_view.clone(), 760.0, 0.82))
+                    })
+                    .when(self.show_subtitle_sync, |this| {
+                        this.child(centered_modal(self.subtitle_sync_view.clone(), 920.0, 0.86))
+                    })
+                    .when(self.show_subtitle_search, |this| {
+                        this.child(centered_modal(
+                            self.subtitle_search_view.clone(),
+                            860.0,
+                            0.86,
+                        ))
+                    })
+                    .when(self.show_smb_browser, |this| {
+                        this.child(centered_modal(self.smb_browser_view.clone(), 860.0, 0.84))
+                    })
+                    .when(self.show_upnp_browser, |this| {
+                        this.child(centered_modal(self.upnp_browser_view.clone(), 860.0, 0.84))
+                    })
+                    .when(self.show_playlist_save, |this| {
+                        this.child(centered_modal(self.playlist_save_view.clone(), 720.0, 0.72))
+                    })
+                    .when(self.show_health, |this| {
+                        this.child(centered_modal(self.health_view.clone(), 860.0, 0.84))
+                    })
+                    .when(self.show_keybindings, |this| {
+                        this.child(centered_modal(self.keybindings_view.clone(), 860.0, 0.84))
+                    })
+                    .when(self.show_auth, |this| {
+                        this.child(centered_modal(self.auth_view.clone(), 560.0, 0.48))
+                    })
+                    .when(self.show_mini, |this| {
+                        this.child(centered_modal(self.mini_view.clone(), 420.0, 0.36))
+                    })
+                    .when(self.show_update_banner, |this| {
+                        this.child(centered_modal(self.update_banner_view.clone(), 720.0, 0.40))
+                    })
+                    .when(self.show_first_run, |this| {
+                        this.child(centered_modal(self.first_run_view.clone(), 860.0, 0.86))
                     })
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
@@ -6322,6 +7513,24 @@ mod shell_tests {
         assert_eq!(nfo.ratings.len(), 1);
         assert_eq!(nfo.posters, ["poster.jpg"]);
         assert_eq!(nfo.season, Some(1));
+    }
+
+    #[test]
+    fn smart_preview_counts_keep_evaluator_totals() {
+        let preview = smart_playlists::Preview {
+            total: 12,
+            matched: 7,
+            returned: 5,
+            per_rule: Vec::new(),
+        };
+        assert_eq!(
+            preview_counts(&preview),
+            PreviewCounts {
+                total: 12,
+                matched: 7,
+                returned: 5,
+            }
+        );
     }
 
     #[test]
