@@ -5,13 +5,14 @@
 //!
 //! Limitation: frame pacing is wall-clock based; there is no PTS-driven A/V sync.
 
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ffmpeg_sidecar::child::FfmpegChild;
@@ -35,6 +36,10 @@ const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_TERMINATE_TIMEOUT: Duration = Duration::from_millis(500);
 const READER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ERROR_BYTES: usize = 8192;
+const MAX_SUBTITLE_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+const SUBTITLE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
+const ENGINE_COMMAND_CAPACITY: usize = 16;
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct VideoFrame {
     pub width: u32,
@@ -90,17 +95,34 @@ impl TrackSelection {
     }
 }
 
-/// Backend-neutral command vocabulary for later native track/chapter support.
-/// Declaring a command does not mean the native engine executes it yet.
+/// Backend-neutral commands executed by the native engine thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineCommand {
     SelectAudioTrack(TrackSelection),
-    /// Records embedded-subtitle selection intent until native extraction exists.
     SelectSubtitleTrack(TrackSelection),
     /// Index into `MediaInfo::chapters`, sorted by start time.
     SeekChapter(usize),
     NextChapter,
     PreviousChapter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChapterState {
+    pub current: Option<usize>,
+    pub next: Option<usize>,
+    pub previous: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineReply {
+    Command {
+        generation: u64,
+        result: Result<(), EngineError>,
+    },
+    MediaChanged {
+        generation: u64,
+        result: Result<MediaInfo, EngineError>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +210,215 @@ impl From<ProbeError> for EngineError {
     }
 }
 
+#[derive(Debug)]
+enum EngineRequest {
+    Command {
+        generation: u64,
+        command: EngineCommand,
+        reply: SyncSender<EngineReply>,
+    },
+    ExternalSubtitle {
+        generation: u64,
+        path: PathBuf,
+        reply: SyncSender<EngineReply>,
+    },
+    Open {
+        path: PathBuf,
+        config: EngineConfig,
+        headers: Vec<(String, String)>,
+        reply: SyncSender<EngineReply>,
+    },
+    Shutdown,
+}
+
+/// Cloneable, non-blocking producer for an engine-owned command queue.
+#[derive(Clone)]
+pub struct EngineCommands {
+    requests: SyncSender<EngineRequest>,
+    generation: Arc<AtomicU64>,
+}
+
+impl EngineCommands {
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn send(
+        &self,
+        command: EngineCommand,
+    ) -> Result<Receiver<EngineReply>, TrySendError<EngineCommand>> {
+        let generation = self.generation();
+        let (reply, receiver) = sync_channel(1);
+        let request = EngineRequest::Command {
+            generation,
+            command,
+            reply,
+        };
+        match self.requests.try_send(request) {
+            Ok(()) => Ok(receiver),
+            Err(TrySendError::Full(_)) => Err(TrySendError::Full(command)),
+            Err(TrySendError::Disconnected(_)) => Err(TrySendError::Disconnected(command)),
+        }
+    }
+
+    pub fn select_external_subtitle(
+        &self,
+        path: &Path,
+    ) -> Result<Receiver<EngineReply>, TrySendError<PathBuf>> {
+        let path = path.to_owned();
+        let (reply, receiver) = sync_channel(1);
+        let request = EngineRequest::ExternalSubtitle {
+            generation: self.generation(),
+            path: path.clone(),
+            reply,
+        };
+        match self.requests.try_send(request) {
+            Ok(()) => Ok(receiver),
+            Err(TrySendError::Full(_)) => Err(TrySendError::Full(path)),
+            Err(TrySendError::Disconnected(_)) => Err(TrySendError::Disconnected(path)),
+        }
+    }
+
+    /// Queue a media replacement. Commands already queued for the old media are
+    /// rejected after the replacement succeeds.
+    pub fn replace_media(
+        &self,
+        path: &Path,
+        config: EngineConfig,
+        headers: Vec<(String, String)>,
+    ) -> Result<Receiver<EngineReply>, TrySendError<PathBuf>> {
+        let path = path.to_owned();
+        let (reply, receiver) = sync_channel(1);
+        let request = EngineRequest::Open {
+            path: path.clone(),
+            config,
+            headers,
+            reply,
+        };
+        match self.requests.try_send(request) {
+            Ok(()) => Ok(receiver),
+            Err(TrySendError::Full(_)) => Err(TrySendError::Full(path)),
+            Err(TrySendError::Disconnected(_)) => Err(TrySendError::Disconnected(path)),
+        }
+    }
+}
+
+/// Owns the native engine thread. Dropping the queue detaches after requesting
+/// shutdown, so a UI drop never waits for FFmpeg or subtitle extraction.
+pub struct EngineCommandQueue {
+    commands: EngineCommands,
+    join: Option<JoinHandle<()>>,
+}
+
+impl EngineCommandQueue {
+    pub fn commands(&self) -> &EngineCommands {
+        &self.commands
+    }
+
+    /// Explicit worker-side shutdown. Call this off the UI thread when a join is
+    /// required; ordinary drops do not block.
+    pub fn shutdown(&mut self) {
+        let _ = self.commands.requests.send(EngineRequest::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for EngineCommandQueue {
+    fn drop(&mut self) {
+        let _ = self.commands.requests.try_send(EngineRequest::Shutdown);
+    }
+}
+
+fn stale_command_error(generation: u64, current: u64) -> EngineError {
+    EngineError::recoverable(
+        EngineErrorKind::Unsupported,
+        format!(
+            "stale engine command rejected: media generation {generation} was replaced by {current}"
+        ),
+    )
+}
+
+fn run_engine_commands(
+    mut engine: Engine,
+    requests: Receiver<EngineRequest>,
+    generation: Arc<AtomicU64>,
+) {
+    let mut current_generation = 1;
+    while let Ok(request) = requests.recv() {
+        match request {
+            EngineRequest::Command {
+                generation: requested,
+                command,
+                reply,
+            } => {
+                let result = if requested == current_generation {
+                    engine.apply_command(command)
+                } else {
+                    Err(stale_command_error(requested, current_generation))
+                };
+                let _ = reply.send(EngineReply::Command {
+                    generation: current_generation,
+                    result,
+                });
+            }
+            EngineRequest::ExternalSubtitle {
+                generation: requested,
+                path,
+                reply,
+            } => {
+                let result = if requested == current_generation {
+                    engine.select_external_subtitle(path)
+                } else {
+                    Err(stale_command_error(requested, current_generation))
+                };
+                let _ = reply.send(EngineReply::Command {
+                    generation: current_generation,
+                    result,
+                });
+            }
+            EngineRequest::Open {
+                path,
+                config,
+                headers,
+                reply,
+            } => {
+                let result = Engine::open_inner(&path, config, headers).map(|opened| {
+                    engine = opened;
+                    current_generation += 1;
+                    generation.store(current_generation, Ordering::Release);
+                    engine.info.clone()
+                });
+                let _ = reply.send(EngineReply::MediaChanged {
+                    generation: current_generation,
+                    result,
+                });
+            }
+            EngineRequest::Shutdown => break,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtitleAssetFormat {
+    Srt,
+    Ass,
+}
+
+impl SubtitleAssetFormat {
+    fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Ass => "ass",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        self.ffmpeg_name()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pipeline {
     Video,
@@ -220,9 +451,10 @@ struct Shared {
     ended: AtomicBool,
     ended_position: AtomicU64, // f64 bits
     stderr: Mutex<Option<EngineError>>,
-    readers_done: Mutex<Vec<Receiver<()>>>,
+    readers_done: Mutex<Vec<(Pipeline, Receiver<()>)>>,
     progress: [AtomicU64; 2],
     pipeline_stop: [AtomicBool; 2],
+    pipeline_generation: [AtomicU64; 2],
     finished: [AtomicBool; 2],
 }
 
@@ -241,6 +473,7 @@ impl Shared {
             readers_done: Mutex::new(Vec::new()),
             progress: std::array::from_fn(|_| AtomicU64::new(0)),
             pipeline_stop: std::array::from_fn(|_| AtomicBool::new(false)),
+            pipeline_generation: std::array::from_fn(|_| AtomicU64::new(0)),
             finished: std::array::from_fn(|_| AtomicBool::new(false)),
         }
     }
@@ -274,12 +507,18 @@ pub struct Engine {
     // knobs mapped from mpv options where supported
     pub hwdec: bool,
     pub audio_track: Option<u32>, // absolute stream index; u32::MAX disables audio
-    pub subtitle_track: Option<u32>, // selection intent only; native extraction/rendering is not implemented
-    pub video_filters: Vec<String>,  // ffmpeg -vf chain entries
-    pub audio_filters: Vec<String>,  // ffmpeg -af chain entries
-    pub extra_args: Vec<String>,     // raw extra ffmpeg args (currently unused by Settings)
+    pub subtitle_track: Option<u32>, // absolute stream index; u32::MAX disables embedded subtitles
+    subtitle_path: Option<PathBuf>,
+    subtitle_cache: PathBuf,
+    pub video_filters: Vec<String>, // ffmpeg -vf chain entries
+    pub audio_filters: Vec<String>, // ffmpeg -af chain entries
+    pub extra_args: Vec<String>,    // raw extra ffmpeg args (currently unused by Settings)
     pub loop_file: bool,
     pub native_fps: f64,
+    /// Bumped on every pipeline (re)spawn; helper threads tagged with a stale
+    /// generation cannot report errors or finish pipelines on a newer generation.
+    generation: u64,
+    chapter: Option<usize>,
 }
 
 struct AudioOut {
@@ -474,14 +713,298 @@ impl Engine {
             hwdec: cfg.hwdec,
             audio_track: None,
             subtitle_track: None,
+            subtitle_path: None,
+            subtitle_cache: create_subtitle_cache_dir(),
             video_filters: Vec::new(),
             audio_filters: Vec::new(),
             extra_args: Vec::new(),
             loop_file: false,
             native_fps,
+            generation: 0,
+            chapter: None,
         };
         engine.spawn_pipelines(0.0)?;
         Ok(engine)
+    }
+
+    /// Move this engine onto a dedicated command thread. Submission and reply
+    /// polling are non-blocking; FFmpeg restarts and extraction stay off the UI.
+    pub fn spawn_command_queue(self) -> io::Result<EngineCommandQueue> {
+        let (request_tx, request_rx) = sync_channel(ENGINE_COMMAND_CAPACITY);
+        let generation = Arc::new(AtomicU64::new(1));
+        let worker_generation = generation.clone();
+        let join = thread::Builder::new()
+            .name("nova-engine-commands".into())
+            .spawn(move || run_engine_commands(self, request_rx, worker_generation))?;
+        Ok(EngineCommandQueue {
+            commands: EngineCommands {
+                requests: request_tx,
+                generation,
+            },
+            join: Some(join),
+        })
+    }
+
+    /// Apply a backend-neutral command on the engine thread. Each command
+    /// reports its own error and never blocks the submitting caller.
+    fn apply_command(&mut self, command: EngineCommand) -> Result<(), EngineError> {
+        match command {
+            EngineCommand::SelectAudioTrack(selection) => self.select_audio_track(selection),
+            EngineCommand::SelectSubtitleTrack(selection) => self.select_subtitle_track(selection),
+            EngineCommand::SeekChapter(index) => self.seek_chapter(index),
+            EngineCommand::NextChapter => self.step_chapter(true),
+            EngineCommand::PreviousChapter => self.step_chapter(false),
+        }
+    }
+
+    fn select_audio_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
+        let target = match selection {
+            TrackSelection::Auto => None,
+            TrackSelection::Disabled => Some(u32::MAX),
+            TrackSelection::Stream(index) => {
+                if !self
+                    .info
+                    .audio_tracks
+                    .iter()
+                    .any(|track| track.index == index)
+                {
+                    return Err(EngineError::recoverable(
+                        EngineErrorKind::Unsupported,
+                        format!(
+                            "audio stream {index} is not present in {}",
+                            source_display(&self.path)
+                        ),
+                    ));
+                }
+                Some(index)
+            }
+        };
+        if target == self.audio_track {
+            return Ok(());
+        }
+        let previous = self.audio_track;
+        let at = self.position();
+        self.audio_track = target;
+        if let Err(error) = self.restart_at(at, "audio track change") {
+            self.audio_track = previous;
+            if let Err(rollback) = self.restart_at(at, "audio track rollback") {
+                return Err(EngineError::new(
+                    error.severity,
+                    error.kind,
+                    format!("{error}; rollback also failed: {rollback}"),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn seek_chapter(&mut self, index: usize) -> Result<(), EngineError> {
+        let Some(chapter) = self.info.chapters.get(index) else {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::SeekRestart,
+                format!(
+                    "chapter {index} does not exist in {} ({} chapters available)",
+                    source_display(&self.path),
+                    self.info.chapters.len()
+                ),
+            ));
+        };
+        // Chapter starts are absolute positions; the index is never used as a time.
+        self.restart_at(chapter.start, "chapter seek")?;
+        self.chapter = Some(index);
+        Ok(())
+    }
+
+    fn step_chapter(&mut self, forward: bool) -> Result<(), EngineError> {
+        match chapter_step(self.chapter, self.info.chapters.len(), forward) {
+            Some(index) => self.seek_chapter(index),
+            None => Ok(()), // boundary: no wrap
+        }
+    }
+
+    /// Current/next/previous chapter indices, with no wrap at either boundary.
+    pub fn chapter_state(&self) -> ChapterState {
+        chapter_state_at(self.chapter, self.info.chapters.len())
+    }
+
+    fn select_subtitle_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
+        let index = match selection {
+            TrackSelection::Auto => {
+                self.subtitle_track = None;
+                self.clear_subtitle_asset();
+                return Ok(());
+            }
+            TrackSelection::Disabled => {
+                self.subtitle_track = Some(u32::MAX);
+                self.clear_subtitle_asset();
+                return Ok(());
+            }
+            TrackSelection::Stream(index) => index,
+        };
+        let Some(track) = self
+            .info
+            .subtitle_tracks
+            .iter()
+            .find(|track| track.index == index)
+        else {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Unsupported,
+                format!(
+                    "subtitle stream {index} is not present in {}",
+                    source_display(&self.path)
+                ),
+            ));
+        };
+        let Some(format) = subtitle_asset_format(&track.codec) else {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Unsupported,
+                format!(
+                    "subtitle stream {index} uses bitmap codec '{}'; the native engine can only extract text subtitles",
+                    track.codec
+                ),
+            ));
+        };
+        let path = self.extract_subtitle_asset(index, format)?;
+        if self.subtitle_path.as_deref() != Some(path.as_path()) {
+            self.clear_subtitle_asset();
+        }
+        self.subtitle_track = Some(index);
+        self.subtitle_path = Some(path);
+        Ok(())
+    }
+
+    fn clear_subtitle_asset(&mut self) {
+        if let Some(previous) = self.subtitle_path.take() {
+            // Only engine-created cache files are ours to delete; an external
+            // subtitle path belongs to the user.
+            if previous.starts_with(&self.subtitle_cache) {
+                let _ = fs::remove_file(previous);
+            }
+        }
+    }
+
+    /// Extract a text subtitle stream into the engine-owned cache under a hard
+    /// byte cap and wall-clock budget; ffmpeg performs the format conversion.
+    fn extract_subtitle_asset(
+        &self,
+        index: u32,
+        format: SubtitleAssetFormat,
+    ) -> Result<PathBuf, EngineError> {
+        let path = self
+            .subtitle_cache
+            .join(format!("stream-{index}.{}", format.extension()));
+        let limit = u32::try_from(MAX_SUBTITLE_ASSET_BYTES)
+            .unwrap_or(u32::MAX)
+            .to_string();
+        let mut cmd = FfmpegCommand::new();
+        cmd.args(["-v", "error", "-nostdin", "-y"]);
+        if let Some(headers) = self.source_protocol.http_headers_arg(&self.http_headers) {
+            cmd.args(["-headers", &headers]);
+        }
+        if self.source_protocol.is_http_family() {
+            cmd.args(["-rw_timeout", "15000000"]);
+        }
+        cmd.arg("-i").arg(&self.path);
+        cmd.args([
+            "-map",
+            &format!("0:{index}"),
+            "-an",
+            "-vn",
+            "-dn",
+            "-c:s",
+            format.ffmpeg_name(),
+        ]);
+        cmd.args(["-fs", &limit]);
+        cmd.arg(&path);
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| ffmpeg_spawn_error("subtitle extraction", &self.path, error))?;
+        let diagnostics = child.take_stderr().map(|stderr| {
+            let (tx, rx) = channel();
+            let _ = thread::Builder::new()
+                .name("nova-subtitle-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    let mut text = String::new();
+                    while matches!(
+                        read_bounded_line(&mut reader, &mut line, MAX_ERROR_BYTES),
+                        Ok(count) if count > 0
+                    ) {
+                        text.push_str(&line);
+                        if text.len() >= MAX_ERROR_BYTES {
+                            break;
+                        }
+                    }
+                    let _ = tx.send(text);
+                });
+            rx
+        });
+        let status = wait_child_bounded(
+            &mut child,
+            SUBTITLE_EXTRACT_TIMEOUT,
+            "subtitle extraction",
+            &self.path,
+        );
+        let detail = diagnostics
+            .and_then(|rx| rx.recv_timeout(Duration::from_secs(1)).ok())
+            .unwrap_or_default();
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        };
+        if !status.success() {
+            let _ = fs::remove_file(&path);
+            let suffix = if detail.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", redact_urls_in_text(&detail).trim())
+            };
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Decode,
+                format!(
+                    "could not extract subtitle stream {index} from {}{suffix}",
+                    source_display(&self.path)
+                ),
+            ));
+        }
+        let size = fs::metadata(&path)
+            .map(|meta| meta.len())
+            .unwrap_or(u64::MAX);
+        if size > MAX_SUBTITLE_ASSET_BYTES {
+            let _ = fs::remove_file(&path);
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Decode,
+                format!(
+                    "extracted subtitle stream {index} exceeds the {MAX_SUBTITLE_ASSET_BYTES}-byte limit"
+                ),
+            ));
+        }
+        Ok(path)
+    }
+
+    /// Select an already-resolved external subtitle file. This records the
+    /// path; text rendering belongs to the subtitle layer, not the decoder.
+    fn select_external_subtitle(&mut self, path: PathBuf) -> Result<(), EngineError> {
+        if path.as_os_str().is_empty() {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Io,
+                "external subtitle path is empty",
+            ));
+        }
+        self.subtitle_track = None;
+        self.clear_subtitle_asset();
+        self.subtitle_path = Some(path);
+        Ok(())
+    }
+
+    /// Cached text subtitle asset currently selected, if any.
+    pub fn subtitle_asset_path(&self) -> Option<&Path> {
+        self.subtitle_path.as_deref()
     }
 
     fn spawn_pipelines(&mut self, at: f64) -> Result<(), EngineError> {
@@ -499,6 +1022,8 @@ impl Engine {
         }
 
         // A fresh generation prevents an old reader from observing stop=false after a seek.
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         let speed = if self.speed.is_finite() {
             self.speed.clamp(0.05, 16.0)
         } else {
@@ -512,6 +1037,9 @@ impl Engine {
             self.muted,
             pending,
         ));
+        for pipeline in [Pipeline::Video, Pipeline::Audio] {
+            shared.pipeline_generation[pipeline.index()].store(generation, Ordering::SeqCst);
+        }
         self.shared = shared.clone();
         if !self.info.duration.is_finite() || self.info.duration <= 0.0 {
             let source_kind = if self.source_protocol.allows_unknown_duration() {
@@ -640,6 +1168,7 @@ impl Engine {
         frame_size: usize,
         shared: Arc<Shared>,
     ) -> Result<(), EngineError> {
+        let generation = shared.pipeline_generation[Pipeline::Video.index()].load(Ordering::SeqCst);
         let w = self.info.width.max(1);
         let h = self.info.height.max(1);
         let mut cmd = FfmpegCommand::new();
@@ -687,13 +1216,25 @@ impl Engine {
             ));
         };
         if let Some(stderr) = child.take_stderr() {
-            spawn_stderr_reader(stderr, shared.clone(), Pipeline::Video, &self.path);
+            spawn_stderr_reader(
+                stderr,
+                shared.clone(),
+                Pipeline::Video,
+                &self.path,
+                generation,
+            );
         }
 
         let slot = Arc::new(Mutex::new(None));
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(child));
         self.video_child = slot.clone();
-        spawn_watchdog(slot.clone(), shared.clone(), Pipeline::Video, &self.path);
+        spawn_watchdog(
+            slot.clone(),
+            shared.clone(),
+            Pipeline::Video,
+            &self.path,
+            generation,
+        );
 
         let fps = self.native_fps;
         let tx = self.frame_tx.clone();
@@ -704,7 +1245,7 @@ impl Engine {
             .readers_done
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(done_rx);
+            .push((Pipeline::Video, done_rx));
         let worker = std::thread::Builder::new()
             .name("nova-video-reader".into())
             .spawn(move || {
@@ -715,6 +1256,7 @@ impl Engine {
                         height: h,
                         frame_size,
                         fps,
+                        generation,
                     },
                     reader_shared,
                     tx,
@@ -744,6 +1286,7 @@ impl Engine {
         shared: Arc<Shared>,
         manage_volume: bool,
     ) -> Result<(), EngineError> {
+        let generation = shared.pipeline_generation[Pipeline::Audio.index()].load(Ordering::SeqCst);
         let mut cmd = FfmpegCommand::new();
         cmd.args(["-v", "error", "-nostdin", "-hide_banner"]);
         if let Some(headers) = self.source_protocol.http_headers_arg(&self.http_headers) {
@@ -792,13 +1335,25 @@ impl Engine {
             ));
         };
         if let Some(stderr) = child.take_stderr() {
-            spawn_stderr_reader(stderr, shared.clone(), Pipeline::Audio, &self.path);
+            spawn_stderr_reader(
+                stderr,
+                shared.clone(),
+                Pipeline::Audio,
+                &self.path,
+                generation,
+            );
         }
 
         let slot = Arc::new(Mutex::new(None));
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(child));
         self.audio_child = slot.clone();
-        spawn_watchdog(slot.clone(), shared.clone(), Pipeline::Audio, &self.path);
+        spawn_watchdog(
+            slot.clone(),
+            shared.clone(),
+            Pipeline::Audio,
+            &self.path,
+            generation,
+        );
 
         let reader_shared = shared.clone();
         let path = self.path.clone();
@@ -807,11 +1362,18 @@ impl Engine {
             .readers_done
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(done_rx);
+            .push((Pipeline::Audio, done_rx));
         let worker = std::thread::Builder::new()
             .name("nova-audio-reader".into())
             .spawn(move || {
-                audio_reader(stdout, player, reader_shared, path, manage_volume);
+                audio_reader(
+                    stdout,
+                    player,
+                    reader_shared,
+                    path,
+                    manage_volume,
+                    generation,
+                );
                 let _ = done_tx.send(());
             });
         if let Err(e) = worker {
@@ -845,6 +1407,9 @@ impl Engine {
     pub fn seek(&mut self, to: f64) {
         if let Err(e) = self.restart_at(to, "seek") {
             eprintln!("nova: {e}");
+        } else {
+            // Keep next/previous chapter relative to where the seek landed.
+            self.chapter = self.info.chapter_at(to).map(|(index, _)| index);
         }
     }
 
@@ -1169,7 +1734,7 @@ impl Engine {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *slots)
         };
-        for reader in readers {
+        for (_pipeline, reader) in readers {
             // shortcut: std pipe reads are not cancellable; killing the direct child normally closes them, and the timeout prevents an indefinite UI wait.
             if reader.recv_timeout(READER_SHUTDOWN_TIMEOUT).is_err() {
                 set_error(
@@ -1208,6 +1773,7 @@ struct VideoFormat {
     height: u32,
     frame_size: usize,
     fps: f64,
+    generation: u64,
 }
 
 fn video_reader(
@@ -1222,7 +1788,18 @@ fn video_reader(
         height: h,
         frame_size,
         fps: native_fps,
+        generation,
     } = format;
+    let report = |shared: &Shared, error: &EngineError| {
+        if generation_current(shared, Pipeline::Video, generation) {
+            set_error(shared, error);
+        }
+    };
+    let finish = |shared: &Shared| {
+        if generation_current(shared, Pipeline::Video, generation) {
+            finish_pipeline(shared, Pipeline::Video);
+        }
+    };
     let mut last = Instant::now();
 
     while !shared.stop.load(Ordering::SeqCst) && !shared.pipeline_stop[0].load(Ordering::SeqCst) {
@@ -1236,7 +1813,7 @@ fn video_reader(
         // and no full-frame copy per frame.
         let mut rgba = Vec::new();
         if rgba.try_reserve_exact(frame_size).is_err() {
-            set_error(
+            report(
                 &shared,
                 &pipeline_error(
                     &shared,
@@ -1246,7 +1823,7 @@ fn video_reader(
                     format!("could not allocate a {frame_size}-byte decoded frame"),
                 ),
             );
-            finish_pipeline(&shared, Pipeline::Video);
+            finish(&shared);
             return;
         }
         rgba.resize(frame_size, 0);
@@ -1256,7 +1833,7 @@ fn video_reader(
         }
         if chunk.eof || chunk.error.is_some() {
             if let Some(error) = chunk.error {
-                set_error(
+                report(
                     &shared,
                     &pipeline_error(
                         &shared,
@@ -1268,7 +1845,7 @@ fn video_reader(
                 );
             }
             if chunk.filled > 0 {
-                set_error(
+                report(
                     &shared,
                     &pipeline_error(
                         &shared,
@@ -1313,19 +1890,19 @@ fn video_reader(
                 Ok(()) => break,
                 Err(TrySendError::Full(returned)) => frame = returned,
                 Err(TrySendError::Disconnected(_)) => {
-                    finish_pipeline(&shared, Pipeline::Video);
+                    finish(&shared);
                     return;
                 }
             }
             if shared.stop.load(Ordering::SeqCst) || shared.pipeline_stop[0].load(Ordering::SeqCst)
             {
-                finish_pipeline(&shared, Pipeline::Video);
+                finish(&shared);
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    finish_pipeline(&shared, Pipeline::Video);
+    finish(&shared);
 }
 
 fn audio_reader(
@@ -1334,7 +1911,18 @@ fn audio_reader(
     shared: Arc<Shared>,
     path: PathBuf,
     manage_volume: bool,
+    generation: u64,
 ) {
+    let report = |shared: &Shared, error: &EngineError| {
+        if generation_current(shared, Pipeline::Audio, generation) {
+            set_error(shared, error);
+        }
+    };
+    let finish = |shared: &Shared| {
+        if generation_current(shared, Pipeline::Audio, generation) {
+            finish_pipeline(shared, Pipeline::Audio);
+        }
+    };
     let chunk_samples = 2048usize;
     let mut byte_buf = vec![0u8; chunk_samples * AUDIO_CHANNELS as usize * 4];
     let volume = |shared: &Shared| {
@@ -1362,7 +1950,7 @@ fn audio_reader(
             let (Some(channels), Some(rate)) =
                 (NonZero::new(AUDIO_CHANNELS), NonZero::new(AUDIO_RATE))
             else {
-                set_error(
+                report(
                     &shared,
                     &EngineError::fatal(
                         EngineErrorKind::AudioOutput,
@@ -1377,7 +1965,7 @@ fn audio_reader(
                 }))
                 .is_err()
             {
-                set_error(
+                report(
                     &shared,
                     &EngineError::recoverable(
                         EngineErrorKind::AudioOutput,
@@ -1392,7 +1980,7 @@ fn audio_reader(
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.append(source)))
                 .is_err()
             {
-                set_error(
+                report(
                     &shared,
                     &pipeline_error(
                         &shared,
@@ -1406,7 +1994,7 @@ fn audio_reader(
             }
         }
         if trailing > 0 {
-            set_error(
+            report(
                 &shared,
                 &pipeline_error(
                     &shared,
@@ -1418,7 +2006,7 @@ fn audio_reader(
             );
         }
         if invalid > 0 {
-            set_error(
+            report(
                 &shared,
                 &EngineError::recoverable(
                     EngineErrorKind::Decode,
@@ -1430,7 +2018,7 @@ fn audio_reader(
             );
         }
         if let Some(error) = &chunk.error {
-            set_error(
+            report(
                 &shared,
                 &pipeline_error(
                     &shared,
@@ -1467,7 +2055,7 @@ fn audio_reader(
         }
         let started = drain_started.get_or_insert_with(Instant::now);
         if started.elapsed() >= AUDIO_DRAIN_TIMEOUT {
-            set_error(
+            report(
                 &shared,
                 &pipeline_error(
                     &shared,
@@ -1481,7 +2069,7 @@ fn audio_reader(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    finish_pipeline(&shared, Pipeline::Audio);
+    finish(&shared);
 }
 
 fn clear_audio_queue(player: &rodio::Player) -> Result<(), String> {
@@ -1564,19 +2152,20 @@ fn spawn_stderr_reader(
     shared: Arc<Shared>,
     pipeline: Pipeline,
     path: &Path,
+    generation: u64,
 ) {
     let role = pipeline.label();
     let path = path.to_owned();
     if std::thread::Builder::new()
         .name(format!("nova-{role}-stderr"))
-        .spawn(move || stderr_reader(stderr, shared, role, &path))
+        .spawn(move || stderr_reader(stderr, shared, role, &path, generation))
         .is_err()
     {
         eprintln!("nova: could not start {role} stderr reader; diagnostics will be unavailable");
     }
 }
 
-fn stderr_reader(stderr: impl Read, shared: Arc<Shared>, role: &str, path: &Path) {
+fn stderr_reader(stderr: impl Read, shared: Arc<Shared>, role: &str, path: &Path, generation: u64) {
     // ffmpeg-sidecar enables level-prefixed info logs; `-v error` normally
     // removes them, but ignore any that still appear and retain all error-level lines.
     let mut stderr = BufReader::new(stderr);
@@ -1623,8 +2212,10 @@ fn stderr_reader(stderr: impl Read, shared: Arc<Shared>, role: &str, path: &Path
         detail.push_str("; the media URL no longer exists; re-resolve the URL/quality and retry");
     }
     let error = pipeline_error(&shared, pipeline, path, kind, detail);
-    set_error(&shared, &error);
-    eprintln!("nova: {role}: {}", error.message);
+    if generation_current(&shared, pipeline, generation) {
+        set_error(&shared, &error);
+        eprintln!("nova: {role}: {}", error.message);
+    }
 }
 
 /// Reads one diagnostic line with a hard memory cap, discarding the tail of an
@@ -1736,13 +2327,19 @@ fn pipeline_error(
     }
 }
 
-fn spawn_watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Path) {
+fn spawn_watchdog(
+    slot: ChildSlot,
+    shared: Arc<Shared>,
+    pipeline: Pipeline,
+    path: &Path,
+    generation: u64,
+) {
     let path = path.to_owned();
     if std::thread::Builder::new()
         .name(format!("nova-{}-watchdog", pipeline.label()))
         .spawn({
             let shared = shared.clone();
-            move || watchdog(slot, shared, pipeline, &path)
+            move || watchdog(slot, shared, pipeline, &path, generation)
         })
         .is_err()
     {
@@ -1759,14 +2356,27 @@ fn spawn_watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path
     }
 }
 
-fn watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Path) {
+fn watchdog(
+    slot: ChildSlot,
+    shared: Arc<Shared>,
+    pipeline: Pipeline,
+    path: &Path,
+    generation: u64,
+) {
     let index = pipeline.index();
+    let report = |shared: &Shared, error: &EngineError| {
+        if generation_current(shared, pipeline, generation) {
+            set_error(shared, error);
+        }
+    };
     let mut last_count = 0;
     let mut last_progress = Instant::now();
     let mut exited_at = None;
     loop {
         std::thread::sleep(Duration::from_millis(250));
-        if shared.stop.load(Ordering::SeqCst) || shared.pipeline_stop[index].load(Ordering::SeqCst)
+        if shared.stop.load(Ordering::SeqCst)
+            || shared.pipeline_stop[index].load(Ordering::SeqCst)
+            || !generation_current(&shared, pipeline, generation)
         {
             return;
         }
@@ -1786,7 +2396,7 @@ fn watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Pat
                 Some(child) => match child.as_inner_mut().try_wait() {
                     Ok(status) => status,
                     Err(error) => {
-                        set_error(
+                        report(
                             &shared,
                             &pipeline_error(
                                 &shared,
@@ -1804,7 +2414,7 @@ fn watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Pat
         };
         if let Some(status) = status {
             if !status.success() {
-                set_error(
+                report(
                     &shared,
                     &pipeline_error(
                         &shared,
@@ -1824,7 +2434,7 @@ fn watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Pat
         let stuck_after_exit = exited_at.is_some_and(|at| at.elapsed() >= PIPELINE_EXIT_GRACE);
         let idle = status.is_none() && last_progress.elapsed() >= PIPELINE_IDLE_TIMEOUT;
         if stuck_after_exit || idle {
-            set_error(
+            report(
                 &shared,
                 &pipeline_error(
                     &shared,
@@ -1843,7 +2453,9 @@ fn watchdog(slot: ChildSlot, shared: Arc<Shared>, pipeline: Pipeline, path: &Pat
             );
             shared.pipeline_stop[index].store(true, Ordering::SeqCst);
             terminate_child(&slot);
-            finish_pipeline(&shared, pipeline);
+            if generation_current(&shared, pipeline, generation) {
+                finish_pipeline(&shared, pipeline);
+            };
             return;
         }
     }
@@ -1897,6 +2509,99 @@ fn atempo_filters(speed: f32) -> Vec<String> {
     }
     filters.push(format!("atempo={speed}"));
     filters
+}
+
+fn create_subtitle_cache_dir() -> PathBuf {
+    let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nova-subtitles-{}-{id}", std::process::id()));
+    // shortcut: an unwritable temp dir is reported when a track is actually selected.
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Text subtitle codecs we can convert to srt/ass. Bitmap codecs return None
+/// and are rejected with an actionable error by the selection command.
+fn subtitle_asset_format(codec: &str) -> Option<SubtitleAssetFormat> {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "ass" | "ssa" => Some(SubtitleAssetFormat::Ass),
+        "subrip" | "srt" | "text" | "mov_text" | "webvtt" => Some(SubtitleAssetFormat::Srt),
+        _ => None,
+    }
+}
+
+fn generation_current(shared: &Shared, pipeline: Pipeline, generation: u64) -> bool {
+    shared.pipeline_generation[pipeline.index()].load(Ordering::SeqCst) == generation
+}
+
+/// Pure chapter snapshot so state stays consistent across seeks and commands.
+fn chapter_state_at(current: Option<usize>, len: usize) -> ChapterState {
+    let current = current.filter(|&index| index < len);
+    ChapterState {
+        current,
+        next: current
+            .and_then(|index| index.checked_add(1))
+            .filter(|&index| index < len),
+        previous: current.and_then(|index| index.checked_sub(1)),
+    }
+}
+
+/// Step without wrapping. From no chapter, first (forward) or last (backward).
+fn chapter_step(current: Option<usize>, len: usize, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match (forward, current) {
+        (true, Some(index)) if index + 1 < len => Some(index + 1),
+        (false, Some(index)) if index > 0 => Some(index - 1),
+        (true, None) => Some(0),
+        (false, None) => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Wait for a short-lived extraction child, killing it if it outlives the budget.
+fn wait_child_bounded(
+    child: &mut FfmpegChild,
+    budget: Duration,
+    role: &str,
+    path: &Path,
+) -> Result<std::process::ExitStatus, EngineError> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.as_inner_mut().try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let stop = Instant::now() + CHILD_TERMINATE_TIMEOUT;
+                while Instant::now() < stop {
+                    match child.as_inner_mut().try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+                return Err(EngineError::recoverable(
+                    EngineErrorKind::Timeout,
+                    format!(
+                        "{role} for {} exceeded its {}s budget",
+                        source_display(path),
+                        budget.as_secs()
+                    ),
+                ));
+            }
+            Err(error) => {
+                return Err(EngineError::recoverable(
+                    EngineErrorKind::Io,
+                    format!(
+                        "could not check {role} status for {}: {error}",
+                        source_display(path)
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 fn spawn_audio_output() -> Result<Box<AudioOut>, String> {
@@ -2010,16 +2715,20 @@ pub fn ffmpeg_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        atempo_filters, decode_pcm, read_bounded_line, read_chunk, set_error, stderr_reader,
-        video_frame_size, video_reader, EngineError, EngineErrorKind, EngineErrorSeverity, Shared,
-        TrackSelection, VideoFormat,
+        atempo_filters, chapter_state_at, chapter_step, create_subtitle_cache_dir, decode_pcm,
+        generation_current, read_bounded_line, read_chunk, set_error, stderr_reader,
+        subtitle_asset_format, video_frame_size, video_reader, ChapterState, Engine, EngineCommand,
+        EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity, EngineReply,
+        EngineRequest, MediaInfo, Pipeline, Shared, SourceProtocol, SpawnConfig,
+        SubtitleAssetFormat, TrackInfo, TrackSelection, VideoFormat,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::sync_channel;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn track_selection_preserves_existing_stream_index_encoding() {
@@ -2038,6 +2747,256 @@ mod tests {
     }
 
     #[test]
+    fn text_subtitle_codecs_are_extracted_and_bitmap_codecs_rejected() {
+        assert_eq!(
+            subtitle_asset_format("subrip"),
+            Some(SubtitleAssetFormat::Srt)
+        );
+        assert_eq!(
+            subtitle_asset_format("mov_text"),
+            Some(SubtitleAssetFormat::Srt)
+        );
+        assert_eq!(
+            subtitle_asset_format("WEBVTT"),
+            Some(SubtitleAssetFormat::Srt)
+        );
+        assert_eq!(subtitle_asset_format("ass"), Some(SubtitleAssetFormat::Ass));
+        assert_eq!(subtitle_asset_format("ssa"), Some(SubtitleAssetFormat::Ass));
+        for bitmap in ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"] {
+            assert_eq!(subtitle_asset_format(bitmap), None, "{bitmap}");
+        }
+    }
+
+    #[test]
+    fn chapter_state_and_steps_never_wrap() {
+        assert_eq!(
+            chapter_state_at(Some(1), 3),
+            ChapterState {
+                current: Some(1),
+                next: Some(2),
+                previous: Some(0)
+            }
+        );
+        assert_eq!(chapter_step(Some(0), 3, false), None);
+        assert_eq!(chapter_step(Some(2), 3, true), None);
+        assert_eq!(chapter_step(None, 3, true), Some(0));
+        assert_eq!(chapter_step(None, 3, false), Some(2));
+        assert_eq!(chapter_step(None, 0, true), None);
+        assert_eq!(
+            chapter_state_at(Some(9), 3),
+            ChapterState {
+                current: None,
+                next: None,
+                previous: None
+            }
+        );
+    }
+
+    /// Engine with probe metadata but no decoder/audio devices: enough to
+    /// exercise command validation paths without ffmpeg or a sound card.
+    fn synthetic_engine(info: MediaInfo) -> Engine {
+        let (frame_tx, frame_rx) = sync_channel(2);
+        Engine {
+            info,
+            path: PathBuf::from("synthetic.mkv"),
+            source_protocol: SourceProtocol::Local,
+            frame_rx,
+            frame_tx,
+            video_child: Arc::new(Mutex::new(None)),
+            audio_child: Arc::new(Mutex::new(None)),
+            shared: Arc::new(Shared::new(false, 1.0, 1.0, false, 0)),
+            audio: None,
+            audio_volume: None,
+            audio_issue: None,
+            http_headers: Vec::new().into_boxed_slice(),
+            spawn_config: SpawnConfig {
+                hwdec: false,
+                video: true,
+                audio: true,
+                audio_track: None,
+                video_filters: Vec::new(),
+                audio_filters: Vec::new(),
+                extra_args: Vec::new(),
+            },
+            started_at: Instant::now(),
+            paused_accum: 0.0,
+            position_base: 0.0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            paused: false,
+            video_enabled: true,
+            audio_enabled: true,
+            hwdec: false,
+            audio_track: None,
+            subtitle_track: None,
+            subtitle_path: None,
+            subtitle_cache: create_subtitle_cache_dir(),
+            video_filters: Vec::new(),
+            audio_filters: Vec::new(),
+            extra_args: Vec::new(),
+            loop_file: false,
+            native_fps: 30.0,
+            generation: 0,
+            chapter: None,
+        }
+    }
+
+    #[test]
+    fn bitmap_subtitle_selection_is_rejected_with_a_clear_error() {
+        let mut info = MediaInfo::default();
+        info.subtitle_tracks.push(TrackInfo {
+            index: 3,
+            codec: "hdmv_pgs_subtitle".into(),
+            ..TrackInfo::default()
+        });
+        let mut engine = synthetic_engine(info);
+        let error = engine
+            .apply_command(EngineCommand::SelectSubtitleTrack(TrackSelection::Stream(
+                3,
+            )))
+            .expect_err("bitmap subtitles must be rejected");
+        assert_eq!(error.kind, EngineErrorKind::Unsupported);
+        assert!(error.message.contains("bitmap codec"));
+        assert!(engine.subtitle_asset_path().is_none());
+    }
+
+    #[test]
+    fn external_subtitle_selection_records_the_path_and_clears_embedded_track() {
+        let mut engine = synthetic_engine(MediaInfo::default());
+        engine.subtitle_track = Some(5);
+        engine
+            .select_external_subtitle(PathBuf::from("subs/extra.srt"))
+            .expect("external subtitle path");
+        assert_eq!(engine.subtitle_track, None);
+        assert_eq!(
+            engine.subtitle_asset_path(),
+            Some(Path::new("subs/extra.srt"))
+        );
+        assert!(engine.select_external_subtitle(PathBuf::new()).is_err());
+    }
+
+    #[test]
+    fn unknown_audio_stream_is_rejected_before_restarting() {
+        let mut info = MediaInfo::default();
+        info.audio_tracks.push(TrackInfo {
+            index: 1,
+            codec: "aac".into(),
+            ..TrackInfo::default()
+        });
+        let mut engine = synthetic_engine(info);
+        let error = engine
+            .apply_command(EngineCommand::SelectAudioTrack(TrackSelection::Stream(9)))
+            .expect_err("unknown audio stream must be rejected");
+        assert_eq!(error.kind, EngineErrorKind::Unsupported);
+        assert_eq!(engine.audio_track, None);
+        // Already disabled: applying the same intent must not restart pipelines.
+        engine.audio_track = Some(u32::MAX);
+        engine
+            .apply_command(EngineCommand::SelectAudioTrack(TrackSelection::Disabled))
+            .expect("redundant disable is a no-op");
+        assert_eq!(engine.audio_track, Some(u32::MAX));
+    }
+
+    #[test]
+    fn stale_generation_cannot_report_pipeline_errors() {
+        let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
+        shared.pipeline_generation[Pipeline::Video.index()].store(7, Ordering::SeqCst);
+        assert!(generation_current(&shared, Pipeline::Video, 7));
+        assert!(!generation_current(&shared, Pipeline::Video, 6));
+        let output = b"[error] stale decoder failure\n";
+        stderr_reader(
+            Cursor::new(output),
+            shared.clone(),
+            "video",
+            Path::new("stale.mp4"),
+            6,
+        );
+        assert!(shared.stderr.lock().unwrap().is_none());
+        stderr_reader(
+            Cursor::new(output),
+            shared.clone(),
+            "video",
+            Path::new("stale.mp4"),
+            7,
+        );
+        assert!(shared.stderr.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn subtitle_cache_dirs_are_unique_per_engine() {
+        let first = create_subtitle_cache_dir();
+        let second = create_subtitle_cache_dir();
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        let _ = std::fs::remove_dir_all(first);
+        let _ = std::fs::remove_dir_all(second);
+    }
+
+    #[test]
+    fn commands_capture_generation_at_submission_time() {
+        let (tx, rx) = sync_channel(4);
+        let generation = Arc::new(AtomicU64::new(1));
+        let commands = EngineCommands {
+            requests: tx,
+            generation: generation.clone(),
+        };
+        let _ = commands.send(EngineCommand::NextChapter).unwrap();
+        generation.store(2, Ordering::Release);
+        let _ = commands.send(EngineCommand::NextChapter).unwrap();
+        for expected in [1, 2] {
+            match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+                EngineRequest::Command { generation, .. } => assert_eq!(generation, expected),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn command_submission_is_non_blocking_and_replies_on_the_queue() {
+        let (tx, rx) = sync_channel(4);
+        let generation = Arc::new(AtomicU64::new(1));
+        let commands = EngineCommands {
+            requests: tx,
+            generation,
+        };
+        let worker = thread::Builder::new()
+            .name("nova-command-test".into())
+            .spawn(move || {
+                while let Ok(request) = rx.recv() {
+                    match request {
+                        EngineRequest::Command {
+                            generation, reply, ..
+                        } => {
+                            let _ = reply.send(EngineReply::Command {
+                                generation,
+                                result: Ok(()),
+                            });
+                        }
+                        EngineRequest::Shutdown => break,
+                        _ => {}
+                    }
+                }
+            })
+            .expect("spawn fake worker");
+        let receiver = commands
+            .send(EngineCommand::NextChapter)
+            .expect("queue command");
+        let reply = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("command reply");
+        match reply {
+            EngineReply::Command { generation, result } => {
+                assert_eq!(generation, 1);
+                assert_eq!(result, Ok(()));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        commands.requests.send(EngineRequest::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn stderr_ignores_sidecar_info_but_keeps_errors() {
         let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
         let output = b"[info] ffmpeg banner\n[error] invalid filter\n";
@@ -2046,6 +3005,7 @@ mod tests {
             shared.clone(),
             "video",
             std::path::Path::new("video.mp4"),
+            0,
         );
         let stored = shared.stderr.lock().unwrap().clone();
         assert_eq!(
@@ -2063,6 +3023,7 @@ mod tests {
             shared.clone(),
             "video",
             std::path::Path::new("https://user:password@example.test/media.mp4?token=top-secret"),
+            0,
         );
         let stored = shared.stderr.lock().unwrap().clone().expect("403 error");
         assert_eq!(stored.kind, EngineErrorKind::UrlExpired);
@@ -2080,6 +3041,7 @@ mod tests {
             shared.clone(),
             "audio",
             Path::new(url),
+            0,
         );
         let stored = shared
             .stderr
@@ -2252,6 +3214,7 @@ mod tests {
                         frame_size,
                         // Effectively no pacing: this exercises the buffer path only.
                         fps: 60_000.0,
+                        generation: 0,
                     },
                     shared,
                     tx,
@@ -2300,6 +3263,7 @@ mod tests {
                         height: H,
                         frame_size,
                         fps: 60_000.0,
+                        generation: 0,
                     },
                     shared,
                     tx,
