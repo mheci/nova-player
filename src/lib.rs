@@ -50,6 +50,7 @@ pub mod magnet_ui;
 pub mod match_model;
 pub mod media_info_panel;
 pub mod media_keys;
+pub mod media_open;
 pub mod media_rename;
 pub mod media_tags;
 pub mod media_tools;
