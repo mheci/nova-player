@@ -739,7 +739,7 @@ mod tests {
         let dir = temp_dir("size");
         let mut plan = plan_for(&dir, format!("{}/asset.bin", server.origin), &body);
         plan.expected_size = 99;
-        plan.expected_sha256 = update_install::sha256_hex(&vec![b'x'; 99]);
+        plan.expected_sha256 = update_install::sha256_hex(&[b'x'; 99]);
         let transport = transport_for(&server);
         let mut options = DownloadOptions::default();
 

@@ -22,6 +22,11 @@ use crate::probe;
 
 /// Options owned by Nova's embedding/control layer; user values must not override them.
 /// Shared with the settings editor so validation and launch agree on one list.
+/// Headless test/QA runs set NOVA_MUTE so mpv never reaches the audio device.
+fn headless_muted() -> bool {
+    std::env::var_os("NOVA_MUTE").is_some()
+}
+
 pub const RESERVED: &[&str] = &[
     "wid",
     "input-ipc-server",
@@ -225,8 +230,14 @@ impl MpvBackend {
             .arg("--idle=no")
             .arg("--sub-auto=fuzzy")
             .arg(format!("--input-ipc-server={pipe_path}"))
-            .arg(format!("--volume={:.0}", opts.volume * 100.0))
-            .arg(format!("--mute={}", if opts.muted { "yes" } else { "no" }))
+            .arg(format!(
+                "--volume={:.0}",
+                if headless_muted() { 0.0 } else { opts.volume * 100.0 }
+            ))
+            .arg(format!(
+                "--mute={}",
+                if headless_muted() || opts.muted { "yes" } else { "no" }
+            ))
             .arg(format!("--speed={}", opts.speed));
         if let Some(hwnd) = hwnd {
             cmd.arg(format!("--wid={}", hwnd.0 as isize));
@@ -373,13 +384,17 @@ impl MpvBackend {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = if headless_muted() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0)
+        };
         self.set_property("volume", json!(self.volume * 100.0));
     }
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        self.set_property("mute", json!(muted));
+        self.set_property("mute", json!(muted || headless_muted()));
     }
 
     pub fn set_speed(&mut self, speed: f32) {

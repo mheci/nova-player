@@ -221,6 +221,8 @@ jobs:
 
       - name: Verify source
         shell: pwsh
+        env:
+          NOVA_MUTE: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           cargo fmt --all -- --check
