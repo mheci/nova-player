@@ -85,6 +85,7 @@ pub mod playback_session;
 pub mod playback_stats;
 pub mod player;
 pub mod playlist_io;
+pub mod playlist_merge;
 pub mod playlist_pls;
 pub mod playlist_ui;
 pub mod portable_mode;
