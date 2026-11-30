@@ -31,6 +31,8 @@ const EVENT_CAPACITY: usize = 256;
 const PROGRESS_STEP: usize = 8;
 const ENRICH_RESULT_CAPACITY: usize = 256;
 const ENRICH_POLL: Duration = Duration::from_millis(10);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 pub enum Command {
@@ -129,11 +131,35 @@ pub fn db_path() -> PathBuf {
     base.join("nova-player").join("library.sqlite3")
 }
 
-/// Owns the indexer thread. Dropping it requests a shutdown and joins.
+/// Owns the indexer thread. Dropping it requests shutdown, waits briefly, then
+/// detaches; a detached worker stops at its next cancellation check and exits.
 pub struct LibraryWorker {
-    commands: SyncSender<Command>,
+    commands: Option<SyncSender<Command>>,
     events: Receiver<Event>,
     join: Option<JoinHandle<()>>,
+    exited: Arc<AtomicBool>,
+}
+
+/// Flips the exit flag even when the worker panics, so waiters never hang.
+struct SignalExit(Arc<AtomicBool>);
+
+impl Drop for SignalExit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn wait_for_exit(exited: &AtomicBool, timeout: Duration) -> bool {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    while !exited.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    true
 }
 
 impl LibraryWorker {
@@ -151,19 +177,28 @@ impl LibraryWorker {
         let (command_tx, command_rx) = sync_channel(COMMAND_CAPACITY);
         let (event_tx, event_rx) = sync_channel(EVENT_CAPACITY);
         let resume = ResumeIndex::new(settings);
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::clone(&exited);
         let join = thread::Builder::new()
             .name("nova-library-index".into())
-            .spawn(move || run(db_path, resume, command_rx, Events::new(event_tx), prober))?;
+            .spawn(move || {
+                let _signal = SignalExit(worker_exited);
+                run(db_path, resume, command_rx, Events::new(event_tx), prober);
+            })?;
         Ok(Self {
-            commands: command_tx,
+            commands: Some(command_tx),
             events: event_rx,
             join: Some(join),
+            exited,
         })
     }
 
     /// Non-blocking so a full command queue never freezes the caller.
     pub fn send(&self, command: Command) -> Result<(), TrySendError<Command>> {
-        self.commands.try_send(command)
+        match &self.commands {
+            Some(commands) => commands.try_send(command),
+            None => Err(TrySendError::Disconnected(command)),
+        }
     }
 
     pub fn events(&self) -> &Receiver<Event> {
@@ -174,18 +209,39 @@ impl LibraryWorker {
         self.events.try_recv()
     }
 
-    pub fn shutdown(&mut self) {
-        // Shutdown must get through even when the queue is full of scans.
-        let _ = self.commands.send(Command::Shutdown);
+    /// Request shutdown without waiting. Closing the command channel never
+    /// blocks, even when it is full of scans. Detached worker and probe threads
+    /// stop at their next cancellation check and exit on their own.
+    pub fn shutdown_now(&mut self) {
+        self.commands.take();
+        // Dropping the handle detaches the thread instead of joining it.
+        self.join.take();
+    }
+
+    /// Request shutdown and wait up to `timeout` for the worker to exit.
+    /// Returns `true` when it exited in time; otherwise it stays detached.
+    pub fn shutdown_timeout(&mut self, timeout: Duration) -> bool {
+        self.commands.take();
+        if !wait_for_exit(&self.exited, timeout) {
+            return false;
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        true
+    }
+
+    /// Explicit shutdown: waits up to [`SHUTDOWN_TIMEOUT`] and detaches if the
+    /// worker is still busy.
+    pub fn shutdown(&mut self) {
+        let _ = self.shutdown_timeout(SHUTDOWN_TIMEOUT);
     }
 }
 
 impl Drop for LibraryWorker {
     fn drop(&mut self) {
-        self.shutdown();
+        // Bounded so a long scan or probe cannot stall the UI thread.
+        self.shutdown_timeout(DROP_SHUTDOWN_TIMEOUT);
     }
 }
 
@@ -336,7 +392,11 @@ fn run(
                 Err(RecvTimeoutError::Disconnected) => None,
             },
         };
-        let Some(command) = command else { break };
+        let Some(command) = command else {
+            // Closed queue: stop in-flight probes at their next check.
+            shared.cancel.store(true, Ordering::SeqCst);
+            break;
+        };
         match command {
             Command::Shutdown => {
                 shared.cancel.store(true, Ordering::SeqCst);
@@ -667,6 +727,9 @@ fn scan_root(
     shared: &EnrichShared,
 ) -> ScanEnd {
     events.terminal(Event::Started);
+    if let Some(interrupt) = take_interrupt(commands, pending, shared) {
+        return ScanEnd::Interrupted(interrupt);
+    }
 
     let roots = [root.to_path_buf()];
     let paths = match library_scan::scan(&roots) {
@@ -959,9 +1022,15 @@ fn take_interrupt(
                 pending.clear();
                 return Some(Interrupt::Cancel);
             }
-            Ok(Command::Shutdown) => return Some(Interrupt::Shutdown),
+            Ok(Command::Shutdown) => {
+                shared.cancel.store(true, Ordering::SeqCst);
+                return Some(Interrupt::Shutdown);
+            }
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => return Some(Interrupt::Disconnected),
+            Err(TryRecvError::Disconnected) => {
+                shared.cancel.store(true, Ordering::SeqCst);
+                return Some(Interrupt::Disconnected);
+            }
         }
     }
 }
@@ -1900,6 +1969,93 @@ mod tests {
             Some("Embedded Title"),
             "stale probe must not overwrite a fresh scan"
         );
+    }
+
+    /// Enqueues an enrichment whose probe blocks, then sends `Shutdown` so the
+    /// worker thread is stuck joining that probe until the gate is released.
+    fn blocked_worker(fixture: &Fixture) -> (LibraryWorker, SyncSender<()>) {
+        let path = fixture.file("Blocked.2020.mkv");
+        fixture.scan(&Settings::default());
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let release = Arc::new(Mutex::new(release_rx));
+        let prober = FakeProber::new(move |_, _| {
+            let _ = entered_tx.send(());
+            let _ = release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+            Ok(PROBE_JSON.to_owned())
+        });
+        let worker = fixture.enrich_worker(prober);
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("probe started");
+        worker.send(Command::Shutdown).unwrap();
+        // Let the worker enter the blocking join before the shutdown call.
+        std::thread::sleep(Duration::from_millis(50));
+        (worker, release_tx)
+    }
+
+    #[test]
+    fn shutdown_timeout_returns_promptly_for_a_blocked_worker() {
+        let fixture = Fixture::new("shutdown-timeout");
+        let (mut worker, release) = blocked_worker(&fixture);
+        let begin = Instant::now();
+        assert!(!worker.shutdown_timeout(Duration::from_millis(50)));
+        assert!(begin.elapsed() < Duration::from_secs(1));
+        let _ = release.send(());
+        assert!(worker.shutdown_timeout(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn shutdown_now_closes_the_command_channel() {
+        let fixture = Fixture::new("shutdown-now");
+        let mut worker = fixture.worker(&Settings::default());
+        worker.shutdown_now();
+        assert!(matches!(
+            worker.send(Command::Load),
+            Err(TrySendError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_shutdown_waits_for_a_blocked_worker() {
+        let fixture = Fixture::new("shutdown-wait");
+        let (mut worker, release) = blocked_worker(&fixture);
+        let waiter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            let _ = release.send(());
+        });
+        let begin = Instant::now();
+        worker.shutdown();
+        let elapsed = begin.elapsed();
+        waiter.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "shutdown did not wait: {elapsed:?}"
+        );
+        assert!(matches!(
+            worker.events().try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn drop_does_not_hang_on_a_blocked_worker() {
+        let fixture = Fixture::new("shutdown-drop");
+        let (worker, release) = blocked_worker(&fixture);
+        let begin = Instant::now();
+        drop(worker);
+        assert!(begin.elapsed() < Duration::from_secs(1));
+        // The detached probe finishes and exits once released.
+        let _ = release.send(());
     }
 
     #[test]
