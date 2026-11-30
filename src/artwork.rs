@@ -38,7 +38,7 @@ impl Default for ArtworkLimits {
 }
 
 /// Stable input identity for a cached thumbnail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ArtworkKey {
     Provider {
         provider: String,
