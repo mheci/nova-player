@@ -25,6 +25,11 @@ pub fn init() {
     });
 }
 
+/// Path currently used for `nova.log`, if diagnostics were initialized.
+pub fn log_path() -> Option<PathBuf> {
+    lock(&LOG_PATH).clone()
+}
+
 pub fn error(msg: impl Display) {
     write_log("ERROR", msg);
 }
