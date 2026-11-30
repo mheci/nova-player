@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod settings;
 pub mod settings_editor;
 pub mod subs;
+pub mod text_edit;
 pub mod torrent;
 pub mod ytdlp;
 
