@@ -1133,7 +1133,7 @@ fn check_ffmpeg_uncached() -> Result<(), ProbeError> {
     Ok(())
 }
 
-fn run_output(
+pub(crate) fn run_output(
     mut command: Command,
     description: &str,
     timeout: Duration,
