@@ -8,6 +8,7 @@ pub mod gpui_app;
 pub mod mpv;
 pub mod mpv_options;
 pub mod mpv_scripts;
+pub mod net_rtsp;
 pub mod playback;
 pub mod player;
 pub mod probe;
