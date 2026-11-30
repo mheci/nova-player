@@ -3,6 +3,7 @@
 //! Provider data stays separate from local metadata. Enrichment accessors use
 //! local NFO, tag, and filename values first and only fill gaps.
 
+pub mod http;
 pub mod tmdb;
 
 use serde::{Deserialize, Serialize};
