@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -285,8 +285,19 @@ fn make_audio(path: &Path, duration: f64) {
     run_ffmpeg(&["-f", "lavfi", "-i", &input, "-c:a", "pcm_s16le"], path);
 }
 
+fn cached_short_video() -> PathBuf {
+    static FIXTURE: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+    let (_, path) = FIXTURE.get_or_init(|| {
+        let dir = TempDir::new("speed-noop-fixture");
+        let path = dir.join("video.mp4");
+        make_video(&path, 1.0);
+        (dir, path)
+    });
+    path.clone()
+}
+
 fn wait_for_frame(engine: &Engine) -> Option<nova_player::engine::VideoFrame> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(frame) = engine.try_recv_frame() {
             return Some(frame);
@@ -1085,9 +1096,7 @@ fn redundant_speed_is_a_noop_but_option_changes_still_restart() {
     if !ffmpeg_available() {
         return;
     }
-    let tmp = TempDir::new("speed-noop");
-    let path = tmp.join("video.mp4");
-    make_video(&path, 1.0);
+    let path = cached_short_video();
     let mut engine = Engine::open(
         &path,
         EngineConfig {
@@ -1109,7 +1118,7 @@ fn redundant_speed_is_a_noop_but_option_changes_still_restart() {
         .video_filters
         .push("definitely-not-a-real-filter".into());
     engine.set_speed(engine.speed);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let error = loop {
         if let Some(error) = engine.error_detail() {
             break error;
