@@ -3559,6 +3559,7 @@ dependencies = [
  "image",
  "rfd",
  "rodio",
+ "roxmltree",
  "serde",
  "serde_json",
  "smallvec",

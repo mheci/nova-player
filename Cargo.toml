@@ -18,6 +18,7 @@ serde_json = "1"
 rfd = "0.18"
 gpui = "0.2.2"
 image = "0.25.1"
+roxmltree = "0.20"
 smallvec = "1"
 
 [target.'cfg(windows)'.dependencies]
