@@ -29,6 +29,7 @@ pub mod media_info_panel;
 pub mod media_keys;
 pub mod media_tools;
 pub mod metadata;
+pub mod metadata_edit;
 pub mod mini_player;
 pub mod mpv;
 pub mod mpv_options;
