@@ -218,7 +218,7 @@ fn next_net_offset(text: &str) -> Option<usize> {
         .min()
 }
 
-fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+pub(crate) fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
@@ -247,7 +247,7 @@ fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     Some((host.to_owned(), port))
 }
 
-fn valid_label(label: &str) -> bool {
+pub(crate) fn valid_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= 63
         && !label.starts_with('-')
@@ -264,7 +264,7 @@ fn valid_port(text: &str) -> Option<u16> {
     text.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
-fn valid_percent_encoding(text: &str) -> bool {
+pub(crate) fn valid_percent_encoding(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
