@@ -276,6 +276,12 @@ impl LibraryDb {
         Ok(Self { connection })
     }
 
+    /// Shared connection access for crate-local adapters that need one
+    /// transaction spanning several writes (e.g. a watch-state batch).
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     pub fn upsert_source(&self, source: SourceInput) -> Result<Source> {
         self.connection
             .query_row(
