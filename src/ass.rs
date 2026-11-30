@@ -123,7 +123,7 @@ impl Default for AssStyle {
         let black = AssColor::opaque(0, 0, 0);
         Self {
             name: "Default".into(),
-            font_name: "Arial".into(),
+            font_name: "Segoe UI".into(),
             font_size: 48.0,
             primary_color: white,
             secondary_color: white,
@@ -860,10 +860,12 @@ mod tests {
 
     #[test]
     fn static_overrides_resolve_and_style_reset_restores_defaults() {
+        let header = HEADER.replace(
+            "[Events]",
+            "Style: Loud,Arial,60,&H000000FF&,&H000000FF&,&H00000000&,&H00000000&,-1,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1\n[Events]",
+        );
         let text = format!(
-            "{HEADER}\
-             Style: Loud,Arial,60,&H000000FF&,&H000000FF&,&H00000000&,&H00000000&,-1,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1\n\
-             Dialogue: 0,0:00:00.00,0:00:01.00,Loud,,0,0,0,,A{{\\i1\\b\\fnTimes New Roman\\fs24\\1c&H0000FF00&\\an8\\pos(10,20)}}B{{\\rDefault}}C\n"
+            "{header}Dialogue: 0,0:00:00.00,0:00:01.00,Loud,,0,0,0,,A{{\\i1\\b\\fnTimes New Roman\\fs24\\1c&H0000FF00&\\an8\\pos(10,20)}}B{{\\rDefault}}C\n"
         );
         let document = parse(&text);
         let runs = &document.events[0].runs;

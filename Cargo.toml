@@ -18,6 +18,9 @@ serde_json = "1"
 rfd = "0.18"
 gpui = "0.2.2"
 image = "0.25.1"
+fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
+rustybuzz = "0.20"
+unicode-segmentation = "1"
 roxmltree = "0.20"
 smallvec = "1"
 
