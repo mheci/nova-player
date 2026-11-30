@@ -112,6 +112,7 @@ pub mod smart_playlists;
 pub mod smb_browser;
 pub mod smtc;
 pub mod startup_task;
+pub mod stats_store;
 pub mod subs;
 pub mod subtitle_position;
 pub mod subtitle_provider;
