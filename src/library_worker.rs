@@ -7,34 +7,92 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{
+    sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
+};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::diag;
 use crate::library::{self, LibraryItem, LocalMetadata, MediaKind, SidecarContext};
-use crate::library_db::{ItemInput, LibraryDb, SourceInput, WatchState};
+use crate::library_db::{Item, ItemInput, LibraryDb, SourceInput, WatchState};
 use crate::library_scan;
+use crate::media_tags;
 use crate::player::path_key;
+use crate::probe::{self, FfprobeProber, ProbeErrorKind, Prober};
 use crate::settings::Settings;
 
 const COMMAND_CAPACITY: usize = 16;
 const EVENT_CAPACITY: usize = 256;
 const PROGRESS_STEP: usize = 8;
+const ENRICH_RESULT_CAPACITY: usize = 256;
+const ENRICH_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub enum Command {
     Scan(PathBuf),
+    /// Opt-in probe enrichment. `None` means every indexed item; explicit paths
+    /// are deduplicated and filtered before any probe is started.
+    Enrich {
+        paths: Option<Vec<PathBuf>>,
+        options: EnrichOptions,
+    },
     Cancel,
     Shutdown,
+}
+
+/// Bounds for one enrichment batch. Worker count is clamped to 1-2.
+#[derive(Debug, Clone)]
+pub struct EnrichOptions {
+    pub workers: usize,
+    pub per_file: Duration,
+    pub budget: Duration,
+}
+
+impl Default for EnrichOptions {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            per_file: Duration::from_secs(5),
+            budget: Duration::from_secs(60),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Started,
-    Progress { found: usize, indexed: usize },
-    ItemIndexed { path: PathBuf },
-    Finished { stats: ScanStats },
-    Failed { message: String },
+    Progress {
+        found: usize,
+        indexed: usize,
+    },
+    ItemIndexed {
+        path: PathBuf,
+    },
+    Finished {
+        stats: ScanStats,
+    },
+    /// Full metadata for the host or a DB v3 provider table. The library DB
+    /// only keeps title/kind/path, so the richer fields live in this event.
+    ItemEnriched {
+        path: PathBuf,
+        item: Box<LibraryItem>,
+    },
+    EnrichProgress {
+        found: usize,
+        enriched: usize,
+    },
+    EnrichFinished {
+        enriched: usize,
+        skipped: usize,
+        failed: usize,
+        timed_out: usize,
+    },
+    Failed {
+        message: String,
+    },
     Cancelled,
 }
 
@@ -67,12 +125,22 @@ pub struct LibraryWorker {
 
 impl LibraryWorker {
     pub fn spawn(db_path: PathBuf, settings: &Settings) -> std::io::Result<Self> {
+        Self::spawn_with_prober(db_path, settings, Arc::new(FfprobeProber))
+    }
+
+    /// Same worker with an injected prober, used by tests and by hosts that
+    /// already own a probe cache.
+    pub fn spawn_with_prober(
+        db_path: PathBuf,
+        settings: &Settings,
+        prober: Arc<dyn Prober>,
+    ) -> std::io::Result<Self> {
         let (command_tx, command_rx) = sync_channel(COMMAND_CAPACITY);
         let (event_tx, event_rx) = sync_channel(EVENT_CAPACITY);
         let resume = ResumeIndex::new(settings);
         let join = thread::Builder::new()
             .name("nova-library-index".into())
-            .spawn(move || run(db_path, resume, command_rx, Events::new(event_tx)))?;
+            .spawn(move || run(db_path, resume, command_rx, Events::new(event_tx), prober))?;
         Ok(Self {
             commands: command_tx,
             events: event_rx,
@@ -120,7 +188,60 @@ enum ScanEnd {
     Interrupted(Interrupt),
 }
 
-fn run(db_path: PathBuf, resume: ResumeIndex, commands: Receiver<Command>, mut events: Events) {
+#[derive(Default)]
+struct EnrichCounters {
+    found: usize,
+    enriched: usize,
+    skipped: usize,
+    failed: usize,
+    timed_out: usize,
+    last_progress: usize,
+}
+
+/// Shared by the worker thread and its bounded probe threads. A rescan bumps
+/// the generation so any probe still in flight is discarded.
+struct EnrichShared {
+    cancel: AtomicBool,
+    generation: AtomicU64,
+    /// Paths already queued in this generation; prevents duplicate probes.
+    claimed: Mutex<HashSet<String>>,
+}
+
+enum EnrichResult {
+    Ok {
+        generation: u64,
+        item: Box<LibraryItem>,
+    },
+    Failed {
+        generation: u64,
+        kind: ProbeErrorKind,
+        message: String,
+    },
+    Skipped {
+        generation: u64,
+    },
+    Done {
+        generation: u64,
+    },
+}
+
+struct EnrichJob {
+    workers: usize,
+    done: usize,
+    skipped: usize,
+    queue: Arc<Mutex<VecDeque<PathBuf>>>,
+    /// Existing DB rows by path key; enrichment never creates new items.
+    index: HashMap<String, Item>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+fn run(
+    db_path: PathBuf,
+    resume: ResumeIndex,
+    commands: Receiver<Command>,
+    mut events: Events,
+    prober: Arc<dyn Prober>,
+) {
     let db = match LibraryDb::open(&db_path) {
         Ok(db) => Some(db),
         Err(error) => {
@@ -130,21 +251,107 @@ fn run(db_path: PathBuf, resume: ResumeIndex, commands: Receiver<Command>, mut e
             None
         }
     };
+    let shared = Arc::new(EnrichShared {
+        cancel: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
+        claimed: Mutex::new(HashSet::new()),
+    });
+    let (result_tx, result_rx) = sync_channel(ENRICH_RESULT_CAPACITY);
     let mut pending = VecDeque::new();
+    let mut job: Option<EnrichJob> = None;
+    let mut counters = EnrichCounters::default();
 
     loop {
+        // Probes report back on their own channel; draining it here keeps the
+        // single DB owner on this thread and never holds up a scan command.
+        while let Ok(result) = result_rx.try_recv() {
+            let generation = match &result {
+                EnrichResult::Ok { generation, .. }
+                | EnrichResult::Failed { generation, .. }
+                | EnrichResult::Skipped { generation }
+                | EnrichResult::Done { generation } => *generation,
+            };
+            let stale = shared.cancel.load(Ordering::SeqCst)
+                || shared.generation.load(Ordering::SeqCst) != generation;
+            if !stale {
+                match &result {
+                    EnrichResult::Ok { item, .. } => {
+                        if let Some(db) = db.as_ref() {
+                            if let Some(active) = job.as_ref() {
+                                persist_enriched(db, &active.index, item);
+                            }
+                        }
+                        events.incremental(Event::ItemEnriched {
+                            path: item.path.clone(),
+                            item: Box::new((**item).clone()),
+                        });
+                        counters.enriched += 1;
+                        if counters.enriched % PROGRESS_STEP == 0 {
+                            counters.last_progress = counters.enriched;
+                            events.incremental(Event::EnrichProgress {
+                                found: counters.found,
+                                enriched: counters.enriched,
+                            });
+                        }
+                    }
+                    EnrichResult::Failed { kind, message, .. } => {
+                        counters.failed += 1;
+                        if *kind == ProbeErrorKind::Timeout {
+                            counters.timed_out += 1;
+                        }
+                        diag::warn(format_args!("library probe failed: {message}"));
+                    }
+                    EnrichResult::Skipped { .. } => counters.skipped += 1,
+                    EnrichResult::Done { .. } => {}
+                }
+            }
+            if matches!(result, EnrichResult::Done { .. }) {
+                if let Some(active) = job.as_mut() {
+                    active.done += 1;
+                    if active.done == active.workers {
+                        finish_enrich(stale, job.take(), &mut counters, &mut events);
+                    }
+                }
+            }
+        }
+
         let command = match pending.pop_front() {
             Some(command) => Some(command),
-            None => commands.recv().ok(),
+            None => match commands.recv_timeout(ENRICH_POLL) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
         };
         let Some(command) = command else { break };
         match command {
-            Command::Shutdown => break,
-            // No scan is in flight here; a cancel only matters while indexing.
-            Command::Cancel => {}
+            Command::Shutdown => {
+                shared.cancel.store(true, Ordering::SeqCst);
+                if let Some(active) = job.take() {
+                    for handle in active.threads {
+                        let _ = handle.join();
+                    }
+                }
+                break;
+            }
+            // No scan is in flight here; a cancel only matters while probing.
+            Command::Cancel => shared.cancel.store(true, Ordering::SeqCst),
             Command::Scan(root) => {
+                shared.generation.fetch_add(1, Ordering::SeqCst);
+                shared.cancel.store(true, Ordering::SeqCst);
+                if let Ok(mut claimed) = shared.claimed.lock() {
+                    claimed.clear();
+                }
                 let outcome = match db.as_ref() {
-                    Some(db) => scan_root(db, &resume, &root, &commands, &mut events, &mut pending),
+                    Some(db) => scan_root(
+                        db,
+                        &resume,
+                        &root,
+                        &commands,
+                        &mut events,
+                        &mut pending,
+                        &shared,
+                    ),
                     None => ScanEnd::Failed("library database is unavailable".into()),
                 };
                 match outcome {
@@ -159,7 +366,258 @@ fn run(db_path: PathBuf, resume: ResumeIndex, commands: Receiver<Command>, mut e
                     }
                 }
             }
+            Command::Enrich { paths, options } => {
+                if job.is_some() {
+                    pending.push_back(Command::Enrich { paths, options });
+                    continue;
+                }
+                let Some(db) = db.as_ref() else {
+                    events.terminal(Event::Failed {
+                        message: "library database is unavailable".into(),
+                    });
+                    continue;
+                };
+                match start_enrich(db, paths, options, &shared, &result_tx, &prober) {
+                    Ok(Some(started)) => {
+                        counters.found = started.queue.lock().map(|queue| queue.len()).unwrap_or(0);
+                        job = Some(started);
+                    }
+                    Ok(None) => events.terminal(Event::EnrichFinished {
+                        enriched: 0,
+                        skipped: 0,
+                        failed: 0,
+                        timed_out: 0,
+                    }),
+                    Err(message) => events.terminal(Event::Failed { message }),
+                }
+            }
         }
+    }
+}
+
+fn finish_enrich(
+    stale: bool,
+    active: Option<EnrichJob>,
+    counters: &mut EnrichCounters,
+    events: &mut Events,
+) {
+    if let Some(active) = active {
+        for handle in active.threads {
+            let _ = handle.join();
+        }
+        counters.skipped += active.skipped;
+        counters.skipped += active.queue.lock().map(|queue| queue.len()).unwrap_or(0);
+    }
+    if stale {
+        // A rescan or cancel invalidated this batch: nothing was persisted or
+        // emitted for it, so the host must not treat results as current.
+        events.terminal(Event::Cancelled);
+    } else {
+        if counters.last_progress != counters.enriched {
+            events.incremental(Event::EnrichProgress {
+                found: counters.found,
+                enriched: counters.enriched,
+            });
+        }
+        events.terminal(Event::EnrichFinished {
+            enriched: counters.enriched,
+            skipped: counters.skipped,
+            failed: counters.failed,
+            timed_out: counters.timed_out,
+        });
+    }
+    *counters = EnrichCounters::default();
+}
+
+fn start_enrich(
+    db: &LibraryDb,
+    paths: Option<Vec<PathBuf>>,
+    options: EnrichOptions,
+    shared: &Arc<EnrichShared>,
+    result_tx: &SyncSender<EnrichResult>,
+    prober: &Arc<dyn Prober>,
+) -> Result<Option<EnrichJob>, String> {
+    let generation = shared.generation.load(Ordering::SeqCst);
+    let index: HashMap<String, Item> = db
+        .items()
+        .map_err(|error| format!("load items: {error}"))?
+        .into_iter()
+        .map(|item| (path_key(Path::new(&item.path)), item))
+        .collect();
+    let candidates = match paths {
+        Some(paths) => paths,
+        None => index
+            .values()
+            .map(|item| PathBuf::from(&item.path))
+            .collect(),
+    };
+    let mut queue = VecDeque::new();
+    let mut skipped = 0;
+    {
+        let mut claimed = shared.claimed.lock().unwrap();
+        for path in candidates {
+            let key = path_key(&path);
+            if !enrichable(&path) || claimed.contains(&key) {
+                skipped += 1;
+                continue;
+            }
+            claimed.insert(key);
+            queue.push_back(path);
+        }
+    }
+    if queue.is_empty() {
+        return Ok(None);
+    }
+
+    shared.cancel.store(false, Ordering::SeqCst);
+    let queue = Arc::new(Mutex::new(queue));
+    let workers = options.workers.clamp(1, 2);
+    let deadline = Instant::now()
+        .checked_add(options.budget)
+        .unwrap_or_else(Instant::now);
+    let mut threads = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let (queue, worker_shared, tx, prober) = (
+            Arc::clone(&queue),
+            Arc::clone(shared), // keep the original for spawn-error cancellation
+            result_tx.clone(),
+            Arc::clone(prober),
+        );
+        let timeout = options.per_file;
+        match thread::Builder::new()
+            .name(format!("nova-library-enrich-{index}"))
+            .spawn(move || {
+                enrich_loop(
+                    queue,
+                    worker_shared,
+                    tx,
+                    prober,
+                    timeout,
+                    deadline,
+                    generation,
+                )
+            }) {
+            Ok(handle) => threads.push(handle),
+            Err(error) => {
+                shared.cancel.store(true, Ordering::SeqCst);
+                return Err(format!("spawn enrichment worker: {error}"));
+            }
+        }
+    }
+    Ok(Some(EnrichJob {
+        workers,
+        done: 0,
+        skipped,
+        queue,
+        index,
+        threads,
+    }))
+}
+
+fn enrich_loop(
+    queue: Arc<Mutex<VecDeque<PathBuf>>>,
+    shared: Arc<EnrichShared>,
+    tx: SyncSender<EnrichResult>,
+    prober: Arc<dyn Prober>,
+    timeout: Duration,
+    deadline: Instant,
+    generation: u64,
+) {
+    loop {
+        if shared.cancel.load(Ordering::SeqCst)
+            || shared.generation.load(Ordering::SeqCst) != generation
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        let Some(path) = queue.lock().unwrap().pop_front() else {
+            break;
+        };
+        if !enrichable(&path) {
+            let _ = tx.send(EnrichResult::Skipped { generation });
+            continue;
+        }
+        let outcome = enrich_one(&path, prober.as_ref(), timeout);
+        if shared.cancel.load(Ordering::SeqCst)
+            || shared.generation.load(Ordering::SeqCst) != generation
+        {
+            break;
+        }
+        let result = match outcome {
+            Ok(item) => EnrichResult::Ok {
+                generation,
+                item: Box::new(item),
+            },
+            Err((kind, message)) => EnrichResult::Failed {
+                generation,
+                kind,
+                message,
+            },
+        };
+        if tx.send(result).is_err() {
+            break;
+        }
+    }
+    let _ = tx.send(EnrichResult::Done { generation });
+}
+
+fn enrichable(path: &Path) -> bool {
+    !probe::classify_source(path).is_remote()
+        && crate::player::is_media(path)
+        && !crate::player::is_playlist(path)
+        && path.is_file()
+}
+
+fn enrich_one(
+    path: &Path,
+    prober: &dyn Prober,
+    timeout: Duration,
+) -> Result<LibraryItem, (ProbeErrorKind, String)> {
+    let json = prober
+        .probe_json(path, timeout)
+        .map_err(|error| (error.kind, error.message))?;
+    // Validate once before rebuilding; `enrich_item_from_probe` applies the
+    // NFO > embedded > filename precedence to the same JSON.
+    media_tags::parse_ffprobe_json(&json)
+        .map_err(|error| (ProbeErrorKind::InvalidMetadata, error.message))?;
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut item = LibraryItem {
+        path: path.to_path_buf(),
+        kind: MediaKind::Other,
+        metadata: LocalMetadata::default(),
+        metadata_issue: None,
+        sidecars: library::load_sidecar_context(folder),
+    };
+    library::enrich_item_from_probe(&mut item, &json)
+        .map_err(|error| (ProbeErrorKind::InvalidMetadata, error))?;
+    Ok(item)
+}
+
+/// Only the fields the current schema owns are persisted: richer metadata is
+/// in `Event::ItemEnriched` for the host or the future DB v3 provider tables.
+fn persist_enriched(db: &LibraryDb, index: &HashMap<String, Item>, item: &LibraryItem) {
+    let Some(existing) = index.get(&path_key(&item.path)) else {
+        return;
+    };
+    let input = ItemInput {
+        source_id: existing.source_id,
+        path: existing.path.clone(),
+        kind: if item.kind == MediaKind::Other {
+            existing.kind.clone()
+        } else {
+            kind_string(item.kind).into()
+        },
+        title: item
+            .metadata
+            .title
+            .clone()
+            .or_else(|| existing.title.clone()),
+    };
+    if let Err(error) = db.upsert_item(input) {
+        diag::warn(format_args!(
+            "could not persist enriched metadata for {}: {error}",
+            item.path.display()
+        ));
     }
 }
 
@@ -170,6 +628,7 @@ fn scan_root(
     commands: &Receiver<Command>,
     events: &mut Events,
     pending: &mut VecDeque<Command>,
+    shared: &EnrichShared,
 ) -> ScanEnd {
     events.terminal(Event::Started);
 
@@ -185,7 +644,7 @@ fn scan_root(
     };
     let mut progress = Progress::new(stats.found);
 
-    if let Some(interrupt) = take_interrupt(commands, pending) {
+    if let Some(interrupt) = take_interrupt(commands, pending, shared) {
         return ScanEnd::Interrupted(interrupt);
     }
 
@@ -210,7 +669,7 @@ fn scan_root(
     let mut seen = HashSet::new();
     let mut sidecars: HashMap<String, SidecarContext> = HashMap::new();
     for path in &paths {
-        if let Some(interrupt) = take_interrupt(commands, pending) {
+        if let Some(interrupt) = take_interrupt(commands, pending, shared) {
             return ScanEnd::Interrupted(interrupt);
         }
         let key = path_key(path);
@@ -349,11 +808,16 @@ fn kind_string(kind: MediaKind) -> &'static str {
 fn take_interrupt(
     commands: &Receiver<Command>,
     pending: &mut VecDeque<Command>,
+    shared: &EnrichShared,
 ) -> Option<Interrupt> {
     loop {
         match commands.try_recv() {
             Ok(Command::Scan(root)) => pending.push_back(Command::Scan(root)),
-            Ok(Command::Cancel) => return Some(Interrupt::Cancel),
+            Ok(enrich @ Command::Enrich { .. }) => pending.push_back(enrich),
+            Ok(Command::Cancel) => {
+                shared.cancel.store(true, Ordering::SeqCst);
+                return Some(Interrupt::Cancel);
+            }
             Ok(Command::Shutdown) => return Some(Interrupt::Shutdown),
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => return Some(Interrupt::Disconnected),
@@ -478,8 +942,10 @@ impl ResumeIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::{ProbeError, ProbeErrorKind};
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::mpsc::sync_channel;
     use std::time::{Duration, Instant};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -515,6 +981,10 @@ mod tests {
 
         fn worker(&self, settings: &Settings) -> LibraryWorker {
             LibraryWorker::spawn(self.db.clone(), settings).unwrap()
+        }
+
+        fn enrich_worker(&self, prober: Arc<dyn Prober>) -> LibraryWorker {
+            LibraryWorker::spawn_with_prober(self.db.clone(), &Settings::default(), prober).unwrap()
         }
 
         fn scan(&self, settings: &Settings) -> Vec<Event> {
@@ -811,6 +1281,488 @@ mod tests {
         assert!(matches!(
             worker.events().try_recv(),
             Err(TryRecvError::Disconnected)
+        ));
+    }
+
+    const PROBE_JSON: &str = r#"{
+        "format": { "tags": { "TITLE": "Embedded Title", "GENRE": "Drama" } },
+        "streams": [ { "codec_type": "video", "codec_name": "h264", "width": 640, "height": 360 } ]
+    }"#;
+
+    type ProbeBehavior = Box<dyn Fn(&Path, Duration) -> Result<String, ProbeError> + Send + Sync>;
+
+    struct FakeProber {
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        behavior: ProbeBehavior,
+    }
+
+    impl FakeProber {
+        fn new(
+            behavior: impl Fn(&Path, Duration) -> Result<String, ProbeError> + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                behavior: Box::new(behavior),
+            })
+        }
+
+        fn calls(&self) -> Vec<PathBuf> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn max_active(&self) -> usize {
+            self.max_active.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Prober for FakeProber {
+        fn probe_json(&self, path: &Path, timeout: Duration) -> Result<String, ProbeError> {
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self
+                .max_active
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |max| {
+                    Some(max.max(current))
+                });
+            self.calls.lock().unwrap().push(path.to_path_buf());
+            let result = (self.behavior)(path, timeout);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+    }
+
+    fn drain_enrich(worker: &LibraryWorker) -> Vec<Event> {
+        drain(worker.events(), |event| {
+            matches!(
+                event,
+                Event::EnrichFinished { .. } | Event::Failed { .. } | Event::Cancelled
+            )
+        })
+    }
+
+    fn enriched_paths(events: &[Event]) -> Vec<PathBuf> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ItemEnriched { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn enrich_all_uses_every_indexed_item() {
+        let fixture = Fixture::new("enrich-all");
+        let first = fixture.file("First.2020.mkv");
+        let second = fixture.file("Second.2021.mkv");
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| Ok(PROBE_JSON.to_owned()));
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: None,
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        let mut enriched = enriched_paths(&events);
+        enriched.sort();
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(enriched, expected);
+        assert_eq!(prober.calls().len(), 2);
+    }
+
+    #[test]
+    fn enrich_success_persists_only_schema_fields_and_emits_full_item() {
+        let fixture = Fixture::new("enrich-ok");
+        let path = fixture.file("A.Show.S01E02.mkv");
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| Ok(PROBE_JSON.to_owned()));
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path.clone(), path.clone()]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        let item = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ItemEnriched { item, .. } => Some(item),
+                _ => None,
+            })
+            .expect("ItemEnriched");
+        assert_eq!(item.path, path);
+        assert_eq!(item.metadata.title.as_deref(), Some("Embedded Title"));
+        assert_eq!(item.metadata.genres, ["Drama"]);
+        assert_eq!(enriched_paths(&events), vec![path.clone()]);
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished {
+                enriched: 1,
+                failed: 0,
+                ..
+            })
+        ));
+        assert_eq!(prober.calls(), vec![path]);
+
+        let db = open_db(&fixture);
+        let items = db.items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("Embedded Title"));
+        assert_eq!(items[0].kind, "episode");
+    }
+
+    #[test]
+    fn enrich_failure_is_counted_without_emitting_an_item() {
+        let fixture = Fixture::new("enrich-fail");
+        let path = fixture.file("Movie.2020.mkv");
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| {
+            Err(ProbeError {
+                kind: ProbeErrorKind::Io,
+                message: "probe failed".into(),
+            })
+        });
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(enriched_paths(&events).is_empty());
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished {
+                enriched: 0,
+                failed: 1,
+                timed_out: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn enrich_timeout_uses_the_configured_per_file_deadline() {
+        let fixture = Fixture::new("enrich-timeout");
+        let path = fixture.file("Movie.2020.mkv");
+        fixture.scan(&Settings::default());
+        let per_file = Duration::from_millis(75);
+        let prober = FakeProber::new(move |_, timeout| {
+            assert_eq!(timeout, per_file, "per-file timeout must reach the prober");
+            Err(ProbeError {
+                kind: ProbeErrorKind::Timeout,
+                message: "probe timed out".into(),
+            })
+        });
+        let mut worker = fixture.enrich_worker(prober);
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path]),
+                options: EnrichOptions {
+                    workers: 1,
+                    per_file,
+                    budget: Duration::from_secs(5),
+                },
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished {
+                failed: 1,
+                timed_out: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn enrich_total_budget_stops_before_probing() {
+        let fixture = Fixture::new("enrich-budget");
+        let path = fixture.file("Movie.2020.mkv");
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| panic!("budget must stop the worker first"));
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path]),
+                options: EnrichOptions {
+                    workers: 2,
+                    per_file: Duration::from_secs(1),
+                    budget: Duration::ZERO,
+                },
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(prober.calls().is_empty());
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished {
+                enriched: 0,
+                skipped: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn enrich_cancel_stops_before_the_next_file() {
+        let fixture = Fixture::new("enrich-cancel");
+        let path = fixture.file("Movie.2020.mkv");
+        fixture.scan(&Settings::default());
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let release = Arc::new(Mutex::new(release_rx));
+        let prober = FakeProber::new(move |_, _| {
+            let _ = entered_tx.send(());
+            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Ok(PROBE_JSON.to_owned())
+        });
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("probe started");
+        worker.send(Command::Cancel).unwrap();
+        // Let the worker observe the cancel before the probe returns.
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release_tx.send(());
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(
+            enriched_paths(&events).is_empty(),
+            "cancelled probe was emitted"
+        );
+        assert!(matches!(events.last(), Some(Event::Cancelled)));
+        assert_eq!(prober.calls().len(), 1);
+    }
+
+    #[test]
+    fn enrich_concurrency_is_bounded_to_two_workers() {
+        let fixture = Fixture::new("enrich-concurrency");
+        let mut paths = Vec::new();
+        for index in 0..6 {
+            paths.push(fixture.file(&format!("Movie{index}.2020.mkv")));
+        }
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(PROBE_JSON.to_owned())
+        });
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(paths),
+                options: EnrichOptions {
+                    workers: 8,
+                    per_file: Duration::from_secs(1),
+                    budget: Duration::from_secs(10),
+                },
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished { enriched: 6, .. })
+        ));
+        assert!(
+            (2..=2).contains(&prober.max_active()),
+            "expected exactly two concurrent probes, got {}",
+            prober.max_active()
+        );
+    }
+
+    #[test]
+    fn enrich_skips_unsupported_remote_and_missing_paths() {
+        let fixture = Fixture::new("enrich-skip");
+        let valid = fixture.file("Movie.2020.mkv");
+        let playlist = fixture.root.join("list.m3u");
+        fs::write(&playlist, b"Movie.2020.mkv\n").unwrap();
+        let missing = fixture.root.join("Missing.mkv");
+        let remote = PathBuf::from("http://example.test/movie.mkv");
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| Ok(PROBE_JSON.to_owned()));
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![valid.clone(), playlist, missing, remote]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert_eq!(enriched_paths(&events), vec![valid.clone()]);
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished {
+                enriched: 1,
+                skipped: 3,
+                ..
+            })
+        ));
+        assert_eq!(prober.calls(), vec![valid]);
+    }
+
+    #[test]
+    fn enrich_twice_in_one_generation_reuses_the_first_result() {
+        let fixture = Fixture::new("enrich-dedupe");
+        let path = fixture.file("Movie.2020.mkv");
+        fixture.scan(&Settings::default());
+        let prober = FakeProber::new(|_, _| Ok(PROBE_JSON.to_owned()));
+        let mut worker = fixture.enrich_worker(prober.clone());
+        let command = || Command::Enrich {
+            paths: Some(vec![path.clone()]),
+            options: EnrichOptions::default(),
+        };
+
+        worker.send(command()).unwrap();
+        let first = drain_enrich(&worker);
+        worker.send(command()).unwrap();
+        let second = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(matches!(
+            first.last(),
+            Some(Event::EnrichFinished { enriched: 1, .. })
+        ));
+        assert!(matches!(
+            second.last(),
+            Some(Event::EnrichFinished { enriched: 0, .. })
+        ));
+        assert_eq!(prober.calls().len(), 1, "path must be probed only once");
+    }
+
+    #[test]
+    fn rescan_discards_an_in_flight_enrichment() {
+        let fixture = Fixture::new("enrich-stale");
+        let path = fixture.file("A.Show.S01E02.mkv");
+        fixture.scan(&Settings::default());
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let release = Arc::new(Mutex::new(release_rx));
+        let prober = FakeProber::new(move |_, _| {
+            let _ = entered_tx.send(());
+            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Ok(PROBE_JSON.to_owned())
+        });
+        let mut worker = fixture.enrich_worker(prober.clone());
+
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![path]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("probe started");
+        worker.send(Command::Scan(fixture.root.clone())).unwrap();
+        // Let the worker bump the generation before the stale probe returns.
+        std::thread::sleep(Duration::from_millis(50));
+        let scan_events = drain(worker.events(), |event| {
+            matches!(
+                event,
+                Event::Finished { .. } | Event::Failed { .. } | Event::Cancelled
+            )
+        });
+        let _ = release_tx.send(());
+        let mut leftovers = Vec::new();
+        while let Ok(event) = worker.events().try_recv() {
+            leftovers.push(event);
+        }
+        worker.shutdown();
+
+        assert!(scan_events
+            .iter()
+            .any(|event| matches!(event, Event::Finished { .. })));
+        assert!(!scan_events
+            .iter()
+            .chain(leftovers.iter())
+            .any(|event| matches!(event, Event::ItemEnriched { .. })));
+        assert_eq!(prober.calls().len(), 1);
+        let db = open_db(&fixture);
+        assert_ne!(
+            db.items().unwrap()[0].title.as_deref(),
+            Some("Embedded Title"),
+            "stale probe must not overwrite a fresh scan"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local FFmpeg installation"]
+    fn live_ffprobe_enrichment_of_generated_media() {
+        let fixture = Fixture::new("enrich-live");
+        let media = fixture.root.join("tone.m4a");
+        let status = std::process::Command::new(crate::probe::ffmpeg_path())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "aac",
+                "-y",
+            ])
+            .arg(&media)
+            .status()
+            .expect("ffmpeg must be installed for the ignored live test");
+        assert!(status.success());
+        fixture.scan(&Settings::default());
+
+        let mut worker = fixture.worker(&Settings::default());
+        worker
+            .send(Command::Enrich {
+                paths: Some(vec![media]),
+                options: EnrichOptions::default(),
+            })
+            .unwrap();
+        let events = drain_enrich(&worker);
+        worker.shutdown();
+
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::ItemEnriched { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(Event::EnrichFinished { enriched: 1, .. })
         ));
     }
 }
