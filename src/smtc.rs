@@ -230,7 +230,10 @@ impl Drop for ComApartment {
 /// `windows` crate does not generate this COM interface.
 #[repr(C)]
 struct InteropVtbl {
-    base: <windows::core::IUnknown as windows::core::Interface>::Vtable,
+    // ISystemMediaTransportControlsInterop derives from IInspectable, so the
+    // base has six slots (IUnknown plus GetIids/GetRuntimeClassName/GetTrustLevel).
+    // Using IUnknown here made GetForWindow call GetIids and crash in MediaControl.dll.
+    base: <windows::core::IInspectable as windows::core::Interface>::Vtable,
     get_for_window: unsafe extern "system" fn(
         this: *mut c_void,
         hwnd: *mut c_void,
@@ -360,15 +363,11 @@ impl Smtc {
         if self.is_shutdown() {
             return;
         }
+        let _ = album;
         let apply = || -> windows::core::Result<()> {
             let updater = self.controls.DisplayUpdater()?;
             updater.SetType(MediaPlaybackType::Video)?;
-            let music = updater.MusicProperties()?;
-            music.SetTitle(&HSTRING::from(title))?;
-            music.SetArtist(&HSTRING::from(artist))?;
-            music.SetAlbumTitle(&HSTRING::from(album))?;
-            // The OS card reads VideoProperties for Type::Video; keep the title
-            // there too so a video plays shows a name even without music tags.
+            // MusicProperties is invalid once the card type is Video.
             let video = updater.VideoProperties()?;
             video.SetTitle(&HSTRING::from(title))?;
             video.SetSubtitle(&HSTRING::from(artist))?;
@@ -645,6 +644,14 @@ mod tests {
         guard.take(|token| releases.lock().unwrap().push(token));
         assert_eq!(*releases.lock().unwrap(), vec![7]);
         assert!(guard.is_done());
+    }
+
+    #[test]
+    fn interop_vtable_places_get_for_window_after_iinspectable() {
+        assert_eq!(
+            std::mem::offset_of!(InteropVtbl, get_for_window),
+            6 * std::mem::size_of::<usize>()
+        );
     }
 
     #[test]
