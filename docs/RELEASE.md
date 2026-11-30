@@ -19,18 +19,20 @@ Everything can be done from the Actions tab:
    `prerelease` **off**.
 4. Run the workflow.
 
-It edits `Cargo.toml` and `Cargo.lock`, verifies and tests the bumped tree,
-builds the Setup and portable ZIP, writes checksums, commits
+The read-only `build` job edits `Cargo.toml` and `Cargo.lock` in the runner,
+verifies and tests the bumped tree, builds the Setup and portable ZIP, writes
+checksums and uploads the artifacts. The write-only `publish` job then commits
 `Release vX.Y.Z`, creates the annotated tag, pushes the commit and tag, and
 publishes the stable GitHub Release. Nothing is committed or tagged if
 verification, tests or packaging fail. The default dry run is the safe way to
-inspect the new version and artifacts first; a dry run does not commit or tag.
+inspect the new version and artifacts first: the `publish` job is skipped
+entirely.
 
-The workflow pushes the bump commit directly to the branch it was dispatched
-from (normally `main`). Branch protection that forbids direct pushes will block
-the commit/tag step; the artifact upload still succeeds, but no release is
-published. Use a tag push or a ruleset that allows the release bot in that
-case.
+The `publish` job pushes the bump commit directly to the branch it was
+dispatched from (normally `main`). Branch protection that forbids direct pushes
+will block the commit/tag step; the artifact upload still succeeds, but no
+release is published. Use a tag push or a ruleset that allows the release bot
+in that case.
 
 ## Automated release (tag push)
 
@@ -59,10 +61,13 @@ The Release workflow then:
 Tag pushes publish immediately. A tag with a suffix (`v0.1.0-rc.1`) is marked
 as a pre-release. Tags that do not match `Cargo.toml` fail before the build.
 
-The workflow has `contents: write`; it uses the repository's built-in
-`GITHUB_TOKEN`, not a stored secret. It also passes that token to the vendor
-fetch so authenticated GitHub API calls do not hit anonymous rate limits; the
-token is sent only to GitHub hosts, never to Gyan or release-asset downloads.
+The `build` job has `contents: read` and the `publish` job has
+`contents: write`; both use the repository's built-in `GITHUB_TOKEN`, not a
+stored secret. Checkouts use `persist-credentials: false`; the publish job
+authenticates git through `gh auth setup-git`. Only the build step that invokes
+the vendor fetch receives the read-only token, and the fetch script sends it
+only to the exact HTTPS host `api.github.com`, never to Gyan,
+raw.githubusercontent.com or release-asset downloads.
 
 ## Manual release / dry run
 
@@ -85,6 +90,14 @@ checksums and uploads them to the workflow run. With a bump, `Cargo.toml` and
 Re-running a tag release is idempotent: an existing release is edited to the
 requested draft/pre-release state and its assets are replaced with `--clobber`.
 
+Re-running a one-click release after a partial failure is safest with an
+explicit `version` equal to the version being published. The publish job
+fetches origin first and reuses an already-pushed tag or a prior
+`Release vX.Y.Z` commit instead of duplicating it, but a re-run with
+`bump=patch` after the bump commit was pushed computes the next patch. A
+non-fast-forward branch still fails; integrate the intervening commit first and
+retry with an explicit version.
+
 ## Artifacts
 
 | Artifact | Contents |
@@ -92,6 +105,11 @@ requested draft/pre-release state and its assets are replaced with `--clobber`.
 | `NovaPlayer-Setup-<version>.exe` | Inno Setup installer; optional bundled tools under `tools\` |
 | `NovaPlayer-<version>.zip` | Portable app, docs and assets; no bundled runtime tools |
 | `SHA256SUMS.txt` | SHA256 of the Setup and portable ZIP |
+
+For a prerelease such as `v0.3.0-rc.1`, the tag, release title and both artifact
+names keep the full SemVer. Inno Setup needs a numeric version for
+`VersionInfoVersion`, so `build-installer.ps1` derives `0.3.0` as `AppVersion`
+and passes the full SemVer as `AppVersionFull`.
 
 The Setup is unsigned. Windows SmartScreen may warn about an unknown
 publisher; a hash proves integrity, not publisher identity. The portable ZIP
