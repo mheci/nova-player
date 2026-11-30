@@ -643,6 +643,14 @@ impl Ipc {
         self.broken.load(Ordering::SeqCst)
     }
 
+    /// No reply can arrive once the link is broken; drop every outstanding id
+    /// so repeated failed requests cannot grow this map without bound.
+    fn clear_pending(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+    }
+
     /// Ask for a property and let the reader thread file its reply into the
     /// shared state. Nothing on the UI thread waits for the answer.
     fn request(&self, name: &str) {
@@ -677,6 +685,11 @@ impl Ipc {
                     Ok(0) | Err(_) => {
                         if !shutting_down.load(Ordering::SeqCst) {
                             broken.store(true, Ordering::SeqCst);
+                        }
+                        // The reader is gone, so in-flight request ids will
+                        // never be answered; don't leave them pending.
+                        if let Ok(mut outstanding) = pending.lock() {
+                            outstanding.clear();
                         }
                         break;
                     }
@@ -743,6 +756,7 @@ impl Ipc {
 
     fn send_id(&self, command: Value, id: u64) {
         if self.is_broken() {
+            self.clear_pending();
             return;
         }
         // mpv IPC requires an envelope object, not a bare command array.
@@ -754,6 +768,7 @@ impl Ipc {
         line.push('\n');
         let Ok(mut writer) = self.writer.lock() else {
             self.broken.store(true, Ordering::SeqCst);
+            self.clear_pending();
             return;
         };
         if let Err(e) = writer
@@ -761,6 +776,7 @@ impl Ipc {
             .and_then(|_| writer.flush())
         {
             self.broken.store(true, Ordering::SeqCst);
+            self.clear_pending();
             diag::error(format_args!("mpv IPC write failed: {e}"));
         }
     }
@@ -958,6 +974,27 @@ mod tests {
 
         let event = json!({"event": "property-change", "name": "aid", "data": 3});
         assert!(!apply_reply(&state, &pending, &event));
+    }
+
+    #[test]
+    fn broken_ipc_does_not_leak_pending_requests() {
+        // A read-only handle makes every IPC write fail, simulating a broken pipe.
+        let path = std::env::temp_dir().join(format!(
+            "nova-mpv-ipc-broken-{}-{}",
+            std::process::id(),
+            rand_id()
+        ));
+        std::fs::write(&path, b"").unwrap();
+        let file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+        let ipc = Ipc::start(file).unwrap();
+
+        for _ in 0..64 {
+            ipc.request("time-pos");
+            assert!(ipc.pending.lock().unwrap().is_empty());
+        }
+        assert!(ipc.is_broken());
+        drop(ipc);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
