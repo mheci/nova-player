@@ -878,16 +878,23 @@ fn audio_video_pipelines_survive_repeated_speed_changes_and_seeks() {
         ],
         &path,
     );
-    let mut engine = Engine::open(
-        &path,
-        EngineConfig {
-            hwdec: false,
-            video: true,
-            audio: true,
-        },
-    )
-    .expect("open audio/video file");
+    let config = |audio| EngineConfig {
+        hwdec: false,
+        video: true,
+        audio,
+    };
+    let mut engine = Engine::open(&path, config(true)).expect("open audio/video file");
     assert!(engine.info.has_video && engine.info.has_audio);
+    if engine
+        .error_detail()
+        .is_some_and(|error| error.kind == EngineErrorKind::AudioOutput)
+    {
+        // Hosted Windows runners have no output device. Keep the restart/seek
+        // coverage by exercising the video pipeline alone.
+        eprintln!("no audio output device; running the pipeline test video-only");
+        drop(engine);
+        engine = Engine::open(&path, config(false)).expect("open video-only file");
+    }
     wait_for_frame(&engine).expect("initial video frame");
 
     for (at, speed) in [(0.1, 1.5), (0.35, 0.75), (0.55, 3.0), (0.2, 1.0)] {
