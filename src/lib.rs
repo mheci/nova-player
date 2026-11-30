@@ -37,6 +37,7 @@ pub mod probe;
 pub mod runtime;
 pub mod settings;
 pub mod settings_editor;
+pub mod shell_integration;
 pub mod single_instance;
 pub mod subs;
 pub mod subtitle_search;
