@@ -69,6 +69,8 @@ pub struct BrowserRow {
     pub file_count: usize,
     pub expandable: bool,
     pub playable: bool,
+    /// First file behind the row, used by renderers to resolve artwork.
+    pub primary_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -362,6 +364,23 @@ impl LibraryUi {
         self.query.filter
     }
 
+    pub fn groups(&self) -> &LibraryGroups {
+        &self.groups
+    }
+
+    /// Replace the host snapshot without losing the current query, navigation,
+    /// cursor key or selection. Rebuild restores those by stable row key.
+    pub fn set_items(&mut self, items: Vec<BrowserItem>) {
+        self.items = items;
+        self.groups = group_items(self.items.iter().map(|entry| entry.item.clone()));
+        self.rebuild();
+    }
+
+    /// Replace host-provided grouping without replacing items or watch state.
+    pub fn set_groups(&mut self, groups: LibraryGroups) {
+        self.groups = groups;
+        self.rebuild();
+    }
     pub fn committed_search_text(&self) -> &str {
         &self.query.text
     }
@@ -385,6 +404,18 @@ impl LibraryUi {
         self.selected.clear();
         self.anchor = None;
         self.rebuild();
+    }
+
+    pub fn set_cursor(&mut self, index: usize) -> bool {
+        if index >= self.visible.len() {
+            return false;
+        }
+        let changed = self.cursor != Some(index);
+        self.cursor = Some(index);
+        if changed {
+            self.refresh_detail();
+        }
+        changed
     }
 
     /// Move the cursor without changing selection. `page_size` is the number
@@ -528,11 +559,24 @@ impl LibraryUi {
         if now_ms.saturating_sub(self.last_edit_ms) < self.debounce_ms {
             return false;
         }
+        self.commit_pending_search(pending);
+        true
+    }
+
+    /// Apply the latest draft immediately, used when Enter leaves search.
+    pub fn flush_search(&mut self) -> bool {
+        let Some(pending) = self.pending_text.take() else {
+            return false;
+        };
+        self.commit_pending_search(pending);
+        true
+    }
+
+    fn commit_pending_search(&mut self, pending: String) {
         self.pending_text = None;
         self.query.text = pending;
         self.reset_selection();
         self.rebuild();
-        true
     }
 
     pub fn set_filter(&mut self, filter: LibraryFilter) {
@@ -962,6 +1006,7 @@ impl LibraryUi {
                     candidate.kind,
                     RowKind::Movie | RowKind::Episode | RowKind::File
                 ),
+                primary_path: candidate.paths.first().cloned(),
             });
             sources.push(matched);
         }
