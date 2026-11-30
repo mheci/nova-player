@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,6 +28,7 @@ const DEFAULT_QUEUE_CAPACITY: usize = 4;
 const DEFAULT_WORKERS: usize = 2;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Output container for a cached thumbnail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -524,13 +525,38 @@ struct Shared {
     shutdown: AtomicBool,
 }
 
-/// Bounded worker pool producing cached video thumbnails.
+/// Bounded worker pool producing cached video thumbnails. Dropping it requests
+/// shutdown, waits briefly, then detaches; a detached worker stops after its
+/// current extraction and exits on its own.
 pub struct ThumbnailService {
     root: PathBuf,
     options: ThumbnailOptions,
     jobs: Option<SyncSender<Job>>,
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    live: Arc<AtomicUsize>,
+}
+
+/// Decrements the live count even when a worker panics, so waiters never hang.
+struct WorkerDone(Arc<AtomicUsize>);
+
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn wait_for_workers(live: &AtomicUsize, timeout: Duration) -> bool {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    while live.load(Ordering::Acquire) != 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    true
 }
 
 impl ThumbnailService {
@@ -557,21 +583,28 @@ impl ThumbnailService {
             inflight: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
         });
+        let live = Arc::new(AtomicUsize::new(0));
         let workers = (0..workers.max(1))
             .filter_map(|index| {
                 let shared = shared.clone();
+                let live = live.clone();
                 thread::Builder::new()
                     .name(format!("nova-thumb-{index}"))
-                    .spawn(move || worker(shared))
+                    .spawn(move || {
+                        let _done = WorkerDone(live);
+                        worker(shared);
+                    })
                     .ok()
             })
-            .collect();
+            .collect::<Vec<_>>();
+        live.store(workers.len(), Ordering::Release);
         Self {
             root,
             options: ThumbnailOptions::default(),
             jobs: Some(sender),
             shared,
             workers,
+            live,
         }
     }
 
@@ -644,6 +677,29 @@ impl ThumbnailService {
         inflight.clear();
     }
 
+    /// Request shutdown without waiting. Closing the job queue never blocks;
+    /// detached workers finish their current extraction and exit on their own.
+    pub fn shutdown_now(&mut self) {
+        self.shutdown();
+        self.jobs.take();
+        // Dropping the handles detaches the threads instead of joining them.
+        self.workers.clear();
+    }
+
+    /// Request shutdown and wait up to `timeout` for all workers to exit.
+    /// Returns `true` when they exited in time; otherwise they stay detached.
+    pub fn shutdown_timeout(&mut self, timeout: Duration) -> bool {
+        self.shutdown();
+        self.jobs.take();
+        if !wait_for_workers(&self.live, timeout) {
+            return false;
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        true
+    }
+
     fn prepare(
         &self,
         request: ThumbnailRequest,
@@ -676,12 +732,9 @@ impl Default for ThumbnailService {
 
 impl Drop for ThumbnailService {
     fn drop(&mut self) {
-        self.shutdown();
-        // Disconnect the queue so workers waiting in recv can observe shutdown.
-        self.jobs.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
+        // Bounded so a stalled ffmpeg run cannot stall the UI thread; workers
+        // still running are detached and exit after their current extraction.
+        self.shutdown_timeout(DROP_SHUTDOWN_TIMEOUT);
     }
 }
 
@@ -752,6 +805,9 @@ fn extract(shared: &Shared, job: &Job) -> Result<PathBuf, ThumbnailError> {
             output: temp.clone(),
             timeout: job.options.timeout,
         })?;
+        if shared.shutdown.load(Ordering::Acquire) {
+            return Err(ThumbnailError::cancelled());
+        }
         validate_output(&temp, job.options.format, job.options.max_bytes)?;
         fs::rename(&temp, &target)
             .map_err(|_| ThumbnailError::io("could not publish the thumbnail"))?;
@@ -1185,6 +1241,103 @@ mod tests {
         assert_eq!(url.unwrap_err().kind, ThumbnailErrorKind::Unsupported);
         let missing = service.request(ThumbnailRequest::at("missing.mp4", 1.0));
         assert_eq!(missing.unwrap_err().kind, ThumbnailErrorKind::Io);
+    }
+
+    /// A worker parked inside a gated `CommandRunner`, so shutdown cannot
+    /// finish until the gate is released.
+    struct BlockedService {
+        service: ThumbnailService,
+        release: SyncSender<()>,
+        ticket: Ticket,
+        _cache: TempDir,
+        _media: TempDir,
+    }
+
+    fn blocked_service(label: &str) -> BlockedService {
+        let cache = TempDir::new(label);
+        let media = TempDir::new(&format!("{label}-media"));
+        let source = media_file(&media.0, "clip.mp4");
+        let (gate, started, release) = Gate::new();
+        let runner = Arc::new(FakeRunner {
+            mode: Mode::Success,
+            calls: Arc::new(AtomicUsize::new(0)),
+            gate: Some(Arc::new(gate)),
+        });
+        let service = ThumbnailService::with_workers(&cache.0, runner, 1);
+        let ticket = service.request(ThumbnailRequest::at(&source, 1.0)).unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        BlockedService {
+            service,
+            release,
+            ticket,
+            _cache: cache,
+            _media: media,
+        }
+    }
+
+    #[test]
+    fn shutdown_timeout_returns_promptly_for_a_blocked_worker() {
+        let mut blocked = blocked_service("sd-timeout");
+        let begin = Instant::now();
+        assert!(!blocked.service.shutdown_timeout(Duration::from_millis(50)));
+        assert!(begin.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            blocked.ticket.wait().unwrap_err().kind,
+            ThumbnailErrorKind::Cancelled
+        );
+        let _ = blocked.release.send(());
+        assert!(blocked.service.shutdown_timeout(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn explicit_shutdown_waits_for_a_blocked_worker() {
+        let mut blocked = blocked_service("sd-wait");
+        let release = blocked.release.clone();
+        let waiter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            let _ = release.send(());
+        });
+        let begin = Instant::now();
+        assert!(blocked.service.shutdown_timeout(Duration::from_secs(2)));
+        let elapsed = begin.elapsed();
+        waiter.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "shutdown did not wait: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_now_closes_the_queue_and_detaches() {
+        let mut blocked = blocked_service("sd-now");
+        blocked.service.shutdown_now();
+        assert_eq!(
+            blocked.ticket.wait().unwrap_err().kind,
+            ThumbnailErrorKind::Cancelled
+        );
+        let source = blocked._media.0.join("clip.mp4");
+        assert_eq!(
+            blocked
+                .service
+                .request(ThumbnailRequest::at(source, 1.0))
+                .unwrap_err()
+                .kind,
+            ThumbnailErrorKind::Cancelled
+        );
+        // The detached worker finishes its extraction and exits.
+        let _ = blocked.release.send(());
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn drop_never_hangs_on_a_blocked_worker() {
+        let blocked = blocked_service("sd-drop");
+        let begin = Instant::now();
+        drop(blocked.service);
+        assert!(begin.elapsed() < Duration::from_secs(1));
+        // The detached worker finishes its extraction and exits.
+        let _ = blocked.release.send(());
+        thread::sleep(Duration::from_millis(100));
     }
 
     #[test]
