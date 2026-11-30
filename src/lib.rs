@@ -37,6 +37,7 @@ pub mod subs;
 pub mod text_edit;
 pub mod torrent;
 pub mod url_prompt;
+pub mod window_state;
 pub mod ytdlp;
 
 #[cfg(windows)]
