@@ -123,6 +123,8 @@ pub mod video_adjust;
 pub mod watch_state_ui;
 pub mod webdav_browse;
 pub mod window_state;
+#[cfg(windows)]
+pub mod windows_power;
 pub mod ytdlp;
 
 #[cfg(windows)]
