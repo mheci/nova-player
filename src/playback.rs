@@ -7,7 +7,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::engine::{self, Engine, EngineConfig, VideoFrame};
 use crate::mpv::{self, MpvBackend, MpvOptions};
-use crate::probe::MediaInfo;
+use crate::probe::{normalize_source, MediaInfo, NormalizedSource};
 use crate::settings::{BackendKind, Settings};
 
 pub use crate::probe::is_http_url;
@@ -61,15 +61,16 @@ impl Playback {
         extra_args: Vec<String>,
         info_override: Option<MediaInfo>,
     ) -> Result<Self, String> {
-        let start_at = if is_http_url(path) { None } else { start_at };
-        match resolve_backend(settings)? {
+        let (source, backend) = prepare_open(path, settings)?;
+        let start_at = resume_start(&source, start_at);
+        match backend {
             Resolved::Native => {
                 let cfg = EngineConfig {
                     hwdec: settings.hwdec,
                     video: !settings.video_disabled(),
                     audio: !settings.audio_disabled(),
                 };
-                let mut e = Engine::open_with_headers(path, cfg, http_headers)?;
+                let mut e = Engine::open_normalized(&source, cfg, http_headers)?;
                 settings.apply_to_engine(&mut e);
                 if let Some(t) = start_at.filter(|t| t.is_finite()) {
                     let at = if e.info.duration > 0.0 {
@@ -119,7 +120,7 @@ impl Playback {
                             .map(|home| PathBuf::from(home).join("Pictures"))
                     }),
                 };
-                let mut b = MpvBackend::open(&exe, path, hwnd, &opts)?;
+                let mut b = MpvBackend::open_normalized(&source, &exe, hwnd, &opts)?;
                 b.set_volume(settings.volume);
                 b.set_muted(settings.muted);
                 b.set_speed(settings.speed);
@@ -136,12 +137,14 @@ impl Playback {
         settings: &Settings,
         start_at: Option<f64>,
     ) -> Result<Self, String> {
+        let source = normalize_source(path).map_err(|error| error.to_string())?;
+        let start_at = resume_start(&source, start_at);
         let cfg = EngineConfig {
             hwdec: settings.hwdec,
             video: !settings.video_disabled(),
             audio: !settings.audio_disabled(),
         };
-        let mut e = Engine::open(path, cfg)?;
+        let mut e = Engine::open_normalized(&source, cfg, Vec::new())?;
         settings.apply_to_engine(&mut e);
         if let Some(at) = start_at.filter(|t| t.is_finite()) {
             let at = if e.info.duration > 0.0 {
@@ -301,15 +304,29 @@ impl Playback {
     }
 }
 
-/// URL sources must not trigger filesystem sidecar discovery.
+/// Remote sources must not trigger filesystem sidecar discovery.
 pub fn local_subtitles_supported(path: &Path) -> bool {
-    !is_http_url(path)
+    !crate::probe::classify_source(path).is_remote()
 }
 
 /// Duration used by the UI to decide whether a saved watch position is still
 /// usable. `0` means unknown and lets the position through.
 pub fn probe_duration(path: &Path) -> f64 {
     crate::probe::probe(path).duration
+}
+
+fn prepare_open(path: &Path, settings: &Settings) -> Result<(NormalizedSource, Resolved), String> {
+    let source = normalize_source(path).map_err(|error| error.to_string())?;
+    let backend = resolve_backend(settings)?;
+    Ok((source, backend))
+}
+
+fn resume_start(source: &NormalizedSource, start_at: Option<f64>) -> Option<f64> {
+    if source.protocol.is_remote() {
+        None
+    } else {
+        start_at
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -362,4 +379,107 @@ pub fn backend_label(settings: &Settings) -> String {
 /// Verify the ffmpeg-based native engine is usable.
 pub fn native_available() -> bool {
     engine::ffmpeg_available()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_subtitles_supported, prepare_open, resume_start, Resolved};
+    use crate::probe::{normalize_source, SourceProtocol};
+    use crate::settings::{BackendKind, Settings};
+    use std::path::{Path, PathBuf};
+
+    fn settings_for(backend: BackendKind) -> Settings {
+        Settings {
+            backend,
+            mpv_path: std::env::current_exe()
+                .expect("test executable")
+                .to_string_lossy()
+                .into_owned(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn both_backend_targets_receive_the_normalized_source() {
+        let cases = [
+            ("media.mp4", "media.mp4", SourceProtocol::Local),
+            (
+                "SMB://alice:secret@Server/Share/My%20Movie.mkv",
+                r"\\Server\Share\My Movie.mkv",
+                SourceProtocol::Unc,
+            ),
+            (
+                "//Server/Share/./Movie.mkv",
+                r"\\Server\Share\Movie.mkv",
+                SourceProtocol::Unc,
+            ),
+            (
+                "WEBDAV://alice:secret@example.test/a.mp4?token=x",
+                "http://alice:secret@example.test/a.mp4?token=x",
+                SourceProtocol::Http,
+            ),
+            (
+                "WEBDAVS://example.test/a.mp4",
+                "https://example.test/a.mp4",
+                SourceProtocol::Https,
+            ),
+            (
+                "RTSP://example.test/live",
+                "RTSP://example.test/live",
+                SourceProtocol::Rtsp,
+            ),
+        ];
+        for backend in [BackendKind::Native, BackendKind::Mpv] {
+            let settings = settings_for(backend);
+            for (input, expected_path, expected_protocol) in cases {
+                let (source, resolved) = prepare_open(Path::new(input), &settings).expect(input);
+                assert_eq!(source.path, PathBuf::from(expected_path), "{input}");
+                assert_eq!(source.protocol, expected_protocol, "{input}");
+                match (&backend, resolved) {
+                    (BackendKind::Native, Resolved::Native) => {}
+                    (BackendKind::Mpv, Resolved::Mpv(_)) => {}
+                    other => panic!("unexpected backend target: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ftps_is_rejected_before_backend_selection() {
+        for backend in [BackendKind::Native, BackendKind::Mpv] {
+            let settings = Settings {
+                backend,
+                mpv_path: "missing-mpv.exe".into(),
+                ..Settings::default()
+            };
+            let error = prepare_open(
+                Path::new("FTPS://alice:top-secret@example.test:990/private.mp4"),
+                &settings,
+            )
+            .expect_err("FTPS must be rejected");
+            assert!(error.contains("FTPS media URLs are unsupported"), "{error}");
+            assert!(error.contains("no ftps protocol"), "{error}");
+            assert!(!error.contains("top-secret") && !error.contains("private.mp4"));
+            assert!(!error.contains("missing-mpv.exe"), "{error}");
+        }
+    }
+
+    #[test]
+    fn remote_sources_skip_resume_and_local_sidecars() {
+        for input in [
+            "https://example.test/a.mp4?token=secret",
+            "webdav://example.test/a.mp4",
+            "ftp://example.test/a.mp4",
+            "rtsp://example.test/live",
+            "smb://server/share/a.mp4",
+            r"\\server\share\a.mp4",
+        ] {
+            let source = normalize_source(Path::new(input)).expect(input);
+            assert_eq!(resume_start(&source, Some(42.0)), None, "{input}");
+            assert!(!local_subtitles_supported(Path::new(input)), "{input}");
+        }
+        let local = normalize_source(Path::new("media.mp4")).expect("local source");
+        assert_eq!(resume_start(&local, Some(42.0)), Some(42.0));
+        assert!(local_subtitles_supported(Path::new("media.mp4")));
+    }
 }

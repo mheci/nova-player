@@ -155,10 +155,38 @@ impl Settings {
         self.save_to(&Self::path())
     }
 
+    fn sanitize_sources(&mut self) {
+        self.resume_positions
+            .retain(|key, _| !crate::probe::classify_source(Path::new(key)).is_remote());
+        self.resume_speeds = std::mem::take(&mut self.resume_speeds)
+            .into_iter()
+            .map(|(key, speed)| (crate::probe::source_key(Path::new(&key)), speed))
+            .collect();
+        let current = self.last_playlist_index;
+        let mut saved = Vec::new();
+        let mut saved_index = 0;
+        for (index, source) in std::mem::take(&mut self.last_playlist)
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(source) = crate::probe::session_source(Path::new(&source)) {
+                if index == current {
+                    saved_index = saved.len();
+                }
+                saved.push(source);
+            }
+        }
+        self.last_playlist = saved;
+        self.last_playlist_index = saved_index;
+    }
+
     fn load_from(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(settings) => settings,
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(mut settings) => {
+                    settings.sanitize_sources();
+                    settings
+                }
                 Err(e) => {
                     match backup_corrupt(path) {
                         Ok(backup) => crate::diag::error(format_args!(
@@ -188,8 +216,10 @@ impl Settings {
     /// Write a sibling temp file, flush it, then rename it into place: readers
     /// never see a half-written settings.json and a crash cannot truncate it.
     fn save_to(&self, path: &Path) -> Result<(), String> {
-        let json =
-            serde_json::to_string_pretty(self).map_err(|e| format!("serialize settings: {e}"))?;
+        let mut sanitized = self.clone();
+        sanitized.sanitize_sources();
+        let json = serde_json::to_string_pretty(&sanitized)
+            .map_err(|e| format!("serialize settings: {e}"))?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create settings directory {}: {e}", parent.display()))?;
@@ -446,6 +476,53 @@ mod tests {
         settings.volume = 0.7;
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).volume, 0.7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn secret_urls_are_removed_or_redacted_when_settings_load_and_save() {
+        let dir = temp_dir("source-redaction");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            last_playlist: vec![
+                "local.mp4".into(),
+                "https://alice:top-secret@example.test/private.mp4?token=secret".into(),
+                "https://example.test/public.mp4".into(),
+            ],
+            last_playlist_index: 1,
+            ..Settings::default()
+        };
+        settings.resume_positions.insert("local.mp4".into(), 12.0);
+        settings.resume_positions.insert(
+            "https://alice:top-secret@example.test/private.mp4?token=secret".into(),
+            42.0,
+        );
+        settings.resume_speeds.insert(
+            "https://alice:top-secret@example.test/private.mp4?token=secret".into(),
+            1.5,
+        );
+
+        fs::write(&path, serde_json::to_string(&settings).unwrap()).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(
+            loaded.last_playlist,
+            ["local.mp4", "https://example.test/public.mp4"]
+        );
+        assert_eq!(loaded.last_playlist_index, 0);
+        assert_eq!(loaded.resume_positions.len(), 1);
+        assert_eq!(loaded.resume_positions.get("local.mp4"), Some(&12.0));
+        assert_eq!(
+            loaded
+                .resume_speeds
+                .get("https://example.test/…?<redacted>"),
+            Some(&1.5)
+        );
+
+        settings.save_to(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        for secret in ["alice", "top-secret", "private.mp4", "token=secret"] {
+            assert!(!json.contains(secret), "settings leaked {secret}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
