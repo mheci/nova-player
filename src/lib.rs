@@ -25,6 +25,7 @@ pub mod net_rtsp;
 pub mod net_smb;
 pub mod net_upnp;
 pub mod net_webdav;
+pub mod osd;
 pub mod playback;
 pub mod player;
 pub mod probe;
