@@ -22,22 +22,36 @@ browser panels are not wired in.
 
 **Merged but not host-wired:** the TMDB adapter and enrichment service
 (`enrichment_prod`, `enrichment_service`); `LibraryWorkerEvent::ItemEnriched`
-is ignored by the shell, so library UI enrichment has no effect. The update
-flow (`update_check`, `update_install`, `update_notification`,
-`ui_update_banner`) is standalone — the About view shows update controls but
+is ignored by the shell, so library UI enrichment has no effect. TVDB v4
+metadata client (`metadata/tvdb`) is merged behind the provider boundary but not
+wired into enrichment. The update flow (`update_check`, `update_install`,
+`update_notification`, `ui_update_banner`) and background update downloader
+(`updater_service`) are standalone - the About view shows update controls but
 reports them as not connected. Portable data mode (`portable_mode`) resolves
 `data/` paths from a marker, flag or env var, but only the standalone
 health-check service consumes them; settings/database/cache/log still use
 `%APPDATA%`. The first-run wizard, health/diagnostics panel, subtitle
 provider/search panel, network browser panels and keybinding editor ship as
-standalone modules. The
-keybinding editor stores overrides, but global keys are matched by a hardcoded
-table, so rebinding does not drive them.
+standalone modules. The keybinding editor stores overrides, but global keys are
+matched by a hardcoded table, so rebinding does not drive them.
 
-**Remaining gaps:** native parity timing and embedded ASS through the native
-engine (the wired ASS renderer handles sidecar `.ass`/`.ssa` only; mpv still
-renders embedded tracks), full native styled-ASS layout, end-to-end enrichment
-and update wiring, portable-path consumption by the app shell, and hooking the
+**Merged services (UI-free, not host-wired):** snapshot bundle
+(`snapshot_service`) builds/validates versioned settings-session JSON with
+merge/replace preview; settings backup keeps a `.bak` copy when `settings.json`
+is corrupt; playback stats store (`stats_store`) persists redacted throttled
+playback counters; rename executor (`rename_executor`) preflights and journaled-
+rolls back `MovePlan` filesystem moves with reference-updater hooks; collection
+DB adapter (`collection_db_adapter`) maps path-based collections/smart playlists
+to library DB rows with transaction writes; artwork service (`artwork_service`)
+facades chooser/prefetch/fetch/cache behind a host API; update downloader is the
+background worker in `updater_service`. Test hardening on main includes
+load-sensitive fs_watch, timeout and smoke-test fixes.
+
+**Remaining gaps:** native PTS/subtitle bridge not merged; native parity timing
+and embedded ASS through the native engine (the wired ASS renderer handles
+sidecar `.ass`/`.ssa` only; mpv still renders embedded tracks); full native
+styled-ASS layout; integration/a11y fixes not merged; end-to-end enrichment and
+update wiring; portable-path consumption by the app shell; and hooking the
 standalone panels into the host.
 
 ## Workstreams
