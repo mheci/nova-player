@@ -60,6 +60,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_Controls",
 ] }
 
+# gpui 0.2.2 -> stacksafe 0.1.4 -> stacksafe-macro 0.1.4 pulls proc-macro-error2,
+# whose E0365 future-incompat warning will become a hard error in a future Rust.
+# The vendored macro reports the same errors through syn; drop it when stacksafe does.
+[patch.crates-io]
+stacksafe-macro = { path = "third_party/stacksafe-macro" }
+
 [profile.release]
 opt-level = 3
 lto = true

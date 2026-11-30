@@ -924,7 +924,12 @@ impl Engine {
         chapter_state_at(self.chapter, self.info.chapters.len())
     }
 
-    fn select_subtitle_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
+    /// Extract and select an embedded text track. Extraction runs ffmpeg on the
+    /// caller's thread, so UI callers tolerate a bounded pause (30 s hard cap).
+    pub(crate) fn select_subtitle_track(
+        &mut self,
+        selection: TrackSelection,
+    ) -> Result<(), EngineError> {
         let index = match selection {
             TrackSelection::Auto => {
                 self.subtitle_track = None;
