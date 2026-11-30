@@ -1,0 +1,237 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (blank = v<Cargo.toml version>)"
+        required: false
+        type: string
+      draft:
+        description: "Create the release as a draft"
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark the release as a pre-release"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and checksum only; do not create or modify a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    name: Verify, package and publish
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache verified vendor tools
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('tools/fetch-vendor-tools.ps1') }}
+          restore-keys: |
+            vendor-${{ runner.os }}-
+
+      - name: Ensure FFmpeg tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $missing = @('ffmpeg', 'ffprobe') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install ffmpeg failed ($LASTEXITCODE)." }
+            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          }
+          ffmpeg -version | Out-Null
+          ffprobe -version | Out-Null
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+          )
+          if (-not ($candidates | Where-Object { Test-Path -LiteralPath $_ })) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)." }
+          }
+          if (-not ($candidates | Where-Object { Test-Path -LiteralPath $_ })) {
+            throw 'ISCC.exe is still unavailable after installing Inno Setup.'
+          }
+
+      - name: Verify source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fmt check failed.' }
+          cargo check --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { throw 'cargo check failed.' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
+          cargo test --locked --release
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test --release failed.' }
+
+      - name: Resolve release identity
+        id: identity
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Could not read the package version from Cargo.toml.'
+          }
+          $version = $Matches[1]
+          $isTagPush = $env:EVENT_NAME -eq 'push'
+          $tag = if ($isTagPush) {
+            $env:GITHUB_REF_NAME
+          } elseif ($env:INPUT_TAG) {
+            $env:INPUT_TAG.Trim()
+          } else {
+            "v$version"
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Unsupported release tag '$tag'. Use vMAJOR.MINOR.PATCH or a vMAJOR.MINOR.PATCH-suffix tag."
+          }
+          if ($tag -ne "v$version" -and -not $tag.StartsWith("v$version-")) {
+            throw "Tag '$tag' does not match Cargo.toml version '$version'."
+          }
+          $dry = if ($isTagPush) { 'false' } else { $env:INPUT_DRY_RUN.ToLowerInvariant() }
+          $draft = if ($isTagPush) { 'false' } else { $env:INPUT_DRAFT.ToLowerInvariant() }
+          $pre = if ($isTagPush) {
+            ($tag -match '-').ToString().ToLowerInvariant()
+          } else {
+            $env:INPUT_PRERELEASE.ToLowerInvariant()
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "dry_run=$dry"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "draft=$draft"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "prerelease=$pre"
+          Write-Host "Release tag: $tag (version $version, dry=$dry, draft=$draft, prerelease=$pre)"
+
+      - name: Build Setup and portable archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipTests
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed (exit $LASTEXITCODE)." }
+
+      - name: Generate checksums
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Setup-*.exe' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $zip = Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-*.zip' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($null -eq $setup) { throw 'No Setup executable was produced.' }
+          if ($null -eq $zip) { throw 'No portable ZIP was produced.' }
+          $sums = Join-Path 'dist' 'SHA256SUMS.txt'
+          $lines = @(
+            "$((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash)  $($setup.Name)"
+            "$((Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash)  $($zip.Name)"
+          )
+          Set-Content -LiteralPath $sums -Value $lines -Encoding ascii
+          Get-Content -LiteralPath $sums
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "setup=$($setup.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "zip=$($zip.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sums=$sums"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-player-release-${{ steps.identity.outputs.tag }}
+          path: |
+            dist/NovaPlayer-Setup-*.exe
+            dist/NovaPlayer-*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.identity.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.identity.outputs.version }}
+          RELEASE_DRY_RUN: ${{ steps.identity.outputs.dry_run }}
+          RELEASE_DRAFT: ${{ steps.identity.outputs.draft }}
+          RELEASE_PRERELEASE: ${{ steps.identity.outputs.prerelease }}
+          SETUP_PATH: ${{ steps.package.outputs.setup }}
+          ZIP_PATH: ${{ steps.package.outputs.zip }}
+          SUMS_PATH: ${{ steps.package.outputs.sums }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_DRY_RUN -eq 'true') {
+            Write-Host "Dry run: artifacts are uploaded, but no GitHub Release is created or changed."
+            exit 0
+          }
+          if (-not $env:RELEASE_TAG -or -not $env:SETUP_PATH -or -not $env:ZIP_PATH -or -not $env:SUMS_PATH) {
+            throw 'Release metadata or asset paths are missing.'
+          }
+          $assets = @($env:SETUP_PATH, $env:ZIP_PATH, $env:SUMS_PATH)
+          gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $env:RELEASE_TAG --draft=$env:RELEASE_DRAFT --prerelease=$env:RELEASE_PRERELEASE
+            if ($LASTEXITCODE -ne 0) { throw 'Could not update the existing release.' }
+            gh release upload $env:RELEASE_TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
+          } else {
+            $args = @(
+              'release', 'create', $env:RELEASE_TAG,
+              '--target', $env:GITHUB_SHA,
+              '--title', "Nova Player $($env:RELEASE_VERSION)",
+              '--generate-notes'
+            )
+            if ($env:RELEASE_DRAFT -eq 'true') { $args += '--draft' }
+            if ($env:RELEASE_PRERELEASE -eq 'true') { $args += '--prerelease' }
+            $args += $assets
+            gh @args
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the GitHub Release.' }
+          }
+          Write-Host "Published $($env:RELEASE_TAG)"

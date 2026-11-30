@@ -1,49 +1,74 @@
-# Continuous integration
+# Continuous integration and release automation
 
-Nova Player is Windows-only (`src/lib.rs` is `#![cfg(windows)]`), so every job runs on
-`windows-latest`. There are two workflows:
+Nova Player is Windows-only (`src/lib.rs` is `#![cfg(windows)]`), so every job
+runs on `windows-latest`. All workflows use `actions/checkout@v4`,
+`actions/cache@v4`, `actions/upload-artifact@v4` and
+`dtolnay/rust-toolchain@stable`.
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | push to `main`/`master`, pull request, manual | Gate every change and produce an unsigned EXE artifact |
-| `.github/workflows/package.yml` | manual only (`workflow_dispatch`) | Run the existing `tools/build.ps1` and upload the release ZIP |
+| `CI` (`ci.yml`) | push to `main`/`master`, pull request, manual | fmt, check, clippy, debug + release tests, unsigned EXE artifact |
+| `Release` (`release.yml`) | push of a `v*` tag, manual | full verification, Setup + portable ZIP + checksums, GitHub Release |
+| `Package (manual)` (`package.yml`) | manual only | portable ZIP via `tools/build.ps1 -SkipTests` for debugging packaging |
+| `Installer (manual)` (`installer.yml`) | manual only | Setup via `tools/build-installer.ps1 -SkipTests` for debugging the installer |
 
-Both use `permissions: contents: read` (no write scopes), cancel superseded runs via
-`concurrency` + `cancel-in-progress`, and set per-job timeouts. Actions are pinned to
-major versions (`actions/checkout@v4`, `actions/cache@v4`, `actions/upload-artifact@v4`);
-the Rust toolchain uses the conventional `dtolnay/rust-toolchain@stable` channel ref with
-`rustfmt` and `clippy` added in the lint job. The crate declares `rust-version = "1.95"`;
-CI follows `stable`, not an MSRV pin.
+`CI` and `Package` use `contents: read`. `Release` uses `contents: write`
+because it creates or updates a GitHub Release. `Installer` is read-only and
+uploads its artifacts to the workflow run. `Release` and the manual workflows
+never cancel an in-progress build.
 
-## ci.yml jobs
+## ci.yml
 
 | Job | Commands | Notes |
 | --- | --- | --- |
-| `lint` | `cargo fmt --all -- --check`, `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets -- -D warnings` | One runner; all three must pass. `--all-targets` includes the integration tests in `tests/`. |
-| `test` | `cargo test --locked` and `cargo test --locked --release` | 2-job matrix (`debug`, `release`), `fail-fast: false` so both report. |
-| `release` | `cargo build --locked --release`, then upload `target/release/nova-player.exe` | Runs only after `lint` and `test` are green. Artifact `nova-player-windows-x64`, retained 14 days. |
+| `lint` | `cargo fmt --all -- --check`, `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets -- -D warnings` | One runner; all three must pass. |
+| `test` | `cargo test --locked` and `cargo test --locked --release` | 2-job matrix (`debug`, `release`), `fail-fast: false`. |
+| `release` | `cargo build --locked --release`, upload `target/release/nova-player.exe` | After lint and tests. Artifact `nova-player-windows-x64`, 14 days. |
 
-Cargo's registry, git checkouts and `target/` are cached with `actions/cache@v4`, keyed on
-`hashFiles('**/Cargo.lock')` with a per-job prefix (lint/test profile/release/package) so
-debug, release and clippy artifacts do not fight over one cache entry.
+Cargo registry, git checkouts and `target/` are cached, keyed on
+`hashFiles('**/Cargo.lock')` with a per-job prefix.
 
-## package.yml
+## release.yml
 
-Manual dispatch only, because packaging is a release action, not a per-commit gate. It
-runs `pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -SkipTests` unchanged:
-the script builds release, stages `dist\NovaPlayer-<version>\`, zips it and prints SHA256
-hashes. `-SkipTests` avoids repeating the CI test matrix. The ZIP and the staged EXE are
-uploaded as an artifact. The script is unsigned and produces no installer.
+Triggered by a tag matching `v*`, or by `workflow_dispatch` with `tag`,
+`draft`, `prerelease` and `dry_run` inputs. The default manual run is a dry
+run.
 
-`tools/build.ps1` checks for `ffmpeg` and `ffprobe` as *required* tools even with
-`-SkipTests`, so this workflow installs the Chocolatey `ffmpeg` package if the runner does
-not already provide them (no media, no source build). `mpv` is optional in that script and
-is deliberately not installed; `yt-dlp` is not needed at all. If Chocolatey is unavailable,
-the step fails with an explicit message rather than silently producing a broken archive.
+1. **Identity** reads the version from `Cargo.toml`, derives the tag, rejects
+   `v0.1.1` against a `0.1.0` manifest, and allows `v0.1.0-*` pre-release
+   suffixes. The chosen tag/draft/pre-release state is written to step outputs.
+2. **Verify** runs `cargo fmt --check`, `cargo check --locked --all-targets`,
+   `cargo clippy --locked --all-targets -- -D warnings`,
+   `cargo test --locked` and `cargo test --locked --release`.
+3. **Build** runs `tools\build-installer.ps1 -SkipTests`. That script fetches
+   the pinned vendor tools, builds the release EXE, stages the portable ZIP and
+   compiles the Inno Setup installer.
+4. **Checksums** writes `dist\SHA256SUMS.txt` for the Setup and ZIP.
+5. **Upload** stores Setup, ZIP and checksums as a 30-day workflow artifact.
+6. **Publish** (skipped in a dry run) creates the release with generated notes
+   or edits/uploads to an existing release with `--clobber`.
+
+The Setup and portable ZIP are unsigned. Publishing does not sign, notarize or
+upload a source archive; SmartScreen caveats and third-party licensing are in
+[INSTALLER.md](INSTALLER.md) and [THIRD-PARTY.md](THIRD-PARTY.md).
+
+### Vendor cache and API limits
+
+`release.yml` and `installer.yml` cache `vendor/` keyed on
+`tools/fetch-vendor-tools.ps1`. The fetch script verifies upstream release
+digests, SHA2-256SUMS, x64 PE headers and license files. It uses
+`GITHUB_TOKEN` for GitHub API calls when present; the token is sent only to
+`*.github.com`, never to Gyan or binary download hosts. A cold cache needs
+network access; a valid cache is reused without it.
+
+### Release artifacts
+
+| Name | Lifetime |
+| --- | --- |
+| `nova-player-release-<tag>` workflow artifact | 30 days |
+| GitHub Release assets | until the release/tag is removed |
 
 ## Local equivalents
-
-Run from the repository root in PowerShell:
 
 ```powershell
 cargo fmt --all -- --check
@@ -56,44 +81,18 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -SkipTests
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipTests
 ```
 
-The last two commands need `ffmpeg` and `ffprobe` on `PATH`; the first six do not.
-`build-installer.ps1` also needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`)
-and downloads the verified vendor tools on the first run.
-
-## Workflows
-
-| Workflow | Trigger | Coverage |
-| --- | --- | --- |
-| `CI` | push/PR/manual | fmt, check, Clippy -D warnings, debug+release tests, release EXE artifact |
-| `Package (manual)` | manual | portable ZIP via `tools/build.ps1 -SkipTests` |
-| `Installer (manual)` | manual | downloads/verifies bundled FFmpeg, mpv and yt-dlp; compiles `NovaPlayer-Setup-*.exe`; uploads Setup + portable ZIP + SHA256SUMS |
-
-The installer workflow installs Inno Setup and FFmpeg only on the disposable runner. It
-does not execute the Setup, touch a registry, or perform an install/uninstall test; those
-still require a disposable Windows VM.
-
-## Secrets and permissions
-
-No repository secrets are used. CI needs no `contents: write`, no signing material and no
-publishing token; `actions/upload-artifact@v4` uses the workflow runtime token. The
-artifact is an unsigned, unnotarized binary — code signing, an installer/MSIX and any
-publication step are out of scope (see `tools/build.ps1` and `docs/BRAND.md`).
+`build.ps1` requires FFmpeg and ffprobe. `build-installer.ps1` also requires
+Inno Setup 6 and downloads the verified vendor tools on the first run.
 
 ## Known limitations
 
-- **No GUI/display tests.** Live UI automation (`tools/qa`, `TEST-MATRIX.md`) needs a
-  focused desktop and a specific DISPLAY2; it is suspended and cannot run on a hosted
-  runner. CI covers headless unit/integration tests only.
-- **FFmpeg is not installed in CI.** `tests/smoke.rs` calls `nova_player::engine::ffmpeg_available()`
-  and skips media-dependent cases when the binaries are absent. If a runner image happens
-  to ship FFmpeg, those cases run headlessly (locally generated media and a loopback
-  HTTP server) and take longer; CI never downloads or streams media.
-- **mpv and yt-dlp are not installed.** The mpv backend has no automated coverage.
-  `tests/ytdlp.rs` uses JSON fixtures and temporary fake executables/scripts, so it needs
-  neither a real `yt-dlp` nor network access.
-- **`tools/build.ps1` is not modified.** No `-SkipToolCheck` option exists, hence the
-  conditional Chocolatey step in `package.yml`.
-- **No MSRV job.** The declared minimum (1.95) is documented, not enforced; adding a
-  pinned-toolchain job is a future decision.
-- Release artifacts are per-run artifacts only; there is no release publishing or
-  long-term retention beyond the 14-day artifact window.
+- **No GUI/display tests.** Live QA needs a focused DISPLAY2 desktop; it is
+  suspended for hosted runners. CI covers headless tests only.
+- **No signing.** The release is unsigned; do not treat hashes as a publisher
+  identity check.
+- **No MSRV job.** `rust-version = "1.95"` is documented; CI follows stable.
+- **No per-machine install test.** The installer workflow builds the Setup but
+  does not run it; the silent per-user install/uninstall evidence is recorded in
+  [INSTALLER.md](INSTALLER.md).
+- **Pre-release tags** must use a `vMAJOR.MINOR.PATCH-<suffix>` shape; they are
+  automatically marked as pre-releases on a tag push.

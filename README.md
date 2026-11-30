@@ -31,7 +31,7 @@ full mpv-option editor and yt-dlp URL flow still need to be ported.
 - Native backend: Rust playback logic over FFmpeg subprocesses. Video is decoded
   to RGBA and drawn by GPUI; audio is decoded to PCM and played through rodio.
   Sidecar SRT/VTT subtitles are parsed and drawn by Nova.
-- Command-line files, folders and `.m3u`/`.m3u8` playlists. Local HLS media
+- Command-line files, `.m3u`/`.m3u8` playlists and `magnet:` links. Local HLS media
   manifests play as streams; list playlists become the queue, advance
   automatically and survive a restart with their selected index.
 - Watch positions and per-file playback speeds are saved every few seconds and
@@ -72,12 +72,13 @@ full mpv-option editor and yt-dlp URL flow still need to be ported.
 
 ```powershell
 cargo build --release
-target\release\nova-player.exe [files...] [folders...]
+target\release\nova-player.exe [files...] [playlists...] [magnet:...]
 ```
 
-Dropping a folder adds the media files inside it. Dropping an `.srt`/`.vtt`
-attaches it to the current native-backend video; mpv loads matching sidecars
-itself.
+Use **Media -> Open file or playlist** for media and M3U files, or **Media ->
+Open magnet from clipboard**. Sidecar `.srt`/`.vtt` files next to the media are
+loaded automatically; mpv loads matching sidecars itself. Drag and drop is not
+implemented in the GPUI shell yet.
 
 ## Packaging
 
@@ -103,7 +104,24 @@ The installer build verifies and caches third-party tools under ignored
 `vendor/`, then creates `dist\NovaPlayer-Setup-<version>.exe`. Setup can bundle
 FFmpeg, mpv, yt-dlp and rqbit, with exact versions, licenses and source offers under
 `licenses\`. See [docs/INSTALLER.md](docs/INSTALLER.md) for cache, offline build,
-licensing and default-app details. Signing and publishing remain out of scope.
+licensing and default-app details. Signing remains out of scope; release
+publishing is automated from version tags.
+
+## Releasing
+
+The `Release` workflow (`.github/workflows/release.yml`) runs on a `v*` tag. It
+verifies the source, builds the Setup and portable ZIP, writes
+`SHA256SUMS.txt`, and publishes a GitHub Release:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The tag must match `Cargo.toml` (`v0.1.0` or a `v0.1.0-<suffix>` pre-release).
+Manual runs default to a dry run that builds and uploads artifacts without
+touching a release; uncheck `dry_run` to create a draft. See
+[docs/RELEASE.md](docs/RELEASE.md) and [docs/CI.md](docs/CI.md).
 
 ## Controls
 
@@ -227,8 +245,10 @@ Stored in `%APPDATA%\nova-player\settings.json`.
 - `src/win32.rs` - native HWND/chrome helpers and mpv overlay support
 - `tests/smoke.rs` — headless native decode tests
 - `assets/make_icon.ps1` — reproducible icon generator
-- `installer/nova.iss`, `tools/build-installer.ps1` — Windows Setup and verified vendor staging
-- `docs/INSTALLER.md`, `docs/BRAND.md`, `docs/DESIGN.md`, `docs/THIRD-PARTY.md` - installer, brand, UI and dependency notes
+- `installer/nova.iss`, `tools/build-installer.ps1` - Windows Setup and verified vendor staging
+- `.github/workflows/release.yml` - tag-triggered verification, package and GitHub Release
+- `docs/INSTALLER.md`, `docs/RELEASE.md`, `docs/CI.md` - installer, release and CI details
+- `docs/BRAND.md`, `docs/DESIGN.md`, `docs/THIRD-PARTY.md` - brand, UI and dependency notes
 - `docs/HANDOVER.md` - playlist/session/torrent invariants and next steps
 
 ## License
