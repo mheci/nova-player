@@ -19,6 +19,7 @@ pub mod diag;
 pub mod diagnostics_bundle;
 pub mod engine;
 pub mod enrichment_service;
+pub mod ftp_browse;
 pub mod gpui_app;
 pub mod hls;
 pub mod jump_list;
