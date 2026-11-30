@@ -173,7 +173,7 @@ impl ScanState {
 
 /// `DirEntry::metadata` does not follow links, so this also catches junctions and
 /// other reparse points on Windows.
-fn is_link(metadata: &Metadata) -> bool {
+pub(crate) fn is_link(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -189,7 +189,7 @@ fn is_link(metadata: &Metadata) -> bool {
     }
 }
 
-fn is_hidden_or_system(path: &Path, metadata: &Metadata) -> bool {
+pub(crate) fn is_hidden_or_system(path: &Path, metadata: &Metadata) -> bool {
     if path
         .file_name()
         .and_then(|name| name.to_str())
