@@ -24,7 +24,7 @@ pub const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const METADATA_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const STREAM_OUTPUT_LIMIT: usize = 1024 * 1024;
 const STDERR_OUTPUT_LIMIT: usize = 64 * 1024;
-const MAX_URL_LEN: usize = 16 * 1024;
+pub(crate) const MAX_URL_LEN: usize = 16 * 1024;
 const MAX_EXTRA_ARGS: usize = 16;
 const MAX_EXTRA_ARG_LEN: usize = 512;
 const MAX_TITLE_CHARS: usize = 512;
@@ -197,7 +197,9 @@ pub struct YtFormat {
     pub acodec: String,
     pub ext: String,
     pub protocol: String,
+    /// Exact size when supplied, otherwise yt-dlp's approximate size.
     pub filesize: Option<u64>,
+    pub filesize_is_estimate: bool,
     pub is_audio_only: bool,
     pub has_video: bool,
     pub has_audio: bool,
@@ -218,6 +220,7 @@ impl fmt::Debug for YtFormat {
             .field("ext", &self.ext)
             .field("protocol", &self.protocol)
             .field("filesize", &self.filesize)
+            .field("filesize_is_estimate", &self.filesize_is_estimate)
             .field("is_audio_only", &self.is_audio_only)
             .field("has_video", &self.has_video)
             .field("has_audio", &self.has_audio)
@@ -510,7 +513,13 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
     Ok(url.to_owned())
 }
 
-fn redacted_url(url: &str) -> String {
+pub(crate) fn redacted_url(url: &str) -> String {
+    if url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:?"))
+    {
+        return "magnet:?xt=urn:btih:<redacted>".to_owned();
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<invalid URL>".to_owned();
     };
@@ -1139,6 +1148,8 @@ fn parse_format(
     };
     let own_headers = parse_http_headers(object.get("http_headers"), "format")?;
     let http_headers = merge_http_headers(inherited_headers, own_headers)?;
+    let filesize = object.get("filesize").and_then(Value::as_u64);
+    let filesize_approx = object.get("filesize_approx").and_then(Value::as_u64);
     Ok(Some(YtFormat {
         format_id: format_id.to_owned(),
         height: valid_dimension(object.get("height"), MAX_FORMAT_HEIGHT),
@@ -1147,10 +1158,8 @@ fn parse_format(
         acodec,
         ext,
         protocol,
-        filesize: object
-            .get("filesize")
-            .and_then(Value::as_u64)
-            .or_else(|| object.get("filesize_approx").and_then(Value::as_u64)),
+        filesize: filesize.or(filesize_approx),
+        filesize_is_estimate: filesize.is_none() && filesize_approx.is_some(),
         is_audio_only: has_audio && !has_video,
         has_video,
         has_audio,
@@ -1664,7 +1673,7 @@ fn failure_detail(stderr: &Capture, stdout: &Capture) -> String {
     }
 }
 
-fn redact_urls_in_text(text: &str) -> String {
+pub(crate) fn redact_urls_in_text(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -1685,12 +1694,8 @@ fn redact_urls_in_text(text: &str) -> String {
 fn next_url_offset(text: &str) -> Option<usize> {
     let http = text.find("http://");
     let https = text.find("https://");
-    match (http, https) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let magnet = text.find("magnet:?");
+    [http, https, magnet].into_iter().flatten().min()
 }
 
 fn terminate(child: &mut Child) {
