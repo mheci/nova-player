@@ -8,6 +8,7 @@ pub mod artwork_scan;
 pub mod ass;
 pub mod audio_device;
 pub mod command_palette;
+pub mod crash_recovery;
 pub mod credentials;
 pub mod desktop_core;
 pub mod diag;
