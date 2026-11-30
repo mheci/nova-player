@@ -73,6 +73,7 @@ pub mod player;
 pub mod playlist_io;
 pub mod playlist_pls;
 pub mod playlist_ui;
+pub mod portable_mode;
 pub mod probe;
 pub mod probe_cache;
 pub mod provider_config;
