@@ -37,6 +37,7 @@ pub mod net_upnp;
 pub mod net_upnp_fetch;
 pub mod net_webdav;
 pub mod network_auth;
+pub mod network_source_ui;
 pub mod osd;
 pub mod playback;
 pub mod playback_errors;
