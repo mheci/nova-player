@@ -1,0 +1,726 @@
+//! Local library metadata foundation.
+//!
+//! This module is deliberately storage- and network-free: it turns a media
+//! filename and an optional Kodi-compatible NFO into a `LibraryItem`. Folder
+//! scanning, persistence and provider enrichment build on this model.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use roxmltree::Document;
+
+use crate::player;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Movie,
+    Episode,
+    Other,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalMetadata {
+    pub title: Option<String>,
+    pub show_title: Option<String>,
+    pub year: Option<u32>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub plot: Option<String>,
+    pub genres: Vec<String>,
+    pub runtime_secs: Option<u64>,
+    pub artwork: Vec<PathBuf>,
+    pub provider_ids: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedName {
+    pub kind: MediaKind,
+    pub title: String,
+    pub show_title: Option<String>,
+    pub year: Option<u32>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalNfo {
+    pub kind: MediaKind,
+    pub metadata: LocalMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryItem {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub metadata: LocalMetadata,
+    /// A malformed or unsupported NFO is reported here; filename metadata is
+    /// still used so one bad sidecar cannot hide a playable file.
+    pub metadata_issue: Option<String>,
+}
+
+/// Parse a media filename stem into movie/episode hints.
+///
+/// The parser is intentionally conservative: it recognises `S01E02`, `1x02`
+/// and `Season 1 Episode 2`, and treats the text before it as the show. A
+/// trailing `(YYYY)`/`YYYY` is used for movies. Quality/source/codec tokens are
+/// stripped only after the recognised year or episode marker.
+pub fn parse_name(stem: &str) -> ParsedName {
+    let text = normalize_name(stem);
+    if text.is_empty() {
+        return ParsedName {
+            kind: MediaKind::Other,
+            title: "Unknown".into(),
+            show_title: None,
+            year: None,
+            season: None,
+            episode: None,
+        };
+    }
+
+    if let Some(mark) = find_episode(&text) {
+        let show = clean_title(&text[..mark.start]);
+        let after = clean_title(&text[mark.end..]);
+        let show = if show.is_empty() {
+            "Unknown".into()
+        } else {
+            show
+        };
+        let title = strip_release_tags(&after);
+        let title = if title.is_empty() {
+            show.clone()
+        } else {
+            title
+        };
+        return ParsedName {
+            kind: MediaKind::Episode,
+            title,
+            show_title: Some(show),
+            year: None,
+            season: Some(mark.season),
+            episode: Some(mark.episode),
+        };
+    }
+
+    let (title, year) = split_movie_year(&text);
+    let title = strip_release_tags(&title);
+    ParsedName {
+        kind: MediaKind::Movie,
+        title: if title.is_empty() { text } else { title },
+        show_title: None,
+        year,
+        season: None,
+        episode: None,
+    }
+}
+
+/// Parse a Kodi-compatible movie or episode NFO.
+pub fn parse_nfo(path: &Path) -> Result<LocalNfo, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("{}: could not read NFO: {e}", path.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_nfo_text(text, base).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Parse NFO text. Relative artwork is resolved against `base`.
+pub fn parse_nfo_text(xml: &str, base: &Path) -> Result<LocalNfo, String> {
+    let doc = Document::parse(xml).map_err(|e| format!("invalid NFO XML: {e}"))?;
+    let root = doc.root_element();
+    let kind = match root.tag_name().name() {
+        "movie" => MediaKind::Movie,
+        "episodedetails" => MediaKind::Episode,
+        other => {
+            return Err(format!(
+                "unsupported NFO root <{other}>; expected <movie> or <episodedetails>"
+            ))
+        }
+    };
+
+    let child_text = |name: &str| {
+        root.children()
+            .find(|node| node.is_element() && node.tag_name().name() == name)
+            .and_then(|node| node.text())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let child_number = |name: &str| child_text(name).and_then(|text| parse_number(&text));
+
+    let mut metadata = LocalMetadata {
+        title: child_text("title"),
+        show_title: child_text("showtitle"),
+        year: child_number("year").and_then(|value| u32::try_from(value).ok()),
+        season: child_number("season").and_then(|value| u32::try_from(value).ok()),
+        episode: child_number("episode").and_then(|value| u32::try_from(value).ok()),
+        plot: child_text("plot"),
+        genres: Vec::new(),
+        runtime_secs: child_text("runtime")
+            .and_then(|text| text.parse::<f64>().ok())
+            .and_then(|minutes| {
+                let seconds = (minutes * 60.0).round();
+                (seconds.is_finite() && seconds > 0.0 && seconds < u64::MAX as f64)
+                    .then_some(seconds as u64)
+            }),
+        artwork: Vec::new(),
+        provider_ids: Vec::new(),
+    };
+
+    metadata.genres = root
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "genre")
+        .filter_map(|node| node.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut genres = HashSet::new();
+    metadata.genres.retain(|genre| genres.insert(genre.clone()));
+
+    for node in root.children().filter(|node| node.is_element()) {
+        match node.tag_name().name() {
+            "thumb" | "poster" | "fanart" => {
+                collect_artwork(node, base, &mut metadata.artwork);
+            }
+            "uniqueid" => {
+                let kind = node
+                    .attribute("type")
+                    .map(str::trim)
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or("unknown");
+                if let Some(value) = node.text().map(str::trim).filter(|v| !v.is_empty()) {
+                    metadata
+                        .provider_ids
+                        .push((kind.to_owned(), value.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(LocalNfo { kind, metadata })
+}
+
+/// Build one item from a media path and an optional sibling `.nfo`.
+pub fn local_item(path: &Path) -> Result<LibraryItem, String> {
+    if !path.is_file() {
+        return Err(format!("not a file: {}", path.display()));
+    }
+    if !player::is_media(path) || player::is_playlist(path) {
+        return Err(format!("not an indexable media file: {}", path.display()));
+    }
+
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("Unknown");
+    let parsed = parse_name(stem);
+    let mut metadata = LocalMetadata {
+        title: Some(parsed.title.clone()),
+        show_title: parsed.show_title.clone(),
+        year: parsed.year,
+        season: parsed.season,
+        episode: parsed.episode,
+        ..Default::default()
+    };
+    let mut kind = parsed.kind;
+    let mut metadata_issue = None;
+
+    let nfo_path = path.with_extension("nfo");
+    if nfo_path.is_file() {
+        match parse_nfo(&nfo_path) {
+            Ok(nfo) => {
+                kind = nfo.kind;
+                merge_metadata(&mut metadata, nfo.metadata);
+            }
+            Err(error) => metadata_issue = Some(error),
+        }
+    }
+
+    Ok(LibraryItem {
+        path: path.to_owned(),
+        kind,
+        metadata,
+        metadata_issue,
+    })
+}
+
+fn merge_metadata(target: &mut LocalMetadata, source: LocalMetadata) {
+    if source.title.is_some() {
+        target.title = source.title;
+    }
+    if source.show_title.is_some() {
+        target.show_title = source.show_title;
+    }
+    target.year = source.year.or(target.year);
+    target.season = source.season.or(target.season);
+    target.episode = source.episode.or(target.episode);
+    if source.plot.is_some() {
+        target.plot = source.plot;
+    }
+    if !source.genres.is_empty() {
+        target.genres = source.genres;
+    }
+    target.runtime_secs = source.runtime_secs.or(target.runtime_secs);
+    if !source.artwork.is_empty() {
+        target.artwork = source.artwork;
+    }
+    if !source.provider_ids.is_empty() {
+        target.provider_ids = source.provider_ids;
+    }
+}
+
+fn collect_artwork(node: roxmltree::Node<'_, '_>, base: &Path, out: &mut Vec<PathBuf>) {
+    if let Some(value) = node.text().map(str::trim).filter(|text| !text.is_empty()) {
+        let lower = value.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            let path = Path::new(value);
+            out.push(if path.is_absolute() {
+                path.to_owned()
+            } else {
+                base.join(path)
+            });
+        }
+    }
+    for child in node
+        .children()
+        .filter(|child| child.is_element() && child.tag_name().name() == "thumb")
+    {
+        collect_artwork(child, base, out);
+    }
+}
+
+fn normalize_name(stem: &str) -> String {
+    let mut normalized = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        match ch {
+            '.' | '_' => normalized.push(' '),
+            _ => normalized.push(ch),
+        }
+    }
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_title(text: &str) -> String {
+    text.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c == '-' || c == '(' || c == ')')
+        .trim()
+        .to_owned()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EpisodeMark {
+    start: usize,
+    end: usize,
+    season: u32,
+    episode: u32,
+}
+
+fn find_episode(text: &str) -> Option<EpisodeMark> {
+    let tokens = token_positions(text);
+    for (index, (start, token)) in tokens.iter().enumerate() {
+        let lower = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if let Some((season, episode)) = parse_se(&lower) {
+            return Some(EpisodeMark {
+                start: *start,
+                end: start + token.len(),
+                season,
+                episode,
+            });
+        }
+        if let Some((season, episode)) = parse_cross(&lower) {
+            return Some(EpisodeMark {
+                start: *start,
+                end: start + token.len(),
+                season,
+                episode,
+            });
+        }
+        if lower == "season" {
+            let mut parts = tokens[index + 1..]
+                .iter()
+                .copied()
+                .filter(|(_, token)| token.chars().any(|c| c.is_ascii_alphanumeric()));
+            let Some((_, season_token)) = parts.next() else {
+                continue;
+            };
+            let Some(season) = parse_number(season_token) else {
+                continue;
+            };
+            let Some((_, episode_word)) = parts.next() else {
+                continue;
+            };
+            if !episode_word
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .eq_ignore_ascii_case("episode")
+            {
+                continue;
+            }
+            let Some((episode_start, episode_token)) = parts.next() else {
+                continue;
+            };
+            let Some(episode) = parse_number(episode_token) else {
+                continue;
+            };
+            if let (Ok(season), Ok(episode)) = (u32::try_from(season), u32::try_from(episode)) {
+                return Some(EpisodeMark {
+                    start: *start,
+                    end: episode_start + episode_token.len(),
+                    season,
+                    episode,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn token_positions(text: &str) -> Vec<(usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = start.take() {
+                tokens.push((start, &text[start..index]));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(start) = start {
+        tokens.push((start, &text[start..]));
+    }
+    tokens
+}
+
+fn parse_se(token: &str) -> Option<(u32, u32)> {
+    let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let rest = token.strip_prefix('s')?;
+    let (season, episode) = rest.split_once('e')?;
+    let season = season.parse().ok()?;
+    let episode = episode.parse().ok()?;
+    Some((season, episode))
+}
+
+fn parse_cross(token: &str) -> Option<(u32, u32)> {
+    let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let (season, episode) = token.split_once('x')?;
+    let season = season.parse().ok()?;
+    let episode = episode.parse().ok()?;
+    Some((season, episode))
+}
+
+fn split_movie_year(text: &str) -> (String, Option<u32>) {
+    let tokens = token_positions(text);
+    for (start, token) in tokens.iter().rev() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+        if trimmed.len() == 4 {
+            if let Ok(year) = trimmed.parse::<u32>() {
+                if (1888..=2100).contains(&year) {
+                    let title = clean_title(&text[..*start]);
+                    if title.is_empty() {
+                        return (text.to_owned(), Some(year));
+                    }
+                    return (title, Some(year));
+                }
+            }
+        }
+    }
+    (text.to_owned(), None)
+}
+
+fn strip_release_tags(text: &str) -> String {
+    let tokens = token_positions(text);
+    let mut end = text.len();
+    for (start, token) in tokens {
+        if is_release_tag(token) {
+            end = start;
+            break;
+        }
+    }
+    clean_title(&text[..end])
+}
+
+fn is_release_tag(token: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "2160p", "1080p", "720p", "576p", "480p", "4k", "uhd", "hdr", "hdr10", "dv", "dolby",
+        "bluray", "blu-ray", "brrip", "bdrip", "dvdrip", "webrip", "web-dl", "web", "remux",
+        "proper", "repack", "x264", "x265", "h264", "h265", "hevc", "av1", "10bit", "8bit", "aac",
+        "ac3", "dts", "truehd", "atmos", "flac", "mp3", "yify", "rarbg", "amzn", "nf", "dsnp",
+        "atvp", "hmax",
+    ];
+    let token = token
+        .trim_matches(|c: char| c.is_ascii_punctuation())
+        .to_ascii_lowercase();
+    TAGS.contains(&token.as_str())
+}
+
+fn parse_number(text: &str) -> Option<u64> {
+    let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "nova-library-{label}-{}-{id}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parses_movie_and_episode_filenames() {
+        let movie = parse_name("The.Matrix.1999.1080p.BluRay.x264-GRP");
+        assert_eq!(movie.kind, MediaKind::Movie);
+        assert_eq!(movie.title, "The Matrix");
+        assert_eq!(movie.year, Some(1999));
+
+        let episode = parse_name("Severance.S02E03.1080p.WEB-DL");
+        assert_eq!(episode.kind, MediaKind::Episode);
+        assert_eq!(episode.show_title.as_deref(), Some("Severance"));
+        assert_eq!(episode.season, Some(2));
+        assert_eq!(episode.episode, Some(3));
+
+        let dashed = parse_name("The.Expanse - 1x02 - The Big Empty");
+        assert_eq!(dashed.kind, MediaKind::Episode);
+        assert_eq!(dashed.show_title.as_deref(), Some("The Expanse"));
+        assert_eq!((dashed.season, dashed.episode), (Some(1), Some(2)));
+        assert_eq!(dashed.title, "The Big Empty");
+
+        let words = parse_name("Show Name Season 1 Episode 2");
+        assert_eq!(words.show_title.as_deref(), Some("Show Name"));
+        assert_eq!((words.season, words.episode), (Some(1), Some(2)));
+
+        let plain = parse_name("Holiday Video");
+        assert_eq!(plain.kind, MediaKind::Movie);
+        assert_eq!(plain.title, "Holiday Video");
+        assert_eq!(plain.year, None);
+    }
+
+    #[test]
+    fn movie_year_keeps_numeric_titles() {
+        let parsed = parse_name("1917.2019.2160p.HDR");
+        assert_eq!(parsed.title, "1917");
+        assert_eq!(parsed.year, Some(2019));
+    }
+
+    #[test]
+    fn episode_forms_handle_case_punctuation_and_release_suffixes() {
+        let release_only = parse_name("show.s01e02.1080p.WEB-DL");
+        assert_eq!(release_only.kind, MediaKind::Episode);
+        assert_eq!(release_only.show_title.as_deref(), Some("show"));
+        assert_eq!(release_only.title, "show");
+        assert_eq!(
+            (release_only.season, release_only.episode),
+            (Some(1), Some(2))
+        );
+
+        let words = parse_name("The Show - SEASON 01 - EPISODE 02 - Pilot [1080p]");
+        assert_eq!(words.kind, MediaKind::Episode);
+        assert_eq!(words.show_title.as_deref(), Some("The Show"));
+        assert_eq!(words.title, "Pilot");
+        assert_eq!((words.season, words.episode), (Some(1), Some(2)));
+
+        let bracketed = parse_name("The.Show.[1X02].The.Pilot.720p");
+        assert_eq!(bracketed.kind, MediaKind::Episode);
+        assert_eq!(bracketed.show_title.as_deref(), Some("The Show"));
+        assert_eq!(bracketed.title, "The Pilot");
+        assert_eq!((bracketed.season, bracketed.episode), (Some(1), Some(2)));
+
+        let incomplete = parse_name("Show S01E");
+        assert_eq!(incomplete.kind, MediaKind::Movie);
+        assert_eq!(incomplete.title, "Show S01E");
+    }
+
+    #[test]
+    fn parses_movie_nfo_with_artwork_and_ids() {
+        let nfo = r#"
+            <movie>
+              <title>Arrival</title>
+              <year>2016</year>
+              <plot>Linguist meets visitors.</plot>
+              <runtime>116</runtime>
+              <genre>Science Fiction</genre>
+              <genre>Drama</genre>
+              <thumb>poster.jpg</thumb>
+              <fanart><thumb>fanart.jpg</thumb></fanart>
+              <uniqueid type="tmdb">329865</uniqueid>
+            </movie>
+        "#;
+        let base = Path::new(r"C:\library\Arrival");
+        let parsed = parse_nfo_text(nfo, base).unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.metadata.title.as_deref(), Some("Arrival"));
+        assert_eq!(parsed.metadata.year, Some(2016));
+        assert_eq!(parsed.metadata.runtime_secs, Some(6960));
+        assert_eq!(
+            parsed.metadata.genres,
+            vec!["Science Fiction".to_owned(), "Drama".to_owned()]
+        );
+        assert_eq!(
+            parsed.metadata.artwork,
+            vec![base.join("poster.jpg"), base.join("fanart.jpg")]
+        );
+        assert_eq!(
+            parsed.metadata.provider_ids,
+            vec![("tmdb".to_owned(), "329865".to_owned())]
+        );
+    }
+
+    #[test]
+    fn nfo_values_are_trimmed_and_invalid_runtime_is_ignored() {
+        let nfo = r#"
+            <movie xmlns="https://kodi.example">
+              <title>  Example  </title>
+              <year>not a year</year>
+              <runtime>1.5</runtime>
+              <genre>Drama</genre>
+              <genre>Comedy</genre>
+              <genre>Drama</genre>
+              <thumb>  </thumb>
+              <thumb>HTTPS://example.invalid/poster.jpg</thumb>
+              <fanart><thumb>art/fanart.jpg</thumb></fanart>
+              <uniqueid type=" ">123</uniqueid>
+              <uniqueid type="imdb">tt123</uniqueid>
+            </movie>
+        "#;
+        let parsed = parse_nfo_text(nfo, Path::new("library")).unwrap();
+        assert_eq!(parsed.metadata.title.as_deref(), Some("Example"));
+        assert_eq!(parsed.metadata.year, None);
+        assert_eq!(parsed.metadata.runtime_secs, Some(90));
+        assert_eq!(
+            parsed.metadata.genres,
+            vec!["Drama".to_owned(), "Comedy".to_owned()]
+        );
+        assert_eq!(
+            parsed.metadata.artwork,
+            vec![Path::new("library").join("art/fanart.jpg")]
+        );
+        assert_eq!(
+            parsed.metadata.provider_ids,
+            vec![
+                ("unknown".to_owned(), "123".to_owned()),
+                ("imdb".to_owned(), "tt123".to_owned()),
+            ]
+        );
+
+        for runtime in ["NaN", "inf", "1e308", "0", "-1", "not a number"] {
+            let xml = format!("<movie><runtime>{runtime}</runtime></movie>");
+            let parsed = parse_nfo_text(&xml, Path::new(".")).unwrap();
+            assert_eq!(parsed.metadata.runtime_secs, None, "runtime {runtime}");
+        }
+    }
+
+    #[test]
+    fn parse_nfo_reads_bom_and_resolves_relative_artwork() {
+        let temp = TempDir::new("bom");
+        let nfo = temp.0.join("movie.nfo");
+        fs::write(&nfo, "\u{feff}<movie><thumb>poster.jpg</thumb></movie>").unwrap();
+        let parsed = parse_nfo(&nfo).unwrap();
+        assert_eq!(parsed.metadata.artwork, vec![temp.0.join("poster.jpg")]);
+    }
+
+    #[test]
+    fn parses_episode_nfo_and_rejects_wrong_roots() {
+        let nfo = r#"
+            <episodedetails>
+              <title>The Big Empty</title>
+              <showtitle>The Expanse</showtitle>
+              <season>1</season>
+              <episode>2</episode>
+            </episodedetails>
+        "#;
+        let parsed = parse_nfo_text(nfo, Path::new(".")).unwrap();
+        assert_eq!(parsed.kind, MediaKind::Episode);
+        assert_eq!(parsed.metadata.show_title.as_deref(), Some("The Expanse"));
+        assert_eq!(parsed.metadata.season, Some(1));
+        assert_eq!(parsed.metadata.episode, Some(2));
+
+        assert!(parse_nfo_text("<tvshow><title>x</title></tvshow>", Path::new(".")).is_err());
+        assert!(parse_nfo_text("<movie>", Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn local_item_merges_nfo_over_filename_and_keeps_playable_on_bad_nfo() {
+        let temp = TempDir::new("nfo");
+        let media = temp.0.join("The.Expanse.S01E02.mkv");
+        fs::write(&media, b"not real media").unwrap();
+        fs::write(
+            temp.0.join("The.Expanse.S01E02.nfo"),
+            r#"<episodedetails><title>The Big Empty</title><showtitle>The Expanse</showtitle><season>1</season><episode>2</episode><plot>Holden.</plot></episodedetails>"#,
+        )
+        .unwrap();
+
+        let item = local_item(&media).unwrap();
+        assert_eq!(item.kind, MediaKind::Episode);
+        assert_eq!(item.metadata.show_title.as_deref(), Some("The Expanse"));
+        assert_eq!(item.metadata.title.as_deref(), Some("The Big Empty"));
+        assert_eq!(item.metadata.plot.as_deref(), Some("Holden."));
+        assert!(item.metadata_issue.is_none());
+
+        fs::write(temp.0.join("The.Expanse.S01E02.nfo"), "<broken>").unwrap();
+        let item = local_item(&media).unwrap();
+        assert_eq!(item.kind, MediaKind::Episode);
+        assert_eq!(item.metadata.title.as_deref(), Some("The Expanse"));
+        assert_eq!(item.metadata.show_title.as_deref(), Some("The Expanse"));
+        assert_eq!(
+            (item.metadata.season, item.metadata.episode),
+            (Some(1), Some(2))
+        );
+        assert!(item
+            .metadata_issue
+            .as_deref()
+            .is_some_and(|issue| issue.contains("The.Expanse.S01E02.nfo")));
+
+        fs::write(temp.0.join("The.Expanse.S01E02.nfo"), "<tvshow />").unwrap();
+        let item = local_item(&media).unwrap();
+        assert_eq!(item.kind, MediaKind::Episode);
+        assert_eq!(item.metadata.title.as_deref(), Some("The Expanse"));
+        assert!(item.metadata_issue.is_some());
+    }
+
+    #[test]
+    fn refuses_directories_playlists_and_unknown_files() {
+        let temp = TempDir::new("not-media");
+        assert!(local_item(&temp.0).is_err());
+        let playlist = temp.0.join("list.m3u");
+        fs::write(&playlist, "#EXTM3U\n").unwrap();
+        assert!(local_item(&playlist).is_err());
+        let unknown = temp.0.join("notes.txt");
+        fs::write(&unknown, "not media").unwrap();
+        assert!(local_item(&unknown).is_err());
+    }
+}
