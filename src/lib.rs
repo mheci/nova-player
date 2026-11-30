@@ -154,6 +154,7 @@ pub mod update_check;
 pub mod update_install;
 pub mod update_notification;
 pub mod update_transport;
+pub mod upnp_service;
 pub mod url_prompt;
 pub mod video_adjust;
 pub mod video_color;
