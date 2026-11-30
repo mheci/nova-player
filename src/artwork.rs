@@ -65,7 +65,7 @@ impl ArtworkKey {
         Self::Local(path.into())
     }
 
-    fn file_stem(&self) -> String {
+    pub(crate) fn file_stem(&self) -> String {
         // FNV-1a is stable across processes. Length-prefixed fields keep provider,
         // id and role boundaries unambiguous.
         let mut hash = 0x6c62272e07bb014262b821756295c58du128;
