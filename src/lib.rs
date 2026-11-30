@@ -71,6 +71,7 @@ pub mod mpv;
 pub mod mpv_events;
 pub mod mpv_log;
 pub mod mpv_options;
+pub mod mpv_options_validate;
 pub mod mpv_profiles;
 pub mod mpv_scripts;
 pub mod net_rtsp;
