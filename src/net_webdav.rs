@@ -199,11 +199,7 @@ pub fn redact_net_urls_in_text(text: &str) -> Cow<'_, str> {
         let start = cursor + relative;
         output.push_str(&text[cursor..start]);
         let rest = &text[start..];
-        let end = rest
-            .find(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ']' | ')' | '}')
-            })
-            .unwrap_or(rest.len());
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         output.push_str(&safe_display_url(&rest[..end]));
         cursor = start + end;
     }
@@ -467,5 +463,19 @@ mod tests {
         assert!(!diagnostic.contains("secret") && !diagnostic.contains("bob"));
         assert!(diagnostic.contains("sftp://host:22/…?<redacted>"));
         assert!(diagnostic.contains("ftp://other/…"));
+    }
+
+    #[test]
+    fn diagnostics_redact_through_punctuation_inside_urls() {
+        for punctuation in [')', ']', '"', '\'', '`', '}'] {
+            let input = format!(
+                "GET ftp://alice:{punctuation}password@host/media.mp4?token={punctuation}secret failed"
+            );
+            let redacted = redact_net_urls_in_text(&input);
+            assert!(!redacted.contains("alice"), "{redacted}");
+            assert!(!redacted.contains("password"), "{redacted}");
+            assert!(!redacted.contains("secret"), "{redacted}");
+            assert!(redacted.contains("ftp://host/…?<redacted>"), "{redacted}");
+        }
     }
 }
