@@ -13,6 +13,7 @@ pub mod association_apply;
 pub mod audio_device;
 pub mod audio_processing;
 pub mod bookmarks;
+pub mod chapter_thumbnails;
 pub mod command_palette;
 pub mod crash_recovery;
 pub mod crash_store;

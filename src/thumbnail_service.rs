@@ -660,15 +660,7 @@ impl ThumbnailService {
                 "media path is not a regular file",
             ));
         }
-        let source = fs::canonicalize(&request.path).unwrap_or_else(|_| {
-            if request.path.is_absolute() {
-                request.path.clone()
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_default()
-                    .join(&request.path)
-            }
-        });
+        let source = canonical_source(&request.path);
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
         let timestamp = resolve_timestamp(&source, request.timestamp);
         let options = request.options.unwrap_or(self.options);
@@ -691,6 +683,18 @@ impl Drop for ThumbnailService {
             let _ = worker.join();
         }
     }
+}
+
+/// Resolve a source the same way for cache keys and for extraction, so planned
+/// keys name the files the service actually writes.
+pub(crate) fn canonical_source(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_owned()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        }
+    })
 }
 
 fn resolve_timestamp(path: &Path, requested: Option<f64>) -> f64 {
