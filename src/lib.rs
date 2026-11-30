@@ -133,6 +133,7 @@ pub mod ui_osd;
 pub mod ui_playlist;
 pub mod ui_provider_config;
 pub mod ui_settings;
+pub mod ui_smart_rules;
 pub mod ui_smb_browser;
 pub mod ui_subtitle_sync;
 pub mod ui_track_menu;
