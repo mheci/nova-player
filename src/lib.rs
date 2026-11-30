@@ -8,6 +8,7 @@ pub mod diag;
 pub mod engine;
 pub mod gpui_app;
 pub mod library;
+pub mod library_group;
 pub mod media_tools;
 pub mod mpv;
 pub mod mpv_options;
