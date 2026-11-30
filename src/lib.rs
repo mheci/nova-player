@@ -43,6 +43,7 @@ pub mod library_backup;
 pub mod library_collections;
 pub mod library_db;
 pub mod library_dedupe;
+pub mod library_enrichment_host;
 pub mod library_group;
 pub mod library_maintenance;
 pub mod library_report;
