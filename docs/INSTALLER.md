@@ -392,11 +392,11 @@ success and failure. No test artifacts are written to the repository.
 
 The Setup and application executable are unsigned. SmartScreen or Defender may
 show a warning on first run. Verify the SHA256 printed by the build or supplied
-by the publisher before running a downloaded copy. Code signing, dependency
-pinning in source are not implemented. An update-check flow is merged as
-standalone modules but is not connected to the app shell, so the installer does
-not apply automatic updates; each new version is a manual Setup or portable
-replacement.
+by the publisher before running a downloaded copy. Code signing, dependency pinning in source are not implemented. Update-check and
+background download services (`update_check`, `update_install`,
+`update_notification`, `updater_service`) are merged as standalone modules but
+not connected to the app shell, so the installer does not apply automatic
+updates; each new version is a manual Setup or portable replacement.
 
 The installer supports x64-compatible Windows only. Numeric `-Version` overrides
 must match the release being packaged. Default-app selection remains a Windows
