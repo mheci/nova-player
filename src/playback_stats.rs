@@ -68,8 +68,8 @@ pub struct Counters {
     pub play_count: u64,
     pub completion_count: u64,
     pub total_watched_seconds: f64,
-    position_sum: f64,
-    position_samples: u64,
+    pub(crate) position_sum: f64,
+    pub(crate) position_samples: u64,
 }
 
 impl Counters {
@@ -81,6 +81,15 @@ impl Counters {
             self.position_sum / self.position_samples as f64
         }
     }
+
+    /// Max-per-counter merge used by the persistence adapter on startup.
+    pub(crate) fn merge_max(&mut self, other: &Self) {
+        self.play_count = self.play_count.max(other.play_count);
+        self.completion_count = self.completion_count.max(other.completion_count);
+        self.total_watched_seconds = self.total_watched_seconds.max(other.total_watched_seconds);
+        self.position_sum = self.position_sum.max(other.position_sum);
+        self.position_samples = self.position_samples.max(other.position_samples);
+    }
 }
 
 /// Statistics for one media item. `first_played_at == 0` means "never".
@@ -91,8 +100,27 @@ pub struct MediaStats {
     pub first_played_at: i64,
     pub last_played_at: i64,
     /// Last clamped position, used to dedupe and to measure forward progress.
-    last_position: f64,
-    last_event_at: i64,
+    pub(crate) last_position: f64,
+    pub(crate) last_event_at: i64,
+}
+
+impl MediaStats {
+    /// Max-per-counter merge used by the persistence adapter on startup.
+    pub(crate) fn merge_max(&mut self, other: &Self) {
+        self.counters.merge_max(&other.counters);
+        self.first_played_at = earliest(self.first_played_at, other.first_played_at);
+        self.last_played_at = self.last_played_at.max(other.last_played_at);
+        self.last_position = self.last_position.max(other.last_position);
+        self.last_event_at = self.last_event_at.max(other.last_event_at);
+    }
+}
+
+pub(crate) fn earliest(a: i64, b: i64) -> i64 {
+    match (a, b) {
+        (0, value) => value,
+        (value, 0) => value,
+        (a, b) => a.min(b),
+    }
 }
 
 /// Lifetime totals; unlike per-item entries these survive LRU eviction.
@@ -536,7 +564,7 @@ impl PlaybackStats {
 
 /// Normalise a raw path/URL into a persist-safe key. Network locations become
 /// `net:<hash>` of a redacted URL; local paths keep their text, as in Settings.
-fn safe_key(location: &str) -> String {
+pub(crate) fn safe_key(location: &str) -> String {
     let key = QueueItem::from_location(location).safe_key();
     if key.len() > MAX_KEY_LEN {
         format!("net:{:016x}", fnv1a(&key))
@@ -647,7 +675,7 @@ fn sanitize_counters(counters: Counters) -> Counters {
     }
 }
 
-fn sanitize_media(stats: MediaStats) -> MediaStats {
+pub(crate) fn sanitize_media(stats: MediaStats) -> MediaStats {
     MediaStats {
         counters: sanitize_counters(stats.counters),
         first_played_at: stats.first_played_at.max(0),
@@ -661,7 +689,7 @@ fn sanitize_media(stats: MediaStats) -> MediaStats {
     }
 }
 
-fn sanitize_aggregate(stats: AggregateStats) -> AggregateStats {
+pub(crate) fn sanitize_aggregate(stats: AggregateStats) -> AggregateStats {
     AggregateStats {
         counters: sanitize_counters(stats.counters),
         first_played_at: stats.first_played_at.max(0),
@@ -669,7 +697,7 @@ fn sanitize_aggregate(stats: AggregateStats) -> AggregateStats {
     }
 }
 
-fn sanitize_bucket(bucket: Bucket) -> Bucket {
+pub(crate) fn sanitize_bucket(bucket: Bucket) -> Bucket {
     Bucket {
         start: bucket.start,
         plays: bucket.plays,
@@ -685,7 +713,7 @@ fn sanitize_bucket(bucket: Bucket) -> Bucket {
 /// `shortcut:` on Windows the final replace removes the old file first, so a
 /// crash in that window loses the snapshot (never corrupts it); upgrade to a
 /// transactional replace if atomic persistence matters.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
