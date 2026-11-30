@@ -35,6 +35,7 @@ pub mod single_instance;
 pub mod subs;
 pub mod text_edit;
 pub mod torrent;
+pub mod track_model;
 pub mod ytdlp;
 
 #[cfg(windows)]
