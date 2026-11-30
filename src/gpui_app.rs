@@ -54,6 +54,7 @@ use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
 use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
 use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
 use crate::ui_library::{LibraryEvent, LibraryView};
+use crate::ui_library_sources::{SourceEvent, SourceListView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
 use crate::ui_osd::OsdView;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
@@ -246,6 +247,42 @@ fn configured_library_sources(settings: &Settings) -> SourceList {
     sources
 }
 
+/// Folders saved to settings: hidden and disabled sources must not be scanned
+/// on the next start. Keeping this pure makes the persistence rule testable.
+fn persisted_source_paths(list: &SourceList) -> Vec<PathBuf> {
+    list.visible()
+        .into_iter()
+        .filter(|source| source.enabled)
+        .map(|source| source.path.clone())
+        .collect()
+}
+
+/// Shared scrim + panel frame for the host-driven UI views. Views own their
+/// own content sizing; the host only supplies width and a height fraction.
+fn centered_modal(child: impl IntoElement, width: f32, height: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x000000b4))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(width))
+                .max_w(relative(0.94))
+                .h(relative(height))
+                .max_h(relative(0.9))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .rounded_lg()
+                .overflow_hidden()
+                .occlude()
+                .child(child),
+        )
+}
+
 /// Resolve parsed startup/handoff requests into the queue entries the player
 /// already understands. Directories expand through the existing playlist
 /// helper; a failed directory read is logged and skipped.
@@ -354,6 +391,8 @@ pub struct GpuiPlayer {
     library_hidden: BTreeSet<PathBuf>,
     library_watched: BTreeMap<PathBuf, bool>,
     library_scans_pending: usize,
+    sources_view: Entity<SourceListView>,
+    show_sources: bool,
     show_help: bool,
     notice: Option<SharedString>,
     volume_drag: bool,
@@ -418,6 +457,14 @@ impl GpuiPlayer {
             .map(|source| source.path.clone())
             .collect();
         let library = cx.new(|_| LibraryView::new(source_paths));
+        let sources_view = cx.new(|_| {
+            SourceListView::with_sources(
+                library_sources
+                    .visible()
+                    .into_iter()
+                    .map(|source| source.path.clone()),
+            )
+        });
         let keymap = settings.keymap();
         let osd = cx.new(|_| OsdView::new());
         let track_menu = cx.new(|_| TrackMenuView::new());
@@ -476,6 +523,8 @@ impl GpuiPlayer {
             library_hidden: BTreeSet::new(),
             library_watched: BTreeMap::new(),
             library_scans_pending: 0,
+            sources_view,
+            show_sources: false,
             show_help: false,
             notice: None,
             volume_drag: false,
@@ -1334,6 +1383,7 @@ impl GpuiPlayer {
                 self.show_media_info = false;
                 self.show_queue = false;
                 self.show_library = false;
+                self.show_sources = false;
                 self.close_menus();
             }
             KeymapAction::Screenshot => self.screenshot(cx),
@@ -1935,6 +1985,106 @@ impl GpuiPlayer {
             };
             let action = library_event_action(event, watched);
             self.apply_library_host_action(action, cx);
+        }
+    }
+
+    // ---- library sources panel ----------------------------------------------
+
+    fn source_host_id(&self, path: &Path) -> Option<i64> {
+        self.library_sources
+            .visible()
+            .into_iter()
+            .find(|source| source.path == path)
+            .map(|source| source.id)
+    }
+
+    fn save_source_settings(&mut self) {
+        let paths = persisted_source_paths(&self.library_sources);
+        self.settings.library_folders = paths;
+        self.settings.save();
+    }
+
+    fn source_view_path(&self, cx: &Context<Self>, id: i64) -> Option<PathBuf> {
+        self.sources_view
+            .read(cx)
+            .sources()
+            .get(id)
+            .map(|source| source.path.clone())
+    }
+
+    fn drain_sources_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.sources_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SourceEvent::Add { path } => {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    if self
+                        .library_sources
+                        .add(SourceDraft {
+                            path: path.clone(),
+                            name,
+                            ..SourceDraft::default()
+                        })
+                        .is_ok()
+                    {
+                        self.save_source_settings();
+                        self.scan_library_path(path, cx);
+                        self.notice = Some("Library source added; scan started".into());
+                    }
+                }
+                SourceEvent::Edit { id, draft } => {
+                    let Some(path) = self.source_view_path(cx, id) else {
+                        continue;
+                    };
+                    let Some(host_id) = self.source_host_id(&path) else {
+                        continue;
+                    };
+                    if self.library_sources.edit(host_id, draft).is_ok() {
+                        self.save_source_settings();
+                        self.notice = Some("Library source updated".into());
+                    }
+                }
+                SourceEvent::Remove(id) => {
+                    let Some(path) = self.source_view_path(cx, id) else {
+                        continue;
+                    };
+                    let Some(host_id) = self.source_host_id(&path) else {
+                        continue;
+                    };
+                    if self.library_sources.remove(host_id) {
+                        self.save_source_settings();
+                        self.notice = Some("Source hidden; indexed files were not deleted".into());
+                    }
+                }
+                SourceEvent::SetEnabled { id, enabled } => {
+                    let Some(path) = self.source_view_path(cx, id) else {
+                        continue;
+                    };
+                    let Some(host_id) = self.source_host_id(&path) else {
+                        continue;
+                    };
+                    if self.library_sources.set_enabled(host_id, enabled).is_ok() {
+                        self.save_source_settings();
+                        if enabled {
+                            self.scan_library_path(path, cx);
+                        }
+                    }
+                }
+                SourceEvent::Scan(id) => {
+                    if let Some(path) = self.source_view_path(cx, id) {
+                        self.scan_library_path(path, cx);
+                    }
+                }
+                SourceEvent::ScanAll => {
+                    for path in persisted_source_paths(&self.library_sources) {
+                        self.scan_library_path(path, cx);
+                    }
+                }
+                SourceEvent::Close => self.show_sources = false,
+            }
         }
     }
 
@@ -2885,6 +3035,11 @@ impl GpuiPlayer {
             self.drain_continue_events(cx);
             return true;
         }
+        if self.show_sources {
+            let _ = self.sources_view.update(cx, |view, _| view.handle_key(key));
+            self.drain_sources_events(cx);
+            return true;
+        }
         false
     }
 
@@ -3414,6 +3569,22 @@ impl GpuiPlayer {
                             }
                             this.open_menu = None;
                             cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-sources",
+                        ICON_BLANK,
+                        "Library sources...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if !this.settings.library_enabled {
+                                this.notice = Some("Library is disabled in settings.".into());
+                            } else {
+                                this.show_sources = true;
+                                this.show_queue = false;
+                                cx.notify();
+                            }
+                            this.open_menu = None;
                         }),
                     ))
                     .child(self.menu_item(
@@ -4913,6 +5084,7 @@ impl Render for GpuiPlayer {
         }
         self.poll_library(window, cx);
         self.drain_library_view_events(cx);
+        self.drain_sources_events(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
             window.request_animation_frame();
@@ -5074,6 +5246,7 @@ impl Render for GpuiPlayer {
             || self.network_status.is_some()
             || self.show_queue
             || self.show_library
+            || self.show_sources
             || self.show_settings
             || self.show_help
             || self.show_media_info
@@ -5232,6 +5405,9 @@ impl Render for GpuiPlayer {
                                         .child(self.palette.clone()),
                                 ),
                         )
+                    })
+                    .when(self.show_sources, |this| {
+                        this.child(centered_modal(self.sources_view.clone(), 760.0, 0.82))
                     })
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
@@ -5714,6 +5890,42 @@ mod shell_tests {
             fresh_drop(cached, paths, now + Duration::from_millis(800)),
             Some(vec![PathBuf::from(r"C:\Media\A.mkv")])
         );
+    }
+
+    #[test]
+    fn source_persistence_excludes_hidden_and_disabled_roots() {
+        let mut sources = SourceList::new();
+        let keep = PathBuf::from(r"C:\Media\Keep");
+        let disabled = PathBuf::from(r"C:\Media\Paused");
+        let hidden = PathBuf::from(r"C:\Media\Gone");
+        let keep_id = sources
+            .add(SourceDraft {
+                path: keep.clone(),
+                name: "Keep".into(),
+                ..SourceDraft::default()
+            })
+            .unwrap();
+        let disabled_id = sources
+            .add(SourceDraft {
+                path: disabled.clone(),
+                name: "Paused".into(),
+                ..SourceDraft::default()
+            })
+            .unwrap();
+        let hidden_id = sources
+            .add(SourceDraft {
+                path: hidden,
+                name: "Gone".into(),
+                ..SourceDraft::default()
+            })
+            .unwrap();
+        sources.set_enabled(disabled_id, false).unwrap();
+        sources.remove(hidden_id);
+        assert_eq!(persisted_source_paths(&sources), vec![keep.clone()]);
+        sources.set_enabled(keep_id, false).unwrap();
+        assert!(persisted_source_paths(&sources).is_empty());
+        sources.set_enabled(disabled_id, true).unwrap();
+        assert_eq!(persisted_source_paths(&sources), vec![disabled]);
     }
 
     #[test]
