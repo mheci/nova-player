@@ -2,8 +2,8 @@
 
 Nova Player releases are built and published by
 `.github/workflows/release.yml`. The version source of truth is `Cargo.toml`
-(`version = "0.1.0"`). A release tag must match it: `v0.1.0`, or a
-pre-release such as `v0.1.0-rc.1`.
+(`version = "0.2.0"`). A release tag must match it: `v0.2.0`, or a
+pre-release such as `v0.2.0-rc.1`.
 
 The first automated stable release is **v0.2.0**:
 <https://github.com/mheci/nova-player/releases/tag/v0.2.0>.
@@ -44,8 +44,8 @@ editing the version:
 3. Create and push the tag:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The Release workflow then:
@@ -58,7 +58,7 @@ The Release workflow then:
 - uploads all three as a 30-day workflow artifact;
 - creates or updates the GitHub Release with generated notes and the assets.
 
-Tag pushes publish immediately. A tag with a suffix (`v0.1.0-rc.1`) is marked
+Tag pushes publish immediately. A tag with a suffix (`v0.2.0-rc.1`) is marked
 as a pre-release. Tags that do not match `Cargo.toml` fail before the build.
 
 The `build` job has `contents: read` and the `publish` job has

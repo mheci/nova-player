@@ -2,7 +2,9 @@
 
 Scope: `src/gpui_app.rs` (`GpuiPlayer::handle_key`) and the HUD/menu buttons.
 Keys are matched on GPUI's logical key name, so they work on the standard
-keyboard layout. There is no text input in the current GPUI shell.
+keyboard layout. Text input is available in the command palette, URL prompt,
+settings and keybinding editor. The global keys below come from a hardcoded
+table: the keybinding editor saves overrides but does not drive global keys yet.
 
 | Keys | Action |
 | --- | --- |
@@ -16,10 +18,16 @@ keyboard layout. There is no text input in the current GPUI shell.
 | `B` / `PgUp` | Previous playlist item; seeks -5 s for a single item |
 | `T` | Open the `magnet:` link on the clipboard |
 | `O` / `Ctrl+O` | Open a media file or M3U/M3U8 playlist |
+| `Ctrl+Shift+P` | Open the command palette |
 | `L` | Toggle the queue panel |
 | `Ctrl+S` | Open settings |
 | `?` | Keyboard shortcuts |
 | `[` / `]` / `\` | Slower / faster / normal speed |
+| `Shift+[` / `Shift+]` | Subtitle delay -0.1 s / +0.1 s |
+| `.` | Frame step |
+| `V` | Take a screenshot |
+| `I` | Toggle the media info panel |
+| `A` | Toggle A-B loop |
 | `Esc` | Close a menu, dialog or the queue |
 | `Q` | Quit; session and watch position are saved |
 
