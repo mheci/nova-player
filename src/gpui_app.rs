@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, point, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds,
-    ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, ImageSource,
+    ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
@@ -19,22 +19,44 @@ use image::Frame;
 use smallvec::SmallVec;
 use windows::Win32::Foundation::HWND;
 
+use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::desktop_core::{self, OpenRequest};
-use crate::engine::VideoFrame;
+use crate::engine::{TrackSelection, VideoFrame};
+use crate::keymap::Action as KeymapAction;
 use crate::library_sources::{SourceDraft, SourceList};
 use crate::library_ui::BrowserItem;
 use crate::library_worker::{
     Command as LibraryCommand, Event as LibraryWorkerEvent, LibraryEntry, LibraryWorker,
 };
+use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
 use crate::mpv::{MpvChapter, MpvTrack};
+use crate::osd::{self, OsdKind};
 use crate::playback::{self, Playback, Resolved};
+use crate::playback_errors::{self, RecoveryAction};
+use crate::playback_session::{QueueItem, RepeatMode};
 use crate::player;
+use crate::playlist_io::{self, M3uEntry};
+use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
 use crate::settings::{BackendKind, Settings};
+use crate::settings_ui::PathKind;
 use crate::single_instance::{self, Instance};
 use crate::subs;
+use crate::subtitle_service::{self, Candidate};
 use crate::torrent::{self, TorrentServer, TorrentStream};
+use crate::track_model::SubtitleChoice;
+use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
+use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
+use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
+use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
 use crate::ui_library::{LibraryEvent, LibraryView};
+use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
+use crate::ui_osd::OsdView;
+use crate::ui_playlist::{PlaylistEvent, PlaylistView};
+use crate::ui_settings::{SettingsEvent, SettingsView};
+use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView};
+use crate::video_adjust::MpvAdjustments;
+use crate::watch_state_ui::WatchEntry;
 use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
 
 const SURFACE: u32 = 0x151518;
@@ -59,7 +81,6 @@ const ICON_CLOSE: &str = "\u{e711}";
 const ICON_POWER: &str = "\u{e7e8}";
 const ICON_KEYBOARD: &str = "\u{e765}";
 const ICON_CHEVRON: &str = "\u{e76c}";
-const ICON_DELETE: &str = "\u{e74d}";
 const ICON_RESET: &str = "\u{e72c}";
 const ICON_CHECK: &str = "\u{e73e}";
 const ICON_MINUS: &str = "\u{e738}";
@@ -296,6 +317,24 @@ pub struct GpuiPlayer {
     message_bridge: Option<MessageBridge>,
     media_hotkeys: Option<crate::win32::MediaHotkeys>,
     last_media_action: Option<(MediaAction, Instant)>,
+    osd: Entity<OsdView>,
+    track_menu: Entity<TrackMenuView>,
+    show_track_menu: bool,
+    playlist_view: Entity<PlaylistView>,
+    playlist_shuffle: bool,
+    settings_view: Entity<SettingsView>,
+    media_tools: Entity<MediaToolsView>,
+    show_media_tools: bool,
+    error_dialog: Entity<ErrorDialogView>,
+    show_error_dialog: bool,
+    about: Entity<AboutView>,
+    show_about: bool,
+    palette: Entity<CommandPaletteView>,
+    continue_watching: Entity<ContinueWatchingView>,
+    show_continue: bool,
+    watch_entries: Vec<WatchEntry>,
+    last_toast_error: Option<SharedString>,
+    last_toast_notice: Option<SharedString>,
 }
 
 impl Focusable for GpuiPlayer {
@@ -313,6 +352,16 @@ impl GpuiPlayer {
             .map(|source| source.path.clone())
             .collect();
         let library = cx.new(|_| LibraryView::new(source_paths));
+        let keymap = settings.keymap();
+        let osd = cx.new(|_| OsdView::new());
+        let track_menu = cx.new(|_| TrackMenuView::new());
+        let playlist_view = cx.new(|_| PlaylistView::new());
+        let settings_view = cx.new(|_| SettingsView::new(&settings, &keymap));
+        let media_tools = cx.new(MediaToolsView::new);
+        let error_dialog = cx.new(ErrorDialogView::new);
+        let about = cx.new(|cx| AboutView::new(cx, AboutInfo::new(env!("CARGO_PKG_VERSION"))));
+        let palette = cx.new(|_| CommandPaletteView::new());
+        let continue_watching = cx.new(|_| ContinueWatchingView::new());
         let mut this = Self {
             playback: None,
             playing_source: None,
@@ -367,6 +416,24 @@ impl GpuiPlayer {
             message_bridge: None,
             media_hotkeys: None,
             last_media_action: None,
+            osd,
+            track_menu,
+            show_track_menu: false,
+            playlist_view,
+            playlist_shuffle: false,
+            settings_view,
+            media_tools,
+            show_media_tools: false,
+            error_dialog,
+            show_error_dialog: false,
+            about,
+            show_about: false,
+            palette,
+            continue_watching,
+            show_continue: false,
+            watch_entries: Vec::new(),
+            last_toast_error: None,
+            last_toast_notice: None,
         };
         // The platform window already exists when the root view is built, so
         // the overlay owner is available before the first media open.
@@ -391,6 +458,842 @@ impl GpuiPlayer {
         }
         this.start_library(cx);
         this
+    }
+
+    /// Mirror persistent error/notice text into the OSD and the error dialog.
+    /// Detecting transitions here keeps every existing assignment site working.
+    fn sync_toasts(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.error != self.last_toast_error {
+            self.last_toast_error = self.error.clone();
+            if let Some(message) = self.error.clone() {
+                let text = message.to_string();
+                self.osd.update(cx, |view, cx| {
+                    view.state_mut()
+                        .post(&text, None, OsdKind::Error, osd::ERROR_DURATION, now);
+                    view.tick(now, cx);
+                });
+                self.error_dialog.update(cx, |view, _| {
+                    view.set_issue(playback_errors::classify(&text));
+                });
+                self.show_error_dialog = self.fallback_prompt.is_none();
+            } else {
+                self.error_dialog.update(cx, |view, _| view.dismiss());
+                self.show_error_dialog = false;
+            }
+        }
+        if self.notice != self.last_toast_notice {
+            self.last_toast_notice = self.notice.clone();
+            if let Some(message) = self.notice.clone() {
+                let text = message.to_string();
+                self.osd.update(cx, |view, cx| {
+                    view.state_mut()
+                        .post(&text, None, OsdKind::Info, osd::DEFAULT_DURATION, now);
+                    view.tick(now, cx);
+                });
+            }
+        }
+        self.osd.update(cx, |view, cx| view.tick(now, cx));
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.osd.update(cx, |view, cx| {
+            view.state_mut().dismiss();
+            view.tick(Instant::now(), cx);
+        });
+    }
+
+    // ---- track / subtitle popup ---------------------------------------------
+
+    fn current_subtitle_choice(&self) -> SubtitleChoice {
+        let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
+            return SubtitleChoice::Off;
+        };
+        let Some(id) = mpv.subtitle_track() else {
+            return SubtitleChoice::Off;
+        };
+        let external = mpv
+            .tracks()
+            .into_iter()
+            .find(|track| track.id == id && track.kind == "sub" && track.external);
+        if let Some(track) = external {
+            let source = self
+                .playing_source
+                .as_deref()
+                .or_else(|| self.playlist.get(self.playlist_index).map(PathBuf::as_path));
+            if let Some(candidate) = source.filter(|path| path.is_file()).and_then(|path| {
+                subtitle_service::plan(path, &self.settings)
+                    .into_iter()
+                    .find(|candidate| candidate.path.to_string_lossy() == track.title.as_str())
+            }) {
+                return SubtitleChoice::External(candidate.id);
+            }
+        }
+        SubtitleChoice::Embedded(id as u32)
+    }
+
+    fn feed_track_menu(&mut self, cx: &mut Context<Self>) {
+        let mut media = self
+            .playback
+            .as_ref()
+            .map(Playback::info)
+            .cloned()
+            .unwrap_or_default();
+        if media.title.is_none() {
+            media.title = self
+                .playback
+                .as_ref()
+                .and_then(Playback::mpv)
+                .map(|mpv| mpv.media_info())
+                .filter(|info| !info.title.is_empty())
+                .map(|info| info.title);
+        }
+        let source = self
+            .playing_source
+            .clone()
+            .or_else(|| self.playlist.get(self.playlist_index).cloned());
+        let externals: Vec<Candidate> = source
+            .as_deref()
+            .filter(|path| path.is_file())
+            .map(|path| subtitle_service::plan(path, &self.settings))
+            .unwrap_or_default();
+        let missing: Vec<String> = externals
+            .iter()
+            .filter(|candidate| candidate.is_stale())
+            .map(|candidate| candidate.id.clone())
+            .collect();
+        let mpv = self.playback.as_ref().and_then(Playback::mpv);
+        let audio = match mpv.and_then(|mpv| mpv.audio_track()) {
+            Some(id) => TrackSelection::Stream(id as u32),
+            None => TrackSelection::Auto,
+        };
+        let subtitle = self.current_subtitle_choice();
+        let chapter = mpv
+            .and_then(|mpv| mpv.chapter())
+            .map(|index| index as usize);
+        let delay = mpv.map(|mpv| mpv.sub_delay()).unwrap_or(0.0);
+        self.track_menu.update(cx, |view, cx| {
+            view.set_media(&media, externals);
+            view.set_missing_externals(missing);
+            view.set_current(audio, subtitle, chapter, delay);
+            cx.notify();
+        });
+    }
+
+    fn apply_subtitle_choice(&mut self, choice: SubtitleChoice, cx: &mut Context<Self>) {
+        match choice {
+            SubtitleChoice::Off => {
+                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                    mpv.select_subtitle_track(None);
+                }
+                self.subtitles = None;
+            }
+            SubtitleChoice::Embedded(index) => {
+                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                    mpv.select_subtitle_track(Some(index as i64));
+                }
+                self.subtitles = None;
+            }
+            SubtitleChoice::External(id) => {
+                let source = self
+                    .playing_source
+                    .clone()
+                    .or_else(|| self.playlist.get(self.playlist_index).cloned());
+                let loaded = source
+                    .as_deref()
+                    .filter(|path| path.is_file())
+                    .and_then(|path| {
+                        subtitle_service::plan(path, &self.settings)
+                            .into_iter()
+                            .find(|candidate| candidate.id == id)
+                    })
+                    .and_then(|candidate| subs::load(&candidate.path).ok());
+                match loaded {
+                    Some(subtitles) => {
+                        self.subtitles = Some(subtitles);
+                        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                            mpv.select_subtitle_track(None);
+                        }
+                    }
+                    None => self.notice = Some("External subtitle is no longer available.".into()),
+                }
+            }
+        }
+        self.feed_track_menu(cx);
+        cx.notify();
+    }
+
+    fn cycle_subtitle(&mut self, step: isize, cx: &mut Context<Self>) {
+        let choices = self.track_menu.read(cx).rows();
+        let choices: Vec<_> = choices
+            .into_iter()
+            .filter(|row| row.enabled())
+            .filter_map(|row| match row.kind {
+                crate::ui_track_menu::TrackRowKind::Subtitle(choice) => Some(choice),
+                _ => None,
+            })
+            .collect();
+        if choices.is_empty() {
+            return;
+        }
+        let current = self.current_subtitle_choice();
+        let position = choices
+            .iter()
+            .position(|choice| choice == &current)
+            .unwrap_or(0);
+        let next = (position as isize + step).rem_euclid(choices.len() as isize) as usize;
+        self.apply_subtitle_choice(choices[next].clone(), cx);
+    }
+
+    fn drain_track_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.track_menu.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                TrackMenuEvent::SelectAudio { index } => {
+                    self.select_audio_track(Some(index as i64), cx)
+                }
+                TrackMenuEvent::SelectSubtitle { choice } => self.apply_subtitle_choice(choice, cx),
+                TrackMenuEvent::ToggleSubtitle => {
+                    if self.current_subtitle_choice() == SubtitleChoice::Off {
+                        self.cycle_subtitle(1, cx);
+                    } else {
+                        self.apply_subtitle_choice(SubtitleChoice::Off, cx);
+                    }
+                }
+                TrackMenuEvent::NextSubtitle => self.cycle_subtitle(1, cx),
+                TrackMenuEvent::PrevSubtitle => self.cycle_subtitle(-1, cx),
+                TrackMenuEvent::SeekChapter { index } => {
+                    let time = self
+                        .playback
+                        .as_ref()
+                        .and_then(Playback::mpv)
+                        .and_then(|mpv| {
+                            mpv.chapters()
+                                .into_iter()
+                                .find(|chapter| chapter.index as usize == index)
+                        })
+                        .map(|chapter| chapter.time);
+                    match time {
+                        Some(time) => self.goto_chapter(time, cx),
+                        None => self.notice = Some("Chapter is no longer available.".into()),
+                    }
+                }
+                TrackMenuEvent::CycleDelay { delta } => self.adjust_delay(true, delta, cx),
+                TrackMenuEvent::OpenSubtitleSearch => {
+                    self.notice = Some("Subtitle search is not connected in this view.".into());
+                }
+                TrackMenuEvent::Close => self.show_track_menu = false,
+            }
+        }
+    }
+
+    // ---- queue panel ---------------------------------------------------------
+
+    fn feed_playlist(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<QueueItem> = self
+            .playlist
+            .iter()
+            .map(|path| QueueItem::from_location(path.to_string_lossy()))
+            .collect();
+        let current = self.playlist_index;
+        let playing = self.playback.is_some() && !self.paused;
+        let duration = self.playback_duration();
+        let repeat = if self.settings.loop_file {
+            RepeatMode::One
+        } else {
+            RepeatMode::Off
+        };
+        let shuffle = self.playlist_shuffle;
+        self.playlist_view.update(cx, |view, cx| {
+            view.set_queue(items, current);
+            view.set_playing(playing);
+            view.set_repeat(repeat);
+            view.set_shuffle(shuffle, 0);
+            if duration > 0.0 {
+                view.set_duration(current, duration);
+            }
+            cx.notify();
+        });
+    }
+
+    fn save_playlist(&mut self, entries: Vec<M3uEntry>) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("M3U playlist", &["m3u8", "m3u"])
+            .save_file()
+        else {
+            return;
+        };
+        match playlist_io::export_m3u8(&path, &entries) {
+            Ok(()) => self.notice = Some(format!("Saved playlist to {}", path.display()).into()),
+            Err(error) => self.error = Some(error.into()),
+        }
+    }
+
+    fn drain_playlist_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.playlist_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                PlaylistEvent::Play(index) => {
+                    if index < self.playlist.len() {
+                        self.open_playlist_item(index);
+                        self.feed_playlist(cx);
+                    }
+                }
+                PlaylistEvent::Remove(indices) => {
+                    let previous = self.playlist_index;
+                    let (queue, current) = remove_queue_indices(
+                        std::mem::take(&mut self.playlist),
+                        previous,
+                        &indices,
+                    );
+                    self.playlist = queue;
+                    self.playlist_index = current;
+                    if current != previous && current >= self.playlist.len() {
+                        self.close_playback();
+                        self.paused = true;
+                    }
+                    self.remember_current();
+                    self.feed_playlist(cx);
+                }
+                PlaylistEvent::Reorder { from, to } => {
+                    let previous = self.playlist_index;
+                    reorder_queue(&mut self.playlist, from, to);
+                    self.playlist_index = if previous == from {
+                        to.min(self.playlist.len().saturating_sub(1))
+                    } else if previous == to {
+                        from
+                    } else {
+                        previous
+                    };
+                    self.remember_current();
+                    self.feed_playlist(cx);
+                }
+                PlaylistEvent::ClearExceptCurrent => {
+                    if let Some(current) = self.playlist.get(self.playlist_index).cloned() {
+                        self.playlist = vec![current];
+                        self.playlist_index = 0;
+                        self.remember_current();
+                        self.feed_playlist(cx);
+                    }
+                }
+                PlaylistEvent::Sort(_) => {
+                    let previous = self.playlist_index;
+                    let order: Vec<usize> = self
+                        .playlist_view
+                        .read(cx)
+                        .rows()
+                        .into_iter()
+                        .map(|row| row.index)
+                        .collect();
+                    if order.len() == self.playlist.len() {
+                        self.playlist = reorder_by_indices(&self.playlist, &order);
+                        self.playlist_index = order
+                            .iter()
+                            .position(|&index| index == previous)
+                            .unwrap_or(0);
+                        self.feed_playlist(cx);
+                    }
+                }
+                PlaylistEvent::CycleRepeat => {
+                    self.settings.loop_file = !self.settings.loop_file;
+                    if let Some(playback) = &mut self.playback {
+                        playback.set_loop_file(self.settings.loop_file);
+                    }
+                    self.settings.save();
+                }
+                PlaylistEvent::ToggleShuffle => {
+                    self.playlist_shuffle = !self.playlist_shuffle;
+                }
+                PlaylistEvent::SaveAs => {
+                    let entries = self
+                        .playlist_view
+                        .update(cx, |view, _| view.playlist_entries());
+                    self.save_playlist(entries);
+                }
+                PlaylistEvent::Load => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Media and playlists", player::MEDIA_EXTS)
+                        .pick_file()
+                    {
+                        self.open_requested(&path);
+                        self.settings.push_recent_file(path.to_string_lossy());
+                        self.settings.save();
+                        self.feed_playlist(cx);
+                    }
+                }
+                PlaylistEvent::Close => self.show_queue = false,
+            }
+        }
+    }
+
+    // ---- settings panel ------------------------------------------------------
+
+    fn drain_settings_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.settings_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SettingsEvent::Apply(settings, keymap) => {
+                    self.settings = settings;
+                    self.settings.keyboard_overrides = Settings::export_keyboard_overrides(&keymap);
+                    self.settings.save();
+                    self.settings_view
+                        .update(cx, |view, _| view.set_keymap(&keymap));
+                    self.notice = Some("Settings applied".into());
+                }
+                SettingsEvent::Reset => {
+                    let defaults = Settings::default();
+                    defaults.save();
+                    self.settings = defaults.clone();
+                    self.settings_view =
+                        cx.new(|_| SettingsView::new(&defaults, &defaults.keymap()));
+                    self.notice = Some("Settings reset to defaults".into());
+                }
+                SettingsEvent::Close => self.show_settings = false,
+                SettingsEvent::ConfigureCredential(_) | SettingsEvent::ClearCredential(_) => {
+                    self.notice = Some("Credential editing is not connected in this view.".into());
+                }
+                SettingsEvent::OpenPath(kind) => {
+                    let picked = match kind {
+                        PathKind::File | PathKind::Any => rfd::FileDialog::new()
+                            .pick_file()
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        PathKind::Dir => rfd::FileDialog::new()
+                            .pick_folder()
+                            .map(|path| path.to_string_lossy().into_owned()),
+                    };
+                    if picked.is_some() {
+                        self.notice = Some("Path picker is not bound to a setting row.".into());
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- media tools panel ---------------------------------------------------
+
+    fn screenshot_root(&self) -> PathBuf {
+        self.settings.screenshot_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Pictures")
+        })
+    }
+
+    fn feed_media_tools(&mut self, cx: &mut Context<Self>) {
+        let info = self
+            .playback
+            .as_ref()
+            .map(Playback::info)
+            .cloned()
+            .unwrap_or_default();
+        let mpv_info = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| mpv.media_info());
+        let source = self
+            .playing_source
+            .clone()
+            .or_else(|| self.playlist.get(self.playlist_index).cloned());
+        let details = MediaDetails {
+            container: mpv_info
+                .as_ref()
+                .map(|mpv| mpv.container.clone())
+                .filter(|container| !container.is_empty()),
+            selected_subtitle: self.current_subtitle_choice(),
+            ..MediaDetails::default()
+        };
+        let (width, height) = self
+            .video_size
+            .map(|(width, height)| (width as u32, height as u32))
+            .unwrap_or((info.width, info.height));
+        let delay = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| mpv.sub_delay())
+            .unwrap_or(0.0);
+        let root = self.screenshot_root();
+        // pathological / very large galleries are bounded by the view's limits.
+        let screenshots =
+            screenshot_gallery::scan(&root, ScanLimits::default()).unwrap_or_default();
+        self.media_tools.update(cx, |view, cx| {
+            view.set_media_info(&info, source.as_deref(), &details);
+            view.set_adjustments(Some(MpvAdjustments::new(width, height)));
+            view.set_subtitle_delay(delay);
+            view.set_gallery_root(&root);
+            view.set_screenshots(screenshots);
+            cx.notify();
+        });
+    }
+
+    fn drain_media_tools_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.media_tools.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MediaToolsEvent::ApplyAdjustments(options) => {
+                    for (name, value) in options {
+                        self.settings.mpv.insert(name, value);
+                    }
+                    self.settings.save();
+                    self.notice = Some("Video adjustments will apply on the next open.".into());
+                }
+                MediaToolsEvent::ApplySubtitleStyle(style) => {
+                    style.apply_to_mpv(&mut self.settings.mpv);
+                    self.settings.save();
+                    self.notice = Some("Subtitle style will apply on the next open.".into());
+                }
+                MediaToolsEvent::SetSubtitleDelay(delay) => {
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.set_sub_delay(delay);
+                    }
+                }
+                MediaToolsEvent::ApplyAudio(audio) => {
+                    audio.apply_to_mpv(&mut self.settings.mpv);
+                    self.settings.save();
+                    self.notice = Some("Audio processing will apply on the next open.".into());
+                }
+                MediaToolsEvent::ScreenshotAction(plan) => match plan {
+                    ScreenshotPlan::Open(plan) => {
+                        if let Err(error) = open_external(&plan.path) {
+                            self.error = Some(error.into());
+                        }
+                    }
+                    ScreenshotPlan::Reveal(plan) => {
+                        if let Err(error) = crate::win32::reveal_parent(&plan.path) {
+                            self.notice = Some(error.into());
+                        }
+                    }
+                    ScreenshotPlan::Delete(plan) => {
+                        if let Err(error) = execute_delete(&plan) {
+                            self.error = Some(error.into());
+                        }
+                        self.feed_media_tools(cx);
+                    }
+                },
+                MediaToolsEvent::CopyInfo(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.notice = Some("Media information copied".into());
+                }
+                MediaToolsEvent::Close => self.show_media_tools = false,
+            }
+        }
+    }
+
+    // ---- playback error dialog ----------------------------------------------
+
+    fn retry_failed_open(&mut self, cx: &mut Context<Self>) {
+        self.show_error_dialog = false;
+        self.error = None;
+        if !self.playlist.is_empty() {
+            self.open_playlist_item(self.playlist_index);
+        }
+        cx.notify();
+    }
+
+    fn switch_engine(&mut self, cx: &mut Context<Self>) {
+        self.show_error_dialog = false;
+        self.error = None;
+        self.settings.backend = if self.settings.backend == BackendKind::Native {
+            BackendKind::Auto
+        } else {
+            BackendKind::Native
+        };
+        self.settings.save();
+        self.fallback_asked = true;
+        if !self.playlist.is_empty() {
+            self.open_playlist_item(self.playlist_index);
+        }
+        cx.notify();
+    }
+
+    fn drain_error_dialog_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self.error_dialog.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                ErrorDialogEvent::Retry => self.retry_failed_open(cx),
+                ErrorDialogEvent::SwitchEngine => self.switch_engine(cx),
+                ErrorDialogEvent::OpenSettings => {
+                    self.show_error_dialog = false;
+                    self.error = None;
+                    self.show_settings = true;
+                }
+                ErrorDialogEvent::CopyDiagnostics
+                | ErrorDialogEvent::Action(RecoveryAction::CopyDiagnostics) => {
+                    let text = self.error_dialog.read(cx).copy_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.notice = Some("Diagnostics copied".into());
+                }
+                ErrorDialogEvent::Dismiss => {
+                    self.show_error_dialog = false;
+                    self.error = None;
+                }
+                ErrorDialogEvent::Action(action) => match action {
+                    RecoveryAction::ChooseAnotherFile => {
+                        self.show_error_dialog = false;
+                        self.error = None;
+                        self.open_file(window, cx);
+                    }
+                    RecoveryAction::InstallDependency(dependency) => {
+                        if let Err(error) = open_external(dependency.install_url()) {
+                            self.notice = Some(error.into());
+                        }
+                    }
+                    RecoveryAction::CheckNetwork => {
+                        self.notice = Some("Check your network connection and try again.".into());
+                    }
+                    RecoveryAction::OpenSettings => {
+                        self.show_error_dialog = false;
+                        self.error = None;
+                        self.show_settings = true;
+                    }
+                    RecoveryAction::Retry => self.retry_failed_open(cx),
+                    RecoveryAction::SwitchEngine => self.switch_engine(cx),
+                    RecoveryAction::CopyDiagnostics => {}
+                },
+            }
+        }
+    }
+
+    // ---- about dialog --------------------------------------------------------
+
+    fn drain_about_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.about.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                AboutEvent::OpenReleasePage => {
+                    let url = self.about.read(cx).state().info().links.releases.clone();
+                    if let Err(error) = open_external(&url) {
+                        self.notice = Some(error.into());
+                    }
+                }
+                AboutEvent::OpenLink(url) => {
+                    if let Err(error) = open_external(&url) {
+                        self.notice = Some(error.into());
+                    }
+                }
+                AboutEvent::CopyVersionInfo => {
+                    let version = self.about.read(cx).state().info().version.clone();
+                    let text = format!(
+                        "Nova Player {version} | {} | {}",
+                        playback::backend_label(&self.settings),
+                        self.about.read(cx).state().status()
+                    );
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.notice = Some("Version information copied".into());
+                }
+                AboutEvent::CheckUpdates => {
+                    self.notice = Some("Update checks are not connected in this view.".into());
+                }
+                AboutEvent::IgnoreVersion => {
+                    self.notice = Some("Update state is not connected in this view.".into());
+                }
+                AboutEvent::ExportDiagnostics => {
+                    self.notice = Some("Diagnostics export is not connected in this view.".into());
+                }
+                AboutEvent::Close => self.show_about = false,
+            }
+        }
+    }
+
+    // ---- command palette -----------------------------------------------------
+
+    fn open_palette(&mut self, cx: &mut Context<Self>) {
+        let mut registry = CommandRegistry::new();
+        registry.set_recent_files(self.settings.recent_files.iter().map(PathBuf::from));
+        registry.set_library_items(self.playlist.iter().map(|path| (path.clone(), None)));
+        self.palette.update(cx, |view, cx| {
+            view.set_registry(registry);
+            view.open();
+            cx.notify();
+        });
+    }
+
+    fn drain_palette_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self.palette.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                PaletteEvent::Execute { id, payload } => {
+                    self.settings.push_recent_command(&id);
+                    match payload {
+                        CommandPayload::Action(action) => self.dispatch_action(action, window, cx),
+                        CommandPayload::RecentFile(path) | CommandPayload::LibraryItem(path) => {
+                            self.start_queue(vec![path.clone()]);
+                            self.settings.push_recent_file(path.to_string_lossy());
+                        }
+                        CommandPayload::SettingKey(_) => self.show_settings = true,
+                    }
+                    self.settings.save();
+                    self.palette.update(cx, |view, _| view.close());
+                }
+                PaletteEvent::Close => self.palette.update(cx, |view, _| view.close()),
+                PaletteEvent::QueryChanged(_) => {}
+            }
+        }
+    }
+
+    fn cycle_track(&mut self, audio: bool, forward: bool, cx: &mut Context<Self>) {
+        let (ids, current) = {
+            let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
+                return;
+            };
+            let kind = if audio { "audio" } else { "sub" };
+            let ids: Vec<i64> = mpv
+                .tracks()
+                .into_iter()
+                .filter(|track| track.kind == kind)
+                .map(|track| track.id)
+                .collect();
+            let current = if audio {
+                mpv.audio_track()
+            } else {
+                mpv.subtitle_track()
+            };
+            (ids, current)
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let at = current
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+            .unwrap_or(0);
+        let step = if forward { 1isize } else { -1 };
+        let next = ids[(at as isize + step).rem_euclid(ids.len() as isize) as usize];
+        if audio {
+            self.select_audio_track(Some(next), cx);
+        } else {
+            self.select_subtitle_track(Some(next), cx);
+        }
+    }
+
+    fn cycle_chapter(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let chapters = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| mpv.chapters())
+            .unwrap_or_default();
+        if chapters.is_empty() {
+            return;
+        }
+        let current = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .and_then(|mpv| mpv.chapter())
+            .unwrap_or(0) as usize;
+        let step = if forward { 1isize } else { -1 };
+        let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
+        self.goto_chapter(chapters[next].time, cx);
+    }
+
+    fn dispatch_action(
+        &mut self,
+        action: KeymapAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            KeymapAction::PlayPause => self.toggle_play(cx),
+            KeymapAction::Stop => self.stop_playback(cx),
+            KeymapAction::SeekBack => self.seek_by(-5.0, cx),
+            KeymapAction::SeekForward => self.seek_by(5.0, cx),
+            KeymapAction::SeekBackFine => self.seek_by(-1.0, cx),
+            KeymapAction::SeekForwardFine => self.seek_by(1.0, cx),
+            KeymapAction::VolumeUp => self.set_volume(0.05, cx),
+            KeymapAction::VolumeDown => self.set_volume(-0.05, cx),
+            KeymapAction::Mute => self.toggle_mute(cx),
+            KeymapAction::Fullscreen => window.toggle_fullscreen(),
+            KeymapAction::NextTrack => self.cycle_track(true, true, cx),
+            KeymapAction::PreviousTrack => self.cycle_track(true, false, cx),
+            KeymapAction::NextChapter => self.cycle_chapter(true, cx),
+            KeymapAction::PreviousChapter => self.cycle_chapter(false, cx),
+            KeymapAction::PlaylistNext => self.next_media(cx),
+            KeymapAction::PlaylistPrevious => self.prev_media(cx),
+            KeymapAction::LibrarySearch => {
+                self.show_library = true;
+                self.show_queue = false;
+            }
+            KeymapAction::SpeedSlower => self.nudge_speed(1.0 / 1.1, cx),
+            KeymapAction::SpeedFaster => self.nudge_speed(1.1, cx),
+            KeymapAction::SpeedNormal => self.set_speed_value(1.0, cx),
+            KeymapAction::OpenFile => self.open_file(window, cx),
+            KeymapAction::OpenMagnet => self.open_clipboard_magnet(cx),
+            KeymapAction::ToggleQueue => self.toggle_queue(cx),
+            KeymapAction::ShowHelp => {
+                self.show_help = true;
+                self.show_settings = false;
+            }
+            KeymapAction::OpenSettings => self.show_settings = true,
+            KeymapAction::CloseOverlay => {
+                self.show_track_menu = false;
+                self.show_media_tools = false;
+                self.show_error_dialog = false;
+                self.show_about = false;
+                self.show_continue = false;
+                self.show_settings = false;
+                self.show_help = false;
+                self.show_media_info = false;
+                self.show_queue = false;
+                self.show_library = false;
+                self.close_menus();
+            }
+            KeymapAction::Screenshot => self.screenshot(cx),
+            KeymapAction::Quit => {
+                self.remember_current();
+                cx.quit();
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- continue watching ---------------------------------------------------
+
+    fn feed_continue_watching(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let entries = self.watch_entries.clone();
+        self.continue_watching.update(cx, |view, cx| {
+            view.set_entries(entries);
+            view.set_options(crate::watch_state_ui::ListOptions {
+                cap: crate::watch_state_ui::DEFAULT_LIST_CAP,
+                window_secs: None,
+                now,
+            });
+            cx.notify();
+        });
+    }
+
+    fn drain_continue_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.continue_watching.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                ContinueEvent::Resume(key) => {
+                    if self.watch_entries.iter().any(|entry| entry.key == key) {
+                        self.start_queue(vec![PathBuf::from(key)]);
+                        self.show_continue = false;
+                    }
+                }
+                ContinueEvent::OpenLibrary => {
+                    if !self.settings.library_enabled {
+                        self.notice = Some("Library is disabled in settings.".into());
+                    } else {
+                        self.show_library = true;
+                        self.show_continue = false;
+                    }
+                }
+                ContinueEvent::MarkWatched(_)
+                | ContinueEvent::ResetProgress(_)
+                | ContinueEvent::RemoveFromList(_) => {
+                    self.notice = Some("Watch-state edits are not connected in this view.".into());
+                }
+                ContinueEvent::Close => self.show_continue = false,
+            }
+        }
     }
 
     fn ensure_message_bridge(&mut self, hwnd: HWND) {
@@ -508,6 +1411,40 @@ impl GpuiPlayer {
         BrowserItem::new(entry.item.clone(), watched, entry.last_played_at)
     }
 
+    fn watch_entry(&self, entry: &LibraryEntry) -> WatchEntry {
+        let title = entry
+            .item
+            .metadata
+            .title
+            .clone()
+            .unwrap_or_else(|| entry_label(&entry.item.path));
+        WatchEntry {
+            key: entry.item.path.to_string_lossy().into_owned(),
+            title,
+            kind: entry.item.kind,
+            artwork_hint: entry
+                .poster
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            context: None,
+            position: self
+                .settings
+                .resume_positions
+                .get(&crate::probe::source_key(&entry.item.path))
+                .copied()
+                .unwrap_or(0.0),
+            duration: None,
+            speed: 1.0,
+            completed: self
+                .library_watched
+                .get(&entry.item.path)
+                .copied()
+                .unwrap_or(entry.watched),
+            last_played_at: entry.last_played_at.unwrap_or(0) as i64,
+            plays: 0,
+        }
+    }
+
     fn apply_library_worker_event(&mut self, event: LibraryWorkerEvent, cx: &mut Context<Self>) {
         match event {
             LibraryWorkerEvent::Started => self.library.update(cx, |view, _| {
@@ -527,6 +1464,10 @@ impl GpuiPlayer {
                 if self.library_hidden.contains(&entry.item.path) {
                     return;
                 }
+                let watch = self.watch_entry(&entry);
+                self.watch_entries
+                    .retain(|current| current.key != watch.key);
+                self.watch_entries.push(watch);
                 let poster = entry.poster.clone();
                 let item = self.library_browser_item(&entry);
                 self.library.update(cx, |view, _| {
@@ -541,6 +1482,7 @@ impl GpuiPlayer {
                         .or_insert(entry.watched);
                 }
                 let mut artwork = BTreeMap::new();
+                let mut watch_entries = Vec::new();
                 let items: Vec<_> = entries
                     .iter()
                     .filter(|entry| !self.library_hidden.contains(&entry.item.path))
@@ -548,9 +1490,11 @@ impl GpuiPlayer {
                         if let Some(poster) = &entry.poster {
                             artwork.insert(entry.item.path.clone(), poster.clone());
                         }
+                        watch_entries.push(self.watch_entry(entry));
                         self.library_browser_item(entry)
                     })
                     .collect();
+                self.watch_entries = watch_entries;
                 self.library_scans_pending = 0;
                 self.library.update(cx, |view, _| {
                     view.set_items(items);
@@ -1492,8 +2436,88 @@ impl GpuiPlayer {
         self.set_speed_value(next, cx);
     }
 
+    fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+        self.show_queue = !self.show_queue;
+        if self.show_queue {
+            self.feed_playlist(cx);
+        }
+    }
+
+    /// Overlays own their keys in close-first order. `true` means the key was
+    /// consumed and must not reach the global playback bindings.
+    fn handle_overlay_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        if self.palette.read(cx).is_open() {
+            let _ = self.palette.update(cx, |view, _| view.handle_key(key));
+            self.drain_palette_events(window, cx);
+            return true;
+        }
+        if self.show_track_menu {
+            let _ = self.track_menu.update(cx, |view, _| view.handle_key(key));
+            self.drain_track_events(cx);
+            return true;
+        }
+        if self.show_error_dialog {
+            let _ = self.error_dialog.update(cx, |view, _| view.handle_key(key));
+            self.drain_error_dialog_events(window, cx);
+            return true;
+        }
+        if self.show_media_tools {
+            let _ = self.media_tools.update(cx, |view, _| view.handle_key(key));
+            self.drain_media_tools_events(cx);
+            return true;
+        }
+        if self.show_about {
+            let _ = self.about.update(cx, |view, _| view.handle_key(key));
+            self.drain_about_events(cx);
+            return true;
+        }
+        if self.show_settings {
+            let _ = self
+                .settings_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_settings_events(cx);
+            return true;
+        }
+        if self.show_continue {
+            let _ = self
+                .continue_watching
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_continue_events(cx);
+            return true;
+        }
+        false
+    }
+
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.handle_overlay_key(event, window, cx) {
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("p")
+            && event.keystroke.modifiers.control
+            && event.keystroke.modifiers.shift
+        {
+            self.open_palette(cx);
+            cx.notify();
+            return;
+        }
+        if self.show_queue {
+            let consumed = self
+                .playlist_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_playlist_events(cx);
+            if consumed {
+                cx.notify();
+                return;
+            }
+        }
         if self.show_library {
             let consumed = self
                 .library
@@ -1528,7 +2552,7 @@ impl GpuiPlayer {
             "n" | "pagedown" => self.next_media(cx),
             "b" | "pageup" => self.prev_media(cx),
             "t" => self.open_clipboard_magnet(cx),
-            "l" => self.show_queue = !self.show_queue,
+            "l" => self.toggle_queue(cx),
             "?" => {
                 self.show_help = true;
                 self.show_settings = false;
@@ -1561,6 +2585,12 @@ impl GpuiPlayer {
                 self.show_help = false;
                 self.show_media_info = false;
                 self.show_queue = false;
+                self.show_track_menu = false;
+                self.show_media_tools = false;
+                self.show_error_dialog = false;
+                self.show_about = false;
+                self.show_continue = false;
+                self.palette.update(cx, |view, _| view.close());
                 self.open_menu = None;
                 self.open_submenu = None;
                 if self.fallback_prompt.is_some() {
@@ -1945,6 +2975,18 @@ impl GpuiPlayer {
                         }),
                     ))
                     .child(self.menu_item(
+                        "mi-tracks",
+                        ICON_BLANK,
+                        "Tracks & subtitles...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.feed_track_menu(cx);
+                            this.show_track_menu = true;
+                            this.close_menus();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
                         "mi-media-info",
                         ICON_BLANK,
                         "Media information",
@@ -1990,7 +3032,36 @@ impl GpuiPlayer {
                         "Queue",
                         "L",
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.show_queue = !this.show_queue;
+                            this.toggle_queue(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-continue",
+                        ICON_BLANK,
+                        "Continue watching...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if !this.settings.library_enabled {
+                                this.notice = Some("Library is disabled in settings.".into());
+                            } else {
+                                this.feed_continue_watching(cx);
+                                this.show_continue = true;
+                                this.show_queue = false;
+                            }
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-media-tools",
+                        ICON_BLANK,
+                        "Media tools...",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.feed_media_tools(cx);
+                            this.show_media_tools = true;
                             this.open_menu = None;
                             cx.notify();
                         }),
@@ -2020,18 +3091,31 @@ impl GpuiPlayer {
                     ));
             }
             MenuId::Help => {
-                panel = panel.child(self.menu_item(
-                    "mi-help",
-                    ICON_KEYBOARD,
-                    "Keyboard shortcuts",
-                    "?",
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.show_help = true;
-                        this.show_settings = false;
-                        this.open_menu = None;
-                        cx.notify();
-                    }),
-                ));
+                panel = panel
+                    .child(self.menu_item(
+                        "mi-help",
+                        ICON_KEYBOARD,
+                        "Keyboard shortcuts",
+                        "?",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.show_help = true;
+                            this.show_settings = false;
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-about",
+                        ICON_BLANK,
+                        "About Nova Player",
+                        "",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.show_about = true;
+                            this.show_help = false;
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ));
             }
         }
         panel
@@ -2447,7 +3531,7 @@ impl GpuiPlayer {
                         ICON_QUEUE,
                         30.0,
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.show_queue = !this.show_queue;
+                            this.toggle_queue(cx);
                             cx.notify();
                         }),
                     ))
@@ -2586,104 +3670,9 @@ impl GpuiPlayer {
                 div()
                     .id("settings-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .px(px(18.0))
-                    .pb(px(16.0))
-                    .child(section_label("Playback"))
-                    .child(self.switch_row(
-                        "set-hwdec",
-                        "Hardware decoding",
-                        self.settings.hwdec,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.hwdec = !this.settings.hwdec;
-                            this.settings.save();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.switch_row(
-                        "set-loop",
-                        "Loop current file",
-                        self.settings.loop_file,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.loop_file = !this.settings.loop_file;
-                            if let Some(playback) = &mut this.playback {
-                                playback.set_loop_file(this.settings.loop_file);
-                            }
-                            this.settings.save();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.switch_row(
-                        "set-subs",
-                        "Sidecar subtitles",
-                        self.settings.subtitles,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.subtitles = !this.settings.subtitles;
-                            this.settings.save();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.switch_row(
-                        "set-remember",
-                        "Remember watch position and last session",
-                        self.settings.remember_position,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.remember_position = !this.settings.remember_position;
-                            if !this.settings.remember_position {
-                                this.settings.resume_positions.clear();
-                                this.settings.last_playlist.clear();
-                                this.settings.last_playlist_index = 0;
-                            }
-                            this.settings.save();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(section_label("Library"))
-                    .child(self.action_row(
-                        "set-open",
-                        ICON_OPEN,
-                        "Open file or playlist",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.show_settings = false;
-                            this.open_file(window, cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.action_row(
-                        "set-magnet",
-                        ICON_DOWNLOAD,
-                        "Open magnet from clipboard",
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.show_settings = false;
-                            this.open_clipboard_magnet(cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.action_row(
-                        "set-clear",
-                        ICON_DELETE,
-                        "Clear watch history",
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.resume_positions.clear();
-                            this.settings.resume_speeds.clear();
-                            this.settings.save();
-                            this.notice = Some("Watch history cleared".into());
-                            cx.notify();
-                        }),
-                    ))
-                    .child(section_label("About"))
-                    .child(
-                        div()
-                            .pt(px(6.0))
-                            .text_size(px(11.5))
-                            .text_color(rgb(MUTED))
-                            .child(format!(
-                                "Nova Player {}  |  {}  |  {} mpv options stored\nTorrents stream through a local rqbit sidecar while they download.",
-                                env!("CARGO_PKG_VERSION"),
-                                playback::backend_label(&self.settings),
-                                crate::mpv_options::MPV_OPTIONS.len()
-                            )),
-                    ),
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(self.settings_view.clone()),
             );
         self.modal_backdrop("settings-backdrop", card, cx)
     }
@@ -2967,90 +3956,13 @@ impl GpuiPlayer {
             .child(card)
     }
 
-    fn switch_row(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        value: bool,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .h(px(44.0))
-            .px(px(4.0))
-            .border_b_1()
-            .border_color(rgb(0x232329))
-            .flex()
-            .items_center()
-            .justify_between()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x1d1d24)))
-            .child(div().text_size(px(12.5)).child(label))
-            .child(
-                div()
-                    .w(px(36.0))
-                    .h(px(20.0))
-                    .rounded_full()
-                    .bg(if value { rgb(ACCENT) } else { rgb(0x3a3a44) })
-                    .p(px(2.0))
-                    .flex()
-                    .items_center()
-                    .when(value, |this| this.justify_end())
-                    .child(div().size(px(16.0)).rounded_full().bg(rgb(0xf2f2f4))),
-            )
-            .on_click(on_click)
-    }
-
-    fn action_row(
-        &self,
-        id: &'static str,
-        icon: &'static str,
-        label: &'static str,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .h(px(44.0))
-            .px(px(4.0))
-            .border_b_1()
-            .border_color(rgb(0x232329))
-            .flex()
-            .items_center()
-            .justify_between()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x1d1d24)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .font_family(ICON_FONT)
-                            .text_size(px(13.0))
-                            .text_color(rgb(0xa9a9b3))
-                            .child(icon),
-                    )
-                    .child(div().text_size(px(12.5)).child(label)),
-            )
-            .child(
-                div()
-                    .font_family(ICON_FONT)
-                    .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
-                    .child(ICON_CHEVRON),
-            )
-            .on_click(on_click)
-    }
-
-    fn queue_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn queue_panel(&self) -> impl IntoElement {
         div()
             .absolute()
             .top(px(52.0))
             .right(px(16.0))
             .bottom(px(126.0))
-            .w(px(320.0))
+            .w(px(360.0))
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
@@ -3059,91 +3971,7 @@ impl GpuiPlayer {
             .flex()
             .flex_col()
             .occlude()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .font_family(ICON_FONT)
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(0xa9a9b3))
-                                    .child(ICON_QUEUE),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Queue"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{}", self.playlist.len())),
-                            ),
-                    )
-                    .child(self.icon_button(
-                        "close-queue",
-                        ICON_CLOSE,
-                        26.0,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.show_queue = false;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .id("queue-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px(px(6.0))
-                    .py(px(6.0))
-                    .children(self.playlist.iter().enumerate().map(|(index, path)| {
-                        let current = index == self.playlist_index;
-                        div()
-                            .id(gpui::ElementId::named_usize("queue-row", index))
-                            .h(px(38.0))
-                            .px(px(8.0))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .bg(if current { rgb(0x232a3a) } else { rgb(SURFACE) })
-                            .text_color(if current { rgb(TEXT) } else { rgb(0xc0c0c8) })
-                            .text_size(px(12.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x22222a)))
-                            .child(
-                                div()
-                                    .w(px(18.0))
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{}", index + 1)),
-                            )
-                            .child(div().flex_1().overflow_hidden().child(entry_label(path)))
-                            .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(if current {
-                                rgb(ACCENT)
-                            } else {
-                                rgb(SURFACE)
-                            }))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.open_playlist_item(index);
-                                cx.notify();
-                            }))
-                    })),
-            )
+            .child(self.playlist_view.clone())
     }
 
     fn library_panel(&self, top: f32) -> impl IntoElement {
@@ -3271,37 +4099,6 @@ impl GpuiPlayer {
             )
     }
 
-    fn toast(&self, message: gpui::SharedString, is_error: bool) -> impl IntoElement {
-        div()
-            .absolute()
-            .bottom(px(122.0))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .max_w(px(620.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded_md()
-                    .bg(if is_error {
-                        rgb(0x2a1316)
-                    } else {
-                        rgb(0x1c1c22)
-                    })
-                    .border_1()
-                    .border_color(if is_error { rgb(0x5a2228) } else { rgb(BORDER) })
-                    .text_size(px(11.5))
-                    .text_color(if is_error {
-                        rgb(0xff9aa2)
-                    } else {
-                        rgb(0xc8c8cf)
-                    })
-                    .child(message),
-            )
-    }
-
     fn frame_step(&mut self, cx: &mut Context<Self>) {
         if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
             mpv.frame_step();
@@ -3409,6 +4206,74 @@ impl Drop for GpuiPlayer {
     }
 }
 
+/// Remove queue indices in descending order so earlier positions stay valid.
+/// Returns the surviving queue and the position of the old current item.
+fn remove_queue_indices<T>(items: Vec<T>, current: usize, indices: &[usize]) -> (Vec<T>, usize) {
+    let mut removed_current = false;
+    let mut queue = items;
+    let mut current = current;
+    let mut seen = BTreeSet::new();
+    for &index in indices.iter().rev() {
+        if index >= queue.len() || !seen.insert(index) {
+            continue;
+        }
+        if index < current {
+            current -= 1;
+        } else if index == current {
+            removed_current = true;
+        }
+        queue.remove(index);
+    }
+    if removed_current {
+        current = current.min(queue.len().saturating_sub(1));
+    }
+    (queue, current)
+}
+
+/// Open a trusted link or file with the shell. URLs come from fixed About
+/// links / dependency install pages; never pass user-edited text here.
+fn open_external(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg(target.as_ref())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open: {error}"))
+}
+
+/// Move planned screenshots into their trash directory without replacing a
+/// file that appeared between planning and execution.
+fn execute_delete(plan: &DeletePlan) -> Result<(), String> {
+    std::fs::create_dir_all(&plan.trash)
+        .map_err(|error| format!("Could not create screenshot trash: {error}"))?;
+    for move_plan in &plan.moves {
+        if move_plan.to.exists() {
+            return Err("A file with that name is already in the trash".into());
+        }
+        std::fs::rename(&move_plan.from, &move_plan.to)
+            .map_err(|error| format!("Could not move screenshot to trash: {error}"))?;
+    }
+    Ok(())
+}
+
+fn reorder_queue<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
+    if from >= items.len() || to >= items.len() || from == to {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(to, item);
+    true
+}
+
+fn reorder_by_indices<T>(items: &[T], order: &[usize]) -> Vec<T>
+where
+    T: Clone,
+{
+    order
+        .iter()
+        .filter_map(|&index| items.get(index).cloned())
+        .collect()
+}
+
 /// Native menu-bar rule: hovering only changes the open menu; it never opens
 /// one from the closed state.
 fn hover_switch(open: Option<MenuId>, hovered: MenuId) -> Option<MenuId> {
@@ -3453,16 +4318,6 @@ fn restore_index(len: usize, saved: usize, available: impl Fn(usize) -> bool) ->
 
 fn menu_separator() -> gpui::Div {
     div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(rgb(BORDER))
-}
-
-fn section_label(text: &'static str) -> gpui::Div {
-    div()
-        .mt(px(16.0))
-        .mb(px(2.0))
-        .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x74747e))
-        .child(text.to_ascii_uppercase())
 }
 
 fn help_row(keys: &'static str, action: &'static str) -> gpui::Div {
@@ -3632,6 +4487,10 @@ impl Render for GpuiPlayer {
         self.drain_shell_messages(window, cx);
         self.poll_library(cx);
         self.drain_library_view_events(cx);
+        self.sync_toasts(cx);
+        if self.osd.read(cx).visible() {
+            window.request_animation_frame();
+        }
         // WndProc messages do not wake GPUI by themselves; keep a frame pending
         // so bridge events are picked up even while playback is paused.
         if self.message_bridge.is_some() {
@@ -3817,7 +4676,7 @@ impl Render for GpuiPlayer {
                             }
                             // Keep the fallback notice visible while its card is up.
                             if this.fallback_prompt.is_none() {
-                                this.notice = None;
+                                this.dismiss_toast(cx);
                             }
                         }),
                     )
@@ -3871,9 +4730,50 @@ impl Render for GpuiPlayer {
                         self.torrent_status.is_some() || self.network_status.is_some(),
                         |this| this.child(self.torrent_loading()),
                     )
-                    .when(self.show_queue, |this| this.child(self.queue_panel(cx)))
+                    .when(self.show_continue, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(menu_height))
+                                .left_0()
+                                .right_0()
+                                .bottom(px(VIDEO_BOTTOM_RESERVE))
+                                .bg(rgb(SURFACE))
+                                .occlude()
+                                .child(self.continue_watching.clone()),
+                        )
+                    })
+                    .when(self.show_queue, |this| this.child(self.queue_panel()))
                     .when(self.show_library, |this| {
                         this.child(self.library_panel(menu_height))
+                    })
+                    .when(self.show_track_menu, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(52.0))
+                                .right(px(16.0))
+                                .occlude()
+                                .child(self.track_menu.clone()),
+                        )
+                    })
+                    .when(self.palette.read(cx).is_open(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x00000080))
+                                .flex()
+                                .justify_center()
+                                .pt(px(72.0))
+                                .child(
+                                    div()
+                                        .w(px(620.0))
+                                        .max_h(relative(0.72))
+                                        .occlude()
+                                        .child(self.palette.clone()),
+                                ),
+                        )
                     })
                     .when(self.show_settings, |this| {
                         this.child(self.settings_modal(cx))
@@ -3882,15 +4782,75 @@ impl Render for GpuiPlayer {
                     .when(self.show_media_info, |this| {
                         this.child(self.media_info_modal(cx))
                     })
+                    .when(self.show_media_tools, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x000000b4))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(880.0))
+                                        .h(relative(0.82))
+                                        .bg(rgb(SURFACE))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .rounded_lg()
+                                        .overflow_hidden()
+                                        .occlude()
+                                        .child(self.media_tools.clone()),
+                                ),
+                        )
+                    })
+                    .when(self.show_error_dialog, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x000000b4))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(480.0))
+                                        .max_h(relative(0.82))
+                                        .overflow_hidden()
+                                        .occlude()
+                                        .child(self.error_dialog.clone()),
+                                ),
+                        )
+                    })
+                    .when(self.show_about, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x000000b4))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(560.0))
+                                        .max_h(relative(0.86))
+                                        .bg(rgb(SURFACE))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .rounded_lg()
+                                        .overflow_hidden()
+                                        .occlude()
+                                        .child(self.about.clone()),
+                                ),
+                        )
+                    })
                     .when_some(self.fallback_prompt.clone(), |this, _| {
                         this.child(self.fallback_modal(cx))
                     })
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(self.toast(error, true))
-                    })
-                    .when_some(self.notice.clone(), |this, notice| {
-                        this.child(self.toast(notice, false))
-                    }),
+                    .child(self.osd.clone()),
             )
             .when(!fullscreen, |this| this.child(self.menu_bar(cx)))
     }
@@ -4138,6 +5098,31 @@ mod library_host_tests {
             library_event_action(LibraryEvent::Close, false),
             LibraryHostAction::Close
         );
+    }
+}
+
+#[cfg(test)]
+mod overlay_routing_tests {
+    use super::{remove_queue_indices, reorder_by_indices, reorder_queue};
+
+    #[test]
+    fn removing_rows_keeps_the_current_item_when_it_survives() {
+        let (queue, current) = remove_queue_indices(vec!["a", "b", "c", "d"], 2, &[0, 3]);
+        assert_eq!(queue, ["b", "c"]);
+        assert_eq!(current, 1);
+
+        let (queue, current) = remove_queue_indices(vec!["a", "b", "c", "d"], 2, &[2, 2]);
+        assert_eq!(queue, ["a", "b", "d"]);
+        assert_eq!(current, 2);
+    }
+
+    #[test]
+    fn reorder_and_sort_preserve_every_item() {
+        let mut queue = vec!["a", "b", "c"];
+        assert!(reorder_queue(&mut queue, 0, 2));
+        assert_eq!(queue, ["b", "c", "a"]);
+        assert!(!reorder_queue(&mut queue, 0, 9));
+        assert_eq!(reorder_by_indices(&queue, &[2, 0, 1]), ["a", "b", "c"]);
     }
 }
 
