@@ -475,6 +475,30 @@ impl LibraryView {
                 }
                 true
             }
+            "f5" => {
+                self.scan_all();
+                true
+            }
+            "1" if !ctrl && !shift && !keystroke.modifiers.alt => {
+                self.select_nav(NavItem::All);
+                true
+            }
+            "2" if !ctrl && !shift && !keystroke.modifiers.alt => {
+                self.select_nav(NavItem::Movies);
+                true
+            }
+            "3" if !ctrl && !shift && !keystroke.modifiers.alt => {
+                self.select_nav(NavItem::Shows);
+                true
+            }
+            "4" if !ctrl && !shift && !keystroke.modifiers.alt => {
+                self.select_nav(NavItem::Unwatched);
+                true
+            }
+            "5" if !ctrl && !shift && !keystroke.modifiers.alt => {
+                self.select_nav(NavItem::Recent);
+                true
+            }
             _ => false,
         }
     }

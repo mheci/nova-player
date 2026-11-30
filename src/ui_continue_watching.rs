@@ -283,6 +283,26 @@ impl ContinueWatchingView {
                 self.open_library();
                 true
             }
+            "1" if !ctrl && !keystroke.modifiers.alt => {
+                self.set_kind(None);
+                true
+            }
+            "2" if !ctrl && !keystroke.modifiers.alt => {
+                self.set_kind(Some(MediaKind::Movie));
+                true
+            }
+            "3" if !ctrl && !keystroke.modifiers.alt => {
+                self.set_kind(Some(MediaKind::Episode));
+                true
+            }
+            "4" if !ctrl && !keystroke.modifiers.alt => {
+                self.set_kind(Some(MediaKind::Other));
+                true
+            }
+            "h" if !ctrl && !keystroke.modifiers.alt => {
+                self.toggle_hide_finished();
+                true
+            }
             _ => false,
         }
     }
