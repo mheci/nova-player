@@ -12,9 +12,11 @@ runs on `windows-latest`. All workflows use `actions/checkout@v4`,
 | `Package (manual)` (`package.yml`) | manual only | portable ZIP via `tools/build.ps1 -SkipTests` for debugging packaging |
 | `Installer (manual)` (`installer.yml`) | manual only | Setup via `tools/build-installer.ps1 -SkipTests` for debugging the installer |
 
-`CI` and `Package` use `contents: read`. `Release` uses `contents: write`
-because it creates or updates a GitHub Release. `Installer` is read-only and
-uploads its artifacts to the workflow run. `Release` never cancels an
+`CI`, `Package` and `Installer` use `contents: read`. `Release` splits into a
+read-only `build` job (`contents: read`) that verifies and packages, and a
+`publish` job (`contents: write`) that commits/tags and creates or updates the
+GitHub Release. All checkouts use `persist-credentials: false`; the publish job
+authenticates git through `gh auth setup-git`. `Release` never cancels an
 in-progress publish (`cancel-in-progress: false`); the CI and manual debugging
 workflows do cancel superseded runs.
 
@@ -33,7 +35,10 @@ Cargo registry, git checkouts and `target/` are cached, keyed on
 
 Triggered by a tag matching `v*`, or by `workflow_dispatch` with `bump`,
 `version`, `tag`, `draft`, `prerelease` and `dry_run` inputs. The default
-manual run is a dry run.
+manual run is a dry run. The `build` job has `contents: read`; the `publish`
+job has `contents: write` and runs only when `dry_run` is off.
+
+### `build` (read-only)
 
 1. **Prepare version** reads `Cargo.toml`, applies an explicit `version` or a
    `patch`/`minor`/`major` bump, updates `Cargo.toml` and `Cargo.lock`, derives
@@ -46,18 +51,29 @@ manual run is a dry run.
    tree.
 3. **Build** runs `tools\build-installer.ps1 -SkipTests`. That script fetches
    the pinned vendor tools, builds the release EXE, stages the portable ZIP and
-   compiles the Inno Setup installer.
+   compiles the Inno Setup installer. A prerelease version such as
+   `0.3.0-rc.1` is accepted: Inno Setup gets the numeric `0.3.0` as
+   `AppVersion`, while the full SemVer stays in artifact names, tags and notes.
 4. **Checksums** writes `dist\SHA256SUMS.txt` for the Setup and ZIP.
 5. **Upload** stores Setup, ZIP and checksums as a 30-day workflow artifact.
-6. **Commit/tag** (only for a non-dry bump) commits `Cargo.toml` and
-   `Cargo.lock`, creates the annotated tag, pushes the branch and tag, and
-   records the new commit SHA as the release target.
-7. **Publish** (skipped in a dry run) creates the release with generated notes
-   or edits/uploads to an existing release with `--clobber`, targeting the
-   recorded commit.
+   For a bump it also uploads the modified `Cargo.toml` and `Cargo.lock` as a
+   short-lived second artifact for the publish job.
+
+### `publish` (write-only)
+
+6. Downloads the release assets and, for a bump, the modified version files.
+   It checks out with `persist-credentials: false` and configures git auth
+   through `gh auth setup-git` using the built-in token.
+7. **Commit/tag** (only for a non-dry bump) fetches origin first and reuses an
+   already-pushed tag or a prior `Release vX.Y.Z` commit instead of duplicating
+   it. Otherwise it commits `Cargo.toml` and `Cargo.lock`, creates the annotated
+   tag, pushes branch and tag, and records the commit SHA as release target.
+8. **Publish** creates the release with generated notes or edits/uploads to an
+   existing release with `--clobber`, targeting the recorded commit.
 
 A dry-run bump edits the files only in the runner, so the same version can be
-built again. A tag push does not edit files or commit.
+built again; the publish job is skipped entirely. A tag push does not edit
+files or commit.
 
 The Setup and portable ZIP are unsigned. Publishing does not sign, notarize or
 upload a source archive; SmartScreen caveats and third-party licensing are in
@@ -67,9 +83,10 @@ upload a source archive; SmartScreen caveats and third-party licensing are in
 
 `release.yml` and `installer.yml` cache `vendor/` keyed on
 `tools/fetch-vendor-tools.ps1`. The fetch script verifies upstream release
-digests, SHA2-256SUMS, x64 PE headers and license files. It uses
-`GITHUB_TOKEN` for GitHub API calls when present; the token is sent only to
-`*.github.com`, never to Gyan or binary download hosts. A cold cache needs
+digests, SHA2-256SUMS, x64 PE headers and license files. The read-only
+`GITHUB_TOKEN` is set only on the build step that invokes it and is sent only
+to the exact HTTPS host `api.github.com` (not a `*.github.com` wildcard), never
+to Gyan, raw.githubusercontent.com or binary download hosts. A cold cache needs
 network access; a valid cache is reused without it.
 
 ### Release artifacts
@@ -108,8 +125,15 @@ Inno Setup 6 and downloads the verified vendor tools on the first run.
 - **Pre-release tags** must use a `vMAJOR.MINOR.PATCH-<suffix>` shape; they are
   automatically marked as pre-releases on a tag push.
 - **Direct-push protection** can block the one-click bump commit/tag. The
-  workflow needs permission to push the release commit and tag to the selected
-  branch; otherwise use a tag push or allow the release bot in the ruleset.
+  `publish` job needs permission to push the release commit and tag to the
+  selected branch; otherwise use a tag push or allow the release bot in the
+  ruleset.
+- **Retry after a partially completed one-click release** is safest with an
+  explicit `version` equal to the version being published. The publish job
+  reuses an existing tag or a prior `Release vX.Y.Z` commit, but a re-run with
+  `bump=patch` after the bump commit was pushed computes the *next* patch. A
+  non-fast-forward branch (someone else pushed meanwhile) still fails; pull
+  that commit first, then retry with an explicit version.
 - **One-click stable release** is `bump=patch|minor|major`, `dry_run=false`,
   `draft=false`, `prerelease=false`; no local version edit, commit or tag is
   required.

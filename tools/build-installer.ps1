@@ -69,11 +69,14 @@ try {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         $Version = $packageVersion
     }
-    if ($Version -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$') {
-        throw "Unsupported installer version '$Version'. Use a numeric version such as 0.1.0 or 0.1.0.1."
+    if ($Version -notmatch '^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?$') {
+        throw "Unsupported installer version '$Version'. Use a version such as 0.1.0, 0.1.0.1 or 0.1.0-rc.1."
     }
+    # Inno Setup version fields need a numeric value; the prerelease suffix stays
+    # in artifact names, release tags and notes.
+    $appVersion = $Matches[1]
 
-    Write-Step "Version $Version"
+    Write-Step "Version $Version (installer version $appVersion)"
     Write-Step 'Locating Inno Setup 6 compiler'
     $iscc = Find-Iscc
     if ($null -eq $iscc) {
@@ -168,7 +171,8 @@ try {
             [Environment]::SetEnvironmentVariable('NOVA_SOURCE_DIR', $root, 'Process')
             [Environment]::SetEnvironmentVariable('NOVA_STAGE_DIR', $stage, 'Process')
             $compilerArgs = @(
-                "/DAppVersion=$Version",
+                "/DAppVersion=$appVersion",
+                "/DAppVersionFull=$Version",
                 "/DFFmpegVersion=$($ffmpegTool[0].version)",
                 "/DMpvVersion=$($mpvTool[0].version)",
                 "/DYtdlpVersion=$($ytdlpTool[0].version)",
