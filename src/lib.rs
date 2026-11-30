@@ -13,6 +13,7 @@ pub mod gpui_app;
 pub mod library;
 pub mod library_db;
 pub mod library_group;
+pub mod library_maintenance;
 pub mod library_scan;
 pub mod library_search;
 pub mod match_model;
