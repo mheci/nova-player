@@ -143,12 +143,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $stage 'README.md')
         Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
         Copy-Item -LiteralPath (Join-Path $root 'NOTICE') -Destination (Join-Path $stage 'NOTICE')
-        Copy-Item -LiteralPath (Join-Path $root 'docs\THIRD-PARTY.md') -Destination (Join-Path $stage 'THIRD-PARTY.md')
-        foreach ($dir in @('assets', 'docs')) {
-            $destination = Join-Path $stage $dir
-            New-Item -ItemType Directory -Path $destination -Force | Out-Null
-            Copy-Item -Path (Join-Path $root "$dir\*") -Destination $destination -Recurse -Force
-        }
+        Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY.md') -Destination (Join-Path $stage 'THIRD-PARTY.md')
+        $destination = Join-Path $stage 'assets'
+        New-Item -ItemType Directory -Path $destination -Force | Out-Null
+        Copy-Item -Path (Join-Path $root 'assets\*') -Destination $destination -Recurse -Force
         foreach ($dir in @('tools', 'licenses')) {
             $source = Join-Path $VendorDir $dir
             if (-not (Test-Path -LiteralPath $source -PathType Container)) {

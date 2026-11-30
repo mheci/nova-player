@@ -86,7 +86,6 @@ Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: bundledtools
 Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: bundledtools
@@ -349,7 +348,7 @@ begin
     Notes := Notes + 'Windows 10/11 may ask you to confirm Nova Player in Settings > Apps > Default apps. Existing defaults were not changed.' + #13#10;
   if WizardIsTaskSelected('startup') then
     Notes := Notes + 'Nova Player will run at sign-in. You can remove it in Settings > Apps > Startup.' + #13#10;
-  Notes := Notes + #13#10 + 'See docs\INSTALLER.md for dependencies and default-app settings.';
+  Notes := Notes + #13#10 + 'See README.md for dependencies and SmartScreen notes.';
 
   WizardForm.FinishedLabel.Caption := Notes;
   WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
