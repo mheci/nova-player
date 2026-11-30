@@ -871,6 +871,26 @@ impl SettingsUiState {
         Keymap::from_map(&self.key_base)
     }
 
+    /// Rebase the key snapshots onto a host-provided map. Staged overrides
+    /// survive while the host has not changed that action, so an external
+    /// keymap update cannot silently discard a user's pending edit.
+    pub fn update_keymap(&mut self, keymap: &Keymap) {
+        let fresh = keymap.to_map();
+        let staged: BTreeMap<String, Vec<String>> = self
+            .key_draft
+            .iter()
+            .filter(|(name, chords)| self.key_base.get(*name) != Some(*chords))
+            .map(|(name, chords)| (name.clone(), chords.clone()))
+            .collect();
+        self.open_keys = fresh.clone();
+        self.key_base = fresh.clone();
+        self.key_draft = fresh;
+        for (name, chords) in staged {
+            self.key_draft.insert(name, chords);
+        }
+        self.errors.retain(|id, _| !id.starts_with("key."));
+    }
+
     // ---- editing -------------------------------------------------------
 
     pub fn set_toggle(&mut self, id: &str, value: bool) -> Result<(), String> {
@@ -1808,6 +1828,41 @@ mod tests {
                 .unwrap()
                 .action_for("?", Modifiers::NONE),
             Some(Action::ShowHelp)
+        );
+    }
+
+    #[test]
+    fn host_keymap_updates_rebase_staged_overrides() {
+        let mut state = state();
+        state.set_keybinding("key.screenshot", "F12").unwrap();
+        assert_eq!(
+            state.value("key.screenshot"),
+            Some(RowValue::Keybinding("F12".into()))
+        );
+
+        let changed =
+            Keymap::with_overrides(
+                [crate::keymap::Binding::parse(Action::Quit, "Ctrl+Q").unwrap()],
+            )
+            .unwrap();
+        state.update_keymap(&changed);
+        assert_eq!(state.committed_keymap().unwrap().to_map(), changed.to_map());
+        assert_eq!(
+            state.value("key.screenshot"),
+            Some(RowValue::Keybinding("F12".into())),
+            "pending edit survives the host feed"
+        );
+        assert_eq!(
+            state.value("key.quit"),
+            Some(RowValue::Keybinding("Ctrl+Q".into()))
+        );
+        assert!(state.is_dirty());
+
+        state.revert_all();
+        assert_eq!(
+            state.committed_keymap().unwrap().to_map(),
+            changed.to_map(),
+            "revert uses the fed map as the baseline"
         );
     }
 
