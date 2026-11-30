@@ -135,6 +135,7 @@ pub mod window_state;
 #[cfg(windows)]
 pub mod windows_power;
 pub mod ytdlp;
+pub mod ytdlp_cache;
 
 #[cfg(windows)]
 pub mod win32;
