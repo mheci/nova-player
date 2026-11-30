@@ -260,7 +260,8 @@ impl LibraryMaintenance {
 
         let result = (|| -> Result<BackupReport> {
             let _ = self.checkpoint()?;
-            self.connection.backup("main", &staged, None)?;
+            self.connection
+                .backup("main", &staged, rusqlite::backup::NO_PROGRESS)?;
             let expected_version = self.schema_version()?.current;
             verify_backup(&staged, expected_version)?;
             let bytes = fs::metadata(&staged)?.len();
