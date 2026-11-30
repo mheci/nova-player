@@ -35,6 +35,8 @@ pub struct MediaInfo {
     pub title: Option<String>,
     pub audio_tracks: Vec<TrackInfo>,
     pub subtitle_tracks: Vec<TrackInfo>,
+    /// Sorted by start time. The lookup helpers treat this as read-only.
+    pub chapters: Vec<ChapterInfo>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +45,58 @@ pub struct TrackInfo {
     pub codec: String,
     pub language: Option<String>,
     pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterInfo {
+    /// Container chapter ID, when ffprobe supplies one.
+    pub id: Option<i64>,
+    pub start: f64,
+    pub end: f64,
+    pub title: Option<String>,
+}
+
+impl MediaInfo {
+    /// Chapter containing `at_time`, using inclusive starts and exclusive ends.
+    /// Overlaps select the latest start, then the later chapter in source order.
+    pub fn chapter_at(&self, at_time: f64) -> Option<(usize, &ChapterInfo)> {
+        if !at_time.is_finite() {
+            return None;
+        }
+        let limit = self
+            .chapters
+            .partition_point(|chapter| chapter.start <= at_time);
+        self.chapters[..limit]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, chapter)| chapter.end > at_time)
+    }
+
+    /// Next chapter whose start is strictly after `at_time`.
+    pub fn next_chapter(&self, at_time: f64) -> Option<(usize, &ChapterInfo)> {
+        if !at_time.is_finite() {
+            return None;
+        }
+        let index = self
+            .chapters
+            .partition_point(|chapter| chapter.start <= at_time);
+        self.chapters.get(index).map(|chapter| (index, chapter))
+    }
+
+    /// Chapter before the latest one that has started. At an exact chapter start
+    /// this returns the preceding chapter, not the chapter that is just beginning.
+    pub fn previous_chapter(&self, at_time: f64) -> Option<(usize, &ChapterInfo)> {
+        if !at_time.is_finite() {
+            return None;
+        }
+        let started = self
+            .chapters
+            .partition_point(|chapter| chapter.start <= at_time);
+        started
+            .checked_sub(2)
+            .and_then(|index| self.chapters.get(index).map(|chapter| (index, chapter)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +347,7 @@ pub(crate) fn probe_checked_with_headers(
         "json",
         "-show_format",
         "-show_streams",
+        "-show_chapters",
     ]);
     if remote {
         command.args(["-rw_timeout", "15000000"]);
@@ -549,7 +604,55 @@ fn parse_probe(json: serde_json::Value) -> MediaInfo {
     if info.duration == 0.0 {
         info.duration = stream_duration;
     }
+    if let Some(chapters) = json.get("chapters").and_then(|value| value.as_array()) {
+        for chapter in chapters {
+            if let Some(chapter) = parse_chapter(chapter) {
+                info.chapters.push(chapter);
+            }
+        }
+        info.chapters
+            .sort_by(|left, right| left.start.total_cmp(&right.start));
+    }
     info
+}
+
+fn parse_chapter(chapter: &serde_json::Value) -> Option<ChapterInfo> {
+    let time_base = parse_time_base(chapter.get("time_base")?)?;
+    let start = chapter_time(chapter.get("start")?, time_base)?;
+    let end = chapter_time(chapter.get("end")?, time_base)?;
+    if end <= start {
+        return None;
+    }
+    Some(ChapterInfo {
+        id: chapter.get("id").and_then(|id| id.as_i64()),
+        start,
+        end,
+        title: chapter
+            .get("tags")
+            .and_then(|tags| tags.get("title").or_else(|| tags.get("TITLE")))
+            .and_then(|title| title.as_str())
+            .map(str::to_owned),
+    })
+}
+
+fn parse_time_base(value: &serde_json::Value) -> Option<f64> {
+    let (numerator, denominator) = value.as_str()?.split_once('/')?;
+    let numerator = numerator.parse::<f64>().ok()?;
+    let denominator = denominator.parse::<f64>().ok()?;
+    if !numerator.is_finite() || !denominator.is_finite() || numerator <= 0.0 || denominator <= 0.0
+    {
+        return None;
+    }
+    let time_base = numerator / denominator;
+    time_base.is_finite().then_some(time_base)
+}
+
+fn chapter_time(value: &serde_json::Value, time_base: f64) -> Option<f64> {
+    let ticks = value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|ticks| ticks.parse().ok()))?;
+    let seconds = ticks * time_base;
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
 fn stream_rotation(stream: &serde_json::Value) -> i32 {
@@ -832,7 +935,7 @@ fn terminate(mut child: std::process::Child) {
 mod tests {
     use super::{
         classify_remote_failure, parse_probe, redact_urls_in_text, run_output,
-        validate_http_headers, validate_streams, ProbeErrorKind,
+        validate_http_headers, validate_streams, ChapterInfo, MediaInfo, ProbeErrorKind,
     };
     use serde_json::json;
     use std::process::Command;
@@ -872,6 +975,75 @@ mod tests {
         assert_eq!(info.audio_tracks.len(), 2);
         assert_eq!(info.audio_tracks[1].index, 2);
         assert_eq!(info.subtitle_tracks.len(), 1);
+    }
+
+    #[test]
+    fn chapters_use_time_bases_and_skip_malformed_entries() {
+        let info = parse_probe(json!({
+            "chapters": [
+                {
+                    "id": 4,
+                    "time_base": "1/1000",
+                    "start": 1500,
+                    "end": 2500,
+                    "tags": { "title": "Second" }
+                },
+                { "id": 3, "time_base": "1/1000", "start": 2500, "end": 2000 },
+                { "id": 2, "time_base": "1/0", "start": 0, "end": 1000 },
+                { "id": 1, "time_base": "1/10", "start": 0, "end": 10, "tags": { "TITLE": "First" } }
+            ]
+        }));
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[0].id, Some(1));
+        assert_eq!(info.chapters[0].title.as_deref(), Some("First"));
+        assert_eq!(info.chapters[0].start, 0.0);
+        assert_eq!(info.chapters[0].end, 1.0);
+        assert_eq!(info.chapters[1].start, 1.5);
+        assert_eq!(info.chapters[1].end, 2.5);
+    }
+
+    #[test]
+    fn chapter_lookup_handles_boundaries_overlaps_and_navigation() {
+        let info = MediaInfo {
+            chapters: vec![
+                ChapterInfo {
+                    id: Some(0),
+                    start: 0.0,
+                    end: 10.0,
+                    title: Some("Long".into()),
+                },
+                ChapterInfo {
+                    id: Some(1),
+                    start: 2.0,
+                    end: 3.0,
+                    title: Some("Short".into()),
+                },
+                ChapterInfo {
+                    id: Some(2),
+                    start: 4.0,
+                    end: 5.0,
+                    title: Some("Middle".into()),
+                },
+            ],
+            ..MediaInfo::default()
+        };
+        assert_eq!(info.chapter_at(1.0).map(|(index, _)| index), Some(0));
+        assert_eq!(info.chapter_at(2.5).map(|(index, _)| index), Some(1));
+        assert_eq!(info.chapter_at(3.5).map(|(index, _)| index), Some(0));
+        assert_eq!(info.chapter_at(10.0), None);
+        assert_eq!(info.next_chapter(1.0).map(|(index, _)| index), Some(1));
+        assert_eq!(info.next_chapter(2.0).map(|(index, _)| index), Some(2));
+        assert_eq!(info.next_chapter(5.0), None);
+        assert_eq!(info.previous_chapter(2.0).map(|(index, _)| index), Some(0));
+        assert_eq!(info.previous_chapter(4.0).map(|(index, _)| index), Some(1));
+        assert_eq!(info.previous_chapter(4.5).map(|(index, _)| index), Some(1));
+        assert_eq!(info.previous_chapter(5.5).map(|(index, _)| index), Some(1));
+        assert_eq!(info.previous_chapter(0.5), None);
+        assert_eq!(info.previous_chapter(0.0), None);
+        assert_eq!(info.chapter_at(f64::NAN), None);
+        assert_eq!(info.next_chapter(f64::INFINITY), None);
+        assert_eq!(info.previous_chapter(f64::NEG_INFINITY), None);
+        assert_eq!(MediaInfo::default().chapter_at(0.0), None);
     }
 
     #[test]
