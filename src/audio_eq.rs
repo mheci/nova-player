@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Ten octave-spaced center frequencies, in ascending band order (Hz).
 pub const BAND_COUNT: usize = 10;
 pub const BAND_FREQUENCIES_HZ: [u32; BAND_COUNT] =
@@ -68,7 +70,8 @@ impl fmt::Display for AudioEqError {
 impl std::error::Error for AudioEqError {}
 
 /// Built-in curves are read-only; `Custom` has no fixed curve of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum EqPreset {
     #[default]
     Flat,
@@ -163,7 +166,8 @@ impl fmt::Display for EqPreset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioEq {
     /// A disabled EQ emits no filters; the curve is kept for later.
     pub enabled: bool,

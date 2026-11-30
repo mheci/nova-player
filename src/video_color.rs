@@ -14,6 +14,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::audio_device::sanitize_name;
 use crate::video_adjust::MpvAdjustments;
 
@@ -43,7 +45,8 @@ impl fmt::Display for VideoColorError {
 
 impl std::error::Error for VideoColorError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ColorPreset {
     #[default]
     Neutral,
@@ -110,7 +113,8 @@ impl std::str::FromStr for ColorPreset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoColor {
     pub preset: ColorPreset,
     pub brightness: f32,
