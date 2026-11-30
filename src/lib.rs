@@ -44,6 +44,7 @@ pub mod torrent;
 pub mod track_model;
 pub mod url_prompt;
 pub mod video_adjust;
+pub mod window_state;
 pub mod ytdlp;
 
 #[cfg(windows)]
