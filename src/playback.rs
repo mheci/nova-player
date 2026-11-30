@@ -84,9 +84,6 @@ impl Playback {
                 Ok(Playback::Native(e))
             }
             Resolved::Mpv(exe) => {
-                let hwnd = hwnd.ok_or_else(|| {
-                    "mpv backend needs the video window (not ready yet)".to_string()
-                })?;
                 // URL playback supplies a script-opts argument for the yt-dlp hook.
                 // Merge it with user entries so mpv sees exactly one --script-opts=
                 // (two would make the last one silently drop the other).
@@ -115,6 +112,12 @@ impl Playback {
                     script_args,
                     extra_args: filtered_args,
                     info_override,
+                    // No settings editor for this yet: default to Pictures so
+                    // screenshots never land in the process working directory.
+                    screenshot_dir: settings.screenshot_dir.clone().or_else(|| {
+                        std::env::var_os("USERPROFILE")
+                            .map(|home| PathBuf::from(home).join("Pictures"))
+                    }),
                 };
                 let mut b = MpvBackend::open(&exe, path, hwnd, &opts)?;
                 b.set_volume(settings.volume);
@@ -126,8 +129,56 @@ impl Playback {
         }
     }
 
+    /// Reopen a source in the native engine, bypassing backend selection. Used
+    /// after the user accepts the one-time mpv fallback.
+    pub fn open_native_at(
+        path: &Path,
+        settings: &Settings,
+        start_at: Option<f64>,
+    ) -> Result<Self, String> {
+        let cfg = EngineConfig {
+            hwdec: settings.hwdec,
+            video: !settings.video_disabled(),
+            audio: !settings.audio_disabled(),
+        };
+        let mut e = Engine::open(path, cfg)?;
+        settings.apply_to_engine(&mut e);
+        if let Some(at) = start_at.filter(|t| t.is_finite()) {
+            let at = if e.info.duration > 0.0 {
+                at.clamp(0.0, e.info.duration)
+            } else {
+                at.max(0.0)
+            };
+            if at > 0.0 {
+                e.seek(at);
+            }
+        }
+        Ok(Playback::Native(e))
+    }
+
     pub fn is_mpv(&self) -> bool {
         matches!(self, Playback::Mpv(_))
+    }
+
+    pub fn mpv(&self) -> Option<&MpvBackend> {
+        match self {
+            Playback::Mpv(m) => Some(m),
+            Playback::Native(_) => None,
+        }
+    }
+
+    pub fn mpv_mut(&mut self) -> Option<&mut MpvBackend> {
+        match self {
+            Playback::Mpv(m) => Some(m),
+            Playback::Native(_) => None,
+        }
+    }
+
+    pub fn speed(&self) -> f32 {
+        match self {
+            Playback::Native(e) => e.speed,
+            Playback::Mpv(m) => m.speed,
+        }
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -253,6 +304,12 @@ impl Playback {
 /// URL sources must not trigger filesystem sidecar discovery.
 pub fn local_subtitles_supported(path: &Path) -> bool {
     !is_http_url(path)
+}
+
+/// Duration used by the UI to decide whether a saved watch position is still
+/// usable. `0` means unknown and lets the position through.
+pub fn probe_duration(path: &Path) -> f64 {
+    crate::probe::probe(path).duration
 }
 
 #[derive(Debug, Clone)]

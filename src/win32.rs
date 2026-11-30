@@ -5,6 +5,7 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -23,13 +24,14 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    IsZoomed, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_STYLE, HTTRANSPARENT, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, GetClassNameW,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, IsZoomed, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_NCHITTEST, WM_SETICON,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -157,16 +159,70 @@ pub fn place_video_overlay(
         }
         let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
         let _ = ClientToScreen(parent, &mut origin);
+        let (x, y) = (origin.x + x, origin.y + y);
+        // Re-applying an unchanged rect every frame makes mpv's VO flicker;
+        // this also tracks parent moves because ClientToScreen is re-read.
+        let mut current = RECT::default();
+        if IsWindowVisible(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut current).is_ok()
+            && current.left == x
+            && current.top == y
+            && current.right - current.left == w
+            && current.bottom - current.top == h
+        {
+            return;
+        }
         let _ = SetWindowPos(
             hwnd,
             None,
-            origin.x + x,
-            origin.y + y,
+            x,
+            y,
             w,
             h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// mpv embeds its VO as a child of the overlay. Make those children click-
+/// through too, so Nova (never mpv) receives every mouse event.
+pub fn harden_overlay_children(hwnd: HWND) {
+    static SUBCLASSED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn child_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCHITTEST {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let wanted = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
+            if ex & wanted != wanted {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | wanted);
+            }
+            let key = hwnd.0 as isize;
+            if let Ok(mut done) = SUBCLASSED.lock() {
+                if !done.contains(&key) {
+                    done.push(key);
+                    let _ = SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_WNDPROC,
+                        child_proc as *const () as usize as isize,
+                    );
+                }
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(each), LPARAM(0));
     }
 }
 
