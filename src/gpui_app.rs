@@ -195,6 +195,11 @@ struct NetworkOpenResult {
     result: Result<Playback, String>,
 }
 
+struct QueueResolveResult {
+    generation: u64,
+    paths: Vec<PathBuf>,
+}
+
 struct TorrentOpenResult {
     generation: u64,
     result: Result<TorrentStream, String>,
@@ -378,17 +383,32 @@ fn centered_modal(child: impl IntoElement, width: f32, height: f32) -> impl Into
 /// Resolve parsed startup/handoff requests into the queue entries the player
 /// already understands. Directories expand through the existing playlist
 /// helper; a failed directory read is logged and skipped.
+fn resolve_queue_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut queue = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let mut playlist = player::Playlist::default();
+            match playlist.add_folder(&path) {
+                Ok(_) => queue.extend(std::mem::take(&mut playlist.items)),
+                Err(err) => crate::diag::warn(err),
+            }
+        } else if path.is_file() && player::is_playlist(&path) {
+            match player::parse_m3u(&path) {
+                Ok(items) => queue.extend(items),
+                Err(_) => queue.push(path),
+            }
+        } else {
+            queue.push(path);
+        }
+    }
+    queue
+}
+
 fn open_requests_to_paths(requests: &[OpenRequest]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for request in requests {
         match request {
-            OpenRequest::Directory(folder) => {
-                let mut playlist = player::Playlist::default();
-                match playlist.add_folder(folder) {
-                    Ok(_) => paths.extend(std::mem::take(&mut playlist.items)),
-                    Err(err) => crate::diag::warn(err),
-                }
-            }
+            OpenRequest::Directory(folder) => paths.push(folder.clone()),
             other => paths.extend(desktop_core::expand(other)),
         }
     }
@@ -470,6 +490,7 @@ pub struct GpuiPlayer {
     torrent_status: Option<SharedString>,
     network_rx: Option<Receiver<NetworkOpenResult>>,
     network_status: Option<SharedString>,
+    queue_rx: Option<Receiver<QueueResolveResult>>,
     /// Incremented whenever the queue or playback target changes; workers
     /// carry the value they were started with and stale results are dropped.
     open_generation: u64,
@@ -534,6 +555,7 @@ pub struct GpuiPlayer {
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
     message_bridge: Option<MessageBridge>,
+    installed_hwnd: Option<HWND>,
     media_hotkeys: Option<crate::win32::MediaHotkeys>,
     last_media_action: Option<(MediaAction, Instant)>,
     smtc: Option<Smtc>,
@@ -674,6 +696,7 @@ impl GpuiPlayer {
             torrent_status: None,
             network_rx: None,
             network_status: None,
+            queue_rx: None,
             open_generation: 0,
             last_drop: None,
             open_menu: None,
@@ -736,6 +759,7 @@ impl GpuiPlayer {
             ab_loop_a: None,
             ab_loop_b: None,
             message_bridge: None,
+            installed_hwnd: None,
             media_hotkeys: None,
             last_media_action: None,
             smtc: None,
@@ -2442,28 +2466,34 @@ impl GpuiPlayer {
     }
 
     fn save_window_state(&mut self, window: &Window) {
-        let bounds = window.window_bounds();
-        let display_state = display_state_for_bounds(bounds);
         let always_on_top = self.mini.always_on_top();
-        let mut changed = self.window_state.main.display_state != display_state
-            || self.window_state.main.always_on_top != always_on_top;
-        if matches!(bounds, WindowBounds::Windowed(_)) {
-            if let Some([x, y, w, h]) = self.hwnd.and_then(crate::win32::window_geometry) {
-                let rect = Rect::new(x, y, w, h);
-                if self.window_state.main.normal_bounds != Some(rect) {
-                    self.window_state.main.normal_bounds = Some(rect);
-                    self.window_state.main.monitor = crate::win32::monitor_info_for_rect(rect);
-                    changed = true;
+        let mut changed = self.window_state.main.always_on_top != always_on_top;
+
+        if self.mini.mode() == MiniMode::Full {
+            let bounds = window.window_bounds();
+            let display_state = display_state_for_bounds(bounds);
+            if self.window_state.main.display_state != display_state {
+                self.window_state.main.display_state = display_state;
+                changed = true;
+            }
+            if matches!(bounds, WindowBounds::Windowed(_)) {
+                if let Some([x, y, w, h]) = self.hwnd.and_then(crate::win32::window_geometry) {
+                    let rect = Rect::new(x, y, w, h);
+                    if self.window_state.main.normal_bounds != Some(rect) {
+                        self.window_state.main.normal_bounds = Some(rect);
+                        self.window_state.main.monitor = crate::win32::monitor_info_for_rect(rect);
+                        changed = true;
+                    }
                 }
             }
+            let scale = window.scale_factor();
+            if (self.window_state.main.dpi_scale - scale).abs() > f32::EPSILON {
+                self.window_state.main.dpi_scale = scale;
+                changed = true;
+            }
         }
-        let scale = window.scale_factor();
-        if (self.window_state.main.dpi_scale - scale).abs() > f32::EPSILON {
-            self.window_state.main.dpi_scale = scale;
-            changed = true;
-        }
+
         if changed {
-            self.window_state.main.display_state = display_state;
             self.window_state.main.always_on_top = always_on_top;
             self.window_state.save();
         }
@@ -3386,28 +3416,17 @@ impl GpuiPlayer {
 
     /// Replace the queue with already-resolved entries and open the first one.
     fn start_queue(&mut self, paths: Vec<PathBuf>) {
-        // Replace the queue: nothing already in flight may reopen the old item.
         self.cancel_pending_opens();
-        // Expand local M3U playlists here; unreadable ones are opened as media
-        // (a local HLS .m3u8 is a stream, not a queue).
-        let mut queue = Vec::new();
-        for path in paths {
-            if path.is_file() && player::is_playlist(&path) {
-                match player::parse_m3u(&path) {
-                    Ok(items) => queue.extend(items),
-                    Err(_) => queue.push(path),
-                }
-            } else {
-                queue.push(path);
-            }
-        }
-        if queue.is_empty() {
-            self.restore_session();
-            return;
-        }
-        self.playlist = queue;
-        self.playlist_index = 0;
-        self.open_playlist_item(0);
+        let generation = self.open_generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.queue_rx = Some(rx);
+        std::thread::spawn(move || {
+            let resolved = resolve_queue_paths(paths);
+            let _ = tx.send(QueueResolveResult {
+                generation,
+                paths: resolved,
+            });
+        });
     }
 
     /// Drain the Win32 bridge without holding an immutable borrow of `self`
@@ -3415,6 +3434,7 @@ impl GpuiPlayer {
     fn drain_shell_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut messages = Vec::new();
         if let Some(bridge) = &self.message_bridge {
+            bridge.clear_pending();
             while let Ok(message) = bridge.receiver().try_recv() {
                 messages.push(message);
             }
@@ -3523,6 +3543,7 @@ impl GpuiPlayer {
         self.open_generation = self.open_generation.wrapping_add(1);
         self.network_rx = None;
         self.network_status = None;
+        self.queue_rx = None;
         self.torrent_rx = None;
         self.torrent_status = None;
         self.pending_open = None;
@@ -3546,33 +3567,7 @@ impl GpuiPlayer {
     /// A user-opened file, magnet or playlist (dialog, drop, association).
     fn open_requested(&mut self, path: &Path) {
         self.remember_current();
-        self.cancel_pending_opens();
-        let text = path.to_string_lossy().into_owned();
-        if text.starts_with("magnet:") {
-            self.playlist = vec![path.to_owned()];
-            self.playlist_index = 0;
-            self.start_magnet(text);
-            return;
-        }
-        if path.is_file() && player::is_playlist(path) {
-            match player::parse_m3u(path) {
-                Ok(items) => {
-                    self.playlist = items;
-                    self.playlist_index = 0;
-                    self.play_playlist_item(0);
-                }
-                Err(err) if err.starts_with("HLS") => {
-                    self.playlist = vec![path.to_owned()];
-                    self.playlist_index = 0;
-                    self.open_media(path);
-                }
-                Err(err) => self.error = Some(err.into()),
-            }
-            return;
-        }
-        self.playlist = vec![path.to_owned()];
-        self.playlist_index = 0;
-        self.open_media(path);
+        self.start_queue(vec![path.to_owned()]);
     }
 
     fn open_media(&mut self, path: &Path) {
@@ -3646,13 +3641,23 @@ impl GpuiPlayer {
             },
             _ => None,
         };
-        match Playback::open(path, &self.settings, overlay, start_at) {
-            Ok(playback) => {
-                self.finish_open(playback, path, title);
-                self.remember_current();
-            }
-            Err(err) => self.open_failed(path, title, start_at.unwrap_or(0.0), &err),
-        }
+        let generation = self.open_generation;
+        let settings = self.settings.clone();
+        let overlay_raw = overlay.map(|handle| handle.0 as isize);
+        let source = path.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.network_rx = Some(rx);
+        self.network_status = Some("Opening media...".into());
+        std::thread::spawn(move || {
+            let overlay = overlay_raw.map(|value| HWND(value as *mut core::ffi::c_void));
+            let result = Playback::open(&source, &settings, overlay, start_at);
+            let _ = tx.send(NetworkOpenResult {
+                generation,
+                path: source,
+                title,
+                result,
+            });
+        });
     }
 
     /// Probe and start a remote source off the UI thread. The HWND for the
@@ -3723,6 +3728,32 @@ impl GpuiPlayer {
                 result,
             });
         });
+    }
+
+    fn poll_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let received = self.queue_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(result)) => {
+                self.queue_rx = None;
+                if result.generation != self.open_generation {
+                    return;
+                }
+                if result.paths.is_empty() {
+                    self.restore_session();
+                    return;
+                }
+                self.playlist = result.paths;
+                self.playlist_index = 0;
+                self.open_playlist_item(0);
+                cx.notify();
+            }
+            Some(Err(TryRecvError::Empty)) => window.request_animation_frame(),
+            Some(Err(TryRecvError::Disconnected)) | None => {
+                if matches!(received, Some(Err(TryRecvError::Disconnected))) {
+                    self.queue_rx = None;
+                }
+            }
+        }
     }
 
     fn poll_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3833,14 +3864,6 @@ impl GpuiPlayer {
             start_at,
             reason: reason.to_owned(),
         });
-    }
-
-    fn open_failed(&mut self, path: &Path, title: String, start_at: f64, err: &str) {
-        if self.settings.backend != BackendKind::Native {
-            self.ask_fallback(path, title, start_at, err);
-        } else {
-            self.error = Some(err.to_owned().into());
-        }
     }
 
     fn resolve_fallback(&mut self, accept: bool) {
@@ -4196,6 +4219,23 @@ impl GpuiPlayer {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = &event.keystroke;
+        if self.fallback_prompt.is_some() {
+            let k = key.key.as_str();
+            if k.eq_ignore_ascii_case("enter") {
+                self.resolve_fallback(true);
+            } else if k.eq_ignore_ascii_case("escape") {
+                self.resolve_fallback(false);
+            }
+            return true;
+        }
+        if self.show_help || self.show_media_info {
+            let k = key.key.as_str();
+            if k.eq_ignore_ascii_case("escape") {
+                self.show_help = false;
+                self.show_media_info = false;
+            }
+            return true;
+        }
         if self.palette.read(cx).is_open() {
             let _ = self.palette.update(cx, |view, _| view.handle_key(key));
             self.drain_palette_events(window, cx);
@@ -4382,6 +4422,16 @@ impl GpuiPlayer {
                 cx.notify();
                 return;
             }
+        }
+        let modifiers = crate::keymap::Modifiers::new(
+            event.keystroke.modifiers.control,
+            event.keystroke.modifiers.alt,
+            event.keystroke.modifiers.shift,
+        );
+        if let Some(action) = self.settings.keymap().action_for(key, modifiers) {
+            self.dispatch_action(action, window, cx);
+            cx.notify();
+            return;
         }
         match key {
             "space" | "p" | "k" => self.toggle_play(cx),
@@ -5305,7 +5355,8 @@ impl GpuiPlayer {
                     if audio {
                         this.select_audio_track(None, cx);
                     } else {
-                        this.select_subtitle_track(None, cx);
+                        this.apply_subtitle_choice(SubtitleChoice::Off, cx);
+                        this.close_menus();
                     }
                 }),
             )
@@ -5348,7 +5399,8 @@ impl GpuiPlayer {
                         if audio {
                             this.select_audio_track(Some(id), cx);
                         } else {
-                            this.select_subtitle_track(Some(id), cx);
+                            this.apply_subtitle_choice(SubtitleChoice::Embedded(id as u32), cx);
+                            this.close_menus();
                         }
                     }),
                 )
@@ -5935,6 +5987,8 @@ impl GpuiPlayer {
                             .rounded_md()
                             .bg(rgb(ACCENT))
                             .text_color(rgb(0x101018))
+                            .border_2()
+                            .border_color(rgb(TEXT))
                             .flex()
                             .items_center()
                             .text_size(px(12.0))
@@ -5980,6 +6034,7 @@ impl GpuiPlayer {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.show_settings = false;
                 this.show_help = false;
+                this.show_media_info = false;
                 this.open_menu = None;
                 cx.notify();
             }))
@@ -6505,10 +6560,29 @@ impl Render for GpuiPlayer {
             self.focused_once = true;
         }
         self.poll_torrent(window);
+        self.poll_queue(window, cx);
         self.poll_network(window, cx);
+        if let Some(hwnd) = self.hwnd {
+            if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+                self.hwnd = None;
+                self.installed_hwnd = None;
+                self.message_bridge = None;
+                self.smtc = None;
+                self.media_hotkeys = None;
+                self.tray = None;
+                self.tray_tried = false;
+            }
+        }
         if self.hwnd.is_none() {
             self.hwnd = crate::win32::find_main_window();
-            if let Some(hwnd) = self.hwnd {
+        }
+        if let Some(hwnd) = self.hwnd {
+            if self.installed_hwnd != Some(hwnd) {
+                self.message_bridge = None;
+                self.smtc = None;
+                self.media_hotkeys = None;
+                self.tray = None;
+                self.tray_tried = false;
                 crate::win32::apply_window_chrome(hwnd, false);
                 if let Ok(exe) = std::env::current_exe() {
                     let icon = exe.parent().map(|dir| dir.join("assets").join("nova.ico"));
@@ -6516,13 +6590,10 @@ impl Render for GpuiPlayer {
                         crate::win32::set_window_icon(hwnd, &icon);
                     }
                 }
+                self.ensure_message_bridge(hwnd);
+                self.ensure_tray(hwnd);
+                self.installed_hwnd = Some(hwnd);
             }
-        }
-        // `new()` may have found the HWND already, so install independently of
-        // the chrome path above.
-        if let Some(hwnd) = self.hwnd {
-            self.ensure_message_bridge(hwnd);
-            self.ensure_tray(hwnd);
         }
         self.drain_shell_messages(window, cx);
         self.drain_smtc(window, cx);
@@ -6570,9 +6641,11 @@ impl Render for GpuiPlayer {
         if self.osd.read(cx).visible() {
             window.request_animation_frame();
         }
-        // WndProc messages do not wake GPUI by themselves; keep a frame pending
-        // so bridge events are picked up even while playback is paused.
-        if self.message_bridge.is_some() {
+        if self
+            .message_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_pending())
+        {
             window.request_animation_frame();
         }
         // A first-render command-line open may have waited for the HWND.
@@ -6642,20 +6715,22 @@ impl Render for GpuiPlayer {
         if live || (self.playback.as_ref().is_some_and(Playback::is_mpv) && !self.paused) {
             window.request_animation_frame();
         }
-        if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
-            let state = TaskbarState::from_playback(
-                self.playback.is_some() && !self.paused,
-                self.playback
-                    .as_ref()
-                    .map(Playback::position)
-                    .unwrap_or(0.0),
-                self.playback
-                    .as_ref()
-                    .map(Playback::duration)
-                    .unwrap_or(0.0),
-                self.error.is_some(),
-            );
-            taskbar.apply(hwnd, state, Instant::now());
+        if self.library_scans_pending == 0 {
+            if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
+                let state = TaskbarState::from_playback(
+                    self.playback.is_some() && !self.paused,
+                    self.playback
+                        .as_ref()
+                        .map(Playback::position)
+                        .unwrap_or(0.0),
+                    self.playback
+                        .as_ref()
+                        .map(Playback::duration)
+                        .unwrap_or(0.0),
+                    self.error.is_some(),
+                );
+                taskbar.apply(hwnd, state, Instant::now());
+            }
         }
         if !self.placed {
             if let (Some(hwnd), Some([x, y, w, h])) = (self.hwnd, self.settings.window_geometry) {
@@ -6677,9 +6752,7 @@ impl Render for GpuiPlayer {
                     }
                 }
             }
-            if self.mini.mode() == MiniMode::Full {
-                self.save_window_state(window);
-            }
+            self.save_window_state(window);
         }
         let cue = if self.settings.subtitles {
             self.subtitles.as_ref().and_then(|subs| {
@@ -6768,6 +6841,7 @@ impl Render for GpuiPlayer {
                 crate::win32::hide_video_overlay(overlay);
             }
         }
+        let ui_scale = self.settings.ui_text_scale.clamp(0.9, 1.3);
         div()
             .relative()
             .flex()
@@ -6775,6 +6849,7 @@ impl Render for GpuiPlayer {
             .size_full()
             .bg(rgb(0x0b0b0c))
             .text_color(rgb(TEXT))
+            .text_size(px(13.0 * ui_scale))
             .font_family("Segoe UI")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
@@ -7475,6 +7550,40 @@ mod shell_tests {
         assert!(persisted_source_paths(&sources).is_empty());
         sources.set_enabled(disabled_id, true).unwrap();
         assert_eq!(persisted_source_paths(&sources), vec![disabled]);
+    }
+
+    #[test]
+    fn resolve_queue_paths_expands_directories_and_playlists() {
+        let dir = std::env::temp_dir().join(format!(
+            "nova-resolve-queue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let media = dir.join("track.mp3");
+        std::fs::write(&media, b"").expect("media");
+        let nested = dir.join("nested");
+        std::fs::create_dir(&nested).expect("nested");
+        let nested_media = nested.join("inner.flac");
+        std::fs::write(&nested_media, b"").expect("nested media");
+        let playlist = dir.join("list.m3u");
+        std::fs::write(
+            &playlist,
+            "#EXTM3U\ntrack.mp3\nhttps://example.test/stream.m3u8\n",
+        )
+        .expect("playlist");
+
+        let resolved = resolve_queue_paths(vec![dir.clone(), playlist.clone()]);
+        assert!(resolved.iter().any(|p| p == &media));
+        assert!(!resolved.iter().any(|p| p == &nested_media));
+        assert!(resolved
+            .iter()
+            .any(|p| p.to_string_lossy() == "https://example.test/stream.m3u8"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
