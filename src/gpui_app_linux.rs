@@ -869,10 +869,12 @@ impl LinuxPlayer {
     }
 
     fn drain_smtc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(smtc) = self.smtc.as_ref() else {
-            return;
-        };
-        while let Ok(command) = smtc.try_recv_command() {
+        let commands: Vec<MediaCommand> = self
+            .smtc
+            .as_ref()
+            .map(|smtc| std::iter::from_fn(|| smtc.try_recv_command().ok()).collect())
+            .unwrap_or_default();
+        for command in commands {
             match command {
                 MediaCommand::PlayPause => self.toggle_play(cx),
                 MediaCommand::Stop => {

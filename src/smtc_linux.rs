@@ -234,7 +234,7 @@ fn run_service(
 async fn update_loop(player: &Player, updates: Receiver<Update>) {
     let mut timer = async_io::Timer::interval(UPDATE_INTERVAL);
     loop {
-        timer.tick().await;
+        (&mut timer).await;
         loop {
             match updates.try_recv() {
                 Ok(Update::Metadata {
