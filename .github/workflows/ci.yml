@@ -77,6 +77,9 @@ jobs:
       - name: release build (Wayland host)
         run: cargo build --locked --release --bin nova-player
 
+      - name: stage Linux package
+        run: bash packaging/linux/package.sh 0.0.0-ci
+
   check:
     name: Format, check, clippy, test
     runs-on: windows-latest
