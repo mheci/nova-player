@@ -42,8 +42,8 @@ pub enum SettingsEvent {
     ConfigureCredential(RowId),
     /// Remove the credential behind this row id from the host's store.
     ClearCredential(RowId),
-    /// Open the host's file/folder picker for this path kind.
-    OpenPath(PathKind),
+    /// Open the host's file/folder picker for this row.
+    OpenPath { id: RowId, kind: PathKind },
 }
 
 #[derive(Clone, Debug)]
@@ -382,7 +382,10 @@ impl SettingsView {
             RowKind::Choice => self.cycle_choice(id, 1),
             RowKind::Path => {
                 let kind = row.path_rule.map(|rule| rule.kind).unwrap_or(PathKind::Any);
-                self.push(SettingsEvent::OpenPath(kind));
+                self.push(SettingsEvent::OpenPath {
+                    id: id.clone(),
+                    kind,
+                });
             }
             RowKind::Text | RowKind::Number | RowKind::Keybinding => {
                 self.begin_edit(id, None);
@@ -869,12 +872,18 @@ impl SettingsView {
                     }));
                 if row.kind == RowKind::Path {
                     let kind = row.path_rule.map(|rule| rule.kind).unwrap_or(PathKind::Any);
+                    let row_id = row.id.clone();
                     field = field.child(button(
                         format!("settings-browse-{}", row.id),
                         "Browse",
                         false,
                         cx,
-                        move |this, _| this.push(SettingsEvent::OpenPath(kind)),
+                        move |this, _| {
+                            this.push(SettingsEvent::OpenPath {
+                                id: row_id.clone(),
+                                kind,
+                            })
+                        },
                     ));
                 }
                 field.into_any_element()
@@ -1119,7 +1128,10 @@ mod tests {
         assert!(view.handle_key(&key("enter")));
         assert!(matches!(
             view.events().pop(),
-            Some(SettingsEvent::OpenPath(PathKind::File))
+            Some(SettingsEvent::OpenPath {
+                id,
+                kind: PathKind::File
+            }) if id == "general.mpv_path"
         ));
         view.set_row_path(&"general.mpv_path".to_owned(), "C:/mpv/mpv.exe");
         assert_eq!(
@@ -1130,7 +1142,10 @@ mod tests {
         assert!(view.handle_key(&key("enter")));
         assert!(matches!(
             view.events().pop(),
-            Some(SettingsEvent::OpenPath(PathKind::Dir))
+            Some(SettingsEvent::OpenPath {
+                id,
+                kind: PathKind::Dir
+            }) if id == "video.screenshot_dir"
         ));
 
         view.reset();

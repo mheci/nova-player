@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1.1.11"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
-rfd = "0.18"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 gpui = "0.2.2"
 image = "0.25.1"
 fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }

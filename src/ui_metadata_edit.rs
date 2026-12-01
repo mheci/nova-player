@@ -345,6 +345,18 @@ impl MetadataEditView {
         self.push(MetadataEditEvent::OpenArtwork(kind));
     }
 
+    /// Apply a host-picked artwork file to one kind.
+    pub fn set_artwork_reference(&mut self, kind: ArtworkKind, reference: &str) {
+        let now = self.stamp();
+        if self
+            .model
+            .select_artwork(kind, Some(reference), now)
+            .is_ok()
+        {
+            self.sync_drafts();
+        }
+    }
+
     /// Escape on a dirty form warns once; a second Escape closes it.
     pub fn request_close(&mut self) {
         self.commit_focused();

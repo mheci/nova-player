@@ -15,17 +15,38 @@ Requirements
   automatically when FFmpeg is unavailable and mpv is installed.
 - Optional: rqbit for magnet streaming, yt-dlp for URLs, mpv for the fallback
   backend. Set NOVA_RQBIT, NOVA_YTDLP or NOVA_MPV to explicit paths.
+- File and folder pickers use the XDG desktop portal. Install
+  xdg-desktop-portal plus the backend for your desktop (for example
+  xdg-desktop-portal-kde or xdg-desktop-portal-gtk).
 
 Install
 -------
-1. Copy the files somewhere on PATH, for example:
+Distribution packages are preferred:
+
+  Ubuntu / Debian:
+    sudo apt install ./NovaPlayer-Ubuntu-<version>-amd64.deb
+    sudo apt install ./NovaPlayer-Debian-<version>-amd64.deb
+
+  Fedora:
+    sudo dnf install ./NovaPlayer-Fedora-<version>-x86_64.rpm
+
+  Arch:
+    sudo pacman -U ./NovaPlayer-Arch-<version>-x86_64.pkg.tar.zst
+
+  NixOS:
+    nix profile install github:mheci/nova-player
+    # or import nixosModules.default and set programs.nova-player.enable = true;
+
+Manual tarball install:
+
+  1. Copy the files somewhere on PATH, for example:
 
      install -Dm755 nova-player ~/.local/bin/nova-player
      install -Dm644 nova-player.desktop ~/.local/share/applications/nova-player.desktop
      install -Dm644 nova-player.png ~/.local/share/icons/hicolor/256x256/apps/nova-player.png
      update-desktop-database ~/.local/share/applications 2>/dev/null || true
 
-2. Start the player with a file, URL or magnet:
+  2. Start the player with a file, URL or magnet:
 
      nova-player /path/to/video.mkv
      nova-player 'magnet:?xt=urn:btih:...'

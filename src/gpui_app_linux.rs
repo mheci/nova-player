@@ -465,10 +465,10 @@ impl LinuxPlayer {
     }
 
     fn open_file(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Media", crate::player::MEDIA_EXTS)
-            .pick_file()
-        else {
+        let Some(path) = crate::file_dialogs::open_file(
+            "Open media",
+            &[("Media and playlists", crate::player::MEDIA_EXTS)],
+        ) else {
             return;
         };
         self.start_queue(vec![path]);
