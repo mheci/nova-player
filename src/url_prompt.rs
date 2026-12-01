@@ -19,9 +19,29 @@ pub struct PromptSource {
     value: String,
 }
 
+/// Magnets copied from HTML often arrive with `&amp;` (or numeric entities)
+/// instead of `&`; normalize those before validation and torrent handoff.
+pub fn normalize_magnet(input: &str) -> String {
+    input
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+}
+
 impl PromptSource {
     pub fn parse(input: &str) -> Result<Self, String> {
         let input = input.trim();
+        let normalized;
+        let input = if input
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:?"))
+        {
+            normalized = normalize_magnet(input);
+            normalized.as_str()
+        } else {
+            input
+        };
         if input.is_empty()
             || input.len() > ytdlp::MAX_URL_LEN
             || input.chars().any(char::is_control)
@@ -83,6 +103,24 @@ pub fn is_supported_source(input: &str) -> bool {
 /// Redact an HTTP(S) path, query, fragment, credentials, or magnet parameters.
 pub fn redact_url(input: &str) -> String {
     ytdlp::redacted_url(input.trim())
+}
+
+#[cfg(test)]
+mod magnet_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn html_escaped_magnets_normalize_before_validation() {
+        let escaped = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Movie%20Name&amp;tr=udp%3A%2F%2Ftracker.test%3A80";
+        let source = PromptSource::parse(escaped).expect("escaped magnet");
+        assert!(source.is_magnet());
+        assert!(source.as_str().contains("&dn=Movie%20Name"));
+        assert!(!source.as_str().contains("&amp;"));
+        assert_eq!(
+            normalize_magnet(" magnet:?xt=urn:btih:a&amp;dn=b "),
+            "magnet:?xt=urn:btih:a&dn=b"
+        );
+    }
 }
 
 fn validate_magnet(rest: &str) -> Result<(), String> {
