@@ -1609,7 +1609,7 @@ mod tests {
         let mut view = view();
         view.select(1);
         view.set_library_selection(vec![
-            PathBuf::from("A.MKV"),
+            PathBuf::from("a.mkv"),
             PathBuf::from("c.mkv"),
             PathBuf::from("c.mkv"),
         ]);

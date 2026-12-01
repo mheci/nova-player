@@ -751,6 +751,7 @@ mod tests {
         assert_eq!(library.get(id).unwrap().items.len(), 2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn path_key_dedupe_and_multiple_membership() {
         let mut library = library_with(2);
@@ -763,6 +764,21 @@ mod tests {
         assert!(library.add_item(second, r"C:\Lib\Movie.MKV").unwrap());
         assert_eq!(library.get(second).unwrap().items.len(), 1);
         assert!(library.remove_item(first, Path::new(r"C:\Lib\Movie.MKV")));
+        assert_eq!(library.get(second).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn dedupe_and_multiple_membership_by_path_key() {
+        let mut library = library_with(2);
+        let [first, second] = [library.collections()[0].id, library.collections()[1].id];
+        assert!(library.add_item(first, "media/Movie.mkv").unwrap());
+        assert!(!library.add_item(first, "media/Movie.mkv").unwrap());
+        assert_eq!(library.get(first).unwrap().items.len(), 1);
+        assert!(library.contains(first, Path::new("media/Movie.mkv")));
+
+        assert!(library.add_item(second, "media/Movie.mkv").unwrap());
+        assert_eq!(library.get(second).unwrap().items.len(), 1);
+        assert!(library.remove_item(first, Path::new("media/Movie.mkv")));
         assert_eq!(library.get(second).unwrap().items.len(), 1);
     }
 
