@@ -40,6 +40,9 @@ on:
       - packaging/**
       - flake.nix
       - .github/workflows/packages.yml
+    paths-ignore:
+      - '**/*.md'
+      - packaging/linux/README-linux.txt
 
 permissions:
   contents: read

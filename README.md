@@ -16,14 +16,21 @@ Highlights:
 
 ## Download
 
-Stable builds ship as one portable EXE, one Windows Setup executable and one
-Linux tarball:
+Stable builds ship as:
+
+- `NovaPlayer-Portable-<version>.exe` (Windows portable)
+- `NovaPlayer-Setup-<version>.exe` (Windows installer)
+- `NovaPlayer-Linux-x86_64-<version>.tar.gz` (generic Linux tarball)
+- `NovaPlayer-Ubuntu-<version>-amd64.deb`
+- `NovaPlayer-Debian-<version>-amd64.deb`
+- `NovaPlayer-Fedora-<version>-x86_64.rpm`
+- `NovaPlayer-Arch-<version>-x86_64.pkg.tar.zst`
 
 <https://github.com/mheci/nova-player/releases>
 
 The binaries are unsigned, so Windows SmartScreen may warn about an unknown
 publisher. The portable EXE needs FFmpeg and ffprobe on `PATH`; the Setup can
-bundle FFmpeg, mpv, yt-dlp and rqbit under `tools\`. The Linux tarball needs
+bundle FFmpeg, mpv, yt-dlp and rqbit under `tools\`. The Linux packages need
 FFmpeg/ffprobe on `PATH`; see `packaging/linux/README-linux.txt`.
 
 ## Build from source
@@ -73,9 +80,44 @@ Requirements:
 cargo build --locked --release --bin nova-player
 ```
 
-The binary is `target/release/nova-player`. The release workflow packages it
-with the desktop file, icon and Linux README as
-`NovaPlayer-Linux-x86_64-<version>.tar.gz`.
+The binary is `target/release/nova-player`. Release CI packages it with the
+desktop file, icon and Linux README as a generic tarball and as native Ubuntu,
+Debian, Fedora and Arch packages. To build a package locally after a release
+build:
+
+```bash
+bash packaging/linux/deb.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" Ubuntu dist
+bash packaging/linux/deb.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" Debian dist
+bash packaging/linux/rpm.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" dist
+bash packaging/linux/arch.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" dist
+```
+
+### NixOS
+
+```bash
+nix build .#default
+nix run .#default -- /path/to/video.mkv
+```
+
+The flake exposes `packages.default`, `devShells.default` and
+`nixosModules.default`. In a NixOS configuration:
+
+```nix
+{
+  inputs.nova-player.url = "github:mheci/nova-player";
+  outputs = { self, nixpkgs, nova-player, ... }: {
+    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
+      modules = [
+        nova-player.nixosModules.default
+        { programs.nova-player.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+The Nix package wraps `ffmpeg`, `mpv`, `yt-dlp` and `xdg-utils` on `PATH`.
+Set `NOVA_RQBIT` for magnet streaming if rqbit is installed separately.
 
 ## Test
 
@@ -95,23 +137,30 @@ NOVA_MUTE=1 cargo test --locked --lib
 Headless runs must set `NOVA_MUTE=1`. Tests that need FFmpeg, mpv, yt-dlp or
 rqbit skip when those tools are unavailable.
 
+All file and folder selectors use the system picker: the native Windows common
+item dialog on Windows and the XDG desktop portal on Wayland/X11. The views only
+emit intent; the host performs the pick.
+
 ## Release
 
 Releases are built and published by `.github/workflows/release.yml`. Run
 **Actions -> Release -> Run workflow**, choose a version bump or set an explicit
-version, and disable the dry run. The workflow verifies the tree, builds
-`NovaPlayer-Portable-<version>.exe`, `NovaPlayer-Setup-<version>.exe` and
-`NovaPlayer-Linux-x86_64-<version>.tar.gz`, bumps `Cargo.toml`/`Cargo.lock`,
-tags the release and publishes all three files. `.github/workflows/ci.yml` runs
-format, check, clippy and tests on pushes and pull requests, including a Linux
-Wayland build job.
+version, and disable the dry run. The workflow verifies the tree, builds the
+Windows portable EXE and Setup, the generic Linux tarball, Ubuntu/Debian `.deb`,
+Fedora `.rpm` and Arch `.pkg.tar.zst` packages, and the Nix flake, bumps
+`Cargo.toml`/`Cargo.lock`, tags the release and publishes every asset.
+`.github/workflows/ci.yml` runs format, check, clippy and tests on pushes and
+pull requests, including a Linux Wayland build job.
+`.github/workflows/packages.yml` builds the distro packages in native containers
+and evaluates/builds the Nix flake.
 
 ## Layout
 
 - `src\` - playback engines, library, UI and platform integration
 - `tests\` - headless playback, mpv, yt-dlp and smoke tests
 - `installer\` - Inno Setup script
-- `packaging\linux\` - desktop file, icon and Linux notes
+- `packaging\linux\` - desktop file, icon, Linux notes and package scripts
+- `flake.nix` - Nix package, dev shell and NixOS module
 - `tools\` - build, installer and verified vendor-fetch scripts
 - `assets\` - app icon and its generator
 - `third_party\` - vendored build dependencies
