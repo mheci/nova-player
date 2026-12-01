@@ -214,14 +214,18 @@ impl Drop for ComApartment {
 }
 
 fn set_link(link: &IShellLinkW, spec: &LinkSpec) -> Result<()> {
+    let path = wide(&spec.path);
+    let arguments = wide(&spec.arguments);
+    let icon = wide(&spec.icon);
+    let description = wide(&spec.description);
     unsafe {
-        link.SetPath(PCWSTR(wide(&spec.path).as_ptr()))
+        link.SetPath(PCWSTR(path.as_ptr()))
             .map_err(|err| com_error("SetPath", err.code()))?;
-        link.SetArguments(PCWSTR(wide(&spec.arguments).as_ptr()))
+        link.SetArguments(PCWSTR(arguments.as_ptr()))
             .map_err(|err| com_error("SetArguments", err.code()))?;
-        link.SetIconLocation(PCWSTR(wide(&spec.icon).as_ptr()), 0)
+        link.SetIconLocation(PCWSTR(icon.as_ptr()), 0)
             .map_err(|err| com_error("SetIconLocation", err.code()))?;
-        link.SetDescription(PCWSTR(wide(&spec.description).as_ptr()))
+        link.SetDescription(PCWSTR(description.as_ptr()))
             .map_err(|err| com_error("SetDescription", err.code()))?;
     }
     Ok(())
@@ -236,8 +240,9 @@ unsafe fn apply_com(
         let destination: ICustomDestinationList =
             CoCreateInstance(&CLSID_DESTINATION_LIST, None, CLSCTX_INPROC_SERVER)
                 .map_err(|err| com_error("CoCreateInstance(DestinationList)", err.code()))?;
+        let app_id = wide(app_id);
         destination
-            .SetAppID(PCWSTR(wide(app_id).as_ptr()))
+            .SetAppID(PCWSTR(app_id.as_ptr()))
             .map_err(|err| com_error("SetAppID", err.code()))?;
 
         let mut min_slots = 0u32;
