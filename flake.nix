@@ -48,6 +48,9 @@
           pkgs.xorg.libX11
           pkgs.xorg.libxcb
           openssl
+          sqlite
+          xz
+          zlib
           vulkan-loader
           libGL
           xdg-utils

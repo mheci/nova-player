@@ -137,8 +137,8 @@ jobs:
               libxcb-devel xcb-util-devel openssl-devel rpm-build
           elif command -v pacman >/dev/null; then
             pacman -Syu --noconfirm --needed git curl ca-certificates base-devel pkgconf \
-              cmake clang alsa-lib fontconfig freetype2 libxkbcommon wayland libx11 \
-              libxcb xcb-util openssl
+              cmake clang alsa-lib fontconfig freetype2 libxkbcommon libxkbcommon-x11 wayland libx11 \
+              libxcb xcb-util openssl sqlite xz
           else
             echo "Unsupported package manager" >&2
             exit 1
