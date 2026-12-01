@@ -1,7 +1,7 @@
 # Third-party components
 
 Nova Player is licensed under the MIT license (see `LICENSE`). This file lists
-what the portable archive and Windows Setup depend on; each component keeps its
+what the portable EXE and Windows Setup depend on; each component keeps its
 own license. Verify the license of the exact versions in `Cargo.lock` and of any
 FFmpeg/mpv build you ship before redistributing. The portable build downloads
 nothing. The installer vendor fetch caches verified external binaries under
@@ -24,7 +24,7 @@ Transitive dependencies are pinned in `Cargo.lock`; use
 
 ## Runtime tools
 
-The portable archive does not bundle runtime tools. The Windows Setup can
+The portable EXE does not bundle runtime tools. The Windows Setup can
 install these separate programs under `tools\`:
 
 - **FFmpeg + ffprobe** from Gyan Doshi's release-full build. Required for the
