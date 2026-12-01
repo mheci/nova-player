@@ -68,6 +68,11 @@ jobs:
       - name: clippy (Wayland host)
         run: cargo clippy --locked --lib --bins -- -D warnings
 
+      - name: cargo test (Wayland host)
+        env:
+          NOVA_MUTE: "1"
+        run: cargo test --locked --lib
+
   check:
     name: Format, check, clippy, test
     runs-on: windows-latest

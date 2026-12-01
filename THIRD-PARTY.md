@@ -1,11 +1,11 @@
 # Third-party components
 
 Nova Player is licensed under the MIT license (see `LICENSE`). This file lists
-what the portable EXE and Windows Setup depend on; each component keeps its
-own license. Verify the license of the exact versions in `Cargo.lock` and of any
-FFmpeg/mpv build you ship before redistributing. The portable build downloads
-nothing. The installer vendor fetch caches verified external binaries under
-ignored `vendor/`; they are not committed to the repository.
+what the portable EXE, Windows Setup and Linux tarball depend on; each component
+keeps its own license. Verify the license of the exact versions in `Cargo.lock`
+and of any FFmpeg/mpv build you ship before redistributing. The portable build
+downloads nothing. The installer vendor fetch caches verified external binaries
+under ignored `vendor/`; they are not committed to the repository.
 
 ## Build-time (Rust crates from `Cargo.toml`)
 
@@ -16,8 +16,11 @@ ignored `vendor/`; they are not committed to the repository.
 | `ffmpeg-sidecar` (2.7) | Locating and spawning FFmpeg/ffprobe subprocesses |
 | `rodio` (0.23) | Audio output for the native backend |
 | `serde`, `serde_json` | Settings persistence, mpv JSON IPC and torrent metadata |
-| `rfd` (0.18) | Native open-file dialogs |
+| `rfd` (0.18) | Native open-file dialogs (portal on Linux) |
 | `windows` (0.62) | Native HWND discovery, geometry, DWM attributes and clipboard |
+| `mpris-server` (0.11) | MPRIS media controls on Wayland/KDE/GNOME (MPL-2.0) |
+| `async-io`, `futures-lite` | MPRIS worker scheduling on Linux |
+| `xattr` (local shim) | `setxattr(2)` shim for zed-async-tar on Linux (MIT) |
 
 Transitive dependencies are pinned in `Cargo.lock`; use
 `cargo tree` / `cargo metadata` for the complete list.
@@ -38,7 +41,8 @@ install these separate programs under `tools\`:
 - **rqbit**. Streams magnet links over a loopback HTTP interface. rqbit is
   Apache-2.0; its statically linked Rust dependencies keep their own licenses.
 - **Segoe UI / Segoe Fluent Icons** are loaded from `C:\Windows\Fonts`; provided
-  by Windows and never redistributed by Nova.
+  by Windows and never redistributed by Nova. On Linux the player uses the
+  system font stack (`Noto Sans` by default).
 
 The Setup writes exact versions, archive URLs, SHA256 hashes, license texts and
 source links under `licenses\`. Read `licenses\tools-manifest.json` and
