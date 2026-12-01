@@ -2,9 +2,9 @@ name: Renovate
 
 on:
   schedule:
-    # The hosted Renovate app runs hourly. This self-hosted fallback runs at
-    # the same cadence when RENOVATE_TOKEN is configured.
-    - cron: "0 * * * *"
+    # The hosted Renovate app runs hourly. This self-hosted fallback runs every
+    # 30 minutes when RENOVATE_TOKEN is configured.
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
