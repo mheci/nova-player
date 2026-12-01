@@ -23,6 +23,7 @@ use smallvec::SmallVec;
 
 use crate::bookmarks::BookmarkStore;
 use crate::command_palette::{CommandPayload, CommandRegistry};
+use crate::credentials::CredentialStore;
 use crate::engine::{TrackSelection, VideoFrame};
 use crate::first_run::{EngineChoice as FirstRunEngine, FLOW_VERSION as FIRST_RUN_VERSION};
 use crate::keymap::Action as KeymapAction;
@@ -41,6 +42,7 @@ use crate::playback::Playback;
 use crate::playback_session::QueueItem;
 use crate::playlist_io::{self, M3uEntry};
 use crate::probe;
+use crate::provider_config::{self, KeyPresence, Provider, ProviderConfig, TestErrorKind};
 use crate::screenshot_gallery::{self, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
@@ -65,6 +67,7 @@ use crate::ui_playlist::{PlaylistEvent, PlaylistView};
 use crate::ui_playlist_save::{
     ImportSummary, PlaylistDialogMode, PlaylistFormat, PlaylistSaveEvent, PlaylistSaveView,
 };
+use crate::ui_provider_config::{ProviderConfigView, ProviderEvent};
 use crate::ui_settings::{SettingsEvent, SettingsView};
 use crate::ui_smart_rules::{PreviewCounts, SmartRuleEvent, SmartRulesView};
 use crate::ui_smb_browser::{SmbBrowserEvent, SmbBrowserView};
@@ -84,7 +87,7 @@ const MUTED: u32 = 0x8b8b95;
 const ACCENT: u32 = 0x7aa2ff;
 const DANGER: u32 = 0xff9aa2;
 const FONT: &str = "Noto Sans";
-const HELP_TEXT: &str = "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · J bookmarks · C subtitles · Y sync · R collections · Shift+R smart rules · H continue · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · F1 about · Ctrl+S save playlist · Ctrl+O load playlist · Ctrl+Shift+P commands · Alt+P PiP";
+const HELP_TEXT: &str = "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · J bookmarks · C subtitles · Y sync · R collections · Shift+R smart rules · H continue · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · F1 about · Ctrl+K provider keys · Ctrl+S save playlist · Ctrl+O load playlist · Ctrl+Shift+P commands · Alt+P PiP";
 
 struct ResumePrompt {
     position: f64,
@@ -159,6 +162,9 @@ pub struct LinuxPlayer {
     show_about: bool,
     first_run_view: Entity<FirstRunView>,
     show_first_run: bool,
+    provider_config: ProviderConfig,
+    provider_view: Entity<ProviderConfigView>,
+    show_providers: bool,
     magnet_view: Entity<MagnetView>,
     magnet_session: MagnetSession,
     magnet_fetch: Option<MagnetId>,
@@ -218,6 +224,12 @@ impl LinuxPlayer {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
         let show_first_run = crate::first_run::should_run(&first_run_marker, FIRST_RUN_VERSION);
+        let provider_config: ProviderConfig = settings
+            .extras
+            .get("provider_config")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let provider_view = cx.new(|_| ProviderConfigView::new(&provider_config));
         let magnet_view = cx.new(MagnetView::new);
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
@@ -309,6 +321,9 @@ impl LinuxPlayer {
             show_about: false,
             first_run_view,
             show_first_run,
+            provider_config,
+            provider_view,
+            show_providers: false,
             magnet_view,
             magnet_session: MagnetSession::new(MagnetConfig::default()),
             magnet_fetch: None,
@@ -934,6 +949,7 @@ impl LinuxPlayer {
         self.show_smart_rules = false;
         self.show_continue = false;
         self.show_about = false;
+        self.show_providers = false;
     }
 
     // ---- settings panel ------------------------------------------------------
@@ -946,6 +962,7 @@ impl LinuxPlayer {
             cx.notify();
         });
         self.show_settings = true;
+        self.feed_provider_presence(cx);
         cx.notify();
     }
 
@@ -982,9 +999,29 @@ impl LinuxPlayer {
                     self.notice = Some("Settings reset to defaults".into());
                 }
                 SettingsEvent::Close => self.show_settings = false,
-                SettingsEvent::ConfigureCredential(_) | SettingsEvent::ClearCredential(_) => {
-                    self.notice = Some("Credential editing is not connected in this view.".into());
+                SettingsEvent::ConfigureCredential(id) => {
+                    if Self::provider_for_row(&id).is_some() {
+                        self.open_provider_config(cx);
+                    } else {
+                        self.notice =
+                            Some("Credential editing is not connected for this row.".into());
+                    }
                 }
+                SettingsEvent::ClearCredential(id) => match Self::provider_for_row(&id) {
+                    Some(provider) => match CredentialStore.delete(provider.credential_target()) {
+                        Ok(()) => {
+                            self.feed_provider_presence(cx);
+                            self.notice = Some(format!("{} key removed", provider.label()).into());
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Could not remove key: {error}").into());
+                        }
+                    },
+                    None => {
+                        self.notice =
+                            Some("Credential editing is not connected for this row.".into());
+                    }
+                },
                 SettingsEvent::OpenPath { id, kind } => {
                     let picked = match kind {
                         PathKind::File | PathKind::Any => {
@@ -1831,6 +1868,168 @@ impl LinuxPlayer {
                 }
                 FirstRunEvent::Close => self.show_first_run = false,
                 _ => {}
+            }
+        }
+    }
+
+    // ---- provider credentials ------------------------------------------------
+
+    fn credential_row_id(provider: Provider) -> &'static str {
+        match provider {
+            Provider::Tmdb => "credential.tmdb",
+            Provider::Tvdb => "credential.tvdb",
+        }
+    }
+
+    fn provider_for_row(id: &str) -> Option<Provider> {
+        match id {
+            "credential.tmdb" => Some(Provider::Tmdb),
+            "credential.tvdb" => Some(Provider::Tvdb),
+            _ => None,
+        }
+    }
+
+    fn credential_presence(&self, provider: Provider) -> KeyPresence {
+        match CredentialStore.get(provider.credential_target()) {
+            Ok(Some(secret)) => provider_config::presence_from_validation(
+                provider_config::validate_key(provider, &secret),
+            ),
+            Ok(None) => KeyPresence::Missing,
+            Err(error) => {
+                crate::diag::warn(format_args!(
+                    "could not read {} credential presence: {error}",
+                    provider.label()
+                ));
+                KeyPresence::Missing
+            }
+        }
+    }
+
+    fn feed_provider_presence(&mut self, cx: &mut Context<Self>) {
+        let presence: Vec<_> = Provider::ALL
+            .iter()
+            .map(|provider| (*provider, self.credential_presence(*provider)))
+            .collect();
+        self.provider_view.update(cx, |view, cx| {
+            view.refresh_presence(presence.clone());
+            cx.notify();
+        });
+        let rows: Vec<(String, bool)> = presence
+            .into_iter()
+            .map(|(provider, presence)| {
+                (
+                    Self::credential_row_id(provider).to_owned(),
+                    presence.is_configured(),
+                )
+            })
+            .collect();
+        self.settings_view
+            .update(cx, |view, _| view.refresh_credentials(rows));
+    }
+
+    fn save_provider_config(&mut self) {
+        match serde_json::to_value(&self.provider_config) {
+            Ok(value) => {
+                self.settings.extras.insert("provider_config".into(), value);
+                self.settings.save();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not persist provider settings: {error}").into())
+            }
+        }
+    }
+
+    fn open_provider_config(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        let config = self.provider_config.clone();
+        self.provider_view.update(cx, |view, cx| {
+            view.set_enabled(Provider::Tmdb, config.tmdb.enabled);
+            view.set_enabled(Provider::Tvdb, config.tvdb.enabled);
+            view.set_language(&config.tmdb.language);
+            view.set_artwork_size(config.tmdb.artwork_size);
+            view.set_rate_limit(config.tmdb.rate_limit);
+            cx.notify();
+        });
+        self.feed_provider_presence(cx);
+        self.show_providers = true;
+        cx.notify();
+    }
+
+    fn drain_provider_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.provider_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                ProviderEvent::SetEnabled(provider, enabled) => {
+                    self.provider_config.settings_mut(provider).enabled = enabled;
+                    self.save_provider_config();
+                }
+                ProviderEvent::SetLanguage(language) => {
+                    for provider in Provider::ALL {
+                        self.provider_config.settings_mut(provider).language = language.clone();
+                    }
+                    self.save_provider_config();
+                }
+                ProviderEvent::SetArtworkSize(size) => {
+                    for provider in Provider::ALL {
+                        self.provider_config.settings_mut(provider).artwork_size = size;
+                    }
+                    self.save_provider_config();
+                }
+                ProviderEvent::SetRateLimitMode(mode) => {
+                    for provider in Provider::ALL {
+                        self.provider_config.settings_mut(provider).rate_limit = mode;
+                    }
+                    self.save_provider_config();
+                }
+                ProviderEvent::ConfigureKey(_) => {}
+                ProviderEvent::ClearKey(provider) => {
+                    match CredentialStore.delete(provider.credential_target()) {
+                        Ok(()) => {
+                            self.feed_provider_presence(cx);
+                            self.notice = Some(format!("{} key removed", provider.label()).into());
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Could not remove key: {error}").into());
+                        }
+                    }
+                }
+                ProviderEvent::SubmitKey { provider, secret } => {
+                    match CredentialStore.set(provider.credential_target(), &secret) {
+                        Ok(()) => {
+                            self.feed_provider_presence(cx);
+                            self.notice = Some(format!("{} key saved", provider.label()).into());
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Could not save key: {error}").into());
+                        }
+                    }
+                }
+                ProviderEvent::TestConnection(provider) => {
+                    self.provider_view.update(cx, |view, cx| {
+                        view.set_testing(provider);
+                        cx.notify();
+                    });
+                    let presence = self.credential_presence(provider);
+                    let result = if presence.is_configured() {
+                        Err(TestErrorKind::Network)
+                    } else {
+                        Err(TestErrorKind::Auth)
+                    };
+                    self.provider_view.update(cx, |view, cx| {
+                        view.finish_test(provider, result);
+                        cx.notify();
+                    });
+                    self.notice = Some(
+                        "Provider connection test is not connected; only key presence was checked."
+                            .into(),
+                    );
+                }
+                ProviderEvent::Save(config) => {
+                    self.provider_config = config;
+                    self.save_provider_config();
+                    self.notice = Some("Provider configuration saved".into());
+                }
+                ProviderEvent::Close => self.show_providers = false,
             }
         }
     }
@@ -3082,6 +3281,20 @@ impl LinuxPlayer {
             self.drain_about_events(cx);
             return;
         }
+        if self.show_providers {
+            let _ = self
+                .provider_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_provider_events(cx);
+            return;
+        }
+        if event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.shift
+            && key.eq_ignore_ascii_case("k")
+        {
+            self.open_provider_config(cx);
+            return;
+        }
         if event.keystroke.modifiers.control
             && event.keystroke.modifiers.shift
             && key.eq_ignore_ascii_case("p")
@@ -3485,6 +3698,7 @@ impl Render for LinuxPlayer {
         self.drain_palette_events(window, cx);
         self.drain_about_events(cx);
         self.drain_first_run_events(cx);
+        self.drain_provider_events(cx);
         self.drain_pip_events(window, cx);
         self.drain_smtc(window, cx);
         self.sync_smtc();
@@ -3678,6 +3892,9 @@ impl Render for LinuxPlayer {
             })
             .when(self.show_first_run, |this| {
                 this.child(centered_modal(self.first_run_view.clone(), 860.0, 0.86))
+            })
+            .when(self.show_providers, |this| {
+                this.child(centered_modal(self.provider_view.clone(), 720.0, 0.82))
             })
             .when(self.palette.read(cx).is_open(), |this| {
                 this.child(self.palette.clone())

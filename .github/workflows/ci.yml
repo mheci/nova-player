@@ -98,6 +98,8 @@ jobs:
           cargo test --locked --lib ui_about::
           cargo test --locked --lib ui_first_run::
           cargo test --locked --lib first_run::
+          cargo test --locked --lib ui_provider_config::
+          cargo test --locked --lib provider_config::
 
       - name: release build (Wayland host)
         run: cargo build --locked --release --bin nova-player
