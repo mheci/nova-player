@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 use crate::engine::VideoFrame;
 use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
 use crate::mini_player::TransportState;
-use crate::playback::{self, Playback};
+use crate::playback::Playback;
 use crate::playback_session::QueueItem;
 use crate::probe;
 use crate::settings::Settings;
@@ -214,8 +214,15 @@ impl LinuxPlayer {
         } else {
             None
         };
-        let ask = saved.is_some();
-        self.open_media_at(path, title, if ask { None } else { saved }, ask);
+        match saved {
+            Some(position) => {
+                self.open_media_at(path, title, None, true);
+                if let Some(prompt) = &mut self.resume_prompt {
+                    prompt.position = position;
+                }
+            }
+            None => self.open_media_at(path, title, None, false),
+        }
     }
 
     fn open_media_at(&mut self, path: &Path, title: String, start: Option<f64>, ask: bool) {
@@ -265,8 +272,10 @@ impl LinuxPlayer {
         let text = path.to_string_lossy().into_owned();
         if text.starts_with("magnet:") {
             self.open_magnet(text);
+        } else if let Some(start) = start {
+            self.open_media_at(&path, entry_label(&path), Some(start), false);
         } else {
-            self.open_media_at(&path, entry_label(&path), start, start.is_none());
+            self.open_media_titled(&path, entry_label(&path));
         }
     }
 
@@ -967,7 +976,7 @@ impl LinuxPlayer {
     }
 
     fn video_element(&self) -> AnyElement {
-        if let (Some(image), Some((video_w, video_h))) = (&self.image, self.video_size) {
+        if let (Some(image), Some(_)) = (&self.image, self.video_size) {
             return div()
                 .size_full()
                 .flex()
@@ -1439,7 +1448,7 @@ pub fn run() {
         };
         cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| LinuxPlayer::new(cx, settings, window_state));
-            let focus = view.read(cx).focus();
+            let focus = view.read(cx).focus.clone();
             window.focus(&focus);
             view
         })

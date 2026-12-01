@@ -335,8 +335,8 @@ impl FolderSource for LinuxFolderSource {
     }
 
     fn probe(&self, path: &Path, limits: ScanLimits) -> Option<MediaSummary> {
-        let files =
-            library_scan::scan_with(std::slice::from_ref(&path.to_path_buf()), limits).ok()?;
+        let root = path.to_path_buf();
+        let files = library_scan::scan_with(std::slice::from_ref(&root), limits).ok()?;
         let mut bytes = 0u64;
         for file in &files {
             bytes = bytes.saturating_add(fs::metadata(file).ok()?.len());
