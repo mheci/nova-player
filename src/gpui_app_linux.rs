@@ -21,6 +21,7 @@ use gpui::{
 use image::Frame;
 use smallvec::SmallVec;
 
+use crate::bookmarks::BookmarkStore;
 use crate::engine::{TrackSelection, VideoFrame};
 use crate::library::{self, LocalMetadata, MediaKind};
 use crate::library_ui::BrowserItem;
@@ -42,6 +43,7 @@ use crate::settings_ui::PathKind;
 use crate::subtitle_service::{self, Candidate};
 use crate::torrent::{self, TorrentResolved, TorrentServer};
 use crate::track_model::SubtitleChoice;
+use crate::ui_bookmarks::{BookmarksEvent, BookmarksView};
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_magnet::{MagnetEvent, MagnetPhase, MagnetView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
@@ -55,6 +57,8 @@ use crate::ui_playlist_save::{
 };
 use crate::ui_settings::{SettingsEvent, SettingsView};
 use crate::ui_smb_browser::{SmbBrowserEvent, SmbBrowserView};
+use crate::ui_subtitle_search::{SubtitleSearchEvent, SubtitleSearchView};
+use crate::ui_subtitle_sync::{SubtitleSyncEvent, SubtitleSyncView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView, TrackRowKind};
 use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
 use crate::video_adjust::MpvAdjustments;
@@ -122,6 +126,13 @@ pub struct LinuxPlayer {
     subtitle_choice: SubtitleChoice,
     playlist_save_view: Entity<PlaylistSaveView>,
     show_playlist_save: bool,
+    bookmarks_view: Entity<BookmarksView>,
+    bookmark_store: BookmarkStore,
+    show_bookmarks: bool,
+    subtitle_sync_view: Entity<SubtitleSyncView>,
+    show_subtitle_sync: bool,
+    subtitle_search_view: Entity<SubtitleSearchView>,
+    show_subtitle_search: bool,
     magnet_view: Entity<MagnetView>,
     magnet_session: MagnetSession,
     magnet_fetch: Option<MagnetId>,
@@ -160,6 +171,9 @@ impl LinuxPlayer {
         let upnp_browser_view = cx.new(|_| UpnpBrowserView::new());
         let track_menu = cx.new(|_| TrackMenuView::new());
         let playlist_save_view = cx.new(|_| PlaylistSaveView::new());
+        let bookmarks_view = cx.new(|_| BookmarksView::new());
+        let subtitle_sync_view = cx.new(|_| SubtitleSyncView::new());
+        let subtitle_search_view = cx.new(|_| SubtitleSearchView::new());
         let magnet_view = cx.new(MagnetView::new);
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
@@ -231,6 +245,13 @@ impl LinuxPlayer {
             subtitle_choice: SubtitleChoice::Off,
             playlist_save_view,
             show_playlist_save: false,
+            bookmarks_view,
+            bookmark_store: BookmarkStore::new(),
+            show_bookmarks: false,
+            subtitle_sync_view,
+            show_subtitle_sync: false,
+            subtitle_search_view,
+            show_subtitle_search: false,
             magnet_view,
             magnet_session: MagnetSession::new(MagnetConfig::default()),
             magnet_fetch: None,
@@ -849,6 +870,9 @@ impl LinuxPlayer {
         self.show_upnp_browser = false;
         self.show_track_menu = false;
         self.show_playlist_save = false;
+        self.show_bookmarks = false;
+        self.show_subtitle_sync = false;
+        self.show_subtitle_search = false;
     }
 
     // ---- settings panel ------------------------------------------------------
@@ -1684,10 +1708,255 @@ impl LinuxPlayer {
                         self.feed_track_menu(cx);
                     }
                 }
-                TrackMenuEvent::OpenSubtitleSearch => {
-                    self.notice = Some("Subtitle search is not connected in this view.".into());
-                }
+                TrackMenuEvent::OpenSubtitleSearch => self.open_subtitle_search(cx),
                 TrackMenuEvent::Close => self.show_track_menu = false,
+            }
+        }
+    }
+
+    // ---- bookmarks -----------------------------------------------------------
+
+    fn bookmark_key(&self) -> Option<crate::bookmarks::MediaKey> {
+        self.playing_source
+            .as_ref()
+            .map(|path| crate::bookmarks::media_key(&crate::player::path_key(path)))
+    }
+
+    fn open_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.refresh_bookmarks(cx);
+        self.show_bookmarks = true;
+        cx.notify();
+    }
+
+    fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        let media = self.bookmark_key();
+        let position = self.playback.as_ref().map_or(0.0, Playback::position);
+        let duration = self.playback.as_ref().map_or(0.0, Playback::duration);
+        let chapters = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| {
+                mpv.chapters()
+                    .into_iter()
+                    .map(|chapter| crate::bookmarks::Chapter {
+                        title: chapter.title.clone(),
+                        start_seconds: chapter.time.max(0.0),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let store = self.bookmark_store.clone();
+        self.bookmarks_view.update(cx, |view, cx| {
+            view.set_state(media.as_ref(), &store, position, duration, chapters);
+            cx.notify();
+        });
+    }
+
+    fn drain_bookmarks_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.bookmarks_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                BookmarksEvent::Seek(position) => {
+                    if let Some(playback) = &mut self.playback {
+                        playback.seek(position.max(0.0));
+                        self.notice = None;
+                    }
+                }
+                BookmarksEvent::Add { label } => {
+                    let Some(key) = self.bookmark_key() else {
+                        continue;
+                    };
+                    let position = self.playback.as_ref().map_or(0.0, Playback::position);
+                    let duration = self.playback.as_ref().map_or(0.0, Playback::duration);
+                    let input = crate::bookmarks::AddBookmark {
+                        position_seconds: position,
+                        duration_seconds: Some(duration).filter(|duration| *duration > 0.0),
+                        label: Some(label).filter(|label| !label.trim().is_empty()),
+                        created_at: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_secs() as i64)
+                            .unwrap_or(0),
+                        chapter: None,
+                    };
+                    match self.bookmark_store.add(&key, input) {
+                        Ok(_) => self.refresh_bookmarks(cx),
+                        Err(error) => self.error = Some(error.to_string().into()),
+                    }
+                }
+                BookmarksEvent::Rename { id, label } => {
+                    let Some(key) = self.bookmark_key() else {
+                        continue;
+                    };
+                    match self.bookmark_store.rename(&key, id, &label) {
+                        Ok(()) => self.refresh_bookmarks(cx),
+                        Err(error) => self.error = Some(error.to_string().into()),
+                    }
+                }
+                BookmarksEvent::Delete(id) => {
+                    let Some(key) = self.bookmark_key() else {
+                        continue;
+                    };
+                    match self.bookmark_store.delete(&key, id) {
+                        Ok(_) => self.refresh_bookmarks(cx),
+                        Err(error) => self.error = Some(error.to_string().into()),
+                    }
+                }
+                BookmarksEvent::Export => match self.bookmark_store.to_json() {
+                    Ok(json) => {
+                        if let Some(path) = crate::file_dialogs::save_file(
+                            "Export bookmarks",
+                            "bookmarks.json",
+                            &[("JSON", &["json"])],
+                        ) {
+                            if let Err(error) = std::fs::write(&path, json) {
+                                self.error = Some(format!("Export failed: {error}").into());
+                            } else {
+                                self.notice = Some("Bookmarks exported".into());
+                            }
+                        }
+                    }
+                    Err(error) => self.error = Some(error.to_string().into()),
+                },
+                BookmarksEvent::Import => {
+                    if let Some(path) =
+                        crate::file_dialogs::open_file("Import bookmarks", &[("JSON", &["json"])])
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => match self.bookmark_store.merge_json(&text) {
+                                Ok(_) => {
+                                    self.refresh_bookmarks(cx);
+                                    self.notice = Some("Bookmarks imported".into());
+                                }
+                                Err(error) => self.error = Some(error.to_string().into()),
+                            },
+                            Err(error) => {
+                                self.error = Some(format!("Import failed: {error}").into())
+                            }
+                        }
+                    }
+                }
+                BookmarksEvent::Close => self.show_bookmarks = false,
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- subtitle sync/search ------------------------------------------------
+
+    fn open_subtitle_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(subs) = &self.subtitles else {
+            self.notice = Some("Load an external subtitle before syncing it.".into());
+            return;
+        };
+        let cues = subs.cues.clone();
+        self.close_overlays();
+        let position = self.playback.as_ref().map_or(0.0, Playback::position);
+        self.subtitle_sync_view.update(cx, |view, cx| {
+            let _ = view.set_cues(&cues);
+            view.set_current_time(position);
+            cx.notify();
+        });
+        self.show_subtitle_sync = true;
+        cx.notify();
+    }
+
+    fn drain_subtitle_sync_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.subtitle_sync_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SubtitleSyncEvent::Apply => {
+                    let cues = self.subtitle_sync_view.read(cx).cues().to_vec();
+                    let Some(path) = self.subtitles.as_ref().map(|subs| subs.path.clone()) else {
+                        self.notice = Some("No external subtitle is loaded.".into());
+                        continue;
+                    };
+                    if let Ok(editor) = crate::subtitle_sync::SubtitleSync::new(&cues) {
+                        match crate::subs::from_text(&path, &editor.export_srt()) {
+                            Ok(subtitles) => {
+                                self.subtitles = Some(subtitles);
+                                self.notice = Some("Subtitle timing applied".into());
+                            }
+                            Err(error) => self.error = Some(error.into()),
+                        }
+                    }
+                }
+                SubtitleSyncEvent::Export(format) => {
+                    let cues = self.subtitle_sync_view.read(cx).cues().to_vec();
+                    let ext = match format {
+                        crate::subtitle_search::SubtitleFormat::Srt => "srt",
+                        crate::subtitle_search::SubtitleFormat::Ass => "ass",
+                        crate::subtitle_search::SubtitleFormat::Vtt => "vtt",
+                    };
+                    if let Some(path) = crate::file_dialogs::save_file(
+                        "Export subtitles",
+                        &format!("subtitles.{ext}"),
+                        &[("Subtitles", &[ext])],
+                    ) {
+                        if let Ok(editor) = crate::subtitle_sync::SubtitleSync::new(&cues) {
+                            let text = match format {
+                                crate::subtitle_search::SubtitleFormat::Srt => editor.export_srt(),
+                                crate::subtitle_search::SubtitleFormat::Ass => editor.export_ass(),
+                                crate::subtitle_search::SubtitleFormat::Vtt => editor.export_vtt(),
+                            };
+                            if let Err(error) = std::fs::write(&path, text) {
+                                self.error = Some(format!("Export failed: {error}").into());
+                            } else {
+                                self.notice = Some("Subtitles exported".into());
+                            }
+                        }
+                    }
+                }
+                SubtitleSyncEvent::Close => self.show_subtitle_sync = false,
+                _ => {}
+            }
+        }
+    }
+
+    fn open_subtitle_search(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        if let Some(path) = self.playing_source.clone() {
+            self.subtitle_search_view.update(cx, |view, cx| {
+                view.set_media_path(&path);
+                cx.notify();
+            });
+        }
+        self.show_subtitle_search = true;
+        cx.notify();
+    }
+
+    fn drain_subtitle_search_events(&mut self, cx: &mut Context<Self>) {
+        let events = self
+            .subtitle_search_view
+            .update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SubtitleSearchEvent::Close => self.show_subtitle_search = false,
+                SubtitleSearchEvent::Download(id) => {
+                    self.notice = Some(format!("Subtitle selected: {id}").into());
+                }
+                SubtitleSearchEvent::Search(_) => {
+                    self.subtitle_search_view.update(cx, |view, cx| {
+                        view.set_loading(false);
+                        view.set_error(Some(
+                            "Subtitle search service is not wired in this build.".to_string(),
+                        ));
+                        cx.notify();
+                    });
+                }
+                SubtitleSearchEvent::SelectLocal(path) => match crate::subs::load(&path) {
+                    Ok(subtitles) => {
+                        self.subtitles = Some(subtitles);
+                        self.subtitle_choice = SubtitleChoice::Off;
+                        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                            mpv.select_subtitle_track(None);
+                        }
+                        self.show_subtitle_search = false;
+                        self.notice = Some("Local subtitle loaded".into());
+                    }
+                    Err(error) => self.error = Some(error.into()),
+                },
             }
         }
     }
@@ -2110,6 +2379,27 @@ impl LinuxPlayer {
             self.drain_playlist_save_events(cx);
             return;
         }
+        if self.show_bookmarks {
+            let _ = self
+                .bookmarks_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_bookmarks_events(cx);
+            return;
+        }
+        if self.show_subtitle_sync {
+            let _ = self
+                .subtitle_sync_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_subtitle_sync_events(cx);
+            return;
+        }
+        if self.show_subtitle_search {
+            let _ = self
+                .subtitle_search_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_subtitle_search_events(cx);
+            return;
+        }
         if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("s") {
             self.open_playlist_save_dialog(cx);
             return;
@@ -2137,6 +2427,15 @@ impl LinuxPlayer {
             "l" => self.toggle_queue(cx),
             "i" => self.open_library(cx),
             "a" => self.open_track_menu(cx),
+            "j" if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
+                self.open_bookmarks(cx)
+            }
+            "y" if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
+                self.open_subtitle_sync(cx)
+            }
+            "c" if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
+                self.open_subtitle_search(cx)
+            }
             "s" => self.open_settings(cx),
             "e" => self.open_media_tools(cx),
             "d" => self.open_metadata_editor(None, cx),
@@ -2154,7 +2453,7 @@ impl LinuxPlayer {
             "q" => self.quit(window, cx),
             "?" => {
                 self.notice = Some(
-                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · Ctrl+S save playlist · Ctrl+O load playlist · Alt+P PiP"
+                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · J bookmarks · C subtitles · Y sync · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · Ctrl+S save playlist · Ctrl+O load playlist · Alt+P PiP"
                         .into(),
                 )
             }
@@ -2347,6 +2646,9 @@ impl LinuxPlayer {
             .child(self.button("settings", "Settings", cx, |this, cx| {
                 this.open_settings(cx)
             }))
+            .child(self.button("bookmarks", "Marks", cx, |this, cx| this.open_bookmarks(cx)))
+            .child(self.button("subs", "Subs", cx, |this, cx| this.open_subtitle_search(cx)))
+            .child(self.button("sync", "Sync", cx, |this, cx| this.open_subtitle_sync(cx)))
     }
 
     fn bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2462,6 +2764,9 @@ impl Render for LinuxPlayer {
         self.drain_upnp_browser_events(cx);
         self.drain_track_events(cx);
         self.drain_playlist_save_events(cx);
+        self.drain_bookmarks_events(cx);
+        self.drain_subtitle_sync_events(cx);
+        self.drain_subtitle_search_events(cx);
         self.drain_pip_events(window, cx);
         self.drain_smtc(window, cx);
         self.sync_smtc();
@@ -2607,6 +2912,19 @@ impl Render for LinuxPlayer {
                         .justify_center()
                         .child(self.playlist_save_view.clone()),
                 )
+            })
+            .when(self.show_bookmarks, |this| {
+                this.child(centered_modal(self.bookmarks_view.clone(), 760.0, 0.82))
+            })
+            .when(self.show_subtitle_sync, |this| {
+                this.child(centered_modal(self.subtitle_sync_view.clone(), 920.0, 0.86))
+            })
+            .when(self.show_subtitle_search, |this| {
+                this.child(centered_modal(
+                    self.subtitle_search_view.clone(),
+                    860.0,
+                    0.86,
+                ))
             })
     }
 }
