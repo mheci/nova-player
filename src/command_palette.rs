@@ -234,8 +234,8 @@ const ACTION_META: &[(Action, &str, Section, &[&str], &str)] = &[
         Action::OpenMagnet,
         "Open Magnet Link",
         Section::Library,
-        &["open", "magnet", "torrent", "clipboard"],
-        "Open the magnet link on the clipboard",
+        &["open", "magnet", "torrent", "link"],
+        "Enter a magnet link to stream",
     ),
     (
         Action::ToggleQueue,
@@ -962,7 +962,7 @@ mod tests {
         let found = registry.search("open file");
         assert_eq!(found[0].id, "action:open_file");
         assert!(registry
-            .search("magnet clipboard")
+            .search("magnet link")
             .iter()
             .any(|c| c.id == "action:open_magnet"));
         assert!(registry.search("definitely-not-a-command").is_empty());

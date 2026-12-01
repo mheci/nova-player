@@ -309,6 +309,11 @@ impl OpenDialogView {
         !self.field.is_empty()
     }
 
+    /// Prefill the source field, for example with a magnet already on the clipboard.
+    pub fn set_source_text(&mut self, text: &str) {
+        self.field.set_text(text);
+    }
+
     pub fn error_text(&self) -> Option<&str> {
         match self.prompt.state() {
             PromptState::Error { message, .. } => Some(message),
@@ -599,6 +604,20 @@ impl OpenDialogView {
 
     fn begin_validation(&mut self) -> bool {
         let text = self.field.text();
+        if self.mode() == InputMode::Url {
+            if let Ok(source) = PromptSource::parse(text) {
+                if source.is_magnet() {
+                    let open = OpenSource::Prompt(source);
+                    self.events.push(OpenDialogEvent::Open {
+                        source: open.clone(),
+                        quality: None,
+                    });
+                    self.events.push(OpenDialogEvent::AddRecent(open));
+                    self.notice = None;
+                    return true;
+                }
+            }
+        }
         if self.mode() == InputMode::Url && url_prompt::is_supported_source(text) {
             if self.prompt.paste(text).is_err() {
                 return false;
@@ -718,7 +737,7 @@ impl Render for OpenDialogView {
                         div()
                             .text_size(px(17.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Open network source"),
+                            .child("Open source"),
                     )
                     .child(
                         div()
@@ -1323,34 +1342,25 @@ mod tests {
     }
 
     #[test]
-    fn magnet_validation_quality_selection_and_open_events() {
+    fn magnet_enter_opens_directly_without_resolution() {
         let mut view = OpenDialogView::new();
-        view.field.set_text(MAGNET);
+        view.field.set_text(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Example",
+        );
         assert!(view.handle_key(&key("enter")));
-        let event = view.events().pop().expect("validation event");
-        let OpenDialogEvent::Validate(ValidationRequest::Quality(request)) = event else {
-            panic!("expected quality validation, got {event:?}");
-        };
-        assert!(request.source().display().contains("<redacted>"));
-        assert!(!request.source().display().contains("0123456789abcdef"));
-
-        assert!(view.quality_resolved(request.id(), choices()));
-        assert_eq!(view.qualities().len(), 4);
-        assert_eq!(view.selected_quality(), Some(Quality::Best));
-        assert!(view.select_quality(Quality::P720));
-        assert!(view.handle_key(&key("enter")));
+        let source = PromptSource::parse(MAGNET).unwrap();
         assert_eq!(
             view.events(),
             vec![
                 OpenDialogEvent::Open {
-                    source: OpenSource::Prompt(PromptSource::parse(MAGNET).unwrap()),
-                    quality: Some(Quality::P720),
+                    source: OpenSource::Prompt(source.clone()),
+                    quality: None,
                 },
-                OpenDialogEvent::AddRecent(OpenSource::Prompt(
-                    PromptSource::parse(MAGNET).unwrap()
-                )),
+                OpenDialogEvent::AddRecent(OpenSource::Prompt(source)),
             ]
         );
+        assert!(view.qualities().is_empty());
+        assert!(!view.display_text().contains("0123456789abcdef"));
     }
 
     #[test]
@@ -1410,13 +1420,13 @@ mod tests {
     #[test]
     fn stale_quality_and_validation_results_are_ignored() {
         let mut view = OpenDialogView::new();
-        view.field.set_text(MAGNET);
+        view.field.set_text(URL);
         assert!(view.handle_key(&key("enter")));
         let old = view.events().pop().unwrap();
         let OpenDialogEvent::Validate(ValidationRequest::Quality(old)) = old else {
             panic!("expected quality request");
         };
-        view.field.set_text(URL);
+        view.field.set_text("https://example.test/other");
         assert!(view.handle_key(&key("enter")));
         let current = view.events().pop().unwrap();
         let OpenDialogEvent::Validate(ValidationRequest::Quality(current)) = current else {
@@ -1525,7 +1535,7 @@ mod tests {
     #[test]
     fn escape_cancels_and_late_results_cannot_reopen() {
         let mut view = OpenDialogView::new();
-        view.field.set_text(MAGNET);
+        view.field.set_text(URL);
         assert!(view.handle_key(&key("enter")));
         assert!(matches!(
             view.events().pop(),

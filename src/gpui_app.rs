@@ -75,6 +75,7 @@ use crate::ui_library_sources::{SourceEvent, SourceListView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
 use crate::ui_metadata_edit::{MetadataEditEvent, MetadataEditView};
 use crate::ui_mini::{MiniEvent, MiniView};
+use crate::ui_open_dialog::{OpenDialogEvent, OpenDialogView, ValidationRequest};
 use crate::ui_osd::OsdView;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
 use crate::ui_playlist_save::{
@@ -154,6 +155,12 @@ struct FallbackRequest {
 
 struct PendingOpen {
     path: PathBuf,
+    title: String,
+}
+
+struct ResumePrompt {
+    position: f64,
+    session: bool,
     title: String,
 }
 
@@ -528,6 +535,11 @@ pub struct GpuiPlayer {
     show_subtitle_sync: bool,
     subtitle_search_view: Entity<SubtitleSearchView>,
     show_subtitle_search: bool,
+    open_dialog_view: Entity<OpenDialogView>,
+    show_open_dialog: bool,
+    pending_resume: Option<f64>,
+    resume_autoplay: Option<f64>,
+    resume_prompt: Option<ResumePrompt>,
     smb_browser_view: Entity<SmbBrowserView>,
     show_smb_browser: bool,
     upnp_browser_view: Entity<UpnpBrowserView>,
@@ -635,6 +647,7 @@ impl GpuiPlayer {
         let bookmarks_view = cx.new(|_| BookmarksView::new());
         let subtitle_sync_view = cx.new(|_| SubtitleSyncView::new());
         let subtitle_search_view = cx.new(|_| SubtitleSearchView::new());
+        let open_dialog_view = cx.new(|_| OpenDialogView::new());
         let smb_browser_view = cx.new(|_| SmbBrowserView::new());
         let upnp_browser_view = cx.new(|_| UpnpBrowserView::new());
         let playlist_save_view = cx.new(|_| PlaylistSaveView::new());
@@ -732,6 +745,11 @@ impl GpuiPlayer {
             show_subtitle_sync: false,
             subtitle_search_view,
             show_subtitle_search: false,
+            open_dialog_view,
+            show_open_dialog: false,
+            pending_resume: None,
+            resume_autoplay: None,
+            resume_prompt: None,
             smb_browser_view,
             show_smb_browser: false,
             upnp_browser_view,
@@ -2216,7 +2234,7 @@ impl GpuiPlayer {
             KeymapAction::SpeedFaster => self.nudge_speed(1.1, cx),
             KeymapAction::SpeedNormal => self.set_speed_value(1.0, cx),
             KeymapAction::OpenFile => self.open_file(window, cx),
-            KeymapAction::OpenMagnet => self.open_clipboard_magnet(cx),
+            KeymapAction::OpenMagnet => self.open_source_dialog(cx),
             KeymapAction::ToggleQueue => self.toggle_queue(cx),
             KeymapAction::ShowHelp => {
                 self.show_help = true;
@@ -3513,7 +3531,28 @@ impl GpuiPlayer {
         // session by playlist_index.
         self.playlist_index = index;
         self.remember_current();
-        self.play_playlist_item(index);
+        let path = self.playlist[index].clone();
+        let key = crate::probe::source_key(&path);
+        let position = if self.settings.remember_position
+            && !crate::probe::classify_source(&path).is_remote()
+        {
+            self.settings
+                .resume_positions
+                .get(&key)
+                .copied()
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        crate::diag::info(format_args!(
+            "resume session prompt shown at {:.1}s",
+            position
+        ));
+        self.resume_prompt = Some(ResumePrompt {
+            position,
+            session: true,
+            title: entry_label(&path),
+        });
     }
 
     fn open_playlist_item(&mut self, index: usize) {
@@ -3686,6 +3725,9 @@ impl GpuiPlayer {
 
     fn open_media_titled(&mut self, path: &Path, title: String) {
         self.close_playback();
+        self.pending_resume = None;
+        self.resume_prompt = None;
+        let auto_resume = self.resume_autoplay.take();
         let key = self
             .playlist
             .get(self.playlist_index)
@@ -3718,8 +3760,15 @@ impl GpuiPlayer {
                 }
             })
         };
+        // Manual opens pause at the first frame and ask. A session accepted
+        // from the startup prompt carries its own start position.
+        self.pending_resume = if auto_resume.is_some() {
+            None
+        } else {
+            start_at
+        };
         if playback::is_http_url(path) {
-            self.start_network_open(path, title, start_at, speed);
+            self.start_network_open(path, title, auto_resume, speed);
             return;
         }
 
@@ -3731,7 +3780,7 @@ impl GpuiPlayer {
             self.ask_fallback(
                 path,
                 title,
-                start_at.unwrap_or(0.0),
+                auto_resume.unwrap_or(0.0),
                 "mpv.exe was not found",
             );
             return;
@@ -3760,7 +3809,7 @@ impl GpuiPlayer {
         self.network_status = Some("Opening media...".into());
         std::thread::spawn(move || {
             let overlay = overlay_raw.map(|value| HWND(value as *mut core::ffi::c_void));
-            let result = Playback::open(&source, &settings, overlay, start_at);
+            let result = Playback::open(&source, &settings, overlay, auto_resume);
             let _ = tx.send(NetworkOpenResult {
                 generation,
                 path: source,
@@ -3908,6 +3957,14 @@ impl GpuiPlayer {
     }
 
     fn finish_open(&mut self, playback: Playback, path: &Path, title: String) {
+        let mut playback = playback;
+        let resume = self.pending_resume.take();
+        if resume.is_some() {
+            playback.set_paused(true);
+            self.paused = true;
+        } else {
+            self.paused = false;
+        }
         self.native_subtitles.open_media(path);
         self.subtitles = if playback::local_subtitles_supported(path) && self.settings.subtitles {
             subs::load_for(path)
@@ -3920,7 +3977,17 @@ impl GpuiPlayer {
             None
         });
         self.title = title.into();
-        self.paused = false;
+        self.resume_prompt = resume.map(|position| ResumePrompt {
+            position,
+            session: false,
+            title: self.title.to_string(),
+        });
+        if let Some(prompt) = &self.resume_prompt {
+            crate::diag::info(format_args!(
+                "resume prompt shown at {:.1}s",
+                prompt.position
+            ));
+        }
         self.error = None;
         self.last_mpv_sync = Instant::now();
         self.playing_source = Some(path.to_owned());
@@ -3936,6 +4003,7 @@ impl GpuiPlayer {
         self.image = None;
         self.video_size = None;
         self.subtitles = None;
+        self.resume_prompt = None;
         let generation = self.native_subtitles.generation();
         let _ = self.native_subtitles.clear(generation);
         self.queue_ass(None);
@@ -4011,27 +4079,201 @@ impl GpuiPlayer {
         }
     }
 
-    fn open_clipboard_magnet(&mut self, cx: &mut Context<Self>) {
-        match crate::win32::clipboard_text() {
-            Some(text) if text.trim().starts_with("magnet:") => {
-                let magnet = text.trim().to_owned();
-                self.cancel_pending_opens();
-                self.remember_current();
-                self.playlist = vec![PathBuf::from(&magnet)];
-                self.playlist_index = 0;
-                self.start_magnet(magnet);
+    fn resume_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let prompt = self.resume_prompt.as_ref();
+        let at = prompt.map(|prompt| prompt.position).unwrap_or(0.0);
+        let session = prompt.is_some_and(|prompt| prompt.session);
+        let title = prompt
+            .map(|prompt| prompt.title.clone())
+            .unwrap_or_default();
+        let heading = if session {
+            "Resume last playback?"
+        } else {
+            "Resume playback?"
+        };
+        let body = if session {
+            format!("Continue {title}?")
+        } else {
+            format!("{title} has a saved position.")
+        };
+        let decline = if session { "Start fresh" } else { "Start over" };
+        let accept = if session {
+            "Resume".to_owned()
+        } else {
+            format!("Resume from {}", crate::player::format_time(at))
+        };
+        centered_modal(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(12.0))
+                .p(px(22.0))
+                .child(
+                    div()
+                        .text_size(px(18.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(heading),
+                )
+                .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(body))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child("Enter  resume  ·  Esc  start over"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("resume-start-over")
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded_md()
+                                .bg(rgb(0x24242b))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x2d2d37)))
+                                .child(decline)
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.start_over(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("resume-continue")
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded_md()
+                                .bg(rgb(ACCENT))
+                                .text_color(rgb(0x0d0d10))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|style| style.opacity(0.9))
+                                .child(accept)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.resume_from_saved(cx)
+                                })),
+                        ),
+                ),
+            540.0,
+            0.30,
+        )
+    }
+
+    fn open_source_dialog(&mut self, cx: &mut Context<Self>) {
+        self.open_dialog_view = cx.new(|_| OpenDialogView::new());
+        // Keep the common case one Enter away, but the field is editable.
+        if let Some(text) = crate::win32::clipboard_text() {
+            let text = text.trim();
+            if text.starts_with("magnet:") {
+                self.open_dialog_view
+                    .update(cx, |view, _| view.set_source_text(text));
             }
-            Some(_) => {
-                self.error = Some("Clipboard does not contain a magnet link".into());
+        }
+        self.show_open_dialog = true;
+        cx.notify();
+    }
+
+    fn open_magnet(&mut self, magnet: String, cx: &mut Context<Self>) {
+        let magnet = crate::url_prompt::normalize_magnet(&magnet);
+        if let Err(error) = crate::url_prompt::PromptSource::parse(&magnet) {
+            self.error = Some(error.into());
+            cx.notify();
+            return;
+        }
+        self.cancel_pending_opens();
+        self.remember_current();
+        self.playlist = vec![PathBuf::from(&magnet)];
+        self.playlist_index = 0;
+        self.start_magnet(magnet);
+        cx.notify();
+    }
+
+    fn resume_from_saved(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.resume_prompt.take() {
+            crate::diag::info(format_args!("resume accepted at {:.1}s", prompt.position));
+            if prompt.session {
+                self.resume_autoplay = Some(prompt.position);
+                let index = self.playlist_index;
+                self.play_playlist_item(index);
+            } else {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.seek(prompt.position);
+                    playback.set_paused(false);
+                }
+                self.paused = false;
             }
-            None => self.error = Some("Clipboard is empty".into()),
         }
         cx.notify();
+    }
+
+    fn start_over(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.resume_prompt.take() else {
+            return;
+        };
+        crate::diag::info("resume declined; starting over");
+        if prompt.session {
+            self.playlist.clear();
+            self.playlist_index = 0;
+            self.settings.last_playlist.clear();
+            self.settings.last_playlist_index = 0;
+            self.settings_writer.submit(self.settings.clone());
+            cx.notify();
+            return;
+        }
+        if let Some(path) = self.playing_source.clone() {
+            let key = crate::probe::source_key(&path);
+            if self.settings.resume_positions.remove(&key).is_some() {
+                self.settings_writer.submit(self.settings.clone());
+            }
+        }
+        if let Some(playback) = self.playback.as_mut() {
+            playback.seek(0.0);
+            playback.set_paused(false);
+        }
+        self.paused = false;
+        cx.notify();
+    }
+
+    fn drain_open_dialog_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.open_dialog_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                OpenDialogEvent::Open { source, .. } => {
+                    self.show_open_dialog = false;
+                    let value = source.value().to_owned();
+                    if value.starts_with("magnet:?") {
+                        self.open_magnet(value, cx);
+                    } else {
+                        self.open_requested(Path::new(&value));
+                    }
+                }
+                OpenDialogEvent::Validate(ValidationRequest::Quality(request)) => {
+                    self.show_open_dialog = false;
+                    let url = request.source().as_str().to_owned();
+                    self.open_requested(Path::new(&url));
+                }
+                OpenDialogEvent::Validate(ValidationRequest::Source(_)) => {
+                    self.show_open_dialog = false;
+                    self.notice =
+                        Some("Network source validation is not connected in this build.".into());
+                }
+                OpenDialogEvent::Cancel => self.show_open_dialog = false,
+                OpenDialogEvent::FetchUpnpDescription(_)
+                | OpenDialogEvent::Authenticate { .. }
+                | OpenDialogEvent::AddRecent(_) => {}
+            }
+        }
     }
 
     /// Metadata resolution runs on a worker; the render loop polls it so a
     /// slow swarm cannot freeze the window.
     fn start_magnet(&mut self, magnet: String) {
+        let magnet = crate::url_prompt::normalize_magnet(&magnet);
         // Stop the outgoing media before the queue entry becomes the magnet.
         // Otherwise periodic position saves would key the old playback
         // position under the new magnet.
@@ -4043,6 +4285,7 @@ impl GpuiPlayer {
             match TorrentServer::start() {
                 Ok(server) => self.torrent_server = Some(server),
                 Err(err) => {
+                    crate::diag::error(format_args!("magnet unavailable: {err}"));
                     self.torrent_status = None;
                     self.error = Some(err.into());
                     return;
@@ -4074,8 +4317,14 @@ impl GpuiPlayer {
                     return; // queue changed or playback was stopped meanwhile
                 }
                 match result.result {
-                    Ok(stream) => self.open_media_titled(Path::new(&stream.url), stream.title),
-                    Err(err) => self.error = Some(err.into()),
+                    Ok(stream) => {
+                        crate::diag::info(format_args!("magnet stream ready: {}", stream.url));
+                        self.open_media_titled(Path::new(&stream.url), stream.title);
+                    }
+                    Err(err) => {
+                        crate::diag::error(format_args!("magnet failed: {err}"));
+                        self.error = Some(err.into());
+                    }
                 }
             }
             Some(Err(TryRecvError::Empty)) => window.request_animation_frame(),
@@ -4096,6 +4345,7 @@ impl GpuiPlayer {
                 let pos = playback.position();
                 let duration = playback.duration();
                 if self.settings.remember_position
+                    && self.resume_prompt.is_none()
                     && !remote
                     && pos > 5.0
                     && (duration <= 0.0 || pos < duration - 5.0)
@@ -4332,6 +4582,22 @@ impl GpuiPlayer {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = &event.keystroke;
+        if self.resume_prompt.is_some() {
+            let k = key.key.as_str();
+            if k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("r") {
+                self.resume_from_saved(cx);
+            } else if k.eq_ignore_ascii_case("escape") || k.eq_ignore_ascii_case("s") {
+                self.start_over(cx);
+            }
+            return true;
+        }
+        if self.show_open_dialog {
+            let _ = self
+                .open_dialog_view
+                .update(cx, |view, _| view.handle_key(key));
+            self.drain_open_dialog_events(cx);
+            return true;
+        }
         if self.fallback_prompt.is_some() {
             let k = key.key.as_str();
             if k.eq_ignore_ascii_case("enter") {
@@ -4569,7 +4835,7 @@ impl GpuiPlayer {
             "m" => self.toggle_mute(cx),
             "n" | "pagedown" => self.next_media(cx),
             "b" | "pageup" => self.prev_media(cx),
-            "t" => self.open_clipboard_magnet(cx),
+            "t" => self.open_source_dialog(cx),
             "l" => self.toggle_queue(cx),
             "?" => {
                 self.show_help = true;
@@ -4611,6 +4877,8 @@ impl GpuiPlayer {
                 self.show_bookmarks = false;
                 self.show_subtitle_sync = false;
                 self.show_subtitle_search = false;
+                self.show_open_dialog = false;
+                self.resume_prompt = None;
                 self.show_smb_browser = false;
                 self.show_upnp_browser = false;
                 self.show_playlist_save = false;
@@ -4786,10 +5054,10 @@ impl GpuiPlayer {
                     .child(self.menu_item(
                         "mi-magnet",
                         ICON_DOWNLOAD,
-                        "Open magnet from clipboard",
+                        "Open magnet link...",
                         "T",
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.open_clipboard_magnet(cx);
+                            this.open_source_dialog(cx);
                             this.open_menu = None;
                             cx.notify();
                         }),
@@ -5925,7 +6193,7 @@ impl GpuiPlayer {
                     .child(help_row("N / B", "Next / previous queue item"))
                     .child(help_row("L", "Toggle queue"))
                     .child(help_row("O", "Open file or playlist"))
-                    .child(help_row("T", "Open clipboard magnet"))
+                    .child(help_row("T", "Open magnet link"))
                     .child(help_row("Ctrl+S", "Settings"))
                     .child(help_row("Shift + [ / ]", "Subtitle delay -/+ 0.1 s"))
                     .child(help_row("A", "Set A-B loop (repeat to clear)"))
@@ -6717,6 +6985,7 @@ impl Render for GpuiPlayer {
         self.sync_mini_transport();
         self.poll_tray(window, cx);
         self.drain_settings_writer_events();
+        self.drain_open_dialog_events(cx);
         let policy = self.mini.window_policy();
         if self.last_window_policy != Some(policy) {
             if let Some(hwnd) = self.hwnd {
@@ -6925,6 +7194,8 @@ impl Render for GpuiPlayer {
             || self.show_bookmarks
             || self.show_subtitle_sync
             || self.show_subtitle_search
+            || self.show_open_dialog
+            || self.resume_prompt.is_some()
             || self.show_smb_browser
             || self.show_upnp_browser
             || self.show_playlist_save
@@ -7122,6 +7393,12 @@ impl Render for GpuiPlayer {
                             860.0,
                             0.86,
                         ))
+                    })
+                    .when(self.show_open_dialog, |this| {
+                        this.child(centered_modal(self.open_dialog_view.clone(), 620.0, 0.86))
+                    })
+                    .when(self.resume_prompt.is_some(), |this| {
+                        this.child(self.resume_modal(cx))
                     })
                     .when(self.show_smb_browser, |this| {
                         this.child(centered_modal(self.smb_browser_view.clone(), 860.0, 0.84))

@@ -524,9 +524,29 @@ impl Render for SmbBrowserView {
                             .child("Browse network share"),
                     )
                     .child(
-                        div().text_size(px(10.5)).text_color(rgb(MUTED)).child(
-                            "↑↓ select · Enter open · Backspace up · Tab address · Esc cancel",
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(
+                                "↑↓ select · Enter open · Backspace up · Tab address · Esc close",
+                            ))
+                            .child(
+                                div()
+                                    .id("smb-close")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded_md()
+                                    .bg(rgb(0x24242b))
+                                    .text_size(px(10.5))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x2d2d37)))
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.cancel();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(self.toolbar(cx))

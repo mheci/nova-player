@@ -349,6 +349,41 @@ mod tests {
         assert!(TorrentServer::start().is_err());
     }
 
+    #[test]
+    #[ignore = "requires NOVA_RQBIT and NOVA_TEST_MAGNET with network access"]
+    fn real_magnet_resolves_to_a_stream() {
+        let Some(magnet) = std::env::var_os("NOVA_TEST_MAGNET") else {
+            return;
+        };
+        let magnet = crate::url_prompt::normalize_magnet(&magnet.to_string_lossy());
+        let Some(_) = find_rqbit() else {
+            eprintln!("skipping: rqbit.exe not found");
+            return;
+        };
+        let server = TorrentServer::start().expect("start rqbit");
+        let stream = server.add_magnet(&magnet).expect("resolve public magnet");
+        assert!(stream.url.contains("/stream/"), "{}", stream.url);
+        assert!(!stream.title.is_empty());
+        eprintln!("resolved stream: {}", stream.url);
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let info = crate::probe::probe(Path::new(&stream.url));
+            if info.has_video || info.has_audio {
+                eprintln!(
+                    "probe: {}x{} duration={:.1}s video={} audio={}",
+                    info.width, info.height, info.duration, info.has_video, info.has_audio
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rqbit stream did not become probeable"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
     /// Drives a real rqbit server: create+seed a torrent, add its magnet, stream
     /// the bytes back. Skips when rqbit is not available.
     #[test]

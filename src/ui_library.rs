@@ -622,7 +622,29 @@ impl LibraryView {
             .flex()
             .flex_col()
             .p(px(10.0))
-            .child(section_label("Library"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_label("Library"))
+                    .child(
+                        div()
+                            .id("library-close")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_md()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x292931)).text_color(rgb(TEXT)))
+                            .child("Close")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.events.push(LibraryEvent::Close);
+                                cx.notify();
+                            })),
+                    ),
+            );
         for (nav, count) in counts {
             let selected = self.nav == nav;
             panel = panel.child(
