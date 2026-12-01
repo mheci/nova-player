@@ -573,18 +573,19 @@ fn contained(root: &Path, path: &Path) -> bool {
 }
 
 fn is_regular_file(metadata: &fs::Metadata) -> bool {
-    if !metadata.is_file() {
-        return false;
+    #[cfg(not(windows))]
+    {
+        metadata.is_file()
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if !metadata.is_file() {
             return false;
         }
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
-    true
 }
 
 fn classify(name: &str) -> Option<CacheFileKind> {

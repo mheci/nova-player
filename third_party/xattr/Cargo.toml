@@ -1,0 +1,9 @@
+[package]
+name = "xattr"
+version = "0.2.3"
+edition = "2021"
+license = "MIT"
+description = "Minimal xattr shim for zed-async-tar; upstream 0.2.3 no longer builds against current libc"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

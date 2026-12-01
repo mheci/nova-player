@@ -12,10 +12,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::magnet_ui::TorrentFileMeta;
 use crate::runtime;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(windows)]
+const RQBIT_NAME: &str = "rqbit.exe";
+#[cfg(not(windows))]
+const RQBIT_NAME: &str = "rqbit";
 
 pub struct TorrentServer {
     child: Child,
@@ -29,6 +34,14 @@ pub struct TorrentServer {
 pub struct TorrentStream {
     pub url: String,
     pub title: String,
+}
+
+/// Metadata needed to let the user choose files before playback starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentResolved {
+    pub id: u64,
+    pub title: String,
+    pub files: Vec<TorrentFileMeta>,
 }
 
 impl Drop for TorrentServer {
@@ -46,8 +59,7 @@ impl TorrentServer {
 
     fn start_in(dir: &Path, allow_create: bool) -> Result<Self, String> {
         let exe = find_rqbit().ok_or_else(|| {
-            "rqbit.exe was not found. Install it next to nova-player.exe or set NOVA_RQBIT."
-                .to_owned()
+            "rqbit was not found. Install it next to the player or set NOVA_RQBIT.".to_owned()
         })?;
         std::fs::create_dir_all(dir).map_err(|e| format!("create torrent cache: {e}"))?;
         let port = free_port()?;
@@ -109,11 +121,33 @@ impl TorrentServer {
     pub fn add_magnet(&self, magnet: &str) -> Result<TorrentStream, String> {
         add_magnet(self.port, magnet)
     }
+
+    /// Resolve a magnet without starting playback so the user can pick files.
+    pub fn resolve(&self, magnet: &str) -> Result<TorrentResolved, String> {
+        resolve_magnet(self.port, magnet)
+    }
 }
 
 /// Add a magnet to an already running server. Safe to call from a worker thread;
 /// metadata resolution can take a while on a slow swarm.
 pub fn add_magnet(port: u16, magnet: &str) -> Result<TorrentStream, String> {
+    let resolved = resolve_magnet(port, magnet)?;
+    let title = resolved.title.clone();
+    let file = resolved
+        .files
+        .iter()
+        .filter(|file| is_media_name(&file.name))
+        .max_by_key(|file| file.size)
+        .ok_or_else(|| "torrent has no media".to_owned())?;
+    Ok(TorrentStream {
+        url: stream_url(port, resolved.id, file.index),
+        title,
+    })
+}
+
+/// Add a magnet and return every file's metadata. Safe to call from a worker
+/// thread; the caller chooses which stream index to play or queue.
+pub fn resolve_magnet(port: u16, magnet: &str) -> Result<TorrentResolved, String> {
     // Optional peer injection is useful on networks where DHT/trackers are
     // blocked; it also makes the end-to-end test independent of the DHT.
     let peers: Vec<SocketAddr> = std::env::var("NOVA_TORRENT_PEERS")
@@ -121,14 +155,14 @@ pub fn add_magnet(port: u16, magnet: &str) -> Result<TorrentStream, String> {
         .split(',')
         .filter_map(|peer| peer.trim().parse().ok())
         .collect();
-    add_magnet_with_peers(port, magnet, &peers)
+    resolve_with_peers(port, magnet, &peers)
 }
 
-fn add_magnet_with_peers(
+fn resolve_with_peers(
     port: u16,
     magnet: &str,
     peers: &[SocketAddr],
-) -> Result<TorrentStream, String> {
+) -> Result<TorrentResolved, String> {
     let mut path = "/torrents?overwrite=true".to_owned();
     if !peers.is_empty() {
         let list = peers
@@ -141,46 +175,55 @@ fn add_magnet_with_peers(
     let body = request(port, "POST", &path, Some(magnet.as_bytes()))?;
     let json: Value =
         serde_json::from_slice(&body).map_err(|e| format!("torrent metadata: {e}"))?;
+    parse_resolved(&json)
+}
+
+fn parse_resolved(json: &Value) -> Result<TorrentResolved, String> {
     let id = json["id"]
         .as_u64()
         .or_else(|| json["details"]["id"].as_u64())
         .ok_or_else(|| "torrent was not added".to_owned())?;
     let files = json["details"]["files"]
         .as_array()
-        .ok_or_else(|| "torrent has no files".to_owned())?;
-    let (index, name) = pick_media_file(files).ok_or_else(|| "torrent has no media".to_owned())?;
-    let title = json["details"]["name"]
+        .ok_or_else(|| "torrent has no files".to_owned())?
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file["included"].as_bool().unwrap_or(true))
+        .filter_map(|(index, file)| {
+            let name = file["name"].as_str()?;
+            if name.is_empty() {
+                return None;
+            }
+            Some(TorrentFileMeta {
+                index,
+                name: name.to_owned(),
+                size: file["length"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Err("torrent has no files".to_owned());
+    }
+    let raw_title = json["details"]["name"]
         .as_str()
         .or_else(|| json["name"].as_str())
-        .unwrap_or(name)
-        .to_owned();
-    let title = if is_media_name(&title) {
-        Path::new(&title)
+        .unwrap_or("Magnet stream");
+    let title = if is_media_name(raw_title) {
+        Path::new(raw_title)
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .unwrap_or(&title)
+            .unwrap_or(raw_title)
             .to_owned()
     } else {
-        title
+        raw_title.to_owned()
     };
-    Ok(TorrentStream {
-        url: format!("http://127.0.0.1:{port}/torrents/{id}/stream/{index}"),
-        title,
-    })
+    Ok(TorrentResolved { id, title, files })
 }
 
-/// Pick the largest included file with a media extension.
-fn pick_media_file(files: &[Value]) -> Option<(usize, &str)> {
-    let candidates = files.iter().enumerate().filter_map(|(index, file)| {
-        let name = file["name"].as_str()?;
-        if !file["included"].as_bool().unwrap_or(true) || !is_media_name(name) {
-            return None;
-        }
-        Some((index, name, file["length"].as_u64().unwrap_or(0)))
-    });
-    candidates
-        .max_by_key(|(_, _, length)| *length)
-        .map(|(index, name, _)| (index, name))
+/// rqbit streams one selected file at a time; the file index is its position in
+/// the resolved file list.
+pub fn stream_url(port: u16, id: u64, index: usize) -> String {
+    format!("http://127.0.0.1:{port}/torrents/{id}/stream/{index}")
 }
 
 fn is_media_name(name: &str) -> bool {
@@ -209,10 +252,9 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("NOVA_TORRENT_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
-    Ok(base.join("nova-player").join("torrents"))
+    Ok(crate::app_dirs::cache_dir()
+        .join("nova-player")
+        .join("torrents"))
 }
 
 pub fn find_rqbit() -> Option<PathBuf> {
@@ -222,22 +264,22 @@ pub fn find_rqbit() -> Option<PathBuf> {
         }
     }
     let exe = std::env::current_exe().ok()?;
-    if let Some(path) = runtime::bundled_tool(&exe, "rqbit.exe") {
+    if let Some(path) = runtime::bundled_tool(&exe, RQBIT_NAME) {
         return Some(path);
     }
     if let Some(dir) = exe.parent() {
-        let path = dir.join("rqbit.exe");
+        let path = dir.join(RQBIT_NAME);
         if path.is_file() {
             return Some(path);
         }
-        let path = dir.join("vendor").join("rqbit.exe");
+        let path = dir.join("vendor").join(RQBIT_NAME);
         if path.is_file() {
             return Some(path);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            let path = dir.join("rqbit.exe");
+            let path = dir.join(RQBIT_NAME);
             if path.is_file() {
                 return Some(path);
             }
@@ -318,17 +360,42 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn picks_largest_media_file() {
-        let files: Vec<Value> = serde_json::from_str(
-            r#"[
-                {"name":"sample.mkv","length":10,"included":true},
-                {"name":"feature.mp4","length":900,"included":true},
-                {"name":"extras.mp4","length":5000,"included":false},
-                {"name":"readme.txt","length":9999,"included":true}
-            ]"#,
+    fn resolves_every_included_file_for_selection() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "id": 7,
+                "details": {
+                    "name": "Feature.2026.1080p.mkv",
+                    "files": [
+                        {"name":"sample.mkv","length":10,"included":true},
+                        {"name":"feature.mp4","length":900,"included":true},
+                        {"name":"extras.mp4","length":5000,"included":false},
+                        {"name":"readme.txt","length":9999,"included":true}
+                    ]
+                }
+            }"#,
         )
         .unwrap();
-        assert_eq!(pick_media_file(&files), Some((1, "feature.mp4")));
+        let resolved = parse_resolved(&json).unwrap();
+        assert_eq!(resolved.id, 7);
+        assert_eq!(resolved.title, "Feature.2026.1080p");
+        assert_eq!(resolved.files.len(), 3);
+        assert_eq!(
+            resolved
+                .files
+                .iter()
+                .map(|file| (file.index, file.name.as_str(), file.size))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "sample.mkv", 10),
+                (1, "feature.mp4", 900),
+                (3, "readme.txt", 9999),
+            ]
+        );
+        assert_eq!(
+            stream_url(9, 7, 1),
+            "http://127.0.0.1:9/torrents/7/stream/1"
+        );
     }
 
     #[test]
@@ -413,9 +480,12 @@ mod tests {
         let magnet = String::from_utf8(magnet).unwrap();
         let player = TorrentServer::start_in(&dir.join("player"), false).unwrap();
         let peers = [SocketAddr::from(([127, 0, 0, 1], seeder.peer_port))];
-        let stream = add_magnet_with_peers(player.port, magnet.trim(), &peers).unwrap();
-        assert!(stream.url.contains("/stream/0"), "{}", stream.url);
-        let rest = stream.url.trim_start_matches("http://127.0.0.1:");
+        let resolved = resolve_with_peers(player.port, magnet.trim(), &peers).unwrap();
+        assert_eq!(resolved.files.len(), 1);
+        assert_eq!(resolved.files[0].index, 0);
+        let stream = stream_url(player.port, resolved.id, resolved.files[0].index);
+        assert!(stream.contains("/stream/0"), "{stream}");
+        let rest = stream.trim_start_matches("http://127.0.0.1:");
         let (port, path) = rest.split_once('/').unwrap();
         let served = request(port.parse().unwrap(), "GET", &format!("/{path}"), None).unwrap();
         assert_eq!(served, bytes);
