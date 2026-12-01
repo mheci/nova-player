@@ -115,8 +115,6 @@ pub struct Settings {
     #[serde(default = "default_ui_text_scale")]
     pub ui_text_scale: f32,
     pub screenshot_dir: Option<PathBuf>,
-    /// Last normal window outer rect: [x, y, width, height] in physical pixels.
-    pub window_geometry: Option<[i32; 4]>,
     // ---- library
     pub library_enabled: bool,
     /// Configured library roots. Every folder in this list is enabled.
@@ -181,7 +179,6 @@ impl Default for Settings {
             subtitle_scale: 1.0,
             ui_text_scale: 1.0,
             screenshot_dir: None,
-            window_geometry: None,
             library_enabled: true,
             library_folders: Vec::new(),
             mpv: BTreeMap::new(),
@@ -1006,18 +1003,6 @@ mod tests {
             "{names:?}"
         );
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn window_geometry_round_trips_and_defaults_off() {
-        assert_eq!(Settings::default().window_geometry, None);
-        let settings = Settings {
-            window_geometry: Some([2880, 361, 1280, 760]),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&settings).unwrap();
-        let back: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.window_geometry, Some([2880, 361, 1280, 760]));
     }
 
     #[test]
