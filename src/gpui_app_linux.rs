@@ -21,6 +21,7 @@ use gpui::{
 use image::Frame;
 use smallvec::SmallVec;
 
+use crate::ass_layout::RenderTarget;
 use crate::bookmarks::BookmarkStore;
 use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::credentials::CredentialStore;
@@ -37,6 +38,7 @@ use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
 use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
 use crate::mini_player::TransportState;
+use crate::native_subtitle_bridge::NativeSubtitleBridge;
 use crate::nfo_writer::{self, nfo_path_for_media};
 use crate::playback::Playback;
 use crate::playback_session::QueueItem;
@@ -51,6 +53,7 @@ use crate::subtitle_service::{self, Candidate};
 use crate::torrent::{self, TorrentResolved, TorrentServer};
 use crate::track_model::SubtitleChoice;
 use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
+use crate::ui_ass::{AssFrame, AssOverlay};
 use crate::ui_bookmarks::{BookmarksEvent, BookmarksView};
 use crate::ui_collections::{CollectionsEvent, CollectionsView};
 use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
@@ -181,6 +184,8 @@ pub struct LinuxPlayer {
     pip_window: Option<WindowHandle<MiniView>>,
     pip_open: bool,
     subtitles: Option<crate::subs::Subtitles>,
+    native_subtitles: NativeSubtitleBridge,
+    ass_overlay: Entity<AssOverlay>,
     smtc: Option<crate::smtc::Smtc>,
     last_smtc_sync: Instant,
 }
@@ -230,6 +235,7 @@ impl LinuxPlayer {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
         let provider_view = cx.new(|_| ProviderConfigView::new(&provider_config));
+        let ass_overlay = cx.new(|_| AssOverlay::new());
         let magnet_view = cx.new(MagnetView::new);
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
@@ -340,6 +346,8 @@ impl LinuxPlayer {
             pip_window: None,
             pip_open: false,
             subtitles: None,
+            native_subtitles: NativeSubtitleBridge::new(),
+            ass_overlay,
             smtc,
             last_smtc_sync: Instant::now(),
         };
@@ -424,6 +432,7 @@ impl LinuxPlayer {
 
     fn open_media_at(&mut self, path: &Path, title: String, start: Option<f64>, ask: bool) {
         self.close_playback();
+        self.native_subtitles.open_media(path);
         self.resume_prompt = None;
         self.error = None;
         self.notice = None;
@@ -976,6 +985,9 @@ impl LinuxPlayer {
                     self.settings.keyboard_overrides = Settings::export_keyboard_overrides(&keymap);
                     if subtitles_enabled && !self.settings.subtitles {
                         self.subtitles = None;
+                        let generation = self.native_subtitles.generation();
+                        let _ = self.native_subtitles.clear(generation);
+                        self.subtitle_choice = SubtitleChoice::Off;
                     }
                     if let Some(playback) = &mut self.playback {
                         playback.set_volume(self.settings.volume);
@@ -2359,6 +2371,44 @@ impl LinuxPlayer {
         cx.notify();
     }
 
+    fn subtitle_target(&self) -> RenderTarget {
+        let (width, height) = self.video_size.unwrap_or((1280.0, 720.0));
+        RenderTarget {
+            width: f64::from(width.max(1.0)),
+            height: f64::from(height.max(1.0)),
+        }
+    }
+
+    fn ass_frame_rect(&self, window: &Window) -> (f32, f32, f32, f32) {
+        let bounds = window.bounds();
+        let area_w = f32::from(bounds.size.width).max(1.0);
+        let area_h = (f32::from(bounds.size.height) - 38.0 - 48.0).max(1.0);
+        let video = self
+            .video_size
+            .map(|(width, height)| (width as u32, height as u32))
+            .or_else(|| {
+                self.playback
+                    .as_ref()
+                    .map(|playback| (playback.info().width, playback.info().height))
+            })
+            .filter(|(width, height)| *width > 0 && *height > 0);
+        let (x, y, width, height) = match video {
+            Some((video_w, video_h)) => {
+                let scale = (area_w / video_w as f32).min(area_h / video_h as f32);
+                let width = video_w as f32 * scale;
+                let height = video_h as f32 * scale;
+                (
+                    (area_w - width) / 2.0,
+                    (area_h - height) / 2.0,
+                    width,
+                    height,
+                )
+            }
+            None => (0.0, 0.0, area_w, area_h),
+        };
+        (x, y + 38.0, width, height)
+    }
+
     fn subtitle_candidates(&self) -> Vec<Candidate> {
         let source = self
             .playing_source
@@ -2374,6 +2424,9 @@ impl LinuxPlayer {
     fn current_subtitle_choice(&self) -> SubtitleChoice {
         if !matches!(self.subtitle_choice, SubtitleChoice::Off) {
             return self.subtitle_choice.clone();
+        }
+        if let Some(choice) = self.native_subtitles.selected() {
+            return choice.clone();
         }
         if let Some(subs) = &self.subtitles {
             if let Some(candidate) = self
@@ -2433,22 +2486,57 @@ impl LinuxPlayer {
     }
 
     fn apply_subtitle_choice(&mut self, choice: SubtitleChoice, cx: &mut Context<Self>) {
+        let native = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| !playback.is_mpv());
         match choice.clone() {
             SubtitleChoice::Off => {
                 if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
                     mpv.select_subtitle_track(None);
                 }
+                let generation = self.native_subtitles.generation();
+                let _ = self.native_subtitles.clear(generation);
                 self.subtitles = None;
             }
             SubtitleChoice::Embedded(index) => {
-                if !self.playback.as_ref().is_some_and(Playback::is_mpv) {
-                    self.notice = Some("Embedded subtitles need the mpv backend.".into());
-                    return;
+                if native {
+                    let generation = self.native_subtitles.generation();
+                    let style = self.settings.subtitle_style.clone();
+                    let position = self.settings.subtitle_position.clone();
+                    let target = self.subtitle_target();
+                    let mut asset = None;
+                    let mut failure = None;
+                    if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                        match engine.select_subtitle_track(TrackSelection::Stream(index)) {
+                            Ok(()) => asset = engine.subtitle_asset_path().map(Path::to_path_buf),
+                            Err(error) => failure = Some(error.message.to_string()),
+                        }
+                    }
+                    if let Some(message) = failure {
+                        let _ = self.native_subtitles.clear(generation);
+                        self.notice = Some(message.into());
+                        return;
+                    }
+                    if let Err(error) = self.native_subtitles.select_track(
+                        generation,
+                        &choice,
+                        asset.as_deref(),
+                        &style,
+                        &position,
+                        target,
+                    ) {
+                        let _ = self.native_subtitles.clear(generation);
+                        self.notice = Some(error.to_string().into());
+                        return;
+                    }
+                    self.subtitles = None;
+                } else {
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.select_subtitle_track(Some(i64::from(index)));
+                    }
+                    self.subtitles = None;
                 }
-                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                    mpv.select_subtitle_track(Some(i64::from(index)));
-                }
-                self.subtitles = None;
             }
             SubtitleChoice::External(id) => {
                 let Some(candidate) = self
@@ -2459,17 +2547,49 @@ impl LinuxPlayer {
                     self.notice = Some("External subtitle is no longer available.".into());
                     return;
                 };
-                match crate::subs::load(&candidate.path) {
-                    Ok(subtitles) => {
-                        self.subtitles = Some(subtitles);
-                        // The host draws external cues; mpv must not draw them too.
-                        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                            mpv.select_subtitle_track(None);
-                        }
-                    }
-                    Err(error) => {
-                        self.error = Some(error.into());
+                let ass_sidecar = candidate
+                    .path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("ass")
+                            || extension.eq_ignore_ascii_case("ssa")
+                    });
+                if native || ass_sidecar {
+                    let generation = self.native_subtitles.generation();
+                    let style = self.settings.subtitle_style.clone();
+                    let position = self.settings.subtitle_position.clone();
+                    let target = self.subtitle_target();
+                    if let Err(error) = self.native_subtitles.select_track(
+                        generation,
+                        &choice,
+                        Some(&candidate.path),
+                        &style,
+                        &position,
+                        target,
+                    ) {
+                        let _ = self.native_subtitles.clear(generation);
+                        self.error = Some(error.to_string().into());
                         return;
+                    }
+                    self.subtitles = None;
+                    // The ASS overlay paints this track; mpv must not draw it too.
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.select_subtitle_track(None);
+                    }
+                } else {
+                    match crate::subs::load(&candidate.path) {
+                        Ok(subtitles) => {
+                            self.subtitles = Some(subtitles);
+                            // The host draws external cues; mpv must not draw them too.
+                            if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                                mpv.select_subtitle_track(None);
+                            }
+                        }
+                        Err(error) => {
+                            self.error = Some(error.into());
+                            return;
+                        }
                     }
                 }
             }
@@ -3721,6 +3841,35 @@ impl Render for LinuxPlayer {
         } else {
             None
         };
+        let (ass_x, ass_y, ass_w, ass_h) = self.ass_frame_rect(window);
+        let ass_time = self.playback.as_ref().map_or(0.0, Playback::position);
+        let native = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| !playback.is_mpv());
+        let native_frame = if self.settings.subtitles && native && self.native_subtitles.is_loaded()
+        {
+            let target = RenderTarget {
+                width: f64::from(ass_w.max(1.0)),
+                height: f64::from(ass_h.max(1.0)),
+            };
+            let generation = self.native_subtitles.generation();
+            Some(self.native_subtitles.frame(generation, ass_time, target))
+        } else {
+            None
+        };
+        let ass_rect = AssFrame {
+            x: ass_x,
+            y: ass_y,
+            width: ass_w,
+            height: ass_h,
+            time: ass_time,
+        };
+        let ass = self.ass_overlay.clone();
+        match native_frame {
+            Some(frame) => ass.update(cx, |view, cx| view.set_plan(Some(frame.plan), ass_rect, cx)),
+            None => ass.update(cx, |view, cx| view.set_plan(None, ass_rect, cx)),
+        }
         div()
             .relative()
             .flex()
@@ -3733,7 +3882,15 @@ impl Render for LinuxPlayer {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
             .child(self.top_bar(cx))
-            .child(div().flex_1().relative().child(self.video_element()))
+            .child(
+                div()
+                    .flex_1()
+                    .relative()
+                    .overflow_hidden()
+                    .child(self.video_element()),
+            )
+            // ASS text sits above the video but below every panel.
+            .child(self.ass_overlay.clone())
             .when_some(cue, |this, cue| {
                 this.child(
                     div()
