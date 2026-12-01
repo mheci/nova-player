@@ -907,6 +907,21 @@ fn valid_stem(input: &str) -> Result<String, GalleryError> {
     Ok(stem.to_owned())
 }
 
+/// Move planned screenshots into their trash directory without replacing a
+/// file that appeared between planning and execution.
+pub fn execute_delete(plan: &DeletePlan) -> Result<(), String> {
+    std::fs::create_dir_all(&plan.trash)
+        .map_err(|error| format!("Could not create screenshot trash: {error}"))?;
+    for move_plan in &plan.moves {
+        if move_plan.to.exists() {
+            return Err("A file with that name is already in the trash".into());
+        }
+        std::fs::rename(&move_plan.from, &move_plan.to)
+            .map_err(|error| format!("Could not move screenshot to trash: {error}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

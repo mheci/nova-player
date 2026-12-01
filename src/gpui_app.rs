@@ -37,11 +37,10 @@ use crate::library_worker::{
 use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
 use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
-use crate::metadata_edit::NfoWritePlan;
 use crate::mini_player::{MiniAction, MiniMode, MiniPlayer, RestoreSnapshot, TrayMenuItem};
 use crate::mpv::{MpvChapter, MpvTrack};
 use crate::native_subtitle_bridge::NativeSubtitleBridge;
-use crate::nfo_writer::{self, nfo_path_for_media, NfoMetadata, NfoRating};
+use crate::nfo_writer::{self, nfo_path_for_media};
 use crate::osd::{self, OsdKind};
 use crate::playback::{self, Playback, Resolved};
 use crate::playback_errors::{self, RecoveryAction};
@@ -49,7 +48,7 @@ use crate::playback_session::{QueueItem, RepeatMode};
 use crate::player;
 use crate::playlist_io::{self, M3uEntry};
 use crate::provider_config::{self, KeyPresence, Provider, ProviderConfig, TestErrorKind};
-use crate::screenshot_gallery::{self, DeletePlan, ScanLimits};
+use crate::screenshot_gallery::{self, ScanLimits};
 use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
 use crate::settings_writer::{SettingsWriter, WriteKind, WriterEvent};
@@ -308,64 +307,6 @@ fn preview_counts(preview: &smart_playlists::Preview) -> PreviewCounts {
         matched: preview.matched,
         returned: preview.returned,
     }
-}
-
-/// Translate the sanitised editor plan into the sidecar model. Kept pure so the
-/// field mapping can be checked without touching the filesystem.
-fn nfo_metadata_for_plan(
-    plan: &NfoWritePlan,
-    kind: MediaKind,
-    base: &LocalMetadata,
-) -> NfoMetadata {
-    let mut nfo = NfoMetadata {
-        kind,
-        show_title: base.show_title.clone(),
-        season: base.season,
-        episode: base.episode,
-        ids: plan.provider_ids.iter().map(|id| id.id.clone()).collect(),
-        uniqueids: plan
-            .provider_ids
-            .iter()
-            .map(|id| (id.provider.as_str().to_owned(), id.id.clone()))
-            .collect(),
-        ..NfoMetadata::default()
-    };
-    for field in &plan.fields {
-        match field.name {
-            "title" => nfo.title = Some(field.value.clone()),
-            "originaltitle" => nfo.original_title = Some(field.value.clone()),
-            "sorttitle" => nfo.title = Some(field.value.clone()),
-            "showtitle" => nfo.show_title = Some(field.value.clone()),
-            "plot" => nfo.plot = Some(field.value.clone()),
-            "tagline" => nfo.outline = Some(field.value.clone()),
-            "premiered" => nfo.premiered = Some(field.value.clone()),
-            "year" => nfo.year = field.value.parse().ok(),
-            "genre" => nfo.genres.push(field.value.clone()),
-            "studio" => nfo.studio = Some(field.value.clone()),
-            "runtime" => nfo.runtime_secs = field.value.parse::<u64>().ok().map(|mins| mins * 60),
-            "rating" => {
-                if let Ok(value) = field.value.parse::<f64>() {
-                    nfo.ratings.push(NfoRating {
-                        name: None,
-                        value,
-                        max: Some(10.0),
-                        default: true,
-                    });
-                }
-            }
-            "season" => nfo.season = field.value.parse().ok(),
-            "episode" => nfo.episode = field.value.parse().ok(),
-            _ => {}
-        }
-    }
-    for art in &plan.artwork {
-        match art.kind {
-            crate::metadata_edit::ArtworkKind::Poster => nfo.posters.push(art.reference.clone()),
-            crate::metadata_edit::ArtworkKind::Fanart => nfo.fanart.push(art.reference.clone()),
-            crate::metadata_edit::ArtworkKind::Thumb => nfo.thumbnails.push(art.reference.clone()),
-        }
-    }
-    nfo
 }
 
 /// Shared scrim + panel frame for the host-driven UI views. Views own their
@@ -1960,6 +1901,8 @@ impl GpuiPlayer {
             .video_size
             .map(|(width, height)| (width as u32, height as u32))
             .unwrap_or((info.width, info.height));
+        // MpvAdjustments rejects sizes below 2; audio-only streams report 0x0.
+        let (width, height) = (width.max(2), height.max(2));
         let delay = self
             .playback
             .as_ref()
@@ -2018,7 +1961,7 @@ impl GpuiPlayer {
                         }
                     }
                     ScreenshotPlan::Delete(plan) => {
-                        if let Err(error) = execute_delete(&plan) {
+                        if let Err(error) = screenshot_gallery::execute_delete(&plan) {
                             self.error = Some(error.into());
                         }
                         self.feed_media_tools(cx);
@@ -3198,7 +3141,7 @@ impl GpuiPlayer {
                     let kind = library::local_item(&path)
                         .map(|item| item.kind)
                         .unwrap_or(MediaKind::Movie);
-                    let nfo = nfo_metadata_for_plan(&plan.nfo, kind, &plan.metadata);
+                    let nfo = nfo_writer::from_plan(&plan.nfo, kind, &plan.metadata);
                     let result = nfo_path_for_media(&path)
                         .and_then(|sidecar| nfo_writer::write_nfo(&sidecar, &nfo, true));
                     match result {
@@ -7096,21 +7039,6 @@ fn open_external(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
         .map_err(|error| format!("Could not open: {error}"))
 }
 
-/// Move planned screenshots into their trash directory without replacing a
-/// file that appeared between planning and execution.
-fn execute_delete(plan: &DeletePlan) -> Result<(), String> {
-    std::fs::create_dir_all(&plan.trash)
-        .map_err(|error| format!("Could not create screenshot trash: {error}"))?;
-    for move_plan in &plan.moves {
-        if move_plan.to.exists() {
-            return Err("A file with that name is already in the trash".into());
-        }
-        std::fs::rename(&move_plan.from, &move_plan.to)
-            .map_err(|error| format!("Could not move screenshot to trash: {error}"))?;
-    }
-    Ok(())
-}
-
 fn reorder_queue<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
     if from >= items.len() || to >= items.len() || from == to {
         return false;
@@ -8337,44 +8265,6 @@ mod shell_tests {
             .any(|p| p.to_string_lossy() == "https://example.test/stream.m3u8"));
 
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn nfo_plan_maps_sanitised_fields_and_artwork() {
-        use crate::metadata_edit::{ArtworkKind, NfoArtwork, NfoField};
-        let plan = NfoWritePlan {
-            fields: vec![
-                NfoField {
-                    name: "title",
-                    value: "A Title".into(),
-                },
-                NfoField {
-                    name: "runtime",
-                    value: "125".into(),
-                },
-                NfoField {
-                    name: "rating",
-                    value: "7.5".into(),
-                },
-            ],
-            artwork: vec![NfoArtwork {
-                kind: ArtworkKind::Poster,
-                reference: "poster.jpg".into(),
-            }],
-            provider_ids: Vec::new(),
-        };
-        let base = LocalMetadata {
-            show_title: Some("Show".into()),
-            season: Some(1),
-            ..LocalMetadata::default()
-        };
-        let nfo = nfo_metadata_for_plan(&plan, MediaKind::Episode, &base);
-        assert_eq!(nfo.kind, MediaKind::Episode);
-        assert_eq!(nfo.title.as_deref(), Some("A Title"));
-        assert_eq!(nfo.runtime_secs, Some(125 * 60));
-        assert_eq!(nfo.ratings.len(), 1);
-        assert_eq!(nfo.posters, ["poster.jpg"]);
-        assert_eq!(nfo.season, Some(1));
     }
 
     #[test]

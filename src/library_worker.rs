@@ -125,10 +125,9 @@ pub struct LibraryEntry {
 
 /// ADR 0007 location of the single-owner library database.
 pub fn db_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("nova-player").join("library.sqlite3")
+    crate::app_dirs::data_dir()
+        .join("nova-player")
+        .join("library.sqlite3")
 }
 
 /// Owns the indexer thread. Dropping it requests shutdown, waits briefly, then

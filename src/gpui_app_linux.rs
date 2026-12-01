@@ -5,6 +5,7 @@
 //! (fractional scale, viewporter, xdg-decoration and activation) and MPRIS for
 //! desktop media controls.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -21,19 +22,35 @@ use image::Frame;
 use smallvec::SmallVec;
 
 use crate::engine::VideoFrame;
+use crate::library::{self, LocalMetadata, MediaKind};
+use crate::library_ui::BrowserItem;
+use crate::library_worker::{
+    self, Command as LibraryCommand, Event as LibraryWorkerEvent, LibraryEntry, LibraryWorker,
+};
 use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
+use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
 use crate::mini_player::TransportState;
+use crate::nfo_writer::{self, nfo_path_for_media};
 use crate::playback::Playback;
 use crate::playback_session::QueueItem;
 use crate::probe;
+use crate::screenshot_gallery::{self, ScanLimits};
 use crate::settings::Settings;
+use crate::settings_ui::PathKind;
 use crate::torrent::{self, TorrentResolved, TorrentServer};
+use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_magnet::{MagnetEvent, MagnetPhase, MagnetView};
+use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
+use crate::ui_metadata_edit::{MetadataEditEvent, MetadataEditView};
 use crate::ui_mini::{MiniEvent, MiniView};
 use crate::ui_open_dialog::{OpenDialogEvent, OpenDialogView, ValidationRequest};
 use crate::ui_pip::PipVideo;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
+use crate::ui_settings::{SettingsEvent, SettingsView};
+use crate::ui_smb_browser::{SmbBrowserEvent, SmbBrowserView};
+use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
+use crate::video_adjust::MpvAdjustments;
 use crate::window_state::{DisplayState, Rect, WindowState};
 
 const SURFACE: u32 = 0x151518;
@@ -75,6 +92,24 @@ pub struct LinuxPlayer {
     last_title: String,
     open_dialog_view: Entity<OpenDialogView>,
     show_open_dialog: bool,
+    settings_view: Entity<SettingsView>,
+    show_settings: bool,
+    library_view: Entity<LibraryView>,
+    show_library: bool,
+    library_worker: Option<LibraryWorker>,
+    library_scans_pending: usize,
+    library_watched: BTreeMap<PathBuf, bool>,
+    library_hidden: BTreeSet<PathBuf>,
+    metadata_view: Entity<MetadataEditView>,
+    metadata_path: Option<PathBuf>,
+    metadata_revision: u64,
+    show_metadata: bool,
+    media_tools: Entity<MediaToolsView>,
+    show_media_tools: bool,
+    smb_browser_view: Entity<SmbBrowserView>,
+    show_smb_browser: bool,
+    upnp_browser_view: Entity<UpnpBrowserView>,
+    show_upnp_browser: bool,
     magnet_view: Entity<MagnetView>,
     magnet_session: MagnetSession,
     magnet_fetch: Option<MagnetId>,
@@ -104,6 +139,13 @@ impl Focusable for LinuxPlayer {
 impl LinuxPlayer {
     pub fn new(cx: &mut Context<Self>, settings: Settings, window_state: WindowState) -> Self {
         let open_dialog_view = cx.new(|_| OpenDialogView::new());
+        let keymap = settings.keymap();
+        let settings_view = cx.new(|_| SettingsView::new(&settings, &keymap));
+        let library_view = cx.new(|_| LibraryView::new(settings.library_folders.clone()));
+        let metadata_view = cx.new(|_| MetadataEditView::new(LocalMetadata::default(), 0));
+        let media_tools = cx.new(MediaToolsView::new);
+        let smb_browser_view = cx.new(|_| SmbBrowserView::new());
+        let upnp_browser_view = cx.new(|_| UpnpBrowserView::new());
         let magnet_view = cx.new(MagnetView::new);
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
@@ -152,6 +194,24 @@ impl LinuxPlayer {
             last_title: String::new(),
             open_dialog_view,
             show_open_dialog: false,
+            settings_view,
+            show_settings: false,
+            library_view,
+            show_library: false,
+            library_worker: None,
+            library_scans_pending: 0,
+            library_watched: BTreeMap::new(),
+            library_hidden: BTreeSet::new(),
+            metadata_view,
+            metadata_path: None,
+            metadata_revision: 0,
+            show_metadata: false,
+            media_tools,
+            show_media_tools: false,
+            smb_browser_view,
+            show_smb_browser: false,
+            upnp_browser_view,
+            show_upnp_browser: false,
             magnet_view,
             magnet_session: MagnetSession::new(MagnetConfig::default()),
             magnet_fetch: None,
@@ -476,9 +536,8 @@ impl LinuxPlayer {
     }
 
     fn open_source_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
         self.show_open_dialog = true;
-        self.show_queue = false;
-        self.show_magnet = false;
         cx.notify();
     }
 
@@ -517,6 +576,7 @@ impl LinuxPlayer {
             return;
         }
         self.cancel_pending_opens();
+        self.close_overlays();
         self.remember_current();
         self.playlist = vec![PathBuf::from(&magnet)];
         self.playlist_index = 0;
@@ -716,11 +776,11 @@ impl LinuxPlayer {
     }
 
     fn toggle_queue(&mut self, cx: &mut Context<Self>) {
-        self.show_queue = !self.show_queue;
-        if self.show_queue {
+        let show = !self.show_queue;
+        self.close_overlays();
+        self.show_queue = show;
+        if show {
             self.feed_queue(cx);
-            self.show_open_dialog = false;
-            self.show_magnet = false;
         }
         cx.notify();
     }
@@ -750,6 +810,650 @@ impl LinuxPlayer {
                 }
                 PlaylistEvent::Close => self.show_queue = false,
                 _ => {}
+            }
+        }
+    }
+
+    fn close_overlays(&mut self) {
+        self.show_open_dialog = false;
+        self.show_magnet = false;
+        self.show_queue = false;
+        self.show_settings = false;
+        self.show_library = false;
+        self.show_metadata = false;
+        self.show_media_tools = false;
+        self.show_smb_browser = false;
+        self.show_upnp_browser = false;
+    }
+
+    // ---- settings panel ------------------------------------------------------
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        let keymap = self.settings.keymap();
+        self.settings_view.update(cx, |view, cx| {
+            view.set_keymap(&keymap);
+            cx.notify();
+        });
+        self.show_settings = true;
+        cx.notify();
+    }
+
+    fn drain_settings_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.settings_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SettingsEvent::Apply(settings, keymap) => {
+                    let subtitles_enabled = self.settings.subtitles;
+                    self.settings = settings;
+                    self.settings.keyboard_overrides = Settings::export_keyboard_overrides(&keymap);
+                    if subtitles_enabled && !self.settings.subtitles {
+                        self.subtitles = None;
+                    }
+                    if let Some(playback) = &mut self.playback {
+                        playback.set_volume(self.settings.volume);
+                        playback.set_muted(self.settings.muted);
+                    }
+                    self.library_view.update(cx, |view, cx| {
+                        view.set_sources(self.settings.library_folders.clone());
+                        cx.notify();
+                    });
+                    self.settings.save();
+                    self.settings_view
+                        .update(cx, |view, _| view.set_keymap(&keymap));
+                    self.notice = Some("Settings applied".into());
+                }
+                SettingsEvent::Reset => {
+                    let defaults = Settings::default();
+                    self.settings = defaults.clone();
+                    self.settings.save();
+                    self.settings_view =
+                        cx.new(|_| SettingsView::new(&defaults, &defaults.keymap()));
+                    self.notice = Some("Settings reset to defaults".into());
+                }
+                SettingsEvent::Close => self.show_settings = false,
+                SettingsEvent::ConfigureCredential(_) | SettingsEvent::ClearCredential(_) => {
+                    self.notice = Some("Credential editing is not connected in this view.".into());
+                }
+                SettingsEvent::OpenPath { id, kind } => {
+                    let picked = match kind {
+                        PathKind::File | PathKind::Any => {
+                            crate::file_dialogs::open_file("Choose a file", &[])
+                        }
+                        PathKind::Dir => crate::file_dialogs::open_folder("Choose a folder"),
+                    };
+                    if let Some(path) = picked {
+                        let text = path.to_string_lossy().into_owned();
+                        self.settings_view.update(cx, |view, cx| {
+                            view.set_row_path(&id, &text);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- library -------------------------------------------------------------
+
+    fn open_library(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.show_library = true;
+        self.library_view.update(cx, |view, cx| {
+            view.set_sources(self.settings.library_folders.clone());
+            cx.notify();
+        });
+        if self.library_worker.is_none() {
+            self.start_library(cx);
+        }
+        cx.notify();
+    }
+
+    fn start_library(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.library_enabled {
+            self.library_view.update(cx, |view, _| {
+                view.set_error(Some("Library is disabled in settings.".into()));
+            });
+            return;
+        }
+        let worker = match LibraryWorker::spawn(library_worker::db_path(), &self.settings) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.library_view.update(cx, |view, _| {
+                    view.set_error(Some(format!("Could not start library worker: {error}")));
+                });
+                return;
+            }
+        };
+        self.library_worker = Some(worker);
+        if !self.send_library_command(LibraryCommand::Load, cx) {
+            return;
+        }
+        for path in self.settings.library_folders.clone() {
+            self.scan_library_path(path, cx);
+        }
+    }
+
+    fn send_library_command(&mut self, command: LibraryCommand, cx: &mut Context<Self>) -> bool {
+        let result = self
+            .library_worker
+            .as_ref()
+            .map(|worker| worker.send(command));
+        match result {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                let message = match error {
+                    std::sync::mpsc::TrySendError::Full(_) => "Library command queue is full.",
+                    std::sync::mpsc::TrySendError::Disconnected(_) => "Library worker stopped.",
+                };
+                self.library_view.update(cx, |view, _| {
+                    view.set_error(Some(message.into()));
+                });
+                false
+            }
+            None => {
+                self.library_view.update(cx, |view, _| {
+                    view.set_error(Some("Library worker is not running.".into()));
+                });
+                false
+            }
+        }
+    }
+
+    fn scan_library_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.send_library_command(LibraryCommand::Scan(path), cx) {
+            self.library_scans_pending = self.library_scans_pending.saturating_add(1);
+            self.library_view.update(cx, |view, _| {
+                view.set_error(None);
+                view.set_loading(true);
+            });
+        }
+    }
+
+    fn poll_library(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let event = match self.library_worker.as_ref().map(|worker| worker.try_recv()) {
+                Some(Ok(event)) => event,
+                Some(Err(TryRecvError::Empty)) | None => return,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.library_worker = None;
+                    self.library_view.update(cx, |view, _| {
+                        view.set_loading(false);
+                        view.set_error(Some("Library worker stopped.".into()));
+                    });
+                    return;
+                }
+            };
+            self.apply_library_worker_event(event, cx);
+        }
+    }
+
+    fn library_browser_item(&self, entry: &LibraryEntry) -> BrowserItem {
+        let watched = self
+            .library_watched
+            .get(&entry.item.path)
+            .copied()
+            .unwrap_or(entry.watched);
+        BrowserItem::new(entry.item.clone(), watched, entry.last_played_at)
+    }
+
+    fn apply_library_worker_event(&mut self, event: LibraryWorkerEvent, cx: &mut Context<Self>) {
+        match event {
+            LibraryWorkerEvent::Started => self.library_view.update(cx, |view, _| {
+                view.set_error(None);
+                view.set_loading(true);
+            }),
+            LibraryWorkerEvent::Progress { found, indexed } => {
+                self.library_view.update(cx, |view, _| {
+                    view.set_progress(Some((indexed, found)));
+                })
+            }
+            LibraryWorkerEvent::ItemIndexed { entry } => {
+                let entry = *entry;
+                self.library_watched
+                    .entry(entry.item.path.clone())
+                    .or_insert(entry.watched);
+                if self.library_hidden.contains(&entry.item.path) {
+                    return;
+                }
+                let poster = entry.poster.clone();
+                let item = self.library_browser_item(&entry);
+                self.library_view.update(cx, |view, _| {
+                    view.set_error(None);
+                    view.upsert_item(item, poster);
+                });
+            }
+            LibraryWorkerEvent::Snapshot(entries) => {
+                for entry in &entries {
+                    self.library_watched
+                        .entry(entry.item.path.clone())
+                        .or_insert(entry.watched);
+                }
+                let mut artwork = BTreeMap::new();
+                let items: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| !self.library_hidden.contains(&entry.item.path))
+                    .map(|entry| {
+                        if let Some(poster) = &entry.poster {
+                            artwork.insert(entry.item.path.clone(), poster.clone());
+                        }
+                        self.library_browser_item(entry)
+                    })
+                    .collect();
+                self.library_scans_pending = 0;
+                self.library_view.update(cx, |view, _| {
+                    view.set_items(items);
+                    view.set_artwork(artwork);
+                    view.set_progress(None);
+                    view.set_loading(false);
+                    view.set_error(None);
+                });
+            }
+            LibraryWorkerEvent::Finished { stats } => {
+                self.library_scans_pending = 0;
+                self.library_view.update(cx, |view, _| {
+                    view.set_progress(None);
+                    view.set_loading(false);
+                });
+                if stats.found == 0 {
+                    self.notice = Some("Library folder has no media files.".into());
+                }
+            }
+            LibraryWorkerEvent::Failed { message } => {
+                self.library_scans_pending = 0;
+                self.library_view.update(cx, |view, _| {
+                    view.set_loading(false);
+                    view.set_error(Some(message.clone()));
+                });
+            }
+            LibraryWorkerEvent::Cancelled => {
+                self.library_scans_pending = 0;
+                self.library_view.update(cx, |view, _| {
+                    view.set_loading(false);
+                    view.set_progress(None);
+                });
+                self.notice = Some("Library scan cancelled".into());
+            }
+            LibraryWorkerEvent::ItemEnriched { .. }
+            | LibraryWorkerEvent::EnrichProgress { .. }
+            | LibraryWorkerEvent::EnrichFinished { .. } => {}
+        }
+        cx.notify();
+    }
+
+    fn drain_library_view_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.library_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                LibraryEvent::Play(paths) => {
+                    if !paths.is_empty() {
+                        self.start_queue(paths);
+                        self.show_library = false;
+                    }
+                }
+                LibraryEvent::Scan(path) => self.scan_library_path(path, cx),
+                LibraryEvent::ScanAll => {
+                    for path in self.settings.library_folders.clone() {
+                        self.scan_library_path(path, cx);
+                    }
+                }
+                LibraryEvent::CancelScan => {
+                    if self.send_library_command(LibraryCommand::Cancel, cx) {
+                        self.library_scans_pending = 0;
+                        self.library_view.update(cx, |view, _| {
+                            view.set_loading(false);
+                            view.set_progress(None);
+                        });
+                        self.notice = Some("Library scan cancelled".into());
+                    }
+                }
+                LibraryEvent::ToggleWatched(paths) => {
+                    let watched = self
+                        .library_view
+                        .update(cx, |view, _| view.next_watched_state(&paths));
+                    for path in &paths {
+                        self.library_watched.insert(path.clone(), watched);
+                    }
+                    self.library_view
+                        .update(cx, |view, _| view.set_watched(&paths, watched));
+                    self.notice = Some("Watch state changed for this session only.".into());
+                }
+                LibraryEvent::RefreshMetadata(paths) => {
+                    self.open_metadata_editor(paths.into_iter().next(), cx)
+                }
+                LibraryEvent::Match(_) => {
+                    self.notice = Some("Metadata matching is not connected in this build.".into());
+                }
+                LibraryEvent::Reveal(path) => {
+                    let parent = path.parent().unwrap_or(Path::new("/"));
+                    if let Err(error) = open_external(parent) {
+                        self.notice = Some(error.into());
+                    }
+                }
+                LibraryEvent::Remove(paths) => {
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    self.library_hidden.extend(paths.iter().cloned());
+                    self.library_view
+                        .update(cx, |view, _| view.remove_paths(&paths));
+                    self.notice =
+                        Some("Hidden from the library view; files were not deleted.".into());
+                }
+                LibraryEvent::Close => self.show_library = false,
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- metadata editor -----------------------------------------------------
+
+    fn open_metadata_editor(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(path) = path.or_else(|| self.selected_library_path(cx)).or_else(|| {
+            self.playing_source
+                .clone()
+                .or_else(|| self.playlist.get(self.playlist_index).cloned())
+        }) else {
+            self.notice = Some("Select a library item to edit its metadata.".into());
+            return;
+        };
+        let item = match library::local_item(&path) {
+            Ok(item) => item,
+            Err(error) => {
+                self.error = Some(error.into());
+                return;
+            }
+        };
+        self.close_overlays();
+        self.metadata_path = Some(path);
+        self.metadata_revision = 0;
+        self.metadata_view.update(cx, |view, cx| {
+            view.set_metadata(item.metadata, 0);
+            view.set_candidates(Vec::new());
+            cx.notify();
+        });
+        self.show_metadata = true;
+        cx.notify();
+    }
+
+    fn selected_library_path(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        let view = self.library_view.read(cx);
+        view.cursor()
+            .and_then(|index| view.visible_rows().get(index))
+            .and_then(|row| row.primary_path.clone())
+    }
+
+    fn drain_metadata_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.metadata_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MetadataEditEvent::Save(plan) => {
+                    if plan.revision != self.metadata_revision {
+                        self.notice = Some("Metadata changed elsewhere; reopen the editor.".into());
+                        continue;
+                    }
+                    let Some(path) = self.metadata_path.clone() else {
+                        continue;
+                    };
+                    let kind = library::local_item(&path)
+                        .map(|item| item.kind)
+                        .unwrap_or(MediaKind::Movie);
+                    let nfo = nfo_writer::from_plan(&plan.nfo, kind, &plan.metadata);
+                    let result = nfo_path_for_media(&path)
+                        .and_then(|sidecar| nfo_writer::write_nfo(&sidecar, &nfo, true));
+                    match result {
+                        Ok(()) => {
+                            self.metadata_revision += 1;
+                            self.metadata_view.update(cx, |view, cx| {
+                                view.set_metadata(plan.metadata.clone(), self.metadata_revision);
+                                cx.notify();
+                            });
+                            if let Ok(item) = library::local_item(&path) {
+                                let watched =
+                                    self.library_watched.get(&path).copied().unwrap_or(false);
+                                self.library_view.update(cx, |view, _| {
+                                    view.upsert_item(BrowserItem::new(item, watched, None), None);
+                                });
+                            }
+                            self.notice = Some("Metadata saved to its NFO sidecar".into());
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                MetadataEditEvent::SearchMatch(_) => {
+                    self.notice = Some("Provider matching is not connected in this view.".into());
+                }
+                MetadataEditEvent::OpenArtwork(kind) => {
+                    let Some(folder) = self
+                        .metadata_path
+                        .as_ref()
+                        .and_then(|path| path.parent())
+                        .map(PathBuf::from)
+                    else {
+                        self.error = Some("Artwork needs a media folder.".into());
+                        continue;
+                    };
+                    let Some(picked) = crate::file_dialogs::open_file(
+                        "Choose artwork",
+                        &[("Images", &["jpg", "jpeg", "png", "webp"])],
+                    ) else {
+                        continue;
+                    };
+                    let ext = picked
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.to_ascii_lowercase())
+                        .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+                        .unwrap_or_else(|| "jpg".to_owned());
+                    let mut filename = format!("{}.{}", kind.as_str(), ext);
+                    let mut destination = folder.join(&filename);
+                    let mut suffix = 1;
+                    while destination.exists() {
+                        filename = format!("{}-{suffix}.{}", kind.as_str(), ext);
+                        destination = folder.join(&filename);
+                        suffix += 1;
+                    }
+                    if picked != destination {
+                        if let Err(error) = std::fs::copy(&picked, &destination) {
+                            self.error = Some(format!("Artwork copy failed: {error}").into());
+                            continue;
+                        }
+                    }
+                    self.metadata_view.update(cx, |view, cx| {
+                        view.set_artwork_reference(kind, &filename);
+                        cx.notify();
+                    });
+                }
+                MetadataEditEvent::Close => self.show_metadata = false,
+                MetadataEditEvent::Revert
+                | MetadataEditEvent::Undo
+                | MetadataEditEvent::Redo
+                | MetadataEditEvent::SelectMatch(_)
+                | MetadataEditEvent::ClearMatch => {}
+            }
+        }
+    }
+
+    // ---- media tools ---------------------------------------------------------
+
+    fn open_media_tools(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.feed_media_tools(cx);
+        self.show_media_tools = true;
+        cx.notify();
+    }
+
+    fn screenshot_root(&self) -> PathBuf {
+        self.settings.screenshot_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Pictures")
+        })
+    }
+
+    fn feed_media_tools(&mut self, cx: &mut Context<Self>) {
+        let info = self
+            .playback
+            .as_ref()
+            .map(Playback::info)
+            .cloned()
+            .unwrap_or_default();
+        let container = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| mpv.media_info().container.clone())
+            .filter(|container| !container.is_empty());
+        let source = self
+            .playing_source
+            .clone()
+            .or_else(|| self.playlist.get(self.playlist_index).cloned());
+        let details = MediaDetails {
+            container,
+            ..MediaDetails::default()
+        };
+        let (width, height) = self
+            .video_size
+            .map(|(width, height)| (width as u32, height as u32))
+            .unwrap_or((info.width, info.height));
+        let delay = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| mpv.sub_delay())
+            .unwrap_or(0.0);
+        let root = self.screenshot_root();
+        let screenshots =
+            screenshot_gallery::scan(&root, ScanLimits::default()).unwrap_or_default();
+        let width = width.max(2);
+        let height = height.max(2);
+        self.media_tools.update(cx, |view, cx| {
+            view.set_media_info(&info, source.as_deref(), &details);
+            view.set_adjustments(Some(MpvAdjustments::new(width, height)));
+            view.set_subtitle_delay(delay);
+            view.set_gallery_root(&root);
+            view.set_screenshots(screenshots);
+            cx.notify();
+        });
+    }
+
+    fn drain_media_tools_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.media_tools.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MediaToolsEvent::ApplyAdjustments(options) => {
+                    for (name, value) in options {
+                        self.settings.mpv.insert(name, value);
+                    }
+                    self.settings.save();
+                    self.notice = Some("Video adjustments will apply on the next open.".into());
+                }
+                MediaToolsEvent::ApplySubtitleStyle(style) => {
+                    style.apply_to_mpv(&mut self.settings.mpv);
+                    self.settings.save();
+                    self.notice = Some("Subtitle style will apply on the next open.".into());
+                }
+                MediaToolsEvent::SetSubtitleDelay(delay) => {
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.set_sub_delay(delay);
+                    }
+                }
+                MediaToolsEvent::ApplyAudio(audio) => {
+                    audio.apply_to_mpv(&mut self.settings.mpv);
+                    self.settings.save();
+                    self.notice = Some("Audio processing will apply on the next open.".into());
+                }
+                MediaToolsEvent::ScreenshotAction(plan) => match plan {
+                    ScreenshotPlan::Open(plan) => {
+                        if let Err(error) = open_external(&plan.path) {
+                            self.error = Some(error.into());
+                        }
+                    }
+                    ScreenshotPlan::Reveal(plan) => {
+                        let parent = plan.path.parent().unwrap_or(Path::new("/"));
+                        if let Err(error) = open_external(parent) {
+                            self.notice = Some(error.into());
+                        }
+                    }
+                    ScreenshotPlan::Delete(plan) => {
+                        if let Err(error) = screenshot_gallery::execute_delete(&plan) {
+                            self.error = Some(error.into());
+                        }
+                        self.feed_media_tools(cx);
+                    }
+                },
+                MediaToolsEvent::CopyInfo(text) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.notice = Some("Media information copied".into());
+                }
+                MediaToolsEvent::Close => self.show_media_tools = false,
+            }
+        }
+    }
+
+    fn screenshot(&mut self, cx: &mut Context<Self>) {
+        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+            mpv.screenshot();
+            self.notice = Some("Screenshot saved (mpv screenshot directory)".into());
+        } else {
+            self.notice = Some("Screenshots need the mpv backend".into());
+        }
+        cx.notify();
+    }
+
+    // ---- SMB / UPnP browsers -------------------------------------------------
+
+    fn open_smb_browser(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.show_smb_browser = true;
+        cx.notify();
+    }
+
+    fn drain_smb_browser_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.smb_browser_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                SmbBrowserEvent::Open(path) => {
+                    self.start_queue(vec![path]);
+                    self.show_smb_browser = false;
+                }
+                SmbBrowserEvent::Cancel => self.show_smb_browser = false,
+                SmbBrowserEvent::SetRoot(root) => {
+                    self.notice = Some(format!("SMB browsing not wired ({root}).").into());
+                }
+                SmbBrowserEvent::EnterDirectory(_)
+                | SmbBrowserEvent::GoUp
+                | SmbBrowserEvent::Back
+                | SmbBrowserEvent::Forward
+                | SmbBrowserEvent::Refresh => {}
+            }
+        }
+    }
+
+    fn open_upnp_browser(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.show_upnp_browser = true;
+        cx.notify();
+    }
+
+    fn drain_upnp_browser_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.upnp_browser_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                UpnpBrowserEvent::Play(url) => {
+                    self.start_queue(vec![PathBuf::from(url)]);
+                    self.show_upnp_browser = false;
+                }
+                UpnpBrowserEvent::Close => self.show_upnp_browser = false,
+                UpnpBrowserEvent::SelectDevice(_)
+                | UpnpBrowserEvent::FetchDescription { .. }
+                | UpnpBrowserEvent::Browse { .. }
+                | UpnpBrowserEvent::Enter { .. }
+                | UpnpBrowserEvent::GoUp { .. }
+                | UpnpBrowserEvent::Refresh { .. } => {
+                    self.notice = Some("UPnP browsing not wired in this build.".into());
+                }
             }
         }
     }
@@ -975,6 +1679,48 @@ impl LinuxPlayer {
             self.drain_playlist_events(cx);
             return;
         }
+        if self.show_settings {
+            let _ = self
+                .settings_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_settings_events(cx);
+            return;
+        }
+        if self.show_library {
+            let _ = self
+                .library_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_library_view_events(cx);
+            return;
+        }
+        if self.show_metadata {
+            let _ = self
+                .metadata_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_metadata_events(cx);
+            return;
+        }
+        if self.show_media_tools {
+            let _ = self
+                .media_tools
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_media_tools_events(cx);
+            return;
+        }
+        if self.show_smb_browser {
+            let _ = self
+                .smb_browser_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_smb_browser_events(cx);
+            return;
+        }
+        if self.show_upnp_browser {
+            let _ = self
+                .upnp_browser_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_upnp_browser_events(cx);
+            return;
+        }
         if key.eq_ignore_ascii_case("p") && event.keystroke.modifiers.alt {
             self.toggle_pip(window, cx);
             return;
@@ -992,19 +1738,25 @@ impl LinuxPlayer {
             "o" => self.open_file(cx),
             "t" => self.open_source_dialog(cx),
             "l" => self.toggle_queue(cx),
-            "v" => self.notice = Some("Screenshots are not wired on Wayland yet".into()),
+            "i" => self.open_library(cx),
+            "s" => self.open_settings(cx),
+            "e" => self.open_media_tools(cx),
+            "d" => self.open_metadata_editor(None, cx),
+            "g" => self.open_smb_browser(cx),
+            "u" => self.open_upnp_browser(cx),
+            "v" => self.screenshot(cx),
             "escape" => {
-                self.show_open_dialog = false;
-                self.show_magnet = false;
+                self.close_overlays();
                 self.magnet_session.cancel();
-                self.show_queue = false;
+                self.magnet_fetch = None;
+                self.torrent_status = None;
                 self.notice = None;
                 self.error = None;
             }
             "q" => self.quit(window, cx),
             "?" => {
                 self.notice = Some(
-                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T magnet · L queue · Alt+P PiP"
+                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · Alt+P PiP"
                         .into(),
                 )
             }
@@ -1164,7 +1916,7 @@ impl LinuxPlayer {
             )
     }
 
-    fn top_bar(&self) -> impl IntoElement {
+    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h(px(38.0))
             .flex()
@@ -1189,6 +1941,14 @@ impl LinuxPlayer {
                         .child(self.torrent_status.clone().unwrap_or_default()),
                 )
             })
+            .child(self.button("library", "Library", cx, |this, cx| this.open_library(cx)))
+            .child(self.button("tools", "Tools", cx, |this, cx| this.open_media_tools(cx)))
+            .child(self.button("network", "Network", cx, |this, cx| {
+                this.open_smb_browser(cx)
+            }))
+            .child(self.button("settings", "Settings", cx, |this, cx| {
+                this.open_settings(cx)
+            }))
     }
 
     fn bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1294,6 +2054,13 @@ impl Render for LinuxPlayer {
         self.drain_open_dialog_events(cx);
         self.drain_magnet_events(cx);
         self.drain_playlist_events(cx);
+        self.poll_library(cx);
+        self.drain_settings_events(cx);
+        self.drain_library_view_events(cx);
+        self.drain_metadata_events(cx);
+        self.drain_media_tools_events(cx);
+        self.drain_smb_browser_events(cx);
+        self.drain_upnp_browser_events(cx);
         self.drain_pip_events(window, cx);
         self.drain_smtc(window, cx);
         self.sync_smtc();
@@ -1327,7 +2094,7 @@ impl Render for LinuxPlayer {
             .text_size(px(13.0))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
-            .child(self.top_bar())
+            .child(self.top_bar(cx))
             .child(div().flex_1().relative().child(self.video_element()))
             .when_some(cue, |this, cue| {
                 this.child(
@@ -1397,6 +2164,24 @@ impl Render for LinuxPlayer {
             .when(self.show_queue, |this| {
                 this.child(centered_modal(self.playlist_view.clone(), 760.0, 0.82))
             })
+            .when(self.show_settings, |this| {
+                this.child(centered_modal(self.settings_view.clone(), 760.0, 0.86))
+            })
+            .when(self.show_library, |this| {
+                this.child(centered_modal(self.library_view.clone(), 960.0, 0.86))
+            })
+            .when(self.show_metadata, |this| {
+                this.child(centered_modal(self.metadata_view.clone(), 900.0, 0.88))
+            })
+            .when(self.show_media_tools, |this| {
+                this.child(centered_modal(self.media_tools.clone(), 900.0, 0.86))
+            })
+            .when(self.show_smb_browser, |this| {
+                this.child(centered_modal(self.smb_browser_view.clone(), 860.0, 0.84))
+            })
+            .when(self.show_upnp_browser, |this| {
+                this.child(centered_modal(self.upnp_browser_view.clone(), 860.0, 0.84))
+            })
     }
 }
 
@@ -1422,6 +2207,17 @@ fn centered_modal(child: impl IntoElement, width: f32, height: f32) -> impl Into
                 .occlude()
                 .child(child),
         )
+}
+
+/// Open a path or folder with the desktop's default handler.
+fn open_external(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(target.as_ref())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open: {error}"))
 }
 
 fn format_time(seconds: f64) -> String {

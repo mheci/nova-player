@@ -15,7 +15,8 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::library::MediaKind;
+use crate::library::{LocalMetadata, MediaKind};
+use crate::metadata_edit::{ArtworkKind, NfoWritePlan};
 
 /// Matches the parser's size limit in `library.rs`.
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -387,6 +388,60 @@ pub fn write_season_nfo(path: &Path, season: &SeasonNfo, overwrite: bool) -> Res
     write_document(path, overwrite, || serialize_season(season))
 }
 
+/// Translate the sanitised editor plan into the sidecar model. Kept pure so the
+/// field mapping can be checked without touching the filesystem.
+pub fn from_plan(plan: &NfoWritePlan, kind: MediaKind, base: &LocalMetadata) -> NfoMetadata {
+    let mut nfo = NfoMetadata {
+        kind,
+        show_title: base.show_title.clone(),
+        season: base.season,
+        episode: base.episode,
+        ids: plan.provider_ids.iter().map(|id| id.id.clone()).collect(),
+        uniqueids: plan
+            .provider_ids
+            .iter()
+            .map(|id| (id.provider.as_str().to_owned(), id.id.clone()))
+            .collect(),
+        ..NfoMetadata::default()
+    };
+    for field in &plan.fields {
+        match field.name {
+            "title" => nfo.title = Some(field.value.clone()),
+            "originaltitle" => nfo.original_title = Some(field.value.clone()),
+            "sorttitle" => nfo.title = Some(field.value.clone()),
+            "showtitle" => nfo.show_title = Some(field.value.clone()),
+            "plot" => nfo.plot = Some(field.value.clone()),
+            "tagline" => nfo.outline = Some(field.value.clone()),
+            "premiered" => nfo.premiered = Some(field.value.clone()),
+            "year" => nfo.year = field.value.parse().ok(),
+            "genre" => nfo.genres.push(field.value.clone()),
+            "studio" => nfo.studio = Some(field.value.clone()),
+            "runtime" => nfo.runtime_secs = field.value.parse::<u64>().ok().map(|mins| mins * 60),
+            "rating" => {
+                if let Ok(value) = field.value.parse::<f64>() {
+                    nfo.ratings.push(NfoRating {
+                        name: None,
+                        value,
+                        max: Some(10.0),
+                        default: true,
+                    });
+                }
+            }
+            "season" => nfo.season = field.value.parse().ok(),
+            "episode" => nfo.episode = field.value.parse().ok(),
+            _ => {}
+        }
+    }
+    for art in &plan.artwork {
+        match art.kind {
+            ArtworkKind::Poster => nfo.posters.push(art.reference.clone()),
+            ArtworkKind::Fanart => nfo.fanart.push(art.reference.clone()),
+            ArtworkKind::Thumb => nfo.thumbnails.push(art.reference.clone()),
+        }
+    }
+    nfo
+}
+
 fn write_document(
     path: &Path,
     overwrite: bool,
@@ -573,8 +628,46 @@ fn escape_xml(value: &str, out: &mut String) {
 mod tests {
     use super::*;
     use crate::library::{parse_nfo, parse_nfo_season, parse_nfo_tvshow};
+    use crate::metadata_edit::{NfoArtwork, NfoField};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn plan_maps_sanitised_fields_and_artwork() {
+        let plan = NfoWritePlan {
+            fields: vec![
+                NfoField {
+                    name: "title",
+                    value: "A Title".into(),
+                },
+                NfoField {
+                    name: "runtime",
+                    value: "125".into(),
+                },
+                NfoField {
+                    name: "rating",
+                    value: "7.5".into(),
+                },
+            ],
+            artwork: vec![NfoArtwork {
+                kind: ArtworkKind::Poster,
+                reference: "poster.jpg".into(),
+            }],
+            provider_ids: Vec::new(),
+        };
+        let base = LocalMetadata {
+            show_title: Some("Show".into()),
+            season: Some(1),
+            ..LocalMetadata::default()
+        };
+        let nfo = from_plan(&plan, MediaKind::Episode, &base);
+        assert_eq!(nfo.kind, MediaKind::Episode);
+        assert_eq!(nfo.title.as_deref(), Some("A Title"));
+        assert_eq!(nfo.runtime_secs, Some(125 * 60));
+        assert_eq!(nfo.ratings.len(), 1);
+        assert_eq!(nfo.posters, ["poster.jpg"]);
+        assert_eq!(nfo.season, Some(1));
+    }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
