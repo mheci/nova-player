@@ -71,7 +71,11 @@ jobs:
       - name: cargo test (Wayland host)
         env:
           NOVA_MUTE: "1"
+          RUST_TEST_THREADS: "1"
         run: cargo test --locked --lib
+
+      - name: release build (Wayland host)
+        run: cargo build --locked --release --bin nova-player
 
   check:
     name: Format, check, clippy, test
