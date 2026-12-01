@@ -600,6 +600,10 @@ impl Drop for MpvBackend {
 // ---------------------------------------------------------------- discovery
 
 pub fn find_mpv() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const MPV_NAME: &str = "mpv.exe";
+    #[cfg(not(windows))]
+    const MPV_NAME: &str = "mpv";
     if let Some(p) = std::env::var_os("NOVA_MPV") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -609,12 +613,13 @@ pub fn find_mpv() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("mpv.exe"));
-            if let Some(path) = crate::runtime::bundled_tool(&exe, "mpv.exe") {
+            candidates.push(dir.join(MPV_NAME));
+            if let Some(path) = crate::runtime::bundled_tool(&exe, MPV_NAME) {
                 candidates.push(path);
             }
         }
     }
+    #[cfg(windows)]
     for base in [
         std::env::var_os("ProgramFiles"),
         std::env::var_os("ProgramFiles(x86)"),
@@ -624,13 +629,13 @@ pub fn find_mpv() -> Option<PathBuf> {
     .flatten()
     {
         let base = PathBuf::from(base);
-        candidates.push(base.join("MPV Player").join("mpv.exe"));
-        candidates.push(base.join("mpv").join("mpv.exe"));
-        candidates.push(base.join("Programs").join("mpv").join("mpv.exe"));
+        candidates.push(base.join("MPV Player").join(MPV_NAME));
+        candidates.push(base.join("mpv").join(MPV_NAME));
+        candidates.push(base.join("Programs").join("mpv").join(MPV_NAME));
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("mpv.exe"));
+            candidates.push(dir.join(MPV_NAME));
         }
     }
     candidates.into_iter().find(|p| p.is_file())
