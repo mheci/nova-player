@@ -5,12 +5,12 @@ It has an optional **mpv** backend and a built-in **native FFmpeg** backend.
 
 ## Download
 
-Stable builds ship as a Windows Setup executable and a portable ZIP:
+Stable builds ship as one portable EXE and one Windows Setup executable:
 
 <https://github.com/mheci/nova-player/releases>
 
 The binaries are unsigned, so Windows SmartScreen may warn about an unknown
-publisher. Verify `SHA256SUMS.txt` from the release before running. The Setup can
+publisher. The portable EXE needs FFmpeg and ffprobe on `PATH`; the Setup can
 bundle FFmpeg, mpv, yt-dlp and rqbit under `tools\`.
 
 ## Build from source
@@ -28,11 +28,13 @@ cargo build --locked --release
 
 The binary is `target\release\nova-player.exe`.
 
-Portable archive:
+Portable EXE:
 
 ```powershell
 pwsh -NoProfile -File tools\build.ps1
 ```
+
+The result is `dist\NovaPlayer-Portable-<version>.exe`.
 
 Windows installer (fetches and verifies the bundled vendor tools):
 
@@ -55,9 +57,9 @@ rqbit skip when those tools are unavailable.
 Releases are built and published by `.github/workflows/release.yml`. Run
 **Actions -> Release -> Run workflow**, choose a version bump or set an explicit
 version, and disable the dry run. The workflow verifies the tree, builds
-`NovaPlayer-Setup-<version>.exe` and `NovaPlayer-<version>.zip`, writes
-`SHA256SUMS.txt`, bumps `Cargo.toml`/`Cargo.lock`, tags the release and publishes
-it. `.github/workflows/ci.yml` runs format, check, clippy and tests on pushes and
+`NovaPlayer-Portable-<version>.exe` and `NovaPlayer-Setup-<version>.exe`, bumps
+`Cargo.toml`/`Cargo.lock`, tags the release and publishes both files.
+`.github/workflows/ci.yml` runs format, check, clippy and tests on pushes and
 pull requests.
 
 ## Layout

@@ -237,7 +237,7 @@ jobs:
           cargo test --locked --release
           if ($LASTEXITCODE -ne 0) { throw 'cargo test --release failed.' }
 
-      - name: Build Setup and portable archive
+      - name: Build Setup and portable EXE
         shell: pwsh
         env:
           # Read-only token for GitHub API calls in tools\fetch-vendor-tools.ps1.
@@ -247,24 +247,18 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipTests
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed (exit $LASTEXITCODE)." }
 
-      - name: Generate checksums
-        id: package
+      - name: Collect release artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Setup-*.exe' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          $zip = Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-*.zip' |
+          $portable = Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Portable-*.exe' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if ($null -eq $setup) { throw 'No Setup executable was produced.' }
-          if ($null -eq $zip) { throw 'No portable ZIP was produced.' }
-          $sums = Join-Path 'dist' 'SHA256SUMS.txt'
-          $lines = @(
-            "$((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash)  $($setup.Name)"
-            "$((Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash)  $($zip.Name)"
-          )
-          Set-Content -LiteralPath $sums -Value $lines -Encoding ascii
-          Get-Content -LiteralPath $sums
+          if ($null -eq $portable) { throw 'No portable EXE was produced.' }
+          Write-Host "Setup    : $($setup.FullName) ($($setup.Length) bytes)"
+          Write-Host "Portable : $($portable.FullName) ($($portable.Length) bytes)"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -272,8 +266,7 @@ jobs:
           name: nova-player-release-${{ steps.identity.outputs.tag }}
           path: |
             dist/NovaPlayer-Setup-*.exe
-            dist/NovaPlayer-*.zip
-            dist/SHA256SUMS.txt
+            dist/NovaPlayer-Portable-*.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -391,12 +384,11 @@ jobs:
             throw 'Release metadata or target is missing.'
           }
           $setup = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Setup-*.exe')
-          $zip = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-*.zip')
-          $sums = Join-Path 'dist' 'SHA256SUMS.txt'
-          if ($setup.Count -ne 1 -or $zip.Count -ne 1 -or -not (Test-Path -LiteralPath $sums)) {
+          $portable = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Portable-*.exe')
+          if ($setup.Count -ne 1 -or $portable.Count -ne 1) {
             throw 'Downloaded release assets are incomplete.'
           }
-          $assets = @($setup[0].FullName, $zip[0].FullName, (Resolve-Path -LiteralPath $sums).Path)
+          $assets = @($setup[0].FullName, $portable[0].FullName)
           gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $env:RELEASE_TAG --draft=$env:RELEASE_DRAFT --prerelease=$env:RELEASE_PRERELEASE
@@ -404,7 +396,7 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
-            $notes = 'Unsigned Windows x64 build. Verify SHA256SUMS.txt before running. See README.md for dependencies and SmartScreen notes.'
+            $notes = 'Unsigned Windows x64 build. The portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. See README.md for dependencies and SmartScreen notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
               '--target', $env:RELEASE_TARGET,

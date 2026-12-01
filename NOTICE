@@ -1,6 +1,6 @@
 Nova Player is licensed under the MIT license (see LICENSE).
 
-The portable archive does not bundle FFmpeg, mpv or yt-dlp. The Windows Setup
+The portable EXE does not bundle FFmpeg, mpv or yt-dlp. The Windows Setup
 can install separate third-party tools under tools\:
 
 - FFmpeg / ffprobe from Gyan Doshi's release-full build (GPL-3.0-or-later).
