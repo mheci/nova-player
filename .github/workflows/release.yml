@@ -292,6 +292,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Restore prepared version
+        if: needs.build.outputs.changed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-player-version-${{ needs.build.outputs.tag }}
+          path: .
+
       - name: Install Wayland, audio and font headers
         run: |
           sudo apt-get update
