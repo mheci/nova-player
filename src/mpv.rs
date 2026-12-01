@@ -1008,9 +1008,8 @@ mod tests {
         assert!(!apply_reply(&state, &pending, &event));
     }
 
-    #[test]
-    fn broken_ipc_does_not_leak_pending_requests() {
-        // A read-only handle makes every IPC write fail, simulating a broken pipe.
+    #[cfg(windows)]
+    fn broken_stream() -> (IpcStream, Option<std::path::PathBuf>) {
         let path = std::env::temp_dir().join(format!(
             "nova-mpv-ipc-broken-{}-{}",
             std::process::id(),
@@ -1018,6 +1017,20 @@ mod tests {
         ));
         std::fs::write(&path, b"").unwrap();
         let file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+        (file, Some(path))
+    }
+
+    #[cfg(unix)]
+    fn broken_stream() -> (IpcStream, Option<std::path::PathBuf>) {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        (stream, None)
+    }
+
+    #[test]
+    fn broken_ipc_does_not_leak_pending_requests() {
+        // A closed peer makes every IPC write fail, simulating a broken pipe.
+        let (file, cleanup) = broken_stream();
         let ipc = Ipc::start(file).unwrap();
 
         for _ in 0..64 {
@@ -1026,7 +1039,9 @@ mod tests {
         }
         assert!(ipc.is_broken());
         drop(ipc);
-        let _ = std::fs::remove_file(path);
+        if let Some(path) = cleanup {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

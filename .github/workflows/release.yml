@@ -324,17 +324,7 @@ jobs:
       - name: Stage Linux package
         env:
           VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          stage="dist/linux"
-          mkdir -p "$stage"
-          install -m755 target/release/nova-player "$stage/nova-player"
-          install -m644 packaging/linux/nova-player.desktop "$stage/nova-player.desktop"
-          install -m644 packaging/linux/nova-player.png "$stage/nova-player.png"
-          install -m644 packaging/linux/README-linux.txt "$stage/README-linux.txt"
-          tar -C "$stage" -czf "dist/NovaPlayer-Linux-x86_64-$VERSION.tar.gz" \
-            nova-player nova-player.desktop nova-player.png README-linux.txt
-          ls -l dist/NovaPlayer-Linux-x86_64-*.tar.gz
+        run: bash packaging/linux/package.sh "$VERSION" "$GITHUB_WORKSPACE/dist"
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@v4
