@@ -79,6 +79,11 @@ jobs:
           cargo test --locked --lib mpv::tests::broken_ipc_does_not_leak_pending_requests
           cargo test --locked --lib credentials::tests
           cargo test --locked --lib single_instance::tests::socket_path_sanitizes_scope
+          cargo test --locked --lib ui_track_menu::
+          cargo test --locked --lib ui_playlist_save::
+          cargo test --locked --lib playlist_io::
+          cargo test --locked --lib playlist_pls::
+          cargo test --locked --lib subtitle_service::
 
       - name: release build (Wayland host)
         run: cargo build --locked --release --bin nova-player
