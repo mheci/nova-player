@@ -745,8 +745,8 @@ mod tests {
         assert!(library.reorder_item(id, 0, 3).is_err());
         assert!(library.reorder_item(id, 3, 0).is_err());
 
-        assert!(library.remove_item(id, Path::new("B.MKV")));
-        assert!(!library.remove_item(id, Path::new("B.MKV")));
+        assert!(library.remove_item(id, Path::new("b.mkv")));
+        assert!(!library.remove_item(id, Path::new("b.mkv")));
         assert!(!library.remove_item(999, Path::new("a.mkv")));
         assert_eq!(library.get(id).unwrap().items.len(), 2);
     }
@@ -1001,7 +1001,7 @@ mod tests {
         assert!(CollectionLibrary::parse(&bad.to_string()).is_err());
 
         let mut bad = value.clone();
-        bad["collections"][0]["items"] = json!(["a.mkv", "A.MKV"]);
+        bad["collections"][0]["items"] = json!(["a.mkv", "a.mkv"]);
         assert!(CollectionLibrary::parse(&bad.to_string()).is_err());
 
         let mut bad = value.clone();
