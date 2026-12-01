@@ -65,6 +65,7 @@ windows = { version = "0.62", features = [
 # The vendored macro reports the same errors through syn; drop it when stacksafe does.
 [patch.crates-io]
 stacksafe-macro = { path = "third_party/stacksafe-macro" }
+xattr = { path = "third_party/xattr" }
 
 [profile.release]
 opt-level = 3
