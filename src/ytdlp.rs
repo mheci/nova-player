@@ -588,6 +588,10 @@ fn validate_path_text(path: &str) -> Result<(), String> {
 
 /// Discover yt-dlp in the documented order.
 pub fn find_ytdlp() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const NAME: &str = "yt-dlp.exe";
+    #[cfg(not(windows))]
+    const NAME: &str = "yt-dlp";
     if let Some(path) = std::env::var_os("NOVA_YTDLP") {
         let path = PathBuf::from(path);
         if is_ytdlp_executable(&path) {
@@ -597,31 +601,34 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("yt-dlp.exe"));
-            if let Some(path) = crate::runtime::bundled_tool(&exe, "yt-dlp.exe") {
+            candidates.push(dir.join(NAME));
+            if let Some(path) = crate::runtime::bundled_tool(&exe, NAME) {
                 candidates.push(path);
             }
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("yt-dlp.exe"));
+            candidates.push(dir.join(NAME));
         }
     }
+    #[cfg(windows)]
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(
             PathBuf::from(base)
                 .join("Programs")
                 .join("yt-dlp")
-                .join("yt-dlp.exe"),
+                .join(NAME),
         );
     }
+    #[cfg(windows)]
     if let Some(base) = std::env::var_os("APPDATA") {
-        candidates.push(PathBuf::from(base).join("yt-dlp").join("yt-dlp.exe"));
+        candidates.push(PathBuf::from(base).join("yt-dlp").join(NAME));
     }
+    #[cfg(windows)]
     for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
         if let Some(base) = std::env::var_os(key) {
-            candidates.push(PathBuf::from(base).join("yt-dlp").join("yt-dlp.exe"));
+            candidates.push(PathBuf::from(base).join("yt-dlp").join(NAME));
         }
     }
     candidates
