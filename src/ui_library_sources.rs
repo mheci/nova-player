@@ -44,6 +44,8 @@ pub enum SourceEvent {
     },
     Scan(i64),
     ScanAll,
+    /// Ask the host to open the system folder picker and fill the form.
+    Browse,
     Close,
 }
 
@@ -290,6 +292,23 @@ impl SourceListView {
     /// Convenience host hook: stage a source from a folder the host picked.
     pub fn add_folder(&mut self, path: impl Into<PathBuf>) {
         self.set_add_path(&path.into());
+    }
+
+    /// Fill the open add or edit form with a folder chosen by the host.
+    pub fn set_form_path(&mut self, path: &Path) {
+        if self.form.is_none() {
+            self.request_add();
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let form = self.form.as_mut().expect("form open");
+        form.path.set_text(&path.to_string_lossy());
+        if form.name.text().trim().is_empty() {
+            form.name.set_text(&name);
+        }
+        self.refresh_error();
     }
 
     /// Open the edit form for a visible source.
@@ -682,6 +701,15 @@ impl SourceListView {
                             })),
                     ),
             );
+            if index == 0 {
+                panel = panel.child(button(
+                    "source-browse".to_owned(),
+                    "Browse for folder...",
+                    false,
+                    cx,
+                    |this| this.events.push(SourceEvent::Browse),
+                ));
+            }
         }
         panel = panel.child(
             div()

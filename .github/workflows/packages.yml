@@ -1,0 +1,208 @@
+name: Linux packages
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to package
+        type: string
+        required: true
+      tag:
+        description: Release tag, used to restore the prepared version files
+        type: string
+        required: false
+        default: ""
+      changed:
+        description: Whether the caller bumped Cargo.toml/Cargo.lock
+        type: string
+        required: false
+        default: "false"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to package (blank reads Cargo.toml)
+        type: string
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - packaging/**
+      - flake.nix
+      - .github/workflows/packages.yml
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - packaging/**
+      - flake.nix
+      - .github/workflows/packages.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: Package ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Ubuntu
+            image: ubuntu:latest
+            script: deb.sh
+            package_label: Ubuntu
+            artifact: ubuntu
+          - label: Debian
+            image: debian:stable
+            script: deb.sh
+            package_label: Debian
+            artifact: debian
+          - label: Fedora
+            image: fedora:latest
+            script: rpm.sh
+            package_label: Fedora
+            artifact: fedora
+          - label: Arch
+            image: archlinux:latest
+            script: arch.sh
+            package_label: Arch
+            artifact: arch
+    steps:
+      - name: Install checkout prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              git curl ca-certificates
+          elif command -v dnf >/dev/null; then
+            dnf install -y git curl ca-certificates
+          elif command -v pacman >/dev/null; then
+            pacman -Syu --noconfirm --needed git curl ca-certificates
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore prepared version
+        if: inputs.changed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-player-version-${{ inputs.tag }}
+          path: .
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          version="${{ inputs.version }}"
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          fi
+          test -n "$version"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              git curl ca-certificates build-essential pkg-config cmake clang libclang-dev \
+              libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev \
+              libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+              libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+              libssl-dev dpkg-dev fakeroot
+          elif command -v dnf >/dev/null; then
+            dnf install -y git curl ca-certificates gcc gcc-c++ make pkgconf-pkg-config \
+              cmake clang clang-devel alsa-lib-devel fontconfig-devel freetype-devel \
+              libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libX11-devel \
+              libxcb-devel xcb-util-devel openssl-devel rpm-build
+          elif command -v pacman >/dev/null; then
+            pacman -Syu --noconfirm --needed git curl ca-certificates base-devel pkgconf \
+              cmake clang alsa-lib fontconfig freetype2 libxkbcommon wayland libx11 \
+              libxcb xcb-util openssl
+          else
+            echo "Unsupported package manager" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --locked --release --bin nova-player
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          SCRIPT: ${{ matrix.script }}
+          PKG_LABEL: ${{ matrix.package_label }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "$SCRIPT" = "deb.sh" ]; then
+            bash "packaging/linux/$SCRIPT" "$VERSION" "$PKG_LABEL" dist
+          else
+            bash "packaging/linux/$SCRIPT" "$VERSION" dist
+          fi
+          find dist -maxdepth 1 -type f -printf '%f %s bytes\n'
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-player-pkg-${{ matrix.artifact }}
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 30
+
+  nix:
+    name: Nix flake build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Evaluate flake
+        run: nix flake check --no-build
+
+      - name: Build package
+        run: nix build .#default --print-build-logs
