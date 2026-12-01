@@ -992,14 +992,14 @@ mod tests {
         let mut view = PlaylistSaveView::new();
         view.set_entry_count(4);
         view.set_title("Mix");
-        view.path.set_text(r"C:\Media\mix.m3u8");
+        view.path.set_text("mix.m3u8");
         assert_eq!(view.entry_count(), 4);
         assert_eq!(view.title(), "Mix");
         assert!(view.handle_key(&key("enter")));
         assert_eq!(
             view.events(),
             vec![PlaylistSaveEvent::Save {
-                path: PathBuf::from(r"C:\Media\mix.m3u8"),
+                path: PathBuf::from("mix.m3u8"),
                 format: PlaylistFormat::M3u8,
                 relative: true,
             }]
@@ -1086,21 +1086,18 @@ mod tests {
     fn recent_selection_detection_and_load_event() {
         let mut view = PlaylistSaveView::new();
         view.set_mode(PlaylistDialogMode::Load);
-        view.set_recents(vec![
-            PathBuf::from(r"C:\Media\one.m3u8"),
-            PathBuf::from(r"C:\Media\two.pls"),
-        ]);
+        view.set_recents(vec![PathBuf::from("one.m3u8"), PathBuf::from("two.pls")]);
         assert_eq!(view.recents().len(), 2);
         assert!(!view.select_recent(2));
         assert!(view.select_recent(1));
         assert_eq!(view.selected(), Some(1));
-        assert_eq!(view.path_text(), r"C:\Media\two.pls");
+        assert_eq!(view.path_text(), "two.pls");
         assert_eq!(view.detected_format(), Some(PlaylistFormat::Pls));
         assert!(view.handle_key(&key("enter")));
         assert_eq!(
             view.events(),
             vec![PlaylistSaveEvent::Load {
-                path: PathBuf::from(r"C:\Media\two.pls"),
+                path: PathBuf::from("two.pls"),
             }]
         );
     }
