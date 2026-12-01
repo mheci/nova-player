@@ -132,7 +132,7 @@ impl LinuxPlayer {
         } else {
             None
         };
-        Self {
+        let mut this = Self {
             playback: None,
             playing_source: None,
             image: None,
@@ -170,7 +170,18 @@ impl LinuxPlayer {
             subtitles: None,
             smtc,
             last_smtc_sync: Instant::now(),
+        };
+        if let Ok(requests) = crate::desktop_core::parse_argv(std::env::args().skip(1)) {
+            let paths: Vec<PathBuf> = requests
+                .iter()
+                .flat_map(crate::desktop_core::expand)
+                .collect();
+            if !paths.is_empty() {
+                this.resume_prompt = None;
+                this.start_queue(paths);
+            }
         }
+        this
     }
 
     fn close_playback(&mut self) {

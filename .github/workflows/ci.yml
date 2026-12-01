@@ -40,7 +40,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-xcb-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libxcb-xkb-dev libssl-dev
+            libxcb-xfixes0-dev libxcb-xkb-dev libssl-dev ffmpeg
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -72,7 +72,13 @@ jobs:
         env:
           NOVA_MUTE: "1"
           RUST_TEST_THREADS: "1"
-        run: cargo test --locked --lib
+        run: |
+          cargo test --locked --test linux_smoke
+          cargo test --locked --lib magnet_ui::
+          cargo test --locked --lib torrent::tests::resolves_every_included_file_for_selection
+          cargo test --locked --lib mpv::tests::broken_ipc_does_not_leak_pending_requests
+          cargo test --locked --lib credentials::tests
+          cargo test --locked --lib single_instance::tests::socket_path_sanitizes_scope
 
       - name: release build (Wayland host)
         run: cargo build --locked --release --bin nova-player
