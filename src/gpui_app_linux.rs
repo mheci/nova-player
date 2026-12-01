@@ -22,6 +22,7 @@ use smallvec::SmallVec;
 
 use crate::engine::VideoFrame;
 use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
+use crate::media_keys::MediaCommand;
 use crate::mini_player::TransportState;
 use crate::playback::Playback;
 use crate::playback_session::QueueItem;
@@ -90,6 +91,8 @@ pub struct LinuxPlayer {
     pip_window: Option<WindowHandle<MiniView>>,
     pip_open: bool,
     subtitles: Option<crate::subs::Subtitles>,
+    smtc: Option<crate::smtc::Smtc>,
+    last_smtc_sync: Instant,
 }
 
 impl Focusable for LinuxPlayer {
@@ -105,6 +108,13 @@ impl LinuxPlayer {
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
         let pip_video = cx.new(PipVideo::new);
+        let smtc = match crate::smtc::Smtc::new() {
+            Ok(smtc) => Some(smtc),
+            Err(error) => {
+                crate::diag::warn(format_args!("MPRIS unavailable: {error}"));
+                None
+            }
+        };
         let resume_prompt = if settings.remember_position && !settings.last_playlist.is_empty() {
             let key = settings
                 .last_playlist
@@ -158,6 +168,8 @@ impl LinuxPlayer {
             pip_window: None,
             pip_open: false,
             subtitles: None,
+            smtc,
+            last_smtc_sync: Instant::now(),
         }
     }
 
@@ -856,6 +868,44 @@ impl LinuxPlayer {
         }
     }
 
+    fn drain_smtc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(smtc) = self.smtc.as_ref() else {
+            return;
+        };
+        while let Ok(command) = smtc.try_recv_command() {
+            match command {
+                MediaCommand::PlayPause => self.toggle_play(cx),
+                MediaCommand::Stop => {
+                    self.paused = true;
+                    if let Some(playback) = &mut self.playback {
+                        playback.set_paused(true);
+                        playback.seek(0.0);
+                    }
+                    self.remember_current();
+                }
+                MediaCommand::Next => self.next_media(cx),
+                MediaCommand::Previous => self.prev_media(cx),
+                MediaCommand::SeekForward => self.seek_by(10.0, cx),
+                MediaCommand::SeekBack => self.seek_by(-10.0, cx),
+                MediaCommand::VolumeUp => self.set_volume(0.05, cx),
+                MediaCommand::VolumeDown => self.set_volume(-0.05, cx),
+                MediaCommand::Mute => self.toggle_mute(cx),
+                MediaCommand::Fullscreen => window.toggle_fullscreen(),
+            }
+        }
+    }
+
+    fn sync_smtc(&mut self) {
+        if self.last_smtc_sync.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_smtc_sync = Instant::now();
+        let transport = self.current_transport();
+        if let Some(smtc) = &self.smtc {
+            smtc.update_transport(&transport, "", "");
+        }
+    }
+
     fn save_window(&mut self, window: &Window) {
         let bounds = window.bounds();
         let scale = window.scale_factor();
@@ -1232,6 +1282,8 @@ impl Render for LinuxPlayer {
         self.drain_magnet_events(cx);
         self.drain_playlist_events(cx);
         self.drain_pip_events(window, cx);
+        self.drain_smtc(window, cx);
+        self.sync_smtc();
         self.poll_playback(window, cx);
         if self.title.as_ref() != self.last_title {
             window.set_window_title(&format!("{} - Nova Player", self.title));
