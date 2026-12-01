@@ -353,4 +353,3 @@ begin
   WizardForm.FinishedLabel.Caption := Notes;
   WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
 end;
-

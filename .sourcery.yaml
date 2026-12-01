@@ -1,0 +1,31 @@
+ignore:
+  - target/**
+  - dist/**
+  - vendor/**
+  - third_party/**
+  - assets/**
+  - .github/**
+  - "*.lock"
+  - "*.ico"
+  - "*.png"
+  - "*.exe"
+  - "*.pdb"
+  - "*.tar.gz"
+  - "*.deb"
+  - "*.rpm"
+  - "*.pkg.tar.zst"
+
+refactor:
+  skip: []
+
+metrics:
+  quality_threshold: 25.0
+
+github:
+  labels: []
+  ignore_labels:
+    - sourcery-ignore
+    - dependencies
+    - major
+  request_review: author
+  sourcery_branch: sourcery/{base_branch}

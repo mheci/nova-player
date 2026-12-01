@@ -1,5 +1,7 @@
 # Nova Player
 
+[![pre-commit.ci status](https://results.pre-commit.ci/badge/github/mheci/nova-player/main.svg)](https://results.pre-commit.ci/latest/github/mheci/nova-player/main)
+
 A native video/audio player for Windows 11 and Wayland/X11 desktops, written in
 Rust. Windows uses a Win32/Mica GPUI host; Linux uses GPUI's Wayland backend with
 fractional scaling, viewporter, xdg-decoration, xdg-activation and MPRIS. Both
@@ -172,6 +174,32 @@ repository (recommended, hourly), or add a fine-grained `RENOVATE_TOKEN` secret
 with Contents, Pull requests and Issues write access so
 `.github/workflows/renovate.yml` can run the self-hosted action every 30
 minutes.
+
+## Automated review and hooks
+
+Two marketplace apps review pull requests automatically:
+
+- **Sourcery** ([marketplace](https://github.com/marketplace/sourcery-ai)) posts
+  AI review comments and security findings for Rust and the other supported
+  languages. `.sourcery.yaml` limits it to source and docs, skips generated,
+  vendored and packaging artifacts, and ignores dependency-bot PRs.
+  `AGENTS.md` carries the repository conventions Sourcery follows.
+- **pre-commit.ci** ([marketplace](https://github.com/marketplace/pre-commit-ci))
+  runs `.pre-commit-config.yaml`, auto-fixes formatting on PRs and autoupdates
+  hook revisions weekly. Install both apps on the repository for full coverage.
+
+Install the local hooks once:
+
+```bash
+python -m pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+The hosted service runs the whitespace/YAML/JSON/TOML/secret checks. The
+`cargo-fmt` and `cargo-clippy` hooks are available locally and are skipped by
+pre-commit.ci because the hosted image does not guarantee a Rust toolchain;
+Windows and Linux CI run the full Rust checks.
 
 ## Layout
 

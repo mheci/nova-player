@@ -1,0 +1,41 @@
+default_stages: [pre-commit]
+fail_fast: false
+
+ci:
+  autofix_prs: true
+  autoupdate_schedule: weekly
+  # Rust toolchain hooks run locally; the hosted pre-commit.ci image does not
+  # guarantee a cargo/rustc toolchain. Windows and Linux CI already run these.
+  skip: [cargo-fmt, cargo-clippy]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-case-conflict
+      - id: check-merge-conflict
+      - id: check-symlinks
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+      - id: detect-private-key
+      - id: forbid-submodules
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all --
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --locked --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false

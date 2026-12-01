@@ -131,4 +131,3 @@ jobs:
       - name: cargo test
         shell: pwsh
         run: cargo test --locked
-
