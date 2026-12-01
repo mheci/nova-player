@@ -15,8 +15,13 @@ use std::time::{Duration, Instant};
 
 use crate::diag;
 
+use crate::platform::NativeWindow;
 use serde_json::{json, Value};
-use windows::Win32::Foundation::HWND;
+
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+#[cfg(not(windows))]
+type IpcStream = std::os::unix::net::UnixStream;
 
 use crate::probe;
 
@@ -197,7 +202,7 @@ impl MpvBackend {
     pub fn open(
         exe: &Path,
         path: &Path,
-        hwnd: Option<HWND>,
+        hwnd: Option<NativeWindow>,
         opts: &MpvOptions,
     ) -> Result<Self, String> {
         let source = probe::normalize_source(path).map_err(|error| error.to_string())?;
@@ -207,15 +212,24 @@ impl MpvBackend {
     pub(crate) fn open_normalized(
         source: &probe::NormalizedSource,
         exe: &Path,
-        hwnd: Option<HWND>,
+        hwnd: Option<NativeWindow>,
         opts: &MpvOptions,
     ) -> Result<Self, String> {
         let path = &source.path;
+        #[cfg(windows)]
         if hwnd.is_some_and(|h| h.0.is_null()) {
             return Err("mpv backend needs a valid video window (null HWND)".into());
         }
+        #[cfg(not(windows))]
+        let _ = hwnd;
         let pipe_name = format!("nova-mpv-{}-{}", std::process::id(), rand_id());
+        #[cfg(windows)]
         let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+        #[cfg(not(windows))]
+        let pipe_path = std::env::temp_dir()
+            .join(pipe_name)
+            .to_string_lossy()
+            .into_owned();
         let shutting_down = Arc::new(AtomicBool::new(false));
 
         let mut cmd = Command::new(exe);
@@ -247,6 +261,7 @@ impl MpvBackend {
                 }
             ))
             .arg(format!("--speed={}", opts.speed));
+        #[cfg(windows)]
         if let Some(hwnd) = hwnd {
             cmd.arg(format!("--wid={}", hwnd.0 as isize));
         }
@@ -585,6 +600,10 @@ impl Drop for MpvBackend {
 // ---------------------------------------------------------------- discovery
 
 pub fn find_mpv() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const MPV_NAME: &str = "mpv.exe";
+    #[cfg(not(windows))]
+    const MPV_NAME: &str = "mpv";
     if let Some(p) = std::env::var_os("NOVA_MPV") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -594,12 +613,13 @@ pub fn find_mpv() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("mpv.exe"));
-            if let Some(path) = crate::runtime::bundled_tool(&exe, "mpv.exe") {
+            candidates.push(dir.join(MPV_NAME));
+            if let Some(path) = crate::runtime::bundled_tool(&exe, MPV_NAME) {
                 candidates.push(path);
             }
         }
     }
+    #[cfg(windows)]
     for base in [
         std::env::var_os("ProgramFiles"),
         std::env::var_os("ProgramFiles(x86)"),
@@ -609,13 +629,13 @@ pub fn find_mpv() -> Option<PathBuf> {
     .flatten()
     {
         let base = PathBuf::from(base);
-        candidates.push(base.join("MPV Player").join("mpv.exe"));
-        candidates.push(base.join("mpv").join("mpv.exe"));
-        candidates.push(base.join("Programs").join("mpv").join("mpv.exe"));
+        candidates.push(base.join("MPV Player").join(MPV_NAME));
+        candidates.push(base.join("mpv").join(MPV_NAME));
+        candidates.push(base.join("Programs").join("mpv").join(MPV_NAME));
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("mpv.exe"));
+            candidates.push(dir.join(MPV_NAME));
         }
     }
     candidates.into_iter().find(|p| p.is_file())
@@ -626,15 +646,15 @@ pub fn find_mpv() -> Option<PathBuf> {
 struct Ipc {
     /// One pipe client, two ends: writes go through this mutex so commands
     /// cannot interleave; reads stay on their own thread in `reader_loop`.
-    writer: Mutex<std::fs::File>,
-    reader: Mutex<Option<BufReader<std::fs::File>>>,
+    writer: Mutex<IpcStream>,
+    reader: Mutex<Option<BufReader<IpcStream>>>,
     broken: Arc<AtomicBool>,
     pending: Arc<Mutex<BTreeMap<u64, String>>>,
     next_id: AtomicU64,
 }
 
 impl Ipc {
-    fn start(file: std::fs::File) -> Result<Arc<Ipc>, String> {
+    fn start(file: IpcStream) -> Result<Arc<Ipc>, String> {
         let writer = file
             .try_clone()
             .map_err(|e| format!("mpv IPC clone failed: {e}"))?;
@@ -790,14 +810,18 @@ impl Ipc {
     }
 }
 
-fn connect_pipe(path: &str, child: &mut Child) -> Option<std::fs::File> {
+fn connect_pipe(path: &str, child: &mut Child) -> Option<IpcStream> {
     let deadline = Instant::now() + Duration::from_millis(900);
     while Instant::now() < deadline {
-        if let Ok(f) = std::fs::OpenOptions::new()
+        #[cfg(windows)]
+        let connected = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
-        {
+            .ok();
+        #[cfg(not(windows))]
+        let connected = std::os::unix::net::UnixStream::connect(path).ok();
+        if let Some(f) = connected {
             return Some(f);
         }
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -984,9 +1008,8 @@ mod tests {
         assert!(!apply_reply(&state, &pending, &event));
     }
 
-    #[test]
-    fn broken_ipc_does_not_leak_pending_requests() {
-        // A read-only handle makes every IPC write fail, simulating a broken pipe.
+    #[cfg(windows)]
+    fn broken_stream() -> (IpcStream, Option<std::path::PathBuf>) {
         let path = std::env::temp_dir().join(format!(
             "nova-mpv-ipc-broken-{}-{}",
             std::process::id(),
@@ -994,6 +1017,20 @@ mod tests {
         ));
         std::fs::write(&path, b"").unwrap();
         let file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+        (file, Some(path))
+    }
+
+    #[cfg(unix)]
+    fn broken_stream() -> (IpcStream, Option<std::path::PathBuf>) {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        (stream, None)
+    }
+
+    #[test]
+    fn broken_ipc_does_not_leak_pending_requests() {
+        // A closed peer makes every IPC write fail, simulating a broken pipe.
+        let (file, cleanup) = broken_stream();
         let ipc = Ipc::start(file).unwrap();
 
         for _ in 0..64 {
@@ -1002,7 +1039,9 @@ mod tests {
         }
         assert!(ipc.is_broken());
         drop(ipc);
-        let _ = std::fs::remove_file(path);
+        if let Some(path) = cleanup {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

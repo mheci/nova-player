@@ -281,9 +281,69 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  linux:
+    name: Build Linux (Wayland) package
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore prepared version
+        if: needs.build.outputs.changed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-player-version-${{ needs.build.outputs.tag }}
+          path: .
+
+      - name: Install Wayland, audio and font headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake clang libclang-dev \
+            libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
+      - name: Build release binary
+        run: cargo build --locked --release --bin nova-player
+
+      - name: Stage Linux package
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: bash packaging/linux/package.sh "$VERSION" "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-player-linux-${{ needs.build.outputs.tag }}
+          path: dist/NovaPlayer-Linux-x86_64-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish release (write-only)
-    needs: build
+    needs: [build, linux]
     if: needs.build.outputs.dry_run != 'true'
     runs-on: windows-latest
     timeout-minutes: 30
@@ -302,6 +362,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: nova-player-release-${{ needs.build.outputs.tag }}
+          path: dist
+
+      - name: Download Linux release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-player-linux-${{ needs.build.outputs.tag }}
           path: dist
 
       - name: Restore bumped version files
@@ -385,10 +451,11 @@ jobs:
           }
           $setup = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Setup-*.exe')
           $portable = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Portable-*.exe')
-          if ($setup.Count -ne 1 -or $portable.Count -ne 1) {
+          $linux = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Linux-*.tar.gz')
+          if ($setup.Count -ne 1 -or $portable.Count -ne 1 -or $linux.Count -ne 1) {
             throw 'Downloaded release assets are incomplete.'
           }
-          $assets = @($setup[0].FullName, $portable[0].FullName)
+          $assets = @($setup[0].FullName, $portable[0].FullName, $linux[0].FullName)
           gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $env:RELEASE_TAG --draft=$env:RELEASE_DRAFT --prerelease=$env:RELEASE_PRERELEASE
@@ -396,7 +463,7 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
-            $notes = 'Unsigned Windows x64 build. The portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. See README.md for dependencies and SmartScreen notes.'
+            $notes = 'Unsigned Windows x64 and Linux x86_64 builds. The Windows portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. The Linux tarball needs FFmpeg/ffprobe on PATH and uses the Wayland (or X11) session. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
               '--target', $env:RELEASE_TARGET,

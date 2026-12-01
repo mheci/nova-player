@@ -27,6 +27,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_QUEUE_CAPACITY: usize = 4;
 const DEFAULT_WORKERS: usize = 2;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 

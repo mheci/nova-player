@@ -174,18 +174,18 @@ impl ScanState {
 /// `DirEntry::metadata` does not follow links, so this also catches junctions and
 /// other reparse points on Windows.
 pub(crate) fn is_link(metadata: &Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
     }
     #[cfg(windows)]
     {
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
     }
 }
 

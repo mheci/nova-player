@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nova Player
+GenericName=Video Player
+Comment=Native video player with magnet streaming and picture-in-picture
+Exec=nova-player %F
+Icon=nova-player
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=video/mp4;video/x-matroska;video/webm;video/mpeg;video/quicktime;audio/mpeg;audio/flac;audio/ogg;application/x-mpegURL;x-scheme-handler/magnet;
+StartupNotify=true
+StartupWMClass=nova-player
