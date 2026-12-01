@@ -2412,6 +2412,7 @@ impl LinuxPlayer {
                     .text_color(rgb(MUTED))
                     .child(format_time(duration)),
             )
+            .child(self.button("tracks", "Tracks", cx, |this, cx| this.open_track_menu(cx)))
             .child(
                 div()
                     .id("pip")
