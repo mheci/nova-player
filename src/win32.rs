@@ -307,32 +307,6 @@ pub fn is_maximized(hwnd: HWND) -> bool {
     unsafe { IsZoomed(hwnd).as_bool() }
 }
 
-/// Default window rect centered on the monitor under the cursor (physical px).
-pub fn initial_window_geometry(preferred_w: i32, preferred_h: i32) -> Option<[i32; 4]> {
-    unsafe {
-        let mut cursor = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut cursor).ok()?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
-        let work_w = info.rcWork.right - info.rcWork.left;
-        let work_h = info.rcWork.bottom - info.rcWork.top;
-        let w = preferred_w.min(work_w).max(640);
-        let h = preferred_h.min(work_h).max(400);
-        Some([
-            info.rcWork.left + (work_w - w) / 2,
-            info.rcWork.top + (work_h - h) / 2,
-            w,
-            h,
-        ])
-    }
-}
-
 /// Screen-space cursor position in physical pixels, for manual window dragging.
 pub fn cursor_screen_pos() -> Option<(f32, f32)> {
     unsafe {

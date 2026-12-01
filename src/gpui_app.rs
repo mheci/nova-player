@@ -482,12 +482,10 @@ pub struct GpuiPlayer {
     focused_once: bool,
     seek_drag: bool,
     seek_preview: Option<f32>,
-    last_geometry: Option<[i32; 4]>,
-    last_geometry_save: Instant,
+    last_window_state_save: Instant,
     last_session_save: Instant,
     last_window_title: String,
     hwnd: Option<HWND>,
-    placed: bool,
     playlist: Vec<PathBuf>,
     playlist_index: usize,
     torrent_server: Option<TorrentServer>,
@@ -690,12 +688,10 @@ impl GpuiPlayer {
             focused_once: false,
             seek_drag: false,
             seek_preview: None,
-            last_geometry: None,
-            last_geometry_save: Instant::now(),
+            last_window_state_save: Instant::now(),
             last_session_save: Instant::now(),
             last_window_title: String::new(),
             hwnd: None,
-            placed: false,
             playlist: Vec::new(),
             playlist_index: 0,
             torrent_server: None,
@@ -6853,26 +6849,8 @@ impl Render for GpuiPlayer {
                 taskbar.apply(hwnd, state, Instant::now());
             }
         }
-        if !self.placed {
-            if let (Some(hwnd), Some([x, y, w, h])) = (self.hwnd, self.settings.window_geometry) {
-                crate::win32::set_window_geometry(hwnd, x, y, w, h);
-                self.last_geometry = Some([x, y, w, h]);
-                self.placed = true;
-            }
-        }
-        if self.last_geometry_save.elapsed().as_secs_f32() > 1.0 {
-            if let (WindowBounds::Windowed(_), Some(hwnd)) = (window.window_bounds(), self.hwnd) {
-                if !crate::win32::is_maximized(hwnd) {
-                    if let Some(geometry) = crate::win32::window_geometry(hwnd) {
-                        if self.last_geometry != Some(geometry) {
-                            self.last_geometry = Some(geometry);
-                            self.last_geometry_save = Instant::now();
-                            self.settings.window_geometry = Some(geometry);
-                            self.settings_writer.submit(self.settings.clone());
-                        }
-                    }
-                }
-            }
+        if self.last_window_state_save.elapsed().as_secs_f32() > 1.0 {
+            self.last_window_state_save = Instant::now();
             self.save_window_state(window);
         }
         let window_width = f32::from(window.bounds().size.width);
@@ -7290,37 +7268,13 @@ pub fn run() {
         }
     };
 
-    let mut settings = Settings::load();
+    let settings = Settings::load();
     let window_state = WindowState::load();
     Application::new().run(move |cx: &mut App| {
-        // A saved WindowState takes over from the legacy settings geometry:
-        // restore_main already clamps to current monitors, DPI and work areas.
-        let restored =
-            window_state.restore_main(&crate::win32::monitor_infos(), crate::win32::system_scale());
-        let geometry = if window_state.main.normal_bounds.is_some() {
-            let [x, y, w, h] = [
-                restored.bounds.x,
-                restored.bounds.y,
-                restored.bounds.width,
-                restored.bounds.height,
-            ];
-            let physical = [x, y, w, h];
-            if settings.window_geometry.is_none() {
-                settings.window_geometry = Some(physical);
-            }
-            Some(physical)
-        } else {
-            let geometry = settings
-                .window_geometry
-                .filter(|[_, _, w, h]| *w >= 640 && *h >= 400)
-                .or_else(|| crate::win32::initial_window_geometry(1280, 760));
-            if settings.window_geometry.is_none() {
-                settings.window_geometry = geometry;
-            }
-            geometry
-        };
-        let settings_for_view = settings.clone();
         let bounds = if window_state.main.normal_bounds.is_some() {
+            // Restore the user's own placement; the OS owns the window once open.
+            let restored = window_state
+                .restore_main(&crate::win32::monitor_infos(), crate::win32::system_scale());
             let (x, y, w, h) = restored.bounds.to_logical(restored.dpi_scale);
             let rect = Bounds {
                 origin: point(px(x), px(y)),
@@ -7332,15 +7286,10 @@ pub fn run() {
                 DisplayState::Fullscreen => WindowBounds::Fullscreen(rect),
             }
         } else {
-            geometry
-                .map(|[x, y, w, h]| {
-                    WindowBounds::Windowed(Bounds {
-                        origin: point(px(x as f32), px(y as f32)),
-                        size: size(px(w as f32), px(h as f32)),
-                    })
-                })
-                .unwrap_or_else(|| WindowBounds::centered(size(px(1280.0), px(760.0)), cx))
+            // No saved placement: let Windows choose the monitor and position.
+            WindowBounds::centered(size(px(1280.0), px(760.0)), cx)
         };
+        let settings_for_view = settings;
         let options = WindowOptions {
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
