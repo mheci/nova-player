@@ -2,11 +2,10 @@
 //! UI-free [`NetworkMonitor`](crate::network_monitor::NetworkMonitor).
 //!
 //! `NotifyIpInterfaceChange` delivers interface notifications on a system
-//! thread; each notification (plus the initial ones) samples WinRT's
-//! `NetworkInformation` for online/offline/metered and pushes a small,
-//! address-free observation into a bounded channel. [`poll`](Self::poll)
-//! drains that channel with the caller's injected clock, so no timestamp or
-//! policy decision is made on the OS thread.
+//! thread; the callback only pushes an address-free interface change into a
+//! bounded channel. [`poll`](Self::poll) samples WinRT's `NetworkInformation`
+//! on the caller's thread and applies the injected clock, so no COM/WinRT work
+//! or policy decision happens on the OS callback thread.
 //!
 //! shortcut: the sender is leaked once per source so a callback already in
 //! flight cannot outlive it after unregistration; upgrade to an `Arc` if
@@ -36,27 +35,23 @@ pub const MAX_PENDING: usize = 64;
 /// One address-free observation produced by a Win32 callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Observation {
-    state: Connectivity,
     interface: Option<(u64, InterfaceChangeKind)>,
 }
 
 impl Observation {
     /// Translate an observation into a monitor event using the caller's clock.
-    fn into_event(self, now: Instant) -> NetworkEvent {
+    fn into_event(self, state: Connectivity, now: Instant) -> NetworkEvent {
         match self.interface {
             Some((id, kind)) => NetworkEvent::Interface {
                 change: InterfaceChange {
                     id,
                     kind,
-                    metered: self.state.is_metered(),
+                    metered: state.is_metered(),
                 },
-                state: self.state,
+                state,
                 at: now,
             },
-            None => NetworkEvent::Connectivity {
-                state: self.state,
-                at: now,
-            },
+            None => NetworkEvent::Connectivity { state, at: now },
         }
     }
 }
@@ -157,13 +152,12 @@ unsafe extern "system" fn on_interface_change(
         return;
     }
     let tx = &*(context as *const SyncSender<Observation>);
-    let state = observe_connectivity();
     let interface = if row.is_null() {
         None
     } else {
         map_notification(notification).map(|kind| ((*row).InterfaceLuid.Value, kind))
     };
-    let _ = submit(tx, Observation { state, interface });
+    let _ = submit(tx, Observation { interface });
 }
 
 /// Live Win32 connectivity source. Implements [`ConnectivitySource`] by
@@ -212,9 +206,10 @@ impl Win32ConnectivitySource {
 
 impl ConnectivitySource for Win32ConnectivitySource {
     fn poll(&mut self, now: Instant) -> Vec<NetworkEvent> {
+        let state = observe_connectivity();
         self.rx
             .try_iter()
-            .map(|observation| observation.into_event(now))
+            .map(|observation| observation.into_event(state, now))
             .collect()
     }
 }
@@ -285,11 +280,7 @@ mod tests {
     #[test]
     fn observations_become_timestamped_events_with_metered_flag() {
         let now = Instant::now();
-        let connectivity = Observation {
-            state: Connectivity::Online,
-            interface: None,
-        }
-        .into_event(now);
+        let connectivity = Observation { interface: None }.into_event(Connectivity::Online, now);
         assert_eq!(
             connectivity,
             NetworkEvent::Connectivity {
@@ -299,10 +290,9 @@ mod tests {
         );
 
         let interface = Observation {
-            state: Connectivity::Metered,
             interface: Some((42, InterfaceChangeKind::Added)),
         }
-        .into_event(now);
+        .into_event(Connectivity::Metered, now);
         assert_eq!(
             interface,
             NetworkEvent::Interface {
@@ -320,10 +310,7 @@ mod tests {
     #[test]
     fn observation_queue_is_bounded_and_drops_newest_when_full() {
         let (tx, rx) = sync_channel(MAX_PENDING);
-        let observation = Observation {
-            state: Connectivity::Offline,
-            interface: None,
-        };
+        let observation = Observation { interface: None };
         for _ in 0..MAX_PENDING {
             assert!(submit(&tx, observation));
         }
