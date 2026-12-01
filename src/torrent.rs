@@ -59,7 +59,7 @@ impl TorrentServer {
 
     fn start_in(dir: &Path, allow_create: bool) -> Result<Self, String> {
         let exe = find_rqbit().ok_or_else(|| {
-            format!("rqbit was not found. Install it next to the player or set NOVA_RQBIT.")
+            "rqbit was not found. Install it next to the player or set NOVA_RQBIT.".to_owned()
         })?;
         std::fs::create_dir_all(dir).map_err(|e| format!("create torrent cache: {e}"))?;
         let port = free_port()?;
