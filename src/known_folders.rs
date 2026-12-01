@@ -208,8 +208,10 @@ fn is_under(path: &Path, root: &Path) -> bool {
 
 /// Real Windows folder source. Reads paths and metadata only; it never creates
 /// folders, files or library entries.
+#[cfg(windows)]
 pub struct WindowsFolderSource;
 
+#[cfg(windows)]
 impl FolderSource for WindowsFolderSource {
     fn known_folder(&self, folder: KnownFolder) -> Option<PathBuf> {
         shell_path(folder).or_else(|| fallback_path(folder))
@@ -251,6 +253,7 @@ impl FolderSource for WindowsFolderSource {
     }
 }
 
+#[cfg(windows)]
 fn shell_path(folder: KnownFolder) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
@@ -277,6 +280,7 @@ fn shell_path(folder: KnownFolder) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
+#[cfg(windows)]
 fn fallback_path(folder: KnownFolder) -> Option<PathBuf> {
     if folder == KnownFolder::OneDrive {
         if let Some(root) = env::var_os("OneDrive") {
@@ -289,6 +293,59 @@ fn fallback_path(folder: KnownFolder) -> Option<PathBuf> {
         other => other.name(),
     };
     Some(PathBuf::from(profile).join(name))
+}
+
+#[cfg(not(windows))]
+pub struct LinuxFolderSource;
+
+#[cfg(not(windows))]
+impl FolderSource for LinuxFolderSource {
+    fn known_folder(&self, folder: KnownFolder) -> Option<PathBuf> {
+        let home = env::var_os("HOME").map(PathBuf::from)?;
+        let relative = match folder {
+            KnownFolder::Videos => "Videos",
+            KnownFolder::Music => "Music",
+            KnownFolder::Pictures => "Pictures",
+            KnownFolder::Downloads => "Downloads",
+            KnownFolder::Desktop => "Desktop",
+            KnownFolder::OneDrive => {
+                return env::var_os("OneDrive").map(PathBuf::from);
+            }
+        };
+        Some(home.join(relative))
+    }
+
+    fn status(&self, path: &Path) -> PathStatus {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return PathStatus::Missing,
+            Err(_) => return PathStatus::Unwritable,
+        };
+        if !metadata.is_dir() {
+            return PathStatus::Unwritable;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o200 == 0 {
+                return PathStatus::Unwritable;
+            }
+        }
+        PathStatus::Ready
+    }
+
+    fn probe(&self, path: &Path, limits: ScanLimits) -> Option<MediaSummary> {
+        let files =
+            library_scan::scan_with(std::slice::from_ref(&path.to_path_buf()), limits).ok()?;
+        let mut bytes = 0u64;
+        for file in &files {
+            bytes = bytes.saturating_add(fs::metadata(file).ok()?.len());
+        }
+        Some(MediaSummary {
+            files: files.len(),
+            bytes,
+        })
+    }
 }
 
 #[cfg(test)]

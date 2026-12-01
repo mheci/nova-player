@@ -35,15 +35,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumChildWindows, EnumWindows,
-    GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, IsZoomed, LoadIconW, LoadImageW,
     SendMessageTimeoutW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HICON, HTTRANSPARENT, ICON_BIG,
-    ICON_SMALL, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_COPYDATA, WM_NCHITTEST, WM_SETICON,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HICON, HTTRANSPARENT, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_COPYDATA,
+    WM_NCHITTEST, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Apply the Windows 11 window chrome once: dark mode, rounded DWM corners, a
@@ -277,7 +277,7 @@ unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(0)
 }
 
-/// Find the visible top-level player window belonging to this process. GPUI
+/// Find a visible top-level player window belonging to this process. GPUI
 /// uses the `Zed::Window` class (legacy eframe used `Window Class`); both are
 /// accepted so geometry helpers keep working across the migration.
 pub fn find_main_window() -> Option<HWND> {
@@ -292,6 +292,29 @@ pub fn find_main_window() -> Option<HWND> {
         );
     }
     state.found
+}
+
+/// Find a top-level window by exact title. Used for the borderless PiP window,
+/// which cannot be discovered by the main-window scan.
+pub fn find_window_by_title(title: &str) -> Option<HWND> {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = unsafe { FindWindowW(None, PCWSTR(wide.as_ptr())) }.ok()?;
+    (!hwnd.is_invalid()).then_some(hwnd)
+}
+
+/// Keep the picture-in-picture window above normal windows.
+pub fn set_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Outer window rectangle in physical screen pixels: [x, y, width, height].

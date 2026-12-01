@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::HWND;
+use crate::platform::NativeWindow;
 
 use crate::engine::{self, Engine, EngineConfig, VideoFrame};
 use crate::mpv::{self, MpvBackend, MpvOptions};
@@ -23,7 +23,7 @@ impl Playback {
     pub fn open(
         path: &Path,
         settings: &Settings,
-        hwnd: Option<HWND>,
+        hwnd: Option<NativeWindow>,
         start_at: Option<f64>,
     ) -> Result<Self, String> {
         Self::open_with_headers(path, settings, hwnd, start_at, Vec::new())
@@ -35,7 +35,7 @@ impl Playback {
     pub fn open_with_headers(
         path: &Path,
         settings: &Settings,
-        hwnd: Option<HWND>,
+        hwnd: Option<NativeWindow>,
         start_at: Option<f64>,
         http_headers: Vec<(String, String)>,
     ) -> Result<Self, String> {
@@ -55,7 +55,7 @@ impl Playback {
     pub fn open_with_headers_and_args(
         path: &Path,
         settings: &Settings,
-        hwnd: Option<HWND>,
+        hwnd: Option<NativeWindow>,
         start_at: Option<f64>,
         http_headers: Vec<(String, String)>,
         extra_args: Vec<String>,

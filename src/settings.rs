@@ -255,10 +255,7 @@ impl Settings {
     }
 
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("nova-player").join("settings.json")
+        crate::app_dirs::app_config_dir().join("settings.json")
     }
 
     pub fn load() -> Self {

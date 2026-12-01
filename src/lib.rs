@@ -1,7 +1,7 @@
-//! Nova Player library — Windows 11 native player; Rust rewrite of the mpv player core.
+//! Nova Player library - native Windows 11 and Wayland player; Rust rewrite of
+//! the mpv player core with a GPUI front end.
 
-#![cfg(windows)]
-
+pub mod app_dirs;
 pub mod artwork;
 pub mod artwork_bridge;
 pub mod artwork_chooser;
@@ -12,6 +12,7 @@ pub mod artwork_service;
 pub mod ass;
 pub mod ass_layout;
 pub mod ass_service;
+#[cfg(windows)]
 pub mod association_apply;
 pub mod audio_device;
 pub mod audio_eq;
@@ -25,6 +26,10 @@ pub mod collection_db_adapter;
 pub mod command_palette;
 pub mod crash_recovery;
 pub mod crash_store;
+#[cfg(windows)]
+pub mod credentials;
+#[cfg(not(windows))]
+#[path = "credentials_linux.rs"]
 pub mod credentials;
 pub mod cue_sheet;
 pub mod desktop_core;
@@ -36,9 +41,13 @@ pub mod enrichment_service;
 pub mod first_run;
 pub mod fs_watch;
 pub mod ftp_browse;
+#[cfg(windows)]
 pub mod gpui_app;
+#[cfg(not(windows))]
+pub mod gpui_app_linux;
 pub mod health_check;
 pub mod hls;
+#[cfg(windows)]
 pub mod jump_list;
 pub mod keymap;
 pub mod known_folders;
@@ -61,6 +70,10 @@ pub mod library_worker;
 pub mod magnet_ui;
 pub mod match_model;
 pub mod media_info_panel;
+#[cfg(windows)]
+pub mod media_keys;
+#[cfg(not(windows))]
+#[path = "media_keys_linux.rs"]
 pub mod media_keys;
 pub mod media_open;
 pub mod media_rename;
@@ -87,10 +100,12 @@ pub mod net_upnp_fetch;
 pub mod net_webdav;
 pub mod network_auth;
 pub mod network_monitor;
+#[cfg(windows)]
 pub mod network_monitor_win32;
 pub mod network_source_ui;
 pub mod nfo_writer;
 pub mod osd;
+pub mod platform;
 pub mod playback;
 pub mod playback_errors;
 pub mod playback_limits;
@@ -118,10 +133,18 @@ pub mod settings_migration;
 pub mod settings_ui;
 pub mod settings_writer;
 pub mod shell_integration;
+#[cfg(windows)]
+pub mod single_instance;
+#[cfg(not(windows))]
+#[path = "single_instance_linux.rs"]
 pub mod single_instance;
 pub mod smart_playlist_service;
 pub mod smart_playlists;
 pub mod smb_browser;
+#[cfg(windows)]
+pub mod smtc;
+#[cfg(not(windows))]
+#[path = "smtc_linux.rs"]
 pub mod smtc;
 pub mod snapshot_service;
 pub mod startup_task;
@@ -134,6 +157,7 @@ pub mod subtitle_search_service;
 pub mod subtitle_service;
 pub mod subtitle_style;
 pub mod subtitle_sync;
+#[cfg(windows)]
 pub mod taskbar;
 pub mod text_edit;
 pub mod thumbnail_gc;
@@ -159,6 +183,7 @@ pub mod ui_metadata_edit;
 pub mod ui_mini;
 pub mod ui_open_dialog;
 pub mod ui_osd;
+pub mod ui_pip;
 pub mod ui_playlist;
 pub mod ui_playlist_save;
 pub mod ui_provider_config;

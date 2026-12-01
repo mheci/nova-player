@@ -18,10 +18,7 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 pub fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let dir = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.join("nova-player"));
-        install(dir);
+        install(Some(crate::app_dirs::app_config_dir()));
     });
 }
 
