@@ -1055,6 +1055,75 @@ fn audio_video_pipelines_survive_repeated_speed_changes_and_seeks() {
 }
 
 #[test]
+fn audio_master_keeps_video_frames_flowing_without_seeking() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let tmp = TempDir::new("audio-master-flow");
+    let path = tmp.join("flow.mp4");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4.0:size=64x48:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=4.0",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ],
+        &path,
+    );
+    let engine = match Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(_) => return,
+    };
+    if engine
+        .error_detail()
+        .is_some_and(|error| error.kind == EngineErrorKind::AudioOutput)
+    {
+        return;
+    }
+    wait_for_frame(&engine).expect("initial audio-video frame");
+
+    let mut frames = 0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if engine.try_recv_frame().is_some() {
+            frames += 1;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        frames >= 8,
+        "audio master stalled video: only {frames} frames in 2s without seeking"
+    );
+    assert!(
+        engine.error().is_none(),
+        "audio-video error: {:?}",
+        engine.error()
+    );
+}
+
+#[test]
 fn decoder_failure_is_fatal_and_a_later_seek_can_recover() {
     if !ffmpeg_available() {
         return;
