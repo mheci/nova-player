@@ -21,7 +21,7 @@ use gpui::{
 use image::Frame;
 use smallvec::SmallVec;
 
-use crate::engine::VideoFrame;
+use crate::engine::{TrackSelection, VideoFrame};
 use crate::library::{self, LocalMetadata, MediaKind};
 use crate::library_ui::BrowserItem;
 use crate::library_worker::{
@@ -34,11 +34,14 @@ use crate::mini_player::TransportState;
 use crate::nfo_writer::{self, nfo_path_for_media};
 use crate::playback::Playback;
 use crate::playback_session::QueueItem;
+use crate::playlist_io::{self, M3uEntry};
 use crate::probe;
 use crate::screenshot_gallery::{self, ScanLimits};
 use crate::settings::Settings;
 use crate::settings_ui::PathKind;
+use crate::subtitle_service::{self, Candidate};
 use crate::torrent::{self, TorrentResolved, TorrentServer};
+use crate::track_model::SubtitleChoice;
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_magnet::{MagnetEvent, MagnetPhase, MagnetView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
@@ -47,8 +50,12 @@ use crate::ui_mini::{MiniEvent, MiniView};
 use crate::ui_open_dialog::{OpenDialogEvent, OpenDialogView, ValidationRequest};
 use crate::ui_pip::PipVideo;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
+use crate::ui_playlist_save::{
+    ImportSummary, PlaylistDialogMode, PlaylistFormat, PlaylistSaveEvent, PlaylistSaveView,
+};
 use crate::ui_settings::{SettingsEvent, SettingsView};
 use crate::ui_smb_browser::{SmbBrowserEvent, SmbBrowserView};
+use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView, TrackRowKind};
 use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
 use crate::video_adjust::MpvAdjustments;
 use crate::window_state::{DisplayState, Rect, WindowState};
@@ -110,6 +117,11 @@ pub struct LinuxPlayer {
     show_smb_browser: bool,
     upnp_browser_view: Entity<UpnpBrowserView>,
     show_upnp_browser: bool,
+    track_menu: Entity<TrackMenuView>,
+    show_track_menu: bool,
+    subtitle_choice: SubtitleChoice,
+    playlist_save_view: Entity<PlaylistSaveView>,
+    show_playlist_save: bool,
     magnet_view: Entity<MagnetView>,
     magnet_session: MagnetSession,
     magnet_fetch: Option<MagnetId>,
@@ -146,6 +158,8 @@ impl LinuxPlayer {
         let media_tools = cx.new(MediaToolsView::new);
         let smb_browser_view = cx.new(|_| SmbBrowserView::new());
         let upnp_browser_view = cx.new(|_| UpnpBrowserView::new());
+        let track_menu = cx.new(|_| TrackMenuView::new());
+        let playlist_save_view = cx.new(|_| PlaylistSaveView::new());
         let magnet_view = cx.new(MagnetView::new);
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
@@ -212,6 +226,11 @@ impl LinuxPlayer {
             show_smb_browser: false,
             upnp_browser_view,
             show_upnp_browser: false,
+            track_menu,
+            show_track_menu: false,
+            subtitle_choice: SubtitleChoice::Off,
+            playlist_save_view,
+            show_playlist_save: false,
             magnet_view,
             magnet_session: MagnetSession::new(MagnetConfig::default()),
             magnet_fetch: None,
@@ -250,6 +269,8 @@ impl LinuxPlayer {
         self.image = None;
         self.video_size = None;
         self.subtitles = None;
+        self.subtitle_choice = SubtitleChoice::Off;
+        self.show_track_menu = false;
     }
 
     fn remember_current(&mut self) {
@@ -808,6 +829,8 @@ impl LinuxPlayer {
                     }
                     self.feed_queue(cx);
                 }
+                PlaylistEvent::SaveAs => self.open_playlist_save_dialog(cx),
+                PlaylistEvent::Load => self.open_playlist_load_dialog(cx),
                 PlaylistEvent::Close => self.show_queue = false,
                 _ => {}
             }
@@ -824,6 +847,8 @@ impl LinuxPlayer {
         self.show_media_tools = false;
         self.show_smb_browser = false;
         self.show_upnp_browser = false;
+        self.show_track_menu = false;
+        self.show_playlist_save = false;
     }
 
     // ---- settings panel ------------------------------------------------------
@@ -1458,6 +1483,356 @@ impl LinuxPlayer {
         }
     }
 
+    // ---- track menu ----------------------------------------------------------
+
+    fn open_track_menu(&mut self, cx: &mut Context<Self>) {
+        if self.playback.is_none() {
+            self.notice = Some("Open a file to choose tracks.".into());
+            return;
+        }
+        self.close_overlays();
+        self.feed_track_menu(cx);
+        self.show_track_menu = true;
+        cx.notify();
+    }
+
+    fn subtitle_candidates(&self) -> Vec<Candidate> {
+        let source = self
+            .playing_source
+            .clone()
+            .or_else(|| self.playlist.get(self.playlist_index).cloned());
+        source
+            .as_deref()
+            .filter(|path| path.is_file())
+            .map(|path| subtitle_service::plan(path, &self.settings))
+            .unwrap_or_default()
+    }
+
+    fn current_subtitle_choice(&self) -> SubtitleChoice {
+        if !matches!(self.subtitle_choice, SubtitleChoice::Off) {
+            return self.subtitle_choice.clone();
+        }
+        if let Some(subs) = &self.subtitles {
+            if let Some(candidate) = self
+                .subtitle_candidates()
+                .into_iter()
+                .find(|candidate| candidate.path == subs.path)
+            {
+                return SubtitleChoice::External(candidate.id);
+            }
+        }
+        self.playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .and_then(|mpv| mpv.subtitle_track())
+            .map(|id| SubtitleChoice::Embedded(id as u32))
+            .unwrap_or(SubtitleChoice::Off)
+    }
+
+    fn feed_track_menu(&mut self, cx: &mut Context<Self>) {
+        let mut media = self
+            .playback
+            .as_ref()
+            .map(Playback::info)
+            .cloned()
+            .unwrap_or_default();
+        if media.title.is_none() {
+            media.title = self
+                .playback
+                .as_ref()
+                .and_then(Playback::mpv)
+                .map(|mpv| mpv.media_info())
+                .filter(|info| !info.title.is_empty())
+                .map(|info| info.title);
+        }
+        let externals = self.subtitle_candidates();
+        let missing: Vec<String> = externals
+            .iter()
+            .filter(|candidate| candidate.is_stale())
+            .map(|candidate| candidate.id.clone())
+            .collect();
+        let mpv = self.playback.as_ref().and_then(Playback::mpv);
+        let audio = match mpv.and_then(|mpv| mpv.audio_track()) {
+            Some(id) => TrackSelection::Stream(id as u32),
+            None => TrackSelection::Auto,
+        };
+        let subtitle = self.current_subtitle_choice();
+        let chapter = mpv
+            .and_then(|mpv| mpv.chapter())
+            .map(|index| index as usize);
+        let delay = mpv.map(|mpv| mpv.sub_delay()).unwrap_or(0.0);
+        self.track_menu.update(cx, |view, cx| {
+            view.set_media(&media, externals);
+            view.set_missing_externals(missing);
+            view.set_current(audio, subtitle, chapter, delay);
+            cx.notify();
+        });
+    }
+
+    fn apply_subtitle_choice(&mut self, choice: SubtitleChoice, cx: &mut Context<Self>) {
+        match choice.clone() {
+            SubtitleChoice::Off => {
+                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                    mpv.select_subtitle_track(None);
+                }
+                self.subtitles = None;
+            }
+            SubtitleChoice::Embedded(index) => {
+                if !self.playback.as_ref().is_some_and(Playback::is_mpv) {
+                    self.notice = Some("Embedded subtitles need the mpv backend.".into());
+                    return;
+                }
+                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                    mpv.select_subtitle_track(Some(i64::from(index)));
+                }
+                self.subtitles = None;
+            }
+            SubtitleChoice::External(id) => {
+                let Some(candidate) = self
+                    .subtitle_candidates()
+                    .into_iter()
+                    .find(|candidate| candidate.id == id)
+                else {
+                    self.notice = Some("External subtitle is no longer available.".into());
+                    return;
+                };
+                match crate::subs::load(&candidate.path) {
+                    Ok(subtitles) => {
+                        self.subtitles = Some(subtitles);
+                        // The host draws external cues; mpv must not draw them too.
+                        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                            mpv.select_subtitle_track(None);
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(error.into());
+                        return;
+                    }
+                }
+            }
+        }
+        self.subtitle_choice = choice;
+        self.feed_track_menu(cx);
+        cx.notify();
+    }
+
+    fn cycle_subtitle(&mut self, step: isize, cx: &mut Context<Self>) {
+        let choices: Vec<SubtitleChoice> = self
+            .track_menu
+            .read(cx)
+            .rows()
+            .into_iter()
+            .filter(|row| row.enabled())
+            .filter_map(|row| match row.kind {
+                TrackRowKind::Subtitle(choice) => Some(choice),
+                _ => None,
+            })
+            .collect();
+        if choices.is_empty() {
+            return;
+        }
+        let current = self.current_subtitle_choice();
+        let position = choices
+            .iter()
+            .position(|choice| choice == &current)
+            .unwrap_or(0);
+        let next = (position as isize + step).rem_euclid(choices.len() as isize) as usize;
+        self.apply_subtitle_choice(choices[next].clone(), cx);
+    }
+
+    fn drain_track_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.track_menu.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                TrackMenuEvent::SelectAudio { index } => {
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.select_audio_track(Some(i64::from(index)));
+                        self.feed_track_menu(cx);
+                    } else {
+                        self.notice = Some("Audio track switching needs the mpv backend.".into());
+                    }
+                }
+                TrackMenuEvent::SelectSubtitle { choice } => self.apply_subtitle_choice(choice, cx),
+                TrackMenuEvent::ToggleSubtitle => {
+                    if matches!(self.current_subtitle_choice(), SubtitleChoice::Off) {
+                        self.cycle_subtitle(1, cx);
+                    } else {
+                        self.apply_subtitle_choice(SubtitleChoice::Off, cx);
+                    }
+                }
+                TrackMenuEvent::NextSubtitle => self.cycle_subtitle(1, cx),
+                TrackMenuEvent::PrevSubtitle => self.cycle_subtitle(-1, cx),
+                TrackMenuEvent::SeekChapter { index } => {
+                    let time = self
+                        .playback
+                        .as_ref()
+                        .and_then(Playback::mpv)
+                        .and_then(|mpv| {
+                            mpv.chapters()
+                                .into_iter()
+                                .find(|chapter| chapter.index as usize == index)
+                        })
+                        .map(|chapter| chapter.time);
+                    match (time, self.playback.as_mut()) {
+                        (Some(time), Some(playback)) => playback.seek(time),
+                        _ => self.notice = Some("Chapter is no longer available.".into()),
+                    }
+                }
+                TrackMenuEvent::CycleDelay { delta } => {
+                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+                        mpv.add_sub_delay(delta);
+                        self.feed_track_menu(cx);
+                    }
+                }
+                TrackMenuEvent::OpenSubtitleSearch => {
+                    self.notice = Some("Subtitle search is not connected in this view.".into());
+                }
+                TrackMenuEvent::Close => self.show_track_menu = false,
+            }
+        }
+    }
+
+    // ---- playlist save/load --------------------------------------------------
+
+    fn playlist_save_entries(&self) -> Vec<M3uEntry> {
+        self.playlist
+            .iter()
+            .map(|path| M3uEntry {
+                location: path.clone(),
+                title: path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                duration: -1.0,
+            })
+            .collect()
+    }
+
+    fn open_playlist_save_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        let count = self.playlist.len();
+        self.playlist_save_view.update(cx, |view, cx| {
+            view.set_mode(PlaylistDialogMode::Save);
+            view.set_entry_count(count);
+            view.set_overwrite_warning(false);
+            view.set_import_summary(ImportSummary {
+                entries: 0,
+                duplicates: 0,
+            });
+            cx.notify();
+        });
+        self.show_playlist_save = true;
+        cx.notify();
+    }
+
+    fn open_playlist_load_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.playlist_save_view.update(cx, |view, cx| {
+            view.set_mode(PlaylistDialogMode::Load);
+            view.set_overwrite_warning(false);
+            cx.notify();
+        });
+        self.show_playlist_save = true;
+        cx.notify();
+    }
+
+    fn drain_playlist_save_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.playlist_save_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                PlaylistSaveEvent::Save {
+                    path,
+                    format,
+                    relative: _,
+                } => {
+                    let entries = self.playlist_save_entries();
+                    let result = match format {
+                        PlaylistFormat::Pls => {
+                            let pls_entries: Vec<crate::playlist_pls::PlsEntry> = entries
+                                .iter()
+                                .map(|entry| crate::playlist_pls::PlsEntry {
+                                    location: entry.location.clone(),
+                                    title: entry.title.clone(),
+                                    duration: if entry.duration > 0.0 {
+                                        entry.duration as i64
+                                    } else {
+                                        -1
+                                    },
+                                })
+                                .collect();
+                            crate::playlist_pls::export_pls(&path, &pls_entries)
+                        }
+                        PlaylistFormat::M3u8 => playlist_io::export_m3u8(&path, &entries),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.notice =
+                                Some(format!("Saved playlist to {}", path.display()).into());
+                            self.show_playlist_save = false;
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                PlaylistSaveEvent::Load { path } => {
+                    let loaded = if crate::playlist_pls::is_pls(&path) {
+                        crate::playlist_pls::import_pls(&path)
+                    } else {
+                        playlist_io::import_m3u(&path)
+                    };
+                    match loaded {
+                        Ok(paths) => {
+                            let count = paths.len();
+                            let mut duplicates = 0usize;
+                            for path in paths {
+                                if self.playlist.contains(&path) {
+                                    duplicates += 1;
+                                    continue;
+                                }
+                                self.playlist.push(path);
+                            }
+                            self.feed_queue(cx);
+                            self.playlist_save_view.update(cx, |view, cx| {
+                                view.set_import_summary(ImportSummary {
+                                    entries: count,
+                                    duplicates,
+                                });
+                                cx.notify();
+                            });
+                            self.notice = Some(format!("Loaded {count} entries").into());
+                            self.show_playlist_save = false;
+                        }
+                        Err(error) => self.error = Some(error.into()),
+                    }
+                }
+                PlaylistSaveEvent::Browse => {
+                    let mode = self.playlist_save_view.read(cx).mode();
+                    let picked = match mode {
+                        PlaylistDialogMode::Save => crate::file_dialogs::save_file(
+                            "Save playlist",
+                            "playlist.m3u8",
+                            &[("Playlists", &["m3u8", "m3u", "pls"])],
+                        ),
+                        PlaylistDialogMode::Load => crate::file_dialogs::open_file(
+                            "Open playlist",
+                            &[("Playlists", &["m3u8", "m3u", "pls"])],
+                        ),
+                    };
+                    if let Some(path) = picked {
+                        self.playlist_save_view.update(cx, |view, cx| {
+                            view.set_path(&path);
+                            if let Some(format) = crate::ui_playlist_save::detect_format(&path) {
+                                view.set_format(format);
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+                PlaylistSaveEvent::ConfirmOverwrite => {}
+                PlaylistSaveEvent::Cancel => self.show_playlist_save = false,
+            }
+        }
+    }
+
     fn current_transport(&self) -> TransportState {
         let position = self
             .playback
@@ -1721,6 +2096,28 @@ impl LinuxPlayer {
             self.drain_upnp_browser_events(cx);
             return;
         }
+        if self.show_track_menu {
+            let _ = self
+                .track_menu
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_track_events(cx);
+            return;
+        }
+        if self.show_playlist_save {
+            let _ = self
+                .playlist_save_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_playlist_save_events(cx);
+            return;
+        }
+        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("s") {
+            self.open_playlist_save_dialog(cx);
+            return;
+        }
+        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("o") {
+            self.open_playlist_load_dialog(cx);
+            return;
+        }
         if key.eq_ignore_ascii_case("p") && event.keystroke.modifiers.alt {
             self.toggle_pip(window, cx);
             return;
@@ -1739,6 +2136,7 @@ impl LinuxPlayer {
             "t" => self.open_source_dialog(cx),
             "l" => self.toggle_queue(cx),
             "i" => self.open_library(cx),
+            "a" => self.open_track_menu(cx),
             "s" => self.open_settings(cx),
             "e" => self.open_media_tools(cx),
             "d" => self.open_metadata_editor(None, cx),
@@ -1756,7 +2154,7 @@ impl LinuxPlayer {
             "q" => self.quit(window, cx),
             "?" => {
                 self.notice = Some(
-                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · Alt+P PiP"
+                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · Ctrl+S save playlist · Ctrl+O load playlist · Alt+P PiP"
                         .into(),
                 )
             }
@@ -2061,6 +2459,8 @@ impl Render for LinuxPlayer {
         self.drain_media_tools_events(cx);
         self.drain_smb_browser_events(cx);
         self.drain_upnp_browser_events(cx);
+        self.drain_track_events(cx);
+        self.drain_playlist_save_events(cx);
         self.drain_pip_events(window, cx);
         self.drain_smtc(window, cx);
         self.sync_smtc();
@@ -2181,6 +2581,31 @@ impl Render for LinuxPlayer {
             })
             .when(self.show_upnp_browser, |this| {
                 this.child(centered_modal(self.upnp_browser_view.clone(), 860.0, 0.84))
+            })
+            .when(self.show_track_menu, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000066))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .occlude()
+                        .child(self.track_menu.clone()),
+                )
+            })
+            .when(self.show_playlist_save, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x000000b4))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.playlist_save_view.clone()),
+                )
             })
     }
 }
