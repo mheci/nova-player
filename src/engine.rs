@@ -8,6 +8,7 @@
 //! PTS clock otherwise. Without PTS (for example a filter that hides them),
 //! pacing falls back to the probed frame rate.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZero;
@@ -22,7 +23,8 @@ use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 
 use crate::clock::{
-    frame_action, FrameAction, PlaybackClock, FRAME_LATE_LIMIT, PACE_CHECK, STARTUP_PREROLL,
+    frame_action, samples_to_media, FrameAction, PlaybackClock, FRAME_LATE_LIMIT, PACE_CHECK,
+    STARTUP_PREROLL,
 };
 use crate::probe::{
     check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, normalize_source,
@@ -480,8 +482,8 @@ struct Shared {
     /// Maps media PTS to wall time. Rebased on seek/speed/pause and, while
     /// audio plays, on each sample-clock poll.
     clock: Mutex<PlaybackClock>,
-    /// Samples handed to the audio sink; played samples are this minus
-    /// `Player::len()` and are the audio master clock.
+    /// Frames handed to the audio sink; the played count is accumulated from
+    /// completed chunks plus the current chunk position.
     audio_appended_samples: AtomicU64,
     /// Media position where the current audio pipeline started (seek base).
     audio_base_media_bits: AtomicU64,
@@ -491,6 +493,32 @@ struct Shared {
     audio_present: AtomicBool,
     /// Audio player used to estimate queued (unplayed) samples.
     audio_player: Mutex<Option<Arc<rodio::Player>>>,
+    /// `Player::get_pos()` is per appended source, so completed chunk sizes are
+    /// accumulated here instead of treating it as total playback position.
+    audio_clock: Mutex<AudioClockState>,
+}
+
+#[derive(Default)]
+struct AudioClockState {
+    pending: VecDeque<u64>,
+    completed_frames: u64,
+}
+
+fn advance_played_frames(
+    state: &mut AudioClockState,
+    queued_sounds: usize,
+    current_frames: u64,
+) -> u64 {
+    let completed = state.pending.len().saturating_sub(queued_sounds);
+    for _ in 0..completed {
+        if let Some(frames) = state.pending.pop_front() {
+            state.completed_frames = state.completed_frames.saturating_add(frames);
+        }
+    }
+    let current_limit = state.pending.front().copied().unwrap_or(0);
+    state
+        .completed_frames
+        .saturating_add(current_frames.min(current_limit))
 }
 
 impl Shared {
@@ -516,6 +544,7 @@ impl Shared {
             last_audio_append_nanos: AtomicU64::new(0),
             audio_present: AtomicBool::new(false),
             audio_player: Mutex::new(None),
+            audio_clock: Mutex::new(AudioClockState::default()),
         }
     }
 
@@ -544,8 +573,26 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()?;
-        let pos = player.get_pos().as_secs_f64();
-        let media = self.audio_base_media() + pos / speed.clamp(0.05, 16.0);
+        let queued_sounds = player.len();
+        let current_frames = if queued_sounds > 0 {
+            let seconds = player.get_pos().as_secs_f64();
+            if seconds.is_finite() && seconds > 0.0 {
+                (seconds * f64::from(AUDIO_RATE)).round() as u64
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let played_frames = {
+            let mut state = self
+                .audio_clock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            advance_played_frames(&mut state, queued_sounds, current_frames)
+        };
+        let played_frames = played_frames.min(self.audio_appended_samples.load(Ordering::SeqCst));
+        let media = self.audio_base_media() + samples_to_media(played_frames, AUDIO_RATE, speed);
         Some(if media.is_finite() {
             media.max(0.0)
         } else {
@@ -2327,6 +2374,12 @@ fn audio_reader(
             shared
                 .audio_appended_samples
                 .fetch_add(sample_count, Ordering::SeqCst);
+            shared
+                .audio_clock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending
+                .push_back(sample_count);
             shared.audio_present.store(true, Ordering::SeqCst);
         }
         if trailing > 0 {
@@ -3080,12 +3133,13 @@ pub fn ffmpeg_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        atempo_filters, chapter_state_at, chapter_step, create_subtitle_cache_dir, decode_pcm,
-        generation_current, read_bounded_line, read_chunk, set_error, stderr_reader,
-        subtitle_asset_format, video_frame_size, video_reader, ChapterState, Engine, EngineCommand,
-        EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity, EngineReply,
-        EngineRequest, MediaInfo, Pipeline, Shared, SourceProtocol, SpawnConfig,
-        SubtitleAssetFormat, TrackInfo, TrackSelection, VideoFormat,
+        advance_played_frames, atempo_filters, chapter_state_at, chapter_step,
+        create_subtitle_cache_dir, decode_pcm, generation_current, read_bounded_line, read_chunk,
+        set_error, stderr_reader, subtitle_asset_format, video_frame_size, video_reader,
+        AudioClockState, ChapterState, Engine, EngineCommand, EngineCommands, EngineError,
+        EngineErrorKind, EngineErrorSeverity, EngineReply, EngineRequest, MediaInfo, Pipeline,
+        Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo, TrackSelection,
+        VideoFormat,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3239,6 +3293,15 @@ mod tests {
             Some(Path::new("subs/extra.srt"))
         );
         assert!(engine.select_external_subtitle(PathBuf::new()).is_err());
+    }
+
+    #[test]
+    fn played_frames_accumulate_completed_audio_chunks() {
+        let mut state = AudioClockState::default();
+        state.pending.extend([100, 100, 100]);
+        assert_eq!(advance_played_frames(&mut state, 3, 40), 40);
+        assert_eq!(advance_played_frames(&mut state, 2, 60), 160);
+        assert_eq!(advance_played_frames(&mut state, 0, 0), 300);
     }
 
     #[test]
