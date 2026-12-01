@@ -1417,10 +1417,11 @@ impl GpuiPlayer {
                     let mode = self.playlist_save_view.read(cx).mode();
                     match mode {
                         PlaylistDialogMode::Save => {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Playlists", &["m3u8", "m3u", "pls"])
-                                .save_file()
-                            {
+                            if let Some(path) = crate::file_dialogs::save_file(
+                                "Save playlist",
+                                "playlist.m3u8",
+                                &[("Playlists", &["m3u8", "m3u", "pls"])],
+                            ) {
                                 self.playlist_save_view.update(cx, |view, cx| {
                                     view.set_path(&path);
                                     if let Some(fmt) = crate::ui_playlist_save::detect_format(&path)
@@ -1432,10 +1433,10 @@ impl GpuiPlayer {
                             }
                         }
                         PlaylistDialogMode::Load => {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Playlists", &["m3u8", "m3u", "pls"])
-                                .pick_file()
-                            {
+                            if let Some(path) = crate::file_dialogs::open_file(
+                                "Open playlist",
+                                &[("Playlists", &["m3u8", "m3u", "pls"])],
+                            ) {
                                 self.playlist_save_view.update(cx, |view, cx| {
                                     view.set_path(&path);
                                     if let Some(fmt) = crate::ui_playlist_save::detect_format(&path)
@@ -1539,10 +1540,11 @@ impl GpuiPlayer {
                 }
                 BookmarksEvent::Export => match self.bookmark_store.to_json() {
                     Ok(json) => {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("JSON", &["json"])
-                            .save_file()
-                        {
+                        if let Some(path) = crate::file_dialogs::save_file(
+                            "Export bookmarks",
+                            "bookmarks.json",
+                            &[("JSON", &["json"])],
+                        ) {
                             if let Err(error) = std::fs::write(&path, json) {
                                 self.error = Some(format!("Export failed: {error}").into());
                             } else {
@@ -1553,9 +1555,8 @@ impl GpuiPlayer {
                     Err(error) => self.error = Some(error.to_string().into()),
                 },
                 BookmarksEvent::Import => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("JSON", &["json"])
-                        .pick_file()
+                    if let Some(path) =
+                        crate::file_dialogs::open_file("Import bookmarks", &[("JSON", &["json"])])
                     {
                         match std::fs::read_to_string(&path) {
                             Ok(text) => match self.bookmark_store.merge_json(&text) {
@@ -1625,10 +1626,11 @@ impl GpuiPlayer {
                         crate::subtitle_search::SubtitleFormat::Ass => "ass",
                         crate::subtitle_search::SubtitleFormat::Vtt => "vtt",
                     };
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Subtitles", &[ext])
-                        .save_file()
-                    {
+                    if let Some(path) = crate::file_dialogs::save_file(
+                        "Export subtitles",
+                        &format!("subtitles.{ext}"),
+                        &[("Subtitles", &[ext])],
+                    ) {
                         if let Ok(editor) = crate::subtitle_sync::SubtitleSync::new(&cues) {
                             let text = match format {
                                 crate::subtitle_search::SubtitleFormat::Srt => editor.export_srt(),
@@ -1851,6 +1853,14 @@ impl GpuiPlayer {
         let events = self.first_run_view.update(cx, |view, _| view.events());
         for event in events {
             match event {
+                FirstRunEvent::AddFolder => {
+                    if let Some(path) = crate::file_dialogs::open_folder("Add a library folder") {
+                        self.first_run_view.update(cx, |view, cx| {
+                            view.add_folder(path);
+                            cx.notify();
+                        });
+                    }
+                }
                 FirstRunEvent::Close | FirstRunEvent::Complete(_) => {
                     self.show_first_run = false;
                 }
@@ -1892,17 +1902,19 @@ impl GpuiPlayer {
                 SettingsEvent::ConfigureCredential(_) | SettingsEvent::ClearCredential(_) => {
                     self.notice = Some("Credential editing is not connected in this view.".into());
                 }
-                SettingsEvent::OpenPath(kind) => {
+                SettingsEvent::OpenPath { id, kind } => {
                     let picked = match kind {
-                        PathKind::File | PathKind::Any => rfd::FileDialog::new()
-                            .pick_file()
-                            .map(|path| path.to_string_lossy().into_owned()),
-                        PathKind::Dir => rfd::FileDialog::new()
-                            .pick_folder()
-                            .map(|path| path.to_string_lossy().into_owned()),
+                        PathKind::File | PathKind::Any => {
+                            crate::file_dialogs::open_file("Choose a file", &[])
+                        }
+                        PathKind::Dir => crate::file_dialogs::open_folder("Choose a folder"),
                     };
-                    if picked.is_some() {
-                        self.notice = Some("Path picker is not bound to a setting row.".into());
+                    if let Some(path) = picked {
+                        let text = path.to_string_lossy().into_owned();
+                        self.settings_view.update(cx, |view, cx| {
+                            view.set_row_path(&id, &text);
+                            cx.notify();
+                        });
                     }
                 }
             }
@@ -3120,6 +3132,15 @@ impl GpuiPlayer {
                         self.scan_library_path(path, cx);
                     }
                 }
+                SourceEvent::Browse => {
+                    if let Some(path) = crate::file_dialogs::open_folder("Choose a library folder")
+                    {
+                        self.sources_view.update(cx, |view, cx| {
+                            view.set_form_path(&path);
+                            cx.notify();
+                        });
+                    }
+                }
                 SourceEvent::Close => self.show_sources = false,
             }
         }
@@ -3202,8 +3223,46 @@ impl GpuiPlayer {
                 MetadataEditEvent::SearchMatch(_) => {
                     self.notice = Some("Provider matching is not connected in this view.".into());
                 }
-                MetadataEditEvent::OpenArtwork(_) => {
-                    self.notice = Some("Artwork picker is not connected in this view.".into());
+                MetadataEditEvent::OpenArtwork(kind) => {
+                    let Some(folder) = self
+                        .metadata_path
+                        .as_ref()
+                        .and_then(|path| path.parent())
+                        .map(PathBuf::from)
+                    else {
+                        self.error = Some("Artwork needs a media folder.".into());
+                        continue;
+                    };
+                    let Some(picked) = crate::file_dialogs::open_file(
+                        "Choose artwork",
+                        &[("Images", &["jpg", "jpeg", "png", "webp"])],
+                    ) else {
+                        continue;
+                    };
+                    let ext = picked
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.to_ascii_lowercase())
+                        .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+                        .unwrap_or_else(|| "jpg".to_owned());
+                    let mut filename = format!("{}.{}", kind.as_str(), ext);
+                    let mut destination = folder.join(&filename);
+                    let mut suffix = 1;
+                    while destination.exists() {
+                        filename = format!("{}-{suffix}.{}", kind.as_str(), ext);
+                        destination = folder.join(&filename);
+                        suffix += 1;
+                    }
+                    if picked != destination {
+                        if let Err(error) = std::fs::copy(&picked, &destination) {
+                            self.error = Some(format!("Artwork copy failed: {error}").into());
+                            continue;
+                        }
+                    }
+                    self.metadata_view.update(cx, |view, cx| {
+                        view.set_artwork_reference(kind, &filename);
+                        cx.notify();
+                    });
                 }
                 MetadataEditEvent::Close => self.show_metadata = false,
                 MetadataEditEvent::Revert
@@ -4214,10 +4273,10 @@ impl GpuiPlayer {
     }
 
     fn open_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Media and playlists", player::MEDIA_EXTS)
-            .pick_file()
-        {
+        if let Some(path) = crate::file_dialogs::open_file(
+            "Open media",
+            &[("Media and playlists", player::MEDIA_EXTS)],
+        ) {
             self.open_requested(&path);
             cx.notify();
         }

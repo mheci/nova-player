@@ -341,9 +341,18 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  packages:
+    name: Build distro packages
+    needs: build
+    uses: ./.github/workflows/packages.yml
+    with:
+      version: ${{ needs.build.outputs.version }}
+      tag: ${{ needs.build.outputs.tag }}
+      changed: ${{ needs.build.outputs.changed }}
+
   publish:
     name: Publish release (write-only)
-    needs: [build, linux]
+    needs: [build, linux, packages]
     if: needs.build.outputs.dry_run != 'true'
     runs-on: windows-latest
     timeout-minutes: 30
@@ -369,6 +378,13 @@ jobs:
         with:
           name: nova-player-linux-${{ needs.build.outputs.tag }}
           path: dist
+
+      - name: Download distro packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nova-player-pkg-*
+          path: dist/packages
+          merge-multiple: true
 
       - name: Restore bumped version files
         if: needs.build.outputs.changed == 'true'
@@ -452,10 +468,15 @@ jobs:
           $setup = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Setup-*.exe')
           $portable = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Portable-*.exe')
           $linux = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Linux-*.tar.gz')
-          if ($setup.Count -ne 1 -or $portable.Count -ne 1 -or $linux.Count -ne 1) {
+          $debs = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-*-amd64.deb')
+          $rpms = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-Fedora-*.rpm')
+          $arch = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-Arch-*.pkg.tar.zst')
+          if ($setup.Count -ne 1 -or $portable.Count -ne 1 -or $linux.Count -ne 1 -or
+              $debs.Count -ne 2 -or $rpms.Count -ne 1 -or $arch.Count -ne 1) {
             throw 'Downloaded release assets are incomplete.'
           }
           $assets = @($setup[0].FullName, $portable[0].FullName, $linux[0].FullName)
+          $assets += $debs.FullName + $rpms.FullName + $arch.FullName
           gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $env:RELEASE_TAG --draft=$env:RELEASE_DRAFT --prerelease=$env:RELEASE_PRERELEASE
@@ -463,7 +484,7 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
-            $notes = 'Unsigned Windows x64 and Linux x86_64 builds. The Windows portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. The Linux tarball needs FFmpeg/ffprobe on PATH and uses the Wayland (or X11) session. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
+            $notes = 'Unsigned Windows x64 and Linux packages. The Windows portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. Linux ships a generic tarball plus Ubuntu/Debian .deb, Fedora .rpm and Arch .pkg.tar.zst packages; all need FFmpeg/ffprobe on PATH. The Nix flake is in flake.nix. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
               '--target', $env:RELEASE_TARGET,

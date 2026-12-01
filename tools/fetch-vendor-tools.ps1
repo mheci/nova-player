@@ -48,6 +48,23 @@ function ConvertFrom-WebContent {
     return [string]$Content
 }
 
+# GitHub's asset CDN occasionally serves an expired signed redirect (HTTP 618)
+# or a transient 5xx. Retry with backoff before failing the release build.
+function Invoke-WithRetry {
+    param([scriptblock]$Action, [string]$Label)
+    $delay = 2
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            return & $Action
+        } catch {
+            if ($attempt -eq 5) { throw }
+            Write-Warning "$Label failed (attempt $attempt/5): $($_.Exception.Message)"
+            Start-Sleep -Seconds $delay
+            $delay *= 2
+        }
+    }
+}
+
 # Only the GitHub API endpoints used below receive the build token. An exact
 # host match prevents a lookalike host from receiving it.
 $vendorTokenHosts = @('api.github.com')
@@ -69,13 +86,17 @@ function Get-GitHubHeaders {
 
 function Get-ApiJson {
     param([string]$Url)
-    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers (Get-GitHubHeaders $Url) -TimeoutSec 120
+    $response = Invoke-WithRetry -Label "GitHub API $Url" -Action {
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers (Get-GitHubHeaders $Url) -TimeoutSec 120
+    }
     return (ConvertFrom-WebContent $response.Content) | ConvertFrom-Json
 }
 
 function Get-TextUrl {
     param([string]$Url)
-    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers (Get-GitHubHeaders $Url) -TimeoutSec 120
+    $response = Invoke-WithRetry -Label "fetch $Url" -Action {
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers (Get-GitHubHeaders $Url) -TimeoutSec 120
+    }
     return ConvertFrom-WebContent $response.Content
 }
 
@@ -108,11 +129,14 @@ function Get-CacheFile {
     $part = "$Path.part"
     if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $part -Headers @{ 'User-Agent' = 'nova-player-build' } -TimeoutSec 600
-        Assert-FileHash -Path $part -Expected $ExpectedHash -Label (Split-Path -Leaf $Path)
-        if (($ExpectedSize -gt 0) -and ((Get-Item -LiteralPath $part).Length -ne $ExpectedSize)) {
-            throw 'Downloaded file size does not match upstream metadata.'
-        }
+        Invoke-WithRetry -Label "download $(Split-Path -Leaf $Path)" -Action {
+            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+            Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $part -Headers @{ 'User-Agent' = 'nova-player-build' } -TimeoutSec 600
+            Assert-FileHash -Path $part -Expected $ExpectedHash -Label (Split-Path -Leaf $Path)
+            if (($ExpectedSize -gt 0) -and ((Get-Item -LiteralPath $part).Length -ne $ExpectedSize)) {
+                throw 'Downloaded file size does not match upstream metadata.'
+            }
+        } | Out-Null
         Move-Item -LiteralPath $part -Destination $Path -Force
     } finally {
         if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
