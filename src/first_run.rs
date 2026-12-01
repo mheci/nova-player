@@ -522,6 +522,10 @@ mod tests {
         }
     }
 
+    fn media_dir() -> PathBuf {
+        std::env::temp_dir().join("nova-first-run-media")
+    }
+
     fn acknowledge(flow: &mut FirstRun) {
         flow.answers_mut().privacy_acknowledged = true;
     }
@@ -600,15 +604,14 @@ mod tests {
                 index: 0
             }))
         );
-        flow.answers_mut().library_folders = vec![PathBuf::from("C:\\Media\0bad")];
+        flow.answers_mut().library_folders = vec![media_dir().join("bad\0name")];
         assert_eq!(
             flow.next(),
             Err(FirstRunError::Invalid(ValidationError::InvalidFolder {
                 index: 0
             }))
         );
-        flow.answers_mut().library_folders =
-            vec![PathBuf::from("C:\\Media"), PathBuf::from("C:\\Media")];
+        flow.answers_mut().library_folders = vec![media_dir(), media_dir()];
         assert_eq!(
             flow.next(),
             Err(FirstRunError::Invalid(ValidationError::DuplicateFolder {
@@ -624,7 +627,7 @@ mod tests {
         let mut flow = flow();
         assert_eq!(flow.skip(), Err(FirstRunError::CannotSkip(Step::Welcome)));
         walk_to(&mut flow, Step::LibraryFolders);
-        flow.answers_mut().library_folders = vec![PathBuf::from("C:\\Media")];
+        flow.answers_mut().library_folders = vec![media_dir()];
         assert_eq!(flow.skip().unwrap(), Step::FileAssociations);
         assert!(flow.answers().library_folders.is_empty());
 
@@ -649,14 +652,11 @@ mod tests {
         let mut flow = flow();
         assert_eq!(flow.back(), Err(FirstRunError::CannotGoBack));
         walk_to(&mut flow, Step::FileAssociations);
-        flow.answers_mut().library_folders = vec![PathBuf::from("C:\\Media")];
+        flow.answers_mut().library_folders = vec![media_dir()];
         assert_eq!(flow.next().unwrap(), Step::MetadataProvider);
         assert_eq!(flow.back().unwrap(), Step::FileAssociations);
         assert_eq!(flow.back().unwrap(), Step::LibraryFolders);
-        assert_eq!(
-            flow.answers().library_folders,
-            vec![PathBuf::from("C:\\Media")]
-        );
+        assert_eq!(flow.answers().library_folders, vec![media_dir()]);
         assert_eq!(flow.back().unwrap(), Step::Engine);
         assert_eq!(flow.answers().engine, EngineChoice::Mpv);
     }

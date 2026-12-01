@@ -1046,6 +1046,10 @@ mod tests {
         Keystroke::parse(value).unwrap()
     }
 
+    fn absolute_folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
     #[test]
     fn navigation_visits_all_seven_steps_with_back_and_skip() {
         let mut state = state();
@@ -1109,14 +1113,15 @@ mod tests {
         assert!(state.choose_engine(EngineChoice::Mpv));
         assert!(state.next());
 
-        state.add_folder(PathBuf::from(r"C:\Media"));
-        state.add_folder(PathBuf::from(r"C:\Media"));
+        let folder = absolute_folder("nova-ui-first-run-media");
+        state.add_folder(folder.clone());
+        state.add_folder(folder.clone());
         assert!(!state.next());
         assert_eq!(state.step(), Step::LibraryFolders);
         assert!(state
             .validation_message()
             .is_some_and(|message| message.contains("duplicated")));
-        state.remove_folder(Path::new(r"C:\Media"));
+        state.remove_folder(&folder);
         assert!(state.next());
 
         walk_to(&mut state, Step::Finish);
@@ -1182,7 +1187,7 @@ mod tests {
     fn complete_payload_and_host_marker_match_the_answers() {
         let mut state = state();
         walk_to(&mut state, Step::LibraryFolders);
-        let folder = PathBuf::from(r"C:\Media");
+        let folder = absolute_folder("nova-ui-first-run-complete");
         // A host-fed picker result on the folder step is retained on Finish.
         state.add_folder(folder.clone());
         state.set_associations(true);
@@ -1223,7 +1228,7 @@ mod tests {
         state.activate(Control::AddFolder);
         assert_eq!(state.events(), vec![FirstRunEvent::AddFolder]);
 
-        let folder = PathBuf::from(r"C:\Videos");
+        let folder = absolute_folder("nova-ui-first-run-picker");
         state.add_folder(folder.clone());
         assert_eq!(state.answers().library_folders, vec![folder.clone()]);
         assert!(

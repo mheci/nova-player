@@ -22,7 +22,10 @@ use image::Frame;
 use smallvec::SmallVec;
 
 use crate::bookmarks::BookmarkStore;
+use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::engine::{TrackSelection, VideoFrame};
+use crate::first_run::{EngineChoice as FirstRunEngine, FLOW_VERSION as FIRST_RUN_VERSION};
+use crate::keymap::Action as KeymapAction;
 use crate::library::{self, LocalMetadata, MediaKind};
 use crate::library_collections::CollectionLibrary;
 use crate::library_ui::BrowserItem;
@@ -39,14 +42,18 @@ use crate::playback_session::QueueItem;
 use crate::playlist_io::{self, M3uEntry};
 use crate::probe;
 use crate::screenshot_gallery::{self, ScanLimits};
-use crate::settings::Settings;
+use crate::settings::{BackendKind, Settings};
 use crate::settings_ui::PathKind;
 use crate::smart_playlists::{self, SmartItem, SmartPlaylist, WatchMetadata};
 use crate::subtitle_service::{self, Candidate};
 use crate::torrent::{self, TorrentResolved, TorrentServer};
 use crate::track_model::SubtitleChoice;
+use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
 use crate::ui_bookmarks::{BookmarksEvent, BookmarksView};
 use crate::ui_collections::{CollectionsEvent, CollectionsView};
+use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
+use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
+use crate::ui_first_run::{FirstRunEvent, FirstRunView};
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_magnet::{MagnetEvent, MagnetPhase, MagnetView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
@@ -66,6 +73,7 @@ use crate::ui_subtitle_sync::{SubtitleSyncEvent, SubtitleSyncView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView, TrackRowKind};
 use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
 use crate::video_adjust::MpvAdjustments;
+use crate::watch_state_ui::{ListOptions, WatchEntry, DEFAULT_LIST_CAP};
 use crate::window_state::{DisplayState, Rect, WindowState};
 
 const SURFACE: u32 = 0x151518;
@@ -76,6 +84,7 @@ const MUTED: u32 = 0x8b8b95;
 const ACCENT: u32 = 0x7aa2ff;
 const DANGER: u32 = 0xff9aa2;
 const FONT: &str = "Noto Sans";
+const HELP_TEXT: &str = "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · J bookmarks · C subtitles · Y sync · R collections · Shift+R smart rules · H continue · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · F1 about · Ctrl+S save playlist · Ctrl+O load playlist · Ctrl+Shift+P commands · Alt+P PiP";
 
 struct ResumePrompt {
     position: f64,
@@ -143,6 +152,13 @@ pub struct LinuxPlayer {
     show_subtitle_sync: bool,
     subtitle_search_view: Entity<SubtitleSearchView>,
     show_subtitle_search: bool,
+    continue_watching: Entity<ContinueWatchingView>,
+    show_continue: bool,
+    palette: Entity<CommandPaletteView>,
+    about: Entity<AboutView>,
+    show_about: bool,
+    first_run_view: Entity<FirstRunView>,
+    show_first_run: bool,
     magnet_view: Entity<MagnetView>,
     magnet_session: MagnetSession,
     magnet_fetch: Option<MagnetId>,
@@ -191,6 +207,17 @@ impl LinuxPlayer {
         let bookmarks_view = cx.new(|_| BookmarksView::new());
         let subtitle_sync_view = cx.new(|_| SubtitleSyncView::new());
         let subtitle_search_view = cx.new(|_| SubtitleSearchView::new());
+        let continue_watching = cx.new(|_| ContinueWatchingView::new());
+        let palette = cx.new(|_| CommandPaletteView::new());
+        let about = cx.new(|cx| AboutView::new(cx, AboutInfo::new(env!("CARGO_PKG_VERSION"))));
+        let first_run_view = cx
+            .new(|cx| FirstRunView::new(cx, FIRST_RUN_VERSION, crate::first_run::Health::detect()));
+        let first_run_marker: crate::first_run::PersistedFirstRun = settings
+            .extras
+            .get(crate::first_run::SETTINGS_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let show_first_run = crate::first_run::should_run(&first_run_marker, FIRST_RUN_VERSION);
         let magnet_view = cx.new(MagnetView::new);
         let playlist_view = cx.new(|_| PlaylistView::new());
         let pip_view = cx.new(MiniView::new);
@@ -275,6 +302,13 @@ impl LinuxPlayer {
             show_subtitle_sync: false,
             subtitle_search_view,
             show_subtitle_search: false,
+            continue_watching,
+            show_continue: false,
+            palette,
+            about,
+            show_about: false,
+            first_run_view,
+            show_first_run,
             magnet_view,
             magnet_session: MagnetSession::new(MagnetConfig::default()),
             magnet_fetch: None,
@@ -898,6 +932,8 @@ impl LinuxPlayer {
         self.show_subtitle_search = false;
         self.show_collections = false;
         self.show_smart_rules = false;
+        self.show_continue = false;
+        self.show_about = false;
     }
 
     // ---- settings panel ------------------------------------------------------
@@ -1130,6 +1166,9 @@ impl LinuxPlayer {
                 });
                 if self.show_collections {
                     self.feed_collections(cx);
+                }
+                if self.show_continue {
+                    self.feed_continue_watching(cx);
                 }
             }
             LibraryWorkerEvent::Finished { stats } => {
@@ -1462,6 +1501,335 @@ impl LinuxPlayer {
                     }
                 }
                 SmartRuleEvent::Close => self.show_smart_rules = false,
+                _ => {}
+            }
+        }
+    }
+
+    // ---- continue watching ---------------------------------------------------
+
+    fn watch_entries(&self) -> Vec<WatchEntry> {
+        self.library_browser_items()
+            .into_iter()
+            .map(|browser| {
+                let title = browser
+                    .item
+                    .metadata
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| entry_label(&browser.item.path));
+                WatchEntry {
+                    key: browser.item.path.to_string_lossy().into_owned(),
+                    title,
+                    kind: browser.item.kind,
+                    artwork_hint: None,
+                    context: None,
+                    position: self
+                        .settings
+                        .resume_positions
+                        .get(&probe::source_key(&browser.item.path))
+                        .copied()
+                        .unwrap_or(0.0),
+                    duration: None,
+                    speed: 1.0,
+                    completed: browser.watched,
+                    last_played_at: browser.last_played.unwrap_or(0) as i64,
+                    plays: 0,
+                }
+            })
+            .collect()
+    }
+
+    fn open_continue_watching(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        if self.library_worker.is_none() {
+            self.start_library(cx);
+        }
+        self.feed_continue_watching(cx);
+        self.show_continue = true;
+        cx.notify();
+    }
+
+    fn feed_continue_watching(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let entries = self.watch_entries();
+        self.continue_watching.update(cx, |view, cx| {
+            view.set_entries(entries);
+            view.set_options(ListOptions {
+                cap: DEFAULT_LIST_CAP,
+                window_secs: None,
+                now,
+            });
+            cx.notify();
+        });
+    }
+
+    fn drain_continue_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.continue_watching.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                ContinueEvent::Resume(key) => {
+                    self.start_queue(vec![PathBuf::from(key)]);
+                    self.show_continue = false;
+                }
+                ContinueEvent::OpenLibrary => self.open_library(cx),
+                ContinueEvent::MarkWatched(_)
+                | ContinueEvent::ResetProgress(_)
+                | ContinueEvent::RemoveFromList(_) => {
+                    self.notice = Some("Watch-state edits are not connected in this view.".into());
+                }
+                ContinueEvent::Close => self.show_continue = false,
+            }
+        }
+    }
+
+    // ---- command palette -----------------------------------------------------
+
+    fn open_palette(&mut self, cx: &mut Context<Self>) {
+        let mut registry = CommandRegistry::new();
+        registry.set_recent_files(self.settings.recent_files.iter().map(PathBuf::from));
+        registry.set_library_items(self.library_browser_items().into_iter().map(|browser| {
+            (
+                browser.item.path.clone(),
+                browser.item.metadata.title.clone(),
+            )
+        }));
+        self.palette.update(cx, |view, cx| {
+            view.set_registry(registry);
+            view.open();
+            cx.notify();
+        });
+    }
+
+    fn drain_palette_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self.palette.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                PaletteEvent::Execute { id, payload } => {
+                    self.settings.push_recent_command(&id);
+                    match payload {
+                        CommandPayload::Action(action) => {
+                            self.dispatch_keymap_action(action, window, cx)
+                        }
+                        CommandPayload::RecentFile(path) | CommandPayload::LibraryItem(path) => {
+                            self.start_queue(vec![path.clone()]);
+                            self.settings.push_recent_file(path.to_string_lossy());
+                        }
+                        CommandPayload::SettingKey(_) => self.open_settings(cx),
+                    }
+                    self.settings.save();
+                    self.palette.update(cx, |view, _| view.close());
+                }
+                PaletteEvent::Close => self.palette.update(cx, |view, _| view.close()),
+                PaletteEvent::QueryChanged(_) => {}
+            }
+        }
+    }
+
+    fn dispatch_keymap_action(
+        &mut self,
+        action: KeymapAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            KeymapAction::PlayPause => self.toggle_play(cx),
+            KeymapAction::Stop => {
+                self.paused = true;
+                if let Some(playback) = &mut self.playback {
+                    playback.set_paused(true);
+                    playback.seek(0.0);
+                }
+                self.remember_current();
+            }
+            KeymapAction::SeekBack => self.seek_by(-5.0, cx),
+            KeymapAction::SeekForward => self.seek_by(5.0, cx),
+            KeymapAction::SeekBackFine => self.seek_by(-1.0, cx),
+            KeymapAction::SeekForwardFine => self.seek_by(1.0, cx),
+            KeymapAction::VolumeUp => self.set_volume(0.05, cx),
+            KeymapAction::VolumeDown => self.set_volume(-0.05, cx),
+            KeymapAction::Mute => self.toggle_mute(cx),
+            KeymapAction::Fullscreen => window.toggle_fullscreen(),
+            KeymapAction::NextTrack => self.cycle_audio_track(true),
+            KeymapAction::PreviousTrack => self.cycle_audio_track(false),
+            KeymapAction::NextChapter => self.cycle_chapter(true),
+            KeymapAction::PreviousChapter => self.cycle_chapter(false),
+            KeymapAction::PlaylistNext => self.next_media(cx),
+            KeymapAction::PlaylistPrevious => self.prev_media(cx),
+            KeymapAction::LibrarySearch => self.open_library(cx),
+            KeymapAction::SpeedSlower => self.set_speed_value(self.settings.speed / 1.1),
+            KeymapAction::SpeedFaster => self.set_speed_value(self.settings.speed * 1.1),
+            KeymapAction::SpeedNormal => self.set_speed_value(1.0),
+            KeymapAction::OpenFile => self.open_file(cx),
+            KeymapAction::OpenMagnet => self.open_source_dialog(cx),
+            KeymapAction::ToggleQueue => self.toggle_queue(cx),
+            KeymapAction::ShowHelp => self.notice = Some(HELP_TEXT.into()),
+            KeymapAction::OpenSettings => self.open_settings(cx),
+            KeymapAction::CloseOverlay => self.close_overlays(),
+            KeymapAction::Screenshot => self.screenshot(cx),
+            KeymapAction::Quit => self.quit(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn cycle_audio_track(&mut self, forward: bool) {
+        let (ids, current) = {
+            let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
+                return;
+            };
+            let ids: Vec<i64> = mpv
+                .tracks()
+                .into_iter()
+                .filter(|track| track.kind == "audio")
+                .map(|track| track.id)
+                .collect();
+            (ids, mpv.audio_track())
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let at = current
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+            .unwrap_or(0);
+        let step = if forward { 1isize } else { -1 };
+        let next = ids[(at as isize + step).rem_euclid(ids.len() as isize) as usize];
+        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
+            mpv.select_audio_track(Some(next));
+        }
+    }
+
+    fn cycle_chapter(&mut self, forward: bool) {
+        let chapters = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .map(|mpv| mpv.chapters())
+            .unwrap_or_default();
+        if chapters.is_empty() {
+            return;
+        }
+        let current = self
+            .playback
+            .as_ref()
+            .and_then(Playback::mpv)
+            .and_then(|mpv| mpv.chapter())
+            .unwrap_or(0) as usize;
+        let step = if forward { 1isize } else { -1 };
+        let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
+        if let Some(playback) = &mut self.playback {
+            playback.seek(chapters[next].time);
+        }
+    }
+
+    fn set_speed_value(&mut self, speed: f32) {
+        let speed = speed.clamp(0.05, 16.0);
+        self.settings.speed = speed;
+        if let Some(playback) = &mut self.playback {
+            playback.set_speed(speed);
+        }
+        self.remember_current();
+    }
+
+    // ---- about ---------------------------------------------------------------
+
+    fn open_about(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
+        self.show_about = true;
+        cx.notify();
+    }
+
+    fn drain_about_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.about.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                AboutEvent::OpenReleasePage => {
+                    let url = self.about.read(cx).state().info().links.releases.clone();
+                    if let Err(error) = open_external(&url) {
+                        self.notice = Some(error.into());
+                    }
+                }
+                AboutEvent::OpenLink(url) => {
+                    if let Err(error) = open_external(&url) {
+                        self.notice = Some(error.into());
+                    }
+                }
+                AboutEvent::CopyVersionInfo => {
+                    let version = self.about.read(cx).state().info().version.clone();
+                    let text = format!(
+                        "Nova Player {version} | {} | {}",
+                        crate::playback::backend_label(&self.settings),
+                        self.about.read(cx).state().status()
+                    );
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.notice = Some("Version information copied".into());
+                }
+                AboutEvent::CheckUpdates => {
+                    self.notice = Some("Update checks are not connected in this view.".into());
+                }
+                AboutEvent::IgnoreVersion => {
+                    self.notice = Some("Update state is not connected in this view.".into());
+                }
+                AboutEvent::ExportDiagnostics => {
+                    self.notice = Some("Diagnostics export is not connected in this view.".into());
+                }
+                AboutEvent::Close => self.show_about = false,
+            }
+        }
+    }
+
+    // ---- first run -----------------------------------------------------------
+
+    fn drain_first_run_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.first_run_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                FirstRunEvent::AddFolder => {
+                    if let Some(path) = crate::file_dialogs::open_folder("Add a library folder") {
+                        self.first_run_view.update(cx, |view, cx| {
+                            view.add_folder(path);
+                            cx.notify();
+                        });
+                    }
+                }
+                FirstRunEvent::Complete(answers) => {
+                    for folder in answers.library_folders {
+                        if !self.settings.library_folders.contains(&folder) {
+                            self.settings.library_folders.push(folder);
+                        }
+                    }
+                    self.settings.library_enabled = true;
+                    self.settings.backend = match answers.engine {
+                        FirstRunEngine::Mpv => BackendKind::Mpv,
+                        FirstRunEngine::Native => BackendKind::Native,
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let marker = self
+                        .first_run_view
+                        .update(cx, |view, _| view.complete(now).ok())
+                        .and_then(|marker| serde_json::to_value(marker).ok());
+                    if let Some(value) = marker {
+                        self.settings
+                            .extras
+                            .insert(crate::first_run::SETTINGS_KEY.into(), value);
+                    }
+                    self.settings.save();
+                    self.library_view.update(cx, |view, cx| {
+                        view.set_sources(self.settings.library_folders.clone());
+                        cx.notify();
+                    });
+                    self.show_first_run = false;
+                    self.notice = Some("Setup complete".into());
+                    if self.library_worker.is_none() {
+                        self.start_library(cx);
+                    }
+                }
+                FirstRunEvent::Close => self.show_first_run = false,
                 _ => {}
             }
         }
@@ -2566,12 +2934,26 @@ impl LinuxPlayer {
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.show_first_run {
+            let _ = self
+                .first_run_view
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_first_run_events(cx);
+            return;
+        }
         if self.resume_prompt.is_some() {
             if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("r") {
                 self.resume_from_saved(cx);
             } else if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("s") {
                 self.start_over(cx);
             }
+            return;
+        }
+        if self.palette.read(cx).is_open() {
+            let _ = self
+                .palette
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_palette_events(window, cx);
             return;
         }
         if self.show_open_dialog {
@@ -2686,6 +3068,27 @@ impl LinuxPlayer {
             self.drain_smart_rule_events(cx);
             return;
         }
+        if self.show_continue {
+            let _ = self
+                .continue_watching
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_continue_events(cx);
+            return;
+        }
+        if self.show_about {
+            let _ = self
+                .about
+                .update(cx, |view, _| view.handle_key(&event.keystroke));
+            self.drain_about_events(cx);
+            return;
+        }
+        if event.keystroke.modifiers.control
+            && event.keystroke.modifiers.shift
+            && key.eq_ignore_ascii_case("p")
+        {
+            self.open_palette(cx);
+            return;
+        }
         if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("s") {
             self.open_playlist_save_dialog(cx);
             return;
@@ -2700,8 +3103,22 @@ impl LinuxPlayer {
         }
         match key {
             "space" | "p" | "k" => self.toggle_play(cx),
-            "left" => self.seek_by(if event.keystroke.modifiers.shift { -1.0 } else { -5.0 }, cx),
-            "right" => self.seek_by(if event.keystroke.modifiers.shift { 1.0 } else { 5.0 }, cx),
+            "left" => self.seek_by(
+                if event.keystroke.modifiers.shift {
+                    -1.0
+                } else {
+                    -5.0
+                },
+                cx,
+            ),
+            "right" => self.seek_by(
+                if event.keystroke.modifiers.shift {
+                    1.0
+                } else {
+                    5.0
+                },
+                cx,
+            ),
             "up" => self.set_volume(0.05, cx),
             "down" => self.set_volume(-0.05, cx),
             "m" => self.toggle_mute(cx),
@@ -2726,6 +3143,10 @@ impl LinuxPlayer {
             "r" if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
                 self.open_collections(cx)
             }
+            "h" if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
+                self.open_continue_watching(cx)
+            }
+            "f1" => self.open_about(cx),
             "s" => self.open_settings(cx),
             "e" => self.open_media_tools(cx),
             "d" => self.open_metadata_editor(None, cx),
@@ -2741,12 +3162,7 @@ impl LinuxPlayer {
                 self.error = None;
             }
             "q" => self.quit(window, cx),
-            "?" => {
-                self.notice = Some(
-                    "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · J bookmarks · C subtitles · Y sync · R collections · Shift+R smart rules · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · Ctrl+S save playlist · Ctrl+O load playlist · Alt+P PiP"
-                        .into(),
-                )
-            }
+            "?" => self.notice = Some(HELP_TEXT.into()),
             _ => {}
         }
         cx.notify();
@@ -3065,6 +3481,10 @@ impl Render for LinuxPlayer {
         self.drain_subtitle_search_events(cx);
         self.drain_collections_events(cx);
         self.drain_smart_rule_events(cx);
+        self.drain_continue_events(cx);
+        self.drain_palette_events(window, cx);
+        self.drain_about_events(cx);
+        self.drain_first_run_events(cx);
         self.drain_pip_events(window, cx);
         self.drain_smtc(window, cx);
         self.sync_smtc();
@@ -3229,6 +3649,38 @@ impl Render for LinuxPlayer {
             })
             .when(self.show_smart_rules, |this| {
                 this.child(centered_modal(self.smart_rules_view.clone(), 760.0, 0.86))
+            })
+            .when(self.show_continue, |this| {
+                this.child(centered_modal(self.continue_watching.clone(), 900.0, 0.86))
+            })
+            .when(self.show_about, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x000000b4))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(560.0))
+                                .max_h(relative(0.86))
+                                .bg(rgb(SURFACE))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .occlude()
+                                .child(self.about.clone()),
+                        ),
+                )
+            })
+            .when(self.show_first_run, |this| {
+                this.child(centered_modal(self.first_run_view.clone(), 860.0, 0.86))
+            })
+            .when(self.palette.read(cx).is_open(), |this| {
+                this.child(self.palette.clone())
             })
     }
 }

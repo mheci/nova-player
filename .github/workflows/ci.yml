@@ -93,6 +93,11 @@ jobs:
           cargo test --locked --lib ui_smart_rules::
           cargo test --locked --lib library_collections::
           cargo test --locked --lib smart_playlists::
+          cargo test --locked --lib ui_continue_watching::
+          cargo test --locked --lib ui_command_palette::
+          cargo test --locked --lib ui_about::
+          cargo test --locked --lib ui_first_run::
+          cargo test --locked --lib first_run::
 
       - name: release build (Wayland host)
         run: cargo build --locked --release --bin nova-player
