@@ -6,6 +6,7 @@
     ":automergeDigest",
     ":automergeRequireAllStatusChecks",
     ":rebaseStalePrs",
+    ":pinGitHubActionDigests",
     ":semanticCommitsDisabled"
   ],
   "enabled": true,
@@ -16,17 +17,33 @@
   "automergeStrategy": "squash",
   "platformAutomerge": true,
   "dependencyDashboard": false,
+  "prCreation": "immediate",
+  "rebaseWhen": "behind-base-branch",
   "rangeStrategy": "bump",
   "prHourlyLimit": 10,
   "prConcurrentLimit": 20,
+  "labels": ["dependencies"],
+  "ignorePaths": [
+    "target/**",
+    "dist/**",
+    "vendor/**",
+    "third_party/**"
+  ],
   "lockFileMaintenance": {
     "enabled": true,
-    "automerge": true
+    "automerge": true,
+    "schedule": ["at any time"]
   },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["at any time"],
+    "labels": ["dependencies", "security"]
+  },
+  "osvVulnerabilityAlerts": true,
   "packageRules": [
     {
       "description": "Auto-merge every dependency update",
-      "matchManagers": ["*"],
       "matchUpdateTypes": [
         "major",
         "minor",
@@ -46,6 +63,11 @@
     {
       "matchManagers": ["github-actions"],
       "automerge": true
+    },
+    {
+      "description": "Keep the local xattr/stacksafe shims pinned",
+      "matchPackageNames": ["xattr", "stacksafe-macro"],
+      "enabled": false
     }
   ]
 }

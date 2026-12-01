@@ -154,6 +154,24 @@ pull requests, including a Linux Wayland build job.
 `.github/workflows/packages.yml` builds the distro packages in native containers
 and evaluates/builds the Nix flake.
 
+## Dependency updates
+
+Renovate runs hourly and is configured in `renovate.json`:
+
+- every update type (major, minor, patch, pins, digests, replacements) is
+  automerged only after every status check passes;
+- lockfile maintenance, OSV/security alerts and action digest pinning are
+  enabled;
+- updates run at any time in the `Africa/Cairo` timezone with up to 10 PRs per
+  hour and 20 concurrent PRs;
+- the dependency dashboard is intentionally disabled, so each update appears
+  as a normal PR.
+
+Install the hosted [Renovate app](https://github.com/apps/renovate) for the
+repository (recommended), or add a fine-grained `RENOVATE_TOKEN` secret with
+Contents, Pull requests and Issues write access so
+`.github/workflows/renovate.yml` can run the self-hosted action every hour.
+
 ## Layout
 
 - `src\` - playback engines, library, UI and platform integration

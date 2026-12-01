@@ -1,0 +1,53 @@
+name: Renovate
+
+on:
+  schedule:
+    # The hosted Renovate app runs hourly. This self-hosted fallback runs at
+    # the same cadence when RENOVATE_TOKEN is configured.
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    name: Run Renovate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check for a Renovate token
+        id: token
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Renovate
+        if: steps.token.outputs.enabled == 'true'
+        uses: renovatebot/github-action@v48.0.1
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_CONFIG_FILE: renovate.json
+          LOG_LEVEL: info
+
+      - name: Explain missing token
+        if: steps.token.outputs.enabled != 'true'
+        shell: bash
+        run: |
+          echo "RENOVATE_TOKEN is not configured."
+          echo "Install the hosted Renovate app (recommended) or add a fine-grained PAT with Contents, Pull requests and Issues write access as RENOVATE_TOKEN."
