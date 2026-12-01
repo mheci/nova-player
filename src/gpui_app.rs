@@ -13,7 +13,8 @@ use gpui::{
     div, img, point, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds,
     ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions,
 };
 use image::Frame;
 use smallvec::SmallVec;
@@ -33,6 +34,7 @@ use crate::library_ui::BrowserItem;
 use crate::library_worker::{
     Command as LibraryCommand, Event as LibraryWorkerEvent, LibraryEntry, LibraryWorker,
 };
+use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
 use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
 use crate::metadata_edit::NfoWritePlan;
@@ -57,7 +59,7 @@ use crate::smtc::Smtc;
 use crate::subs;
 use crate::subtitle_service::{self, Candidate};
 use crate::taskbar::{self, TaskbarController, TaskbarState};
-use crate::torrent::{self, TorrentServer, TorrentStream};
+use crate::torrent::{self, TorrentResolved, TorrentServer};
 use crate::track_model::SubtitleChoice;
 use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
 use crate::ui_ass::{self, AssOverlay};
@@ -72,11 +74,13 @@ use crate::ui_health::{HealthEvent, HealthView};
 use crate::ui_keybindings::{KeybindingEvent, KeybindingsView};
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_library_sources::{SourceEvent, SourceListView};
+use crate::ui_magnet::{MagnetEvent, MagnetPhase, MagnetView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
 use crate::ui_metadata_edit::{MetadataEditEvent, MetadataEditView};
 use crate::ui_mini::{MiniEvent, MiniView};
 use crate::ui_open_dialog::{OpenDialogEvent, OpenDialogView, ValidationRequest};
 use crate::ui_osd::OsdView;
+use crate::ui_pip::PipVideo;
 use crate::ui_playlist::{PlaylistEvent, PlaylistView};
 use crate::ui_playlist_save::{
     PlaylistDialogMode, PlaylistFormat, PlaylistSaveEvent, PlaylistSaveView,
@@ -212,7 +216,7 @@ struct QueueResolveResult {
 
 struct TorrentOpenResult {
     generation: u64,
-    result: Result<TorrentStream, String>,
+    result: Result<TorrentResolved, String>,
 }
 
 /// OS hotkeys already suppress repeats for discrete commands; only duplicated
@@ -537,6 +541,11 @@ pub struct GpuiPlayer {
     show_subtitle_search: bool,
     open_dialog_view: Entity<OpenDialogView>,
     show_open_dialog: bool,
+    magnet_view: Entity<MagnetView>,
+    magnet_session: MagnetSession,
+    magnet_fetch: Option<MagnetId>,
+    magnet_torrent: Option<TorrentResolved>,
+    show_magnet: bool,
     pending_resume: Option<f64>,
     resume_autoplay: Option<f64>,
     resume_prompt: Option<ResumePrompt>,
@@ -554,6 +563,10 @@ pub struct GpuiPlayer {
     show_auth: bool,
     mini_view: Entity<MiniView>,
     show_mini: bool,
+    pip_view: Entity<MiniView>,
+    pip_video: Entity<PipVideo>,
+    pip_window: Option<WindowHandle<MiniView>>,
+    pip_open: bool,
     update_banner_view: Entity<UpdateBannerView>,
     show_update_banner: bool,
     first_run_view: Entity<FirstRunView>,
@@ -648,12 +661,15 @@ impl GpuiPlayer {
         let subtitle_sync_view = cx.new(|_| SubtitleSyncView::new());
         let subtitle_search_view = cx.new(|_| SubtitleSearchView::new());
         let open_dialog_view = cx.new(|_| OpenDialogView::new());
+        let magnet_view = cx.new(MagnetView::new);
         let smb_browser_view = cx.new(|_| SmbBrowserView::new());
         let upnp_browser_view = cx.new(|_| UpnpBrowserView::new());
         let playlist_save_view = cx.new(|_| PlaylistSaveView::new());
         let health_view = cx.new(HealthView::new);
         let auth_view = cx.new(AuthPromptView::new);
         let mini_view = cx.new(MiniView::new);
+        let pip_view = cx.new(MiniView::new);
+        let pip_video = cx.new(PipVideo::new);
         let update_banner_view = cx.new(UpdateBannerView::new);
         let first_run_view = cx.new(|cx| {
             FirstRunView::new(
@@ -747,6 +763,11 @@ impl GpuiPlayer {
             show_subtitle_search: false,
             open_dialog_view,
             show_open_dialog: false,
+            magnet_view,
+            magnet_session: MagnetSession::new(MagnetConfig::default()),
+            magnet_fetch: None,
+            magnet_torrent: None,
+            show_magnet: false,
             pending_resume: None,
             resume_autoplay: None,
             resume_prompt: None,
@@ -764,6 +785,10 @@ impl GpuiPlayer {
             show_auth: false,
             mini_view,
             show_mini: false,
+            pip_view,
+            pip_video,
+            pip_window: None,
+            pip_open: false,
             update_banner_view,
             show_update_banner: false,
             first_run_view,
@@ -2406,9 +2431,15 @@ impl GpuiPlayer {
         self.ass_pending = Some(document);
     }
 
-    fn sync_mini_transport(&mut self) {
+    fn sync_mini_transport(&mut self, cx: &mut Context<Self>) {
         let transport = self.current_transport();
-        *self.mini.transport_mut() = transport;
+        *self.mini.transport_mut() = transport.clone();
+        self.mini_view
+            .update(cx, |view, cx| view.set_transport(transport.clone(), cx));
+        if self.pip_open {
+            self.pip_view
+                .update(cx, |view, cx| view.set_transport(transport, cx));
+        }
         let tooltip = self.tooltip_text();
         if tooltip == self.tray_tooltip {
             return;
@@ -2420,6 +2451,115 @@ impl GpuiPlayer {
             }
         }
         self.tray_tooltip = tooltip;
+    }
+
+    /// Picture-in-picture is a second, borderless window that keeps showing the
+    /// live frame while the main player stays where it is (or is minimized).
+    fn toggle_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pip_open {
+            self.close_pip(cx);
+            return;
+        }
+        let main = window.bounds();
+        let origin = point(
+            main.origin.x + main.size.width - px(376.0),
+            main.origin.y + px(56.0),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                origin,
+                size(px(360.0), px(260.0)),
+            ))),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: false,
+            app_id: Some("nova-player-pip".into()),
+            window_min_size: Some(size(px(260.0), px(190.0))),
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..Default::default()
+        };
+        let view = self.pip_view.clone();
+        let opened = cx.open_window(options, move |window, cx| {
+            window.set_window_title("Nova Player PiP");
+            let focus = view.read(cx).focus();
+            window.focus(&focus);
+            view
+        });
+        match opened {
+            Ok(handle) => {
+                self.pip_window = Some(handle);
+                self.pip_open = true;
+                let video = self.pip_video.clone().into();
+                let transport = self.current_transport();
+                self.pip_view.update(cx, |view, cx| {
+                    view.set_video_view(Some(video), cx);
+                    view.set_transport(transport, cx);
+                    view.set_always_on_top(true, cx);
+                });
+                self.sync_pip_video(cx);
+                #[cfg(windows)]
+                if let Some(hwnd) = crate::win32::find_window_by_title("Nova Player PiP") {
+                    crate::win32::set_topmost(hwnd);
+                }
+                self.notice = Some("Picture in picture opened (Alt+P to close)".into());
+            }
+            Err(err) => {
+                crate::diag::warn(format_args!("picture in picture unavailable: {err}"));
+                self.notice = Some("Picture in picture could not open".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_pip(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.pip_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.pip_open = false;
+        self.pip_view
+            .update(cx, |view, cx| view.set_video_view(None, cx));
+        cx.notify();
+    }
+
+    fn sync_pip_video(&mut self, cx: &mut Context<Self>) {
+        if !self.pip_open {
+            return;
+        }
+        let image = self.image.clone();
+        self.pip_video
+            .update(cx, |view, cx| view.set_frame(image, cx));
+    }
+
+    fn drain_pip_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pip_open {
+            return;
+        }
+        let events = self.pip_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MiniEvent::Close | MiniEvent::Hide => self.close_pip(cx),
+                MiniEvent::Expand => {
+                    self.close_pip(cx);
+                    cx.activate(true);
+                }
+                MiniEvent::PlayPause => self.toggle_play(cx),
+                MiniEvent::Next => self.next_media(cx),
+                MiniEvent::Prev => self.prev_media(cx),
+                MiniEvent::Seek(fraction) => self.seek_fraction_in_duration(fraction, cx),
+                MiniEvent::Volume(value) => {
+                    self.settings.volume = (value as f32).clamp(0.0, 1.0);
+                    if let Some(playback) = &mut self.playback {
+                        playback.set_volume(self.settings.volume);
+                    }
+                }
+                MiniEvent::Mute => self.toggle_mute(cx),
+                MiniEvent::DragWindow => window.start_window_move(),
+            }
+        }
     }
 
     fn observe_full_window(&mut self, window: &Window) {
@@ -3696,6 +3836,10 @@ impl GpuiPlayer {
         self.torrent_rx = None;
         self.torrent_status = None;
         self.pending_open = None;
+        self.magnet_fetch = None;
+        self.magnet_torrent = None;
+        self.magnet_session.cancel();
+        self.show_magnet = false;
     }
 
     /// Open a queue entry without saving the outgoing item. Used after a new
@@ -4270,8 +4414,8 @@ impl GpuiPlayer {
         }
     }
 
-    /// Metadata resolution runs on a worker; the render loop polls it so a
-    /// slow swarm cannot freeze the window.
+    /// Metadata resolution runs on a worker; the user then chooses which files
+    /// to play or queue from the in-player magnet panel.
     fn start_magnet(&mut self, magnet: String) {
         let magnet = crate::url_prompt::normalize_magnet(&magnet);
         // Stop the outgoing media before the queue entry becomes the magnet.
@@ -4280,6 +4424,29 @@ impl GpuiPlayer {
         self.close_playback();
         self.paused = false;
         self.error = None;
+        self.magnet_torrent = None;
+        self.magnet_fetch = None;
+        self.magnet_session = MagnetSession::new(MagnetConfig::default());
+        if let Err(err) = self.magnet_session.paste(&magnet) {
+            self.error = Some(err.into());
+            return;
+        }
+        self.show_magnet = true;
+        self.start_magnet_fetch();
+    }
+
+    /// Start (or retry) metadata resolution for the session's parked magnet.
+    fn start_magnet_fetch(&mut self) {
+        self.magnet_torrent = None;
+        let fetch = match self.magnet_session.begin_fetch() {
+            Ok(fetch) => fetch,
+            Err(err) => {
+                self.error = Some(err.into());
+                return;
+            }
+        };
+        self.magnet_fetch = Some(fetch.id());
+        let magnet = fetch.magnet().to_owned();
         self.torrent_status = Some("Fetching torrent metadata...".into());
         if self.torrent_server.is_none() {
             match TorrentServer::start() {
@@ -4287,6 +4454,9 @@ impl GpuiPlayer {
                 Err(err) => {
                     crate::diag::error(format_args!("magnet unavailable: {err}"));
                     self.torrent_status = None;
+                    if let Some(id) = self.magnet_fetch.take() {
+                        self.magnet_session.fetch_failed(id, &err);
+                    }
                     self.error = Some(err.into());
                     return;
                 }
@@ -4302,9 +4472,112 @@ impl GpuiPlayer {
         std::thread::spawn(move || {
             let _ = tx.send(TorrentOpenResult {
                 generation,
-                result: torrent::add_magnet(port, &magnet),
+                result: torrent::resolve_magnet(port, &magnet),
             });
         });
+    }
+
+    /// Copy the headless session into the presentation panel.
+    fn sync_magnet_view(&mut self, cx: &mut Context<Self>) {
+        let phase = match self.magnet_session.state() {
+            crate::magnet_ui::MagnetState::Parsing { .. }
+            | crate::magnet_ui::MagnetState::FetchingMetadata { .. } => {
+                MagnetPhase::FetchingMetadata
+            }
+            crate::magnet_ui::MagnetState::SelectingFiles { .. } => MagnetPhase::SelectingFiles,
+            crate::magnet_ui::MagnetState::Buffering { .. } => MagnetPhase::Buffering,
+            crate::magnet_ui::MagnetState::Playing { .. } => MagnetPhase::Playing,
+            crate::magnet_ui::MagnetState::Error { .. } => MagnetPhase::Error,
+            crate::magnet_ui::MagnetState::Cancelled { .. } => MagnetPhase::Cancelled,
+        };
+        let display_name = self.magnet_session.display_name().to_owned();
+        let files = self.magnet_session.files().to_vec();
+        let selected = self.magnet_session.selected().to_vec();
+        let progress = self.magnet_session.progress().copied().unwrap_or_default();
+        let issue = self.magnet_session.issue().cloned();
+        self.magnet_view.update(cx, |view, cx| {
+            let state = view.state_mut();
+            state.set_phase(phase);
+            state.set_display_name(&display_name);
+            state.set_files(files, selected);
+            state.set_progress(progress);
+            state.set_issue(issue);
+            cx.notify();
+        });
+    }
+
+    /// Apply panel intents to the session. Runs every frame because clicks and
+    /// keys both queue events inside the view.
+    fn drain_magnet_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.magnet_view.update(cx, |view, _| view.events());
+        for event in events {
+            match event {
+                MagnetEvent::ToggleFile(index) => {
+                    self.magnet_session.toggle_file(index);
+                }
+                MagnetEvent::Confirm(_) => {
+                    match self.magnet_session.confirm_selection(Instant::now()) {
+                        Ok(play) => self.start_magnet_play(play),
+                        Err(err) => self.error = Some(err.into()),
+                    }
+                }
+                MagnetEvent::Cancel | MagnetEvent::Close => {
+                    self.magnet_session.cancel();
+                    self.magnet_fetch = None;
+                    self.magnet_torrent = None;
+                    self.show_magnet = false;
+                    self.torrent_status = None;
+                }
+                MagnetEvent::Retry => {
+                    if self.magnet_session.retry().is_ok() {
+                        self.start_magnet_fetch();
+                    }
+                }
+                MagnetEvent::CopyDiagnostics => {
+                    let text = self.magnet_view.read(cx).state().diagnostics_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.notice = Some("Magnet diagnostics copied".into());
+                }
+            }
+        }
+        if self.show_magnet {
+            self.sync_magnet_view(cx);
+        }
+    }
+
+    /// The first chosen file plays; the rest join the queue as stream entries.
+    fn start_magnet_play(&mut self, request: crate::magnet_ui::PlayRequest) {
+        let Some(resolved) = self.magnet_torrent.take() else {
+            self.error = Some("torrent metadata is no longer available".into());
+            return;
+        };
+        let Some(server) = self.torrent_server.as_ref() else {
+            self.error = Some("torrent client stopped before playback".into());
+            return;
+        };
+        let port = server.port();
+        let urls: Vec<PathBuf> = request
+            .file_indices
+            .iter()
+            .filter(|index| resolved.files.iter().any(|file| file.index == **index))
+            .map(|index| PathBuf::from(torrent::stream_url(port, resolved.id, *index)))
+            .collect();
+        if urls.is_empty() {
+            self.error = Some("select at least one playable file".into());
+            return;
+        }
+        self.playlist = urls;
+        self.playlist_index = 0;
+        self.show_magnet = false;
+        self.magnet_fetch = None;
+        self.torrent_status = None;
+        let first = self.playlist[0].clone();
+        crate::diag::info(format_args!(
+            "magnet playback starting: {} of {} selected file(s) queued",
+            first.to_string_lossy(),
+            self.playlist.len()
+        ));
+        self.open_media_titled(&first, request.title);
     }
 
     fn poll_torrent(&mut self, window: &mut Window) {
@@ -4312,18 +4585,32 @@ impl GpuiPlayer {
         match received {
             Some(Ok(result)) => {
                 self.torrent_rx = None;
-                self.torrent_status = None;
                 if result.generation != self.open_generation {
                     return; // queue changed or playback was stopped meanwhile
                 }
+                let Some(id) = self.magnet_fetch.take() else {
+                    return;
+                };
                 match result.result {
-                    Ok(stream) => {
-                        crate::diag::info(format_args!("magnet stream ready: {}", stream.url));
-                        self.open_media_titled(Path::new(&stream.url), stream.title);
+                    Ok(resolved) => {
+                        self.torrent_status = None;
+                        let metadata = TorrentMetadata {
+                            title: Some(resolved.title.clone()),
+                            files: resolved.files.clone(),
+                        };
+                        if self.magnet_session.fetch_succeeded(id, metadata) {
+                            crate::diag::info(format_args!(
+                                "magnet metadata ready: {} file(s), torrent {}",
+                                resolved.files.len(),
+                                resolved.id
+                            ));
+                            self.magnet_torrent = Some(resolved);
+                        }
                     }
                     Err(err) => {
+                        self.torrent_status = None;
+                        self.magnet_session.fetch_failed(id, &err);
                         crate::diag::error(format_args!("magnet failed: {err}"));
-                        self.error = Some(err.into());
                     }
                 }
             }
@@ -4331,7 +4618,10 @@ impl GpuiPlayer {
             Some(Err(TryRecvError::Disconnected)) => {
                 self.torrent_rx = None;
                 self.torrent_status = None;
-                self.error = Some("torrent worker stopped".into());
+                if let Some(id) = self.magnet_fetch.take() {
+                    self.magnet_session
+                        .fetch_failed(id, "torrent worker stopped");
+                }
             }
             None => {}
         }
@@ -4598,6 +4888,11 @@ impl GpuiPlayer {
             self.drain_open_dialog_events(cx);
             return true;
         }
+        if self.show_magnet {
+            let _ = self.magnet_view.update(cx, |view, _| view.handle_key(key));
+            self.drain_magnet_events(cx);
+            return true;
+        }
         if self.fallback_prompt.is_some() {
             let k = key.key.as_str();
             if k.eq_ignore_ascii_case("enter") {
@@ -4812,6 +5107,11 @@ impl GpuiPlayer {
             cx.notify();
             return;
         }
+        if key.eq_ignore_ascii_case("p") && event.keystroke.modifiers.alt {
+            self.toggle_pip(window, cx);
+            cx.notify();
+            return;
+        }
         match key {
             "space" | "p" | "k" => self.toggle_play(cx),
             "left" => self.seek_by(
@@ -4878,6 +5178,10 @@ impl GpuiPlayer {
                 self.show_subtitle_sync = false;
                 self.show_subtitle_search = false;
                 self.show_open_dialog = false;
+                self.show_magnet = false;
+                self.magnet_session.cancel();
+                self.magnet_fetch = None;
+                self.torrent_status = None;
                 self.resume_prompt = None;
                 self.show_smb_browser = false;
                 self.show_upnp_browser = false;
@@ -5472,6 +5776,21 @@ impl GpuiPlayer {
                         "L",
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.toggle_queue(cx);
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.menu_item(
+                        "mi-pip",
+                        if self.pip_open {
+                            ICON_CHECK
+                        } else {
+                            ICON_BLANK
+                        },
+                        "Picture in picture",
+                        "Alt+P",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.toggle_pip(window, cx);
                             this.open_menu = None;
                             cx.notify();
                         }),
@@ -6944,6 +7263,9 @@ impl Render for GpuiPlayer {
             self.focused_once = true;
         }
         self.poll_torrent(window);
+        if self.show_magnet {
+            self.sync_magnet_view(cx);
+        }
         self.poll_queue(window, cx);
         self.poll_network(window, cx);
         if let Some(hwnd) = self.hwnd {
@@ -6982,10 +7304,11 @@ impl Render for GpuiPlayer {
         self.drain_shell_messages(window, cx);
         self.drain_smtc(window, cx);
         self.sync_smtc();
-        self.sync_mini_transport();
+        self.sync_mini_transport(cx);
         self.poll_tray(window, cx);
         self.drain_settings_writer_events();
         self.drain_open_dialog_events(cx);
+        self.drain_magnet_events(cx);
         let policy = self.mini.window_policy();
         if self.last_window_policy != Some(policy) {
             if let Some(hwnd) = self.hwnd {
@@ -7021,6 +7344,7 @@ impl Render for GpuiPlayer {
         self.drain_keybindings_events(cx);
         self.drain_auth_events(cx);
         self.drain_mini_events(cx);
+        self.drain_pip_events(window, cx);
         self.drain_update_banner_events(cx);
         self.drain_first_run_events(cx);
         self.sync_toasts(cx);
@@ -7095,6 +7419,7 @@ impl Render for GpuiPlayer {
             if let Some(frame) = playback.try_recv_frame() {
                 self.video_size = Some((frame.width as f32, frame.height as f32));
                 self.image = frame_to_image(&frame);
+                self.sync_pip_video(cx);
             }
             live = !self.paused;
         }
@@ -7195,6 +7520,7 @@ impl Render for GpuiPlayer {
             || self.show_subtitle_sync
             || self.show_subtitle_search
             || self.show_open_dialog
+            || self.show_magnet
             || self.resume_prompt.is_some()
             || self.show_smb_browser
             || self.show_upnp_browser
@@ -7396,6 +7722,9 @@ impl Render for GpuiPlayer {
                     })
                     .when(self.show_open_dialog, |this| {
                         this.child(centered_modal(self.open_dialog_view.clone(), 620.0, 0.86))
+                    })
+                    .when(self.show_magnet, |this| {
+                        this.child(centered_modal(self.magnet_view.clone(), 460.0, 0.86))
                     })
                     .when(self.resume_prompt.is_some(), |this| {
                         this.child(self.resume_modal(cx))

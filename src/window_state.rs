@@ -280,10 +280,8 @@ pub struct MiniRestore {
 
 impl WindowState {
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("nova-player").join("window-state.json")
+        let base = crate::app_dirs::app_config_dir();
+        base.join("window-state.json")
     }
 
     pub fn load() -> Self {
