@@ -1857,7 +1857,7 @@ impl LinuxPlayer {
                                 .ignored_versions
                                 .push(canonical);
                         }
-                        self.settings_writer.submit(self.settings.clone());
+                        self.settings.save();
                         self.about.update(cx, |view, cx| {
                             view.state_mut()
                                 .set_update(crate::update_notification::UpdateState::Idle);
