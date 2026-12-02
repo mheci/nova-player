@@ -172,9 +172,7 @@ mod tests {
             header.set_size(bytes.len() as u64);
             header.set_mode(0o644);
             header.set_cksum();
-            builder
-                .append_data(&mut header, name, &mut &bytes[..])
-                .unwrap();
+            builder.append_data(&mut header, name, *bytes).unwrap();
         }
         builder.into_inner().unwrap()
     }

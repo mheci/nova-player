@@ -90,7 +90,7 @@ pub enum AboutEvent {
     UpdateTools,
     /// Host: download the offered Nova release.
     DownloadUpdate,
-    /// Host: run the downloaded installer and restart.
+    /// Host: run the downloaded installer.
     InstallUpdate,
     /// Host: open the validated release page for the offered update.
     OpenReleasePage,
@@ -128,7 +128,7 @@ impl Control {
             Self::CheckUpdates => "Check for updates".to_owned(),
             Self::UpdateTools => "Update tools".to_owned(),
             Self::DownloadUpdate => "Download update".to_owned(),
-            Self::InstallUpdate => "Install and restart".to_owned(),
+            Self::InstallUpdate => "Install update".to_owned(),
             Self::OpenReleasePage => "View release".to_owned(),
             Self::IgnoreVersion => "Skip this version".to_owned(),
             Self::CopyVersionInfo => "Copy version info".to_owned(),
