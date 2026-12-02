@@ -14,6 +14,7 @@
 //! stored or forwarded: failures are fixed [`FailureClass`] values.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ pub const COMMAND_CAPACITY: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_CHECKSUM_BYTES: u64 = 64 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
-const DEFAULT_CHUNK_BYTES: u64 = 64 * 1024;
+const DEFAULT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 // ------------------------------------------------------------- safe errors
 
@@ -157,6 +158,9 @@ pub struct UpdaterPolicy {
     pub backoff_max: Duration,
     pub chunk_size: u64,
     pub environment: Environment,
+    /// Expanded folder for the verified installer. `None` keeps the plan's
+    /// placeholder path (used by tests).
+    pub download_dir: Option<PathBuf>,
 }
 
 impl Default for UpdaterPolicy {
@@ -172,6 +176,7 @@ impl Default for UpdaterPolicy {
             chunk_size: DEFAULT_CHUNK_BYTES,
             // The host should replace this with real environment facts.
             environment: Environment::windows(10, 0, u64::MAX),
+            download_dir: None,
         }
     }
 }
@@ -802,8 +807,26 @@ impl Worker {
             self.fail(from_install_error(error), token);
             return;
         }
+        // The verified installer must reach disk: the host only receives a path.
+        let path = match &self.policy.download_dir {
+            Some(dir) => {
+                let name = std::path::Path::new(&download.destination)
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("update.exe"));
+                let dir = dir.join(&prepared.version);
+                if std::fs::create_dir_all(&dir).is_err()
+                    || std::fs::write(dir.join(&name), &bytes).is_err()
+                {
+                    self.fail(FailureClass::Rejected, token);
+                    return;
+                }
+                dir.join(name).to_string_lossy().into_owned()
+            }
+            None => download.destination,
+        };
         self.emit(Event::Downloaded {
-            path: download.destination,
+            path,
             version: prepared.version,
             token,
         });
@@ -1217,6 +1240,47 @@ mod tests {
                     && *path == format!(r"%LOCALAPPDATA%\nova-player\updates\0.3.0\{NAME}")
         )));
         assert!(!events.iter().any(|e| matches!(e, Event::Failed { .. })));
+    }
+
+    #[test]
+    fn verified_download_is_written_to_the_host_folder() {
+        let bytes: Vec<u8> = (0..250).map(|i| (i % 251) as u8).collect();
+        let digest = update_install::sha256_hex(&bytes);
+        let plan = plan(&bytes);
+        let checker = FakeChecker::new(vec![Ok(plan)]);
+        let downloader = FakeDownloader::new(&bytes, &sums(&digest));
+        let dir = std::env::temp_dir().join(format!("nova-update-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let service = UpdateService::new(
+            UpdaterPolicy {
+                download_dir: Some(dir.clone()),
+                ..policy()
+            },
+            PersistedUpdateState::default(),
+            checker,
+            downloader,
+            FakeClock::at(NOW),
+        );
+        let mut events = Vec::new();
+        wait_for(&service, &mut events, |e| {
+            matches!(e, Event::Available { .. })
+        });
+        events.clear();
+        service.download().unwrap();
+        wait_for_all(&service, &mut events, |e| {
+            e.iter()
+                .any(|event| matches!(event, Event::Downloaded { .. } | Event::Failed { .. }))
+        });
+        let downloaded = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Downloaded { path, .. } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+            .expect("a verified download must publish its path");
+        assert!(downloaded.starts_with(&dir));
+        assert_eq!(std::fs::read(&downloaded).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -654,6 +654,11 @@ impl GpuiPlayer {
                 current: Version::current(),
                 preference: ReleasePreference::StableOnly,
                 environment: Environment::windows(10, 0, u64::MAX),
+                download_dir: Some(
+                    crate::app_dirs::cache_dir()
+                        .join("nova-player")
+                        .join("updates"),
+                ),
                 ..UpdaterPolicy::default()
             },
             settings.update_notifications.clone(),
