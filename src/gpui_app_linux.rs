@@ -106,7 +106,7 @@ struct MagnetOpenResult {
 enum LinuxUpdateResult {
     UpToDate,
     Staged {
-        plan: crate::update_check::UpdatePlan,
+        plan: Box<crate::update_check::UpdatePlan>,
         version: String,
         staged: PathBuf,
         swapped: bool,
@@ -1929,6 +1929,7 @@ impl LinuxPlayer {
                 swapped,
             })) => {
                 self.update_rx = None;
+                let plan = *plan;
                 self.update_plan = Some(plan.clone());
                 let message = if swapped {
                     format!("Nova {version} is ready; restart to apply it.")
@@ -1940,7 +1941,7 @@ impl LinuxPlayer {
                 };
                 crate::diag::info(format_args!("update staged: {version} (swapped={swapped})"));
                 self.notice = Some(message.into());
-                self.about.update(cx, |view, cx| {
+                self.about.update(cx, move |view, cx| {
                     view.state_mut().set_update(
                         crate::update_notification::UpdateState::ReadyToInstall { plan },
                     );
@@ -3959,7 +3960,7 @@ fn stage_update(plan: crate::update_check::UpdatePlan) -> LinuxUpdateResult {
     })();
     match staged {
         Ok((version, staged, swapped)) => LinuxUpdateResult::Staged {
-            plan,
+            plan: Box::new(plan),
             version,
             staged,
             swapped,
