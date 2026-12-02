@@ -47,6 +47,31 @@ pub enum BackendKind {
 /// and are upgraded by [`crate::settings_migration`] before the next save.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// mpv options seeded for new and existing settings files: the high-quality
+/// profile, sharpest practical scalers, motion interpolation, resampling and
+/// debanding. The native FFmpeg backend ignores them; explicit user values win.
+pub const QUALITY_MPV_DEFAULTS: &[(&str, &str)] = &[
+    ("profile", "high-quality"),
+    ("scale", "ewa_lanczossharp"),
+    ("cscale", "ewa_lanczossoft"),
+    ("dscale", "mitchell"),
+    ("tscale", "oversample"),
+    ("interpolation", "yes"),
+    ("video-sync", "display-resample"),
+    ("correct-downscaling", "yes"),
+    ("linear-downscaling", "yes"),
+    ("sigmoid-upscaling", "yes"),
+    ("deband", "yes"),
+    ("dither-depth", "auto"),
+];
+
+fn quality_mpv_options() -> BTreeMap<String, String> {
+    QUALITY_MPV_DEFAULTS
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
 fn default_ui_text_scale() -> f32 {
     1.0
 }
@@ -181,7 +206,7 @@ impl Default for Settings {
             screenshot_dir: None,
             library_enabled: true,
             library_folders: Vec::new(),
-            mpv: BTreeMap::new(),
+            mpv: quality_mpv_options(),
             scripts: ScriptConfig::default(),
             forward_unmatched_keys: false,
             update_notifications: crate::update_notification::PersistedUpdateState::default(),
@@ -428,6 +453,12 @@ impl Settings {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(mut settings) => {
                     settings.sanitize();
+                    for (name, value) in QUALITY_MPV_DEFAULTS {
+                        settings
+                            .mpv
+                            .entry((*name).to_owned())
+                            .or_insert_with(|| (*value).to_owned());
+                    }
                     settings
                 }
                 Err(e) => {
@@ -701,7 +732,7 @@ fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{Settings, QUALITY_MPV_DEFAULTS};
     use crate::audio_device::{self, AudioDeviceInfo, AudioDeviceKind, OutputDescriptor};
     use crate::audio_eq::{AudioEq, EqPreset};
     use crate::audio_processing::{AudioProcessing, Preset as AudioPreset};
@@ -730,6 +761,31 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn quality_defaults_seed_new_and_loaded_settings_without_overriding_choices() {
+        let defaults = Settings::default();
+        for (name, value) in QUALITY_MPV_DEFAULTS {
+            assert_eq!(defaults.mpv.get(*name).map(String::as_str), Some(*value));
+        }
+        let dir = temp_dir("quality-defaults");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"schema_version":1,"mpv":{"scale":"bilinear"}}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(
+            loaded.mpv.get("scale").map(String::as_str),
+            Some("bilinear")
+        );
+        assert_eq!(
+            loaded.mpv.get("interpolation").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            loaded.mpv.get("profile").map(String::as_str),
+            Some("high-quality")
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn device(id: &str, name: &str, is_default: bool, kind: AudioDeviceKind) -> AudioDeviceInfo {

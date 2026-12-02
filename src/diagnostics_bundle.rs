@@ -25,6 +25,7 @@ pub struct EngineVersions {
     pub mpv: Option<String>,
     pub ffmpeg: Option<String>,
     pub yt_dlp: Option<String>,
+    pub rqbit: Option<String>,
 }
 
 /// Collection inputs. Paths are optional overrides for callers and tests.

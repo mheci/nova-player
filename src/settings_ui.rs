@@ -732,6 +732,8 @@ pub const PAGE_STEP: usize = 10;
 #[derive(Clone, Debug)]
 pub struct SettingsUiState {
     rows: Vec<Row>,
+    row_index: BTreeMap<RowId, usize>,
+    visible: Vec<RowId>,
     open: Settings,
     open_keys: BTreeMap<String, Vec<String>>,
     base: Settings,
@@ -750,14 +752,23 @@ impl SettingsUiState {
     /// or dispatched here; the caller keeps ownership of persistence.
     pub fn new(settings: &Settings, keymap: &Keymap) -> Self {
         let rows = rows();
+        let row_index = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.id.clone(), index))
+            .collect();
         let credential = rows
             .iter()
             .filter(|row| row.kind == RowKind::Credential)
             .map(|row| (row.id.clone(), false))
             .collect();
         let keys = keymap.to_map();
+        let nav = Navigation::default();
+        let visible = Self::visible_for(&rows, "", nav.page);
         Self {
             rows,
+            row_index,
+            visible,
             open: settings.clone(),
             open_keys: keys.clone(),
             base: settings.clone(),
@@ -768,8 +779,17 @@ impl SettingsUiState {
             credential,
             errors: BTreeMap::new(),
             query: String::new(),
-            nav: Navigation::default(),
+            nav,
         }
+    }
+
+    fn visible_for(rows: &[Row], query: &str, page: PageId) -> Vec<RowId> {
+        let query = query.trim().to_ascii_lowercase();
+        rows.iter()
+            .filter(|row| row.page == page)
+            .filter(|row| query.is_empty() || row.label.to_ascii_lowercase().contains(&query))
+            .map(|row| row.id.clone())
+            .collect()
     }
 
     /// Settings as they were when the page opened (target of `revert`).
@@ -787,7 +807,7 @@ impl SettingsUiState {
     }
 
     pub fn row(&self, id: &str) -> Option<&Row> {
-        self.rows.iter().find(|row| row.id == id)
+        self.row_index.get(id).map(|index| &self.rows[*index])
     }
 
     pub fn rows_on_page(&self, page: PageId) -> Vec<&Row> {
@@ -1014,14 +1034,11 @@ impl SettingsUiState {
     pub fn set_query(&mut self, query: impl Into<String>) {
         let current = self.focused_row();
         self.query = query.into();
-        let visible = self.visible_rows();
-        self.nav.clamp(visible.len());
+        self.visible = Self::visible_for(&self.rows, &self.query, self.nav.page);
+        self.nav.clamp(self.visible.len());
         if let Some(id) = current {
-            if visible.contains(&id) {
-                self.nav.cursor = visible
-                    .iter()
-                    .position(|row| row == &id)
-                    .unwrap_or(self.nav.cursor);
+            if let Some(position) = self.visible.iter().position(|row| row == &id) {
+                self.nav.cursor = position;
                 self.nav.focus.insert(self.nav.page, id);
             }
         }
@@ -1040,7 +1057,12 @@ impl SettingsUiState {
     }
 
     pub fn visible_rows(&self) -> Vec<RowId> {
-        self.filter(&self.query, Some(self.nav.page))
+        self.visible.clone()
+    }
+
+    /// Cached view of [`Self::visible_rows`] for the render loop.
+    pub fn visible_rows_ref(&self) -> &[RowId] {
+        &self.visible
     }
 
     pub fn navigation(&self) -> &Navigation {
@@ -1048,7 +1070,7 @@ impl SettingsUiState {
     }
 
     pub fn focused_row(&self) -> Option<RowId> {
-        self.visible_rows().get(self.nav.cursor).cloned()
+        self.visible.get(self.nav.cursor).cloned()
     }
 
     pub fn move_up(&mut self) {
@@ -1056,7 +1078,7 @@ impl SettingsUiState {
     }
 
     pub fn move_down(&mut self) {
-        let len = self.visible_rows().len();
+        let len = self.visible.len();
         self.nav.move_down(len);
     }
 
@@ -1065,18 +1087,17 @@ impl SettingsUiState {
     }
 
     pub fn page_down(&mut self) {
-        let len = self.visible_rows().len();
+        let len = self.visible.len();
         if len > 0 {
             self.nav.cursor = (self.nav.cursor + PAGE_STEP).min(len - 1);
         }
     }
 
     pub fn select_page(&mut self, page: PageId) {
-        let old = self.visible_rows();
-        self.nav.remember(&old);
+        self.nav.remember(&self.visible);
         self.nav.page = page;
-        let visible = self.visible_rows();
-        self.nav.restore(&visible);
+        self.visible = Self::visible_for(&self.rows, &self.query, page);
+        self.nav.restore(&self.visible);
     }
 
     /// Tab forward between pages.
@@ -1096,8 +1117,7 @@ impl SettingsUiState {
             return false;
         };
         self.select_page(row.page);
-        let visible = self.visible_rows();
-        let Some(position) = visible.iter().position(|row| row == id) else {
+        let Some(position) = self.visible.iter().position(|row| row == id) else {
             return false;
         };
         self.nav.cursor = position;
@@ -1569,6 +1589,40 @@ mod tests {
 
     fn state() -> SettingsUiState {
         SettingsUiState::new(&Settings::default(), &Keymap::new())
+    }
+
+    #[test]
+    fn visible_cache_tracks_page_and_query_and_rows_resolve_by_id() {
+        let mut state = state();
+        state.select_page(PageId::Advanced);
+        let expected: Vec<RowId> = state
+            .rows_on_page(PageId::Advanced)
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(state.visible_rows_ref(), expected.as_slice());
+        for row in state.rows_on_page(PageId::Advanced) {
+            assert_eq!(
+                state.row(&row.id).map(|found| found.id.as_str()),
+                Some(row.id.as_str())
+            );
+        }
+
+        state.set_query("deband");
+        let expected: Vec<RowId> = state
+            .rows_on_page(PageId::Advanced)
+            .into_iter()
+            .filter(|row| row.label.to_ascii_lowercase().contains("deband"))
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(state.visible_rows_ref(), expected.as_slice());
+        assert!(state.focused_row().is_some());
+
+        state.set_query("");
+        assert_eq!(
+            state.visible_rows_ref().len(),
+            state.rows_on_page(PageId::Advanced).len()
+        );
     }
 
     #[test]

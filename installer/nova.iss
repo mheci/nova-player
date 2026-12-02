@@ -99,14 +99,26 @@ Name: "{autodesktop}\Nova Player"; Filename: "{app}\nova-player.exe"; WorkingDir
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video"; ValueType: string; ValueName: ""; ValueData: "Nova Video File"; Tasks: associate; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Nova Video File"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video\Application"; ValueType: string; ValueName: "ApplicationCompany"; ValueData: "mheci"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Video\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio"; ValueType: string; ValueName: ""; ValueData: "Nova Audio File"; Tasks: associate; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Nova Audio File"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\Application"; ValueType: string; ValueName: "ApplicationCompany"; ValueData: "mheci"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Audio\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist"; ValueType: string; ValueName: ""; ValueData: "Nova Playlist File"; Tasks: associate; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Nova Playlist File"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\Application"; ValueType: string; ValueName: "ApplicationCompany"; ValueData: "mheci"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\NovaPlayer.Playlist\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
 
 ; The nova:// scheme uses the same quoted "%1" argv shape as file associations.
@@ -126,6 +138,26 @@ Root: HKA; Subkey: "Software\NovaPlayer\Capabilities"; ValueType: string; ValueN
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Play video and audio files"; Tasks: associate
 Root: HKA; Subkey: "Software\NovaPlayer\Capabilities\FileAssociations"; ValueType: none; Tasks: associate; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "NovaPlayer"; ValueData: "Software\NovaPlayer\Capabilities"; Tasks: associate; Flags: uninsdeletevalue
+
+; Canonical "Open with" application entry: Windows shows this name and icon
+; instead of the executable file name.
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe"; ValueType: string; ValueName: ""; ValueData: "Nova Player"; Tasks: associate; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Nova Player"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe"; ValueType: string; ValueName: "ApplicationCompany"; ValueData: "mheci"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\nova-player.exe,0"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\nova-player.exe"" ""%1"""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".mp4"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".mkv"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".avi"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".webm"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".mov"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".m4v"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".mp3"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".flac"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".wav"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".ogg"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".m3u"; ValueData: ""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\nova-player.exe\SupportedTypes"; ValueType: string; ValueName: ".m3u8"; ValueData: ""; Tasks: associate
 
 ; Video OpenWithProgids entries.
 Root: HKA; Subkey: "Software\Classes\.mp4\OpenWithProgids"; ValueType: string; ValueName: "NovaPlayer.Video"; ValueData: ""; Tasks: associate; Flags: uninsdeletevalue uninsdeletekeyifempty

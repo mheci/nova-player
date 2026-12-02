@@ -163,6 +163,7 @@ pub mod taskbar;
 pub mod text_edit;
 pub mod thumbnail_gc;
 pub mod thumbnail_service;
+pub mod tool_updates;
 pub mod torrent;
 pub mod track_model;
 pub mod ui_about;

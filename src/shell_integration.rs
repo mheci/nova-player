@@ -31,6 +31,9 @@ const INTEGRATION_SUBKEY: &str = r"Software\NovaPlayer\ShellIntegration";
 const NOVA_APPS_PREFIX: &str = r"HKEY_CURRENT_USER\Software\NovaPlayer\";
 const NOVA_PROGID_PREFIX: &str = r"HKEY_CURRENT_USER\Software\Classes\NovaPlayer.";
 const NOVA_PROTOCOL_PREFIX: &str = r"HKEY_CURRENT_USER\Software\Classes\nova";
+/// Canonical installed executable name used by the "Open with" application key.
+const NOVA_APPLICATION_PREFIX: &str =
+    r"HKEY_CURRENT_USER\Software\Classes\Applications\nova-player.exe";
 /// Reuse the startup parser's bound so a planned argument can never exceed what
 /// the receiving process accepts.
 const MAX_INPUT_BYTES: usize = desktop_core::MAX_REQUEST_BYTES;
@@ -379,6 +382,7 @@ fn is_nova_managed(entry: &RegistryValueRef) -> bool {
     if key.starts_with(NOVA_APPS_PREFIX)
         || key.starts_with(NOVA_PROGID_PREFIX)
         || key.starts_with(NOVA_PROTOCOL_PREFIX)
+        || key.starts_with(NOVA_APPLICATION_PREFIX)
     {
         return true;
     }
@@ -416,7 +420,13 @@ impl RegistryPlan {
             let root = hkcu(&format!("{CLASSES}{prog_id}"));
             values.push(sz(&root, "", kind.description()));
             values.push(sz(&root, "FriendlyTypeName", kind.description()));
+            // The app name shown by "Open with" instead of the executable name.
+            values.push(sz(&root, "FriendlyAppName", &app.display_name));
             values.push(sz(&root, "AppUserModelID", &app.app_user_model_id));
+            let application = hkcu(&format!("{CLASSES}{prog_id}\\Application"));
+            values.push(sz(&application, "ApplicationName", &app.display_name));
+            values.push(sz(&application, "ApplicationCompany", "mheci"));
+            values.push(sz(&application, "ApplicationIcon", &icon));
             values.push(sz(
                 &hkcu(&format!("{CLASSES}{prog_id}\\DefaultIcon")),
                 "",
@@ -456,6 +466,33 @@ impl RegistryPlan {
             "NovaPlayer",
             CAPABILITIES_SUBKEY,
         ));
+
+        // Canonical "Open with" application entry. Windows reads the friendly
+        // name and icon from here before falling back to the executable.
+        let applications = hkcu(&format!("{CLASSES}Applications\\nova-player.exe"));
+        values.push(sz(&applications, "", &app.display_name));
+        values.push(sz(&applications, "FriendlyAppName", &app.display_name));
+        values.push(sz(&applications, "ApplicationCompany", "mheci"));
+        values.push(sz(
+            &hkcu(&format!(
+                "{CLASSES}Applications\\nova-player.exe\\DefaultIcon"
+            )),
+            "",
+            &icon,
+        ));
+        values.push(sz(
+            &hkcu(&format!(
+                "{CLASSES}Applications\\nova-player.exe\\shell\\open\\command"
+            )),
+            "",
+            &open_command,
+        ));
+        let supported = hkcu(&format!(
+            "{CLASSES}Applications\\nova-player.exe\\SupportedTypes"
+        ));
+        for assoc in MANAGED_EXTENSIONS {
+            values.push(sz(&supported, &format!(".{}", assoc.extension), ""));
+        }
 
         let integration = hkcu(INTEGRATION_SUBKEY);
         values.push(sz(&integration, "AppUserModelID", &app.app_user_model_id));
@@ -809,6 +846,31 @@ mod tests {
         );
         assert!(find(&format!("{classes}\\nova\\shell\\open\\command"), "").ends_with("\" \"%1\""));
         assert_eq!(find(&format!("{classes}\\nova"), "URL Protocol"), "");
+        assert_eq!(
+            find(
+                r"HKEY_CURRENT_USER\Software\Classes\Applications\nova-player.exe",
+                "FriendlyAppName"
+            ),
+            "Nova Player"
+        );
+        assert_eq!(
+            find(
+                r"HKEY_CURRENT_USER\Software\Classes\Applications\nova-player.exe\DefaultIcon",
+                ""
+            ),
+            app.default_icon()
+        );
+        assert_eq!(
+            find(
+                r"HKEY_CURRENT_USER\Software\Classes\Applications\nova-player.exe\SupportedTypes",
+                ".mp4"
+            ),
+            ""
+        );
+        assert_eq!(
+            find(&format!("{classes}\\NovaPlayer.Video"), "FriendlyAppName"),
+            "Nova Player"
+        );
         assert_eq!(
             find(
                 r"HKEY_CURRENT_USER\Software\NovaPlayer\Capabilities\FileAssociations",

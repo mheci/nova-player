@@ -164,6 +164,11 @@ impl AboutState {
         self.clamp_focus();
     }
 
+    /// Host-fed installed tool versions; no process is launched here.
+    pub fn set_engines(&mut self, engines: crate::diagnostics_bundle::EngineVersions) {
+        self.info.engines = engines;
+    }
+
     /// Host feeds release notes; they are sanitized and preview-bounded here.
     pub fn set_release_notes(&mut self, notes: &str) {
         self.notes = preview(notes, NOTES_PREVIEW_CHARS);
@@ -392,6 +397,10 @@ impl Render for AboutView {
             .child(row(
                 "yt-dlp",
                 engine_version(self.state.info().engines.yt_dlp.as_deref()),
+            ))
+            .child(row(
+                "rqbit",
+                engine_version(self.state.info().engines.rqbit.as_deref()),
             ))
             .child(row("License", self.state.info().license.clone()))
             .child(row("Credits", self.state.info().credits.clone()))

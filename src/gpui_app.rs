@@ -25,6 +25,7 @@ use crate::bookmarks::BookmarkStore;
 use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::credentials::CredentialStore;
 use crate::desktop_core::{self, OpenRequest};
+use crate::diagnostics_bundle::EngineVersions;
 use crate::engine::{TrackSelection, VideoFrame};
 use crate::keymap::Action as KeymapAction;
 use crate::library::{self, LocalMetadata, MediaKind};
@@ -58,6 +59,7 @@ use crate::smtc::Smtc;
 use crate::subs;
 use crate::subtitle_service::{self, Candidate};
 use crate::taskbar::{self, TaskbarController, TaskbarState};
+use crate::tool_updates::{self, Platform, ToolUpdateReport};
 use crate::torrent::{self, TorrentResolved, TorrentServer};
 use crate::track_model::SubtitleChoice;
 use crate::ui_about::{AboutEvent, AboutInfo, AboutView};
@@ -93,6 +95,10 @@ use crate::ui_subtitle_sync::{SubtitleSyncEvent, SubtitleSyncView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView};
 use crate::ui_update_banner::{UpdateBannerEvent, UpdateBannerView};
 use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
+use crate::update_check::{self, ReleasePreference, UpdatePlan, Version};
+use crate::update_install::Environment;
+use crate::update_notification::UpdateState as NotificationUpdateState;
+use crate::updater_service::{self, Transition, UpdateService, UpdaterPolicy};
 use crate::video_adjust::MpvAdjustments;
 use crate::watch_state_ui::WatchEntry;
 use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
@@ -560,6 +566,13 @@ pub struct GpuiPlayer {
     watch_entries: Vec<WatchEntry>,
     last_toast_error: Option<SharedString>,
     last_toast_notice: Option<SharedString>,
+    updater: Option<UpdateService>,
+    update_plan: Option<UpdatePlan>,
+    about_update: NotificationUpdateState,
+    manual_update_check: bool,
+    tool_updates_rx: Option<Receiver<ToolUpdateReport>>,
+    engine_versions: EngineVersions,
+    tool_check_manual: bool,
 }
 
 impl Focusable for GpuiPlayer {
@@ -633,6 +646,18 @@ impl GpuiPlayer {
         let continue_watching = cx.new(|_| ContinueWatchingView::new());
         let ass_overlay = cx.new(|_| AssOverlay::new());
         let bookmark_store = BookmarkStore::new();
+        let updater = Some(UpdateService::new(
+            UpdaterPolicy {
+                current: Version::current(),
+                preference: ReleasePreference::StableOnly,
+                environment: Environment::windows(10, 0, u64::MAX),
+                ..UpdaterPolicy::default()
+            },
+            settings.update_notifications.clone(),
+            Arc::new(updater_service::GithubReleaseChecker),
+            Arc::new(crate::update_transport::UreqFetchTransport::new()),
+            Arc::new(updater_service::SystemClock),
+        ));
         let mut mini = MiniPlayer::default();
         mini.set_always_on_top(window_state.main.always_on_top);
         mini.observe_full(RestoreSnapshot::new(
@@ -780,6 +805,13 @@ impl GpuiPlayer {
             watch_entries: Vec::new(),
             last_toast_error: None,
             last_toast_notice: None,
+            updater,
+            update_plan: None,
+            about_update: NotificationUpdateState::Idle,
+            manual_update_check: false,
+            tool_updates_rx: None,
+            engine_versions: EngineVersions::default(),
+            tool_check_manual: false,
         };
         // The platform window already exists when the root view is built, so
         // the overlay owner is available before the first media open.
@@ -803,6 +835,24 @@ impl GpuiPlayer {
             this.start_queue(queue);
         }
         this.start_library(cx);
+        this.start_tool_update_check(false);
+        // The service reports through a channel; poll it while the app is idle
+        // so an automatic check still reaches the UI.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    this.poll_updater(cx);
+                    this.poll_tool_updates(cx);
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         this
     }
 
@@ -2051,14 +2101,170 @@ impl GpuiPlayer {
         }
     }
 
+    // ---- updates -------------------------------------------------------------
+
+    fn set_about_update(&mut self, state: NotificationUpdateState, cx: &mut Context<Self>) {
+        self.about_update = state.clone();
+        self.about
+            .update(cx, |view, _| view.state_mut().set_update(state));
+    }
+
+    fn poll_updater(&mut self, cx: &mut Context<Self>) {
+        let transitions = self
+            .updater
+            .as_ref()
+            .map(UpdateService::drain)
+            .unwrap_or_default();
+        if transitions.is_empty() {
+            return;
+        }
+        let mut manual = self.manual_update_check;
+        for transition in transitions {
+            match transition {
+                Transition::Checking => {
+                    self.set_about_update(NotificationUpdateState::Checking { token: 0 }, cx);
+                }
+                Transition::Available(plan) => {
+                    crate::diag::info(format_args!("update available: {}", plan.tag));
+                    self.update_plan = Some(plan.clone());
+                    self.set_about_update(
+                        NotificationUpdateState::Available { plan: plan.clone() },
+                        cx,
+                    );
+                    self.notice = Some(format!("Nova Player {} is available", plan.latest).into());
+                    manual = false;
+                }
+                Transition::UpToDate => {
+                    crate::diag::info("update check: up to date");
+                    self.update_plan = None;
+                    self.set_about_update(NotificationUpdateState::UpToDate, cx);
+                    if manual {
+                        self.notice = Some("Nova Player is up to date".into());
+                    }
+                    manual = false;
+                }
+                Transition::Failed(class) => {
+                    crate::diag::warn(format_args!("update check failed: {class}"));
+                    self.update_plan = None;
+                    let error: update_check::UpdateError = class.into();
+                    self.set_about_update(NotificationUpdateState::Error { error }, cx);
+                    if manual {
+                        self.notice = Some("Nova Player update check failed".into());
+                    }
+                    manual = false;
+                }
+                Transition::Progress { .. }
+                | Transition::Downloaded { .. }
+                | Transition::Idle { .. } => {}
+            }
+        }
+        self.manual_update_check = manual;
+        if let Some(snapshot) = self.updater.as_ref().map(UpdateService::snapshot) {
+            if snapshot != self.settings.update_notifications {
+                self.settings.update_notifications = snapshot;
+                self.settings_writer.submit(self.settings.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_tool_update_check(&mut self, manual: bool) {
+        if self.tool_updates_rx.is_some() {
+            self.tool_check_manual |= manual;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tool_updates_rx = Some(rx);
+        self.tool_check_manual = manual;
+        std::thread::spawn(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let installed = tool_updates::SystemInstalled;
+            let latest = tool_updates::HttpLatestVersions::new();
+            let report = tool_updates::check(
+                &installed,
+                &latest,
+                if cfg!(windows) {
+                    Platform::Windows
+                } else {
+                    Platform::Other
+                },
+                now,
+            );
+            let _ = tx.send(report);
+        });
+    }
+
+    fn poll_tool_updates(&mut self, cx: &mut Context<Self>) {
+        let received = self.tool_updates_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(report)) => {
+                self.tool_updates_rx = None;
+                self.engine_versions = report.engines();
+                let summary = report
+                    .tools
+                    .iter()
+                    .map(crate::tool_updates::ToolUpdate::summary)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                crate::diag::info(format_args!("backend tools: {summary}"));
+                let engines = self.engine_versions.clone();
+                self.about
+                    .update(cx, |view, _| view.state_mut().set_engines(engines));
+                match report.notice() {
+                    Some(notice) => {
+                        crate::diag::info(format_args!("{notice}"));
+                        self.notice = Some(notice.into());
+                    }
+                    None if self.tool_check_manual => {
+                        self.notice = Some("Backend tools are up to date".into());
+                    }
+                    None => {}
+                }
+                self.tool_check_manual = false;
+                cx.notify();
+            }
+            Some(Err(TryRecvError::Empty)) => {}
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.tool_updates_rx = None;
+                self.tool_check_manual = false;
+            }
+            None => {}
+        }
+    }
+
     // ---- about dialog --------------------------------------------------------
+
+    fn open_about(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.open_submenu = None;
+        let engines = self.engine_versions.clone();
+        let update = self.about_update.clone();
+        self.about.update(cx, |view, _| {
+            view.state_mut().set_engines(engines);
+            view.state_mut().set_update(update);
+        });
+        self.start_tool_update_check(false);
+        self.show_about = true;
+        self.show_help = false;
+        cx.notify();
+    }
 
     fn drain_about_events(&mut self, cx: &mut Context<Self>) {
         let events = self.about.update(cx, |view, _| view.events());
         for event in events {
             match event {
                 AboutEvent::OpenReleasePage => {
-                    let url = self.about.read(cx).state().info().links.releases.clone();
+                    let url = self
+                        .update_plan
+                        .as_ref()
+                        .map(|plan| plan.release_page.clone())
+                        .filter(|url| update_check::validate_release_page(url).is_ok())
+                        .unwrap_or_else(|| {
+                            self.about.read(cx).state().info().links.releases.clone()
+                        });
                     if let Err(error) = open_external(&url) {
                         self.notice = Some(error.into());
                     }
@@ -2079,10 +2285,35 @@ impl GpuiPlayer {
                     self.notice = Some("Version information copied".into());
                 }
                 AboutEvent::CheckUpdates => {
-                    self.notice = Some("Update checks are not connected in this view.".into());
+                    self.manual_update_check = true;
+                    self.set_about_update(NotificationUpdateState::Checking { token: 0 }, cx);
+                    if let Some(updater) = &self.updater {
+                        let _ = updater.check_now();
+                    }
+                    self.start_tool_update_check(true);
+                    self.notice = Some("Checking for updates".into());
                 }
                 AboutEvent::IgnoreVersion => {
-                    self.notice = Some("Update state is not connected in this view.".into());
+                    if let Some(plan) = self.update_plan.take() {
+                        let canonical = plan.latest.canonical();
+                        if !self
+                            .settings
+                            .update_notifications
+                            .ignored_versions
+                            .iter()
+                            .any(|version| {
+                                version.trim().trim_start_matches(['v', 'V']) == canonical
+                            })
+                        {
+                            self.settings
+                                .update_notifications
+                                .ignored_versions
+                                .push(canonical);
+                        }
+                        self.settings_writer.submit(self.settings.clone());
+                        self.set_about_update(NotificationUpdateState::Idle, cx);
+                        self.notice = Some("This version will be ignored".into());
+                    }
                 }
                 AboutEvent::ExportDiagnostics => {
                     self.notice = Some("Diagnostics export is not connected in this view.".into());
@@ -4745,7 +4976,18 @@ impl GpuiPlayer {
             .unwrap_or(0.0)
     }
 
+    fn start_window_drag(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.start_window_move();
+    }
+
     fn seek_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The HUD row also starts a window move; seeking must win here.
+        cx.stop_propagation();
         self.seek_drag = true;
         if self.playback_duration() <= 0.0 {
             return;
@@ -5891,12 +6133,7 @@ impl GpuiPlayer {
                         ICON_BLANK,
                         "About Nova Player",
                         "",
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.show_about = true;
-                            this.show_help = false;
-                            this.open_menu = None;
-                            cx.notify();
-                        }),
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_about(cx)),
                     ));
             }
         }
@@ -6194,11 +6431,33 @@ impl GpuiPlayer {
             .flex()
             .flex_col()
             .gap(px(5.0))
+            // Grab the HUD anywhere on this strip to move the window.
+            .child(
+                div()
+                    .id("hud-drag-handle")
+                    .w_full()
+                    .h(px(9.0))
+                    .mb(px(-2.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_move()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag))
+                    .child(
+                        div()
+                            .w(px(32.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(rgb(0x3b3b45)),
+                    ),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
+                    .cursor_move()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag))
                     .child(
                         div()
                             .w(px(46.0))
@@ -6263,7 +6522,14 @@ impl GpuiPlayer {
                         30.0,
                         cx.listener(|this, _: &ClickEvent, _, cx| this.next_media(cx)),
                     ))
-                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("hud-drag-spacer")
+                            .flex_1()
+                            .h_full()
+                            .cursor_move()
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag)),
+                    )
                     .child(self.icon_button(
                         "mute",
                         if self.settings.muted {
@@ -7334,6 +7600,8 @@ impl Render for GpuiPlayer {
         self.drain_pip_events(window, cx);
         self.drain_update_banner_events(cx);
         self.drain_first_run_events(cx);
+        self.poll_updater(cx);
+        self.poll_tool_updates(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
             window.request_animation_frame();

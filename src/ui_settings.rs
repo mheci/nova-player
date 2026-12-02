@@ -654,7 +654,7 @@ impl SettingsView {
     }
 
     fn rows(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let visible = self.state.visible_rows();
+        let visible = self.state.visible_rows_ref();
         let focused = self.state.focused_row();
         let dirty: Vec<RowId> = self.state.dirty_rows();
         let errors = self.state.validation_errors();
@@ -675,20 +675,20 @@ impl SettingsView {
             );
         }
         for id in visible {
-            let Some(row) = self.state.row(&id).cloned() else {
+            let Some(row) = self.state.row(id).cloned() else {
                 continue;
             };
-            let error = if self.editing.as_ref().is_some_and(|edit| edit.row == id) {
+            let error = if self.editing.as_ref().is_some_and(|edit| &edit.row == id) {
                 self.edit_error
                     .as_deref()
-                    .or_else(|| errors.get(&id).map(String::as_str))
+                    .or_else(|| errors.get(id).map(String::as_str))
             } else {
-                errors.get(&id).map(String::as_str)
+                errors.get(id).map(String::as_str)
             };
             list = list.child(self.row_element(
                 &row,
                 focused.as_deref() == Some(id.as_str()),
-                dirty.contains(&id),
+                dirty.contains(id),
                 error,
                 cx,
             ));

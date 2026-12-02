@@ -100,6 +100,7 @@ jobs:
           cargo test --locked --lib first_run::
           cargo test --locked --lib ui_provider_config::
           cargo test --locked --lib provider_config::
+          cargo test --locked --lib tool_updates::
           cargo test --locked --lib native_subtitle_bridge::
           cargo test --locked --lib ui_ass::
           cargo test --locked --lib ass_layout::

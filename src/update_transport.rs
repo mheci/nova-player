@@ -232,6 +232,66 @@ pub fn check_latest(
     )
 }
 
+/// Production transport for the updater service's whole-body fetches.
+///
+/// Only allowlisted GitHub hosts are contacted, redirects are never followed,
+/// and the body is bounded by the request's expected length. Errors are fixed
+/// strings so no URL, header or token can reach the UI.
+pub struct UreqFetchTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqFetchTransport {
+    pub fn new() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(TOTAL_TIMEOUT))
+            .build()
+            .into();
+        Self { agent }
+    }
+}
+
+impl Default for UreqFetchTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::update_install::DownloadTransport for UreqFetchTransport {
+    fn fetch(
+        &self,
+        request: &crate::update_install::FetchRequest,
+    ) -> Result<crate::update_install::FetchResponse, String> {
+        update_check::validate_download_url(&request.url)
+            .map_err(|_| "update URL is not allowed".to_owned())?;
+        let mut call = self
+            .agent
+            .get(&request.url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/octet-stream");
+        if request.resume_from > 0 {
+            call = call.header("Range", &format!("bytes={}-", request.resume_from));
+        }
+        let response = call
+            .call()
+            .map_err(|_| "update request failed".to_owned())?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        use std::io::Read;
+        response
+            .into_body()
+            .into_reader()
+            .take(request.expected_len.saturating_add(1))
+            .read_to_end(&mut body)
+            .map_err(|_| "update body could not be read".to_owned())?;
+        Ok(crate::update_install::FetchResponse { status, body })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
