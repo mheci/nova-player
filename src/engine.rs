@@ -1,5 +1,5 @@
 //! Native playback engine: Rust player logic on top of FFmpeg (as mpv itself does).
-//! Video frames are decoded to RGBA and streamed over a channel; audio is decoded
+//! Video frames are decoded to BGRA and streamed over a channel; audio is decoded
 //! to f32 PCM and fed to a rodio sink. Playlist, seeking, speed, pause, volume,
 //! loop and option mapping are reimplemented here in Rust.
 //!
@@ -37,6 +37,10 @@ pub const AUDIO_CHANNELS: u16 = 2;
 /// Keep at most this many decoded audio chunks queued (~0.34 s): low latency, still
 /// immune to scheduling hitches.
 const AUDIO_QUEUE_LIMIT: usize = 8;
+/// The native path copies every decoded frame through a BGRA pipe and a UI
+/// texture upload. Capping the height keeps 4K sources real-time; the mpv
+/// backend is the full-resolution path.
+const NATIVE_MAX_HEIGHT: u32 = 1080;
 const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PIPELINE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPELINE_EXIT_GRACE: Duration = Duration::from_secs(5);
@@ -64,7 +68,7 @@ static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(0);
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 /// Decoder-affecting options. Settings re-applies them and relies on the next
@@ -1238,7 +1242,8 @@ impl Engine {
         let mut audio_running = false;
 
         if want_video {
-            let result = match video_frame_size(self.info.width, self.info.height) {
+            let (video_width, video_height) = render_dimensions(self.info.width, self.info.height);
+            let result = match video_frame_size(video_width, video_height) {
                 Ok(frame_size) => self.spawn_video_pipeline(&seek, frame_size, shared.clone()),
                 Err(error) => Err(error),
             };
@@ -1339,8 +1344,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let generation = shared.pipeline_generation[Pipeline::Video.index()].load(Ordering::SeqCst);
         let (pts_tx, pts_rx) = sync_channel(PTS_QUEUE_CAPACITY);
-        let w = self.info.width.max(1);
-        let h = self.info.height.max(1);
+        let (w, h) = render_dimensions(self.info.width, self.info.height);
         let mut cmd = FfmpegCommand::new();
         // showinfo logs at info level; keep ffmpeg's level prefix so the
         // diagnostics reader can separate frame timestamps from errors.
@@ -1371,7 +1375,7 @@ impl Engine {
             "-f",
             "rawvideo",
             "-pix_fmt",
-            "rgba",
+            "bgra",
             "-fps_mode",
             "passthrough",
             "pipe:1",
@@ -2028,8 +2032,8 @@ fn video_reader(
             continue;
         }
 
-        let mut rgba = Vec::new();
-        if rgba.try_reserve_exact(frame_size).is_err() {
+        let mut bgra = Vec::new();
+        if bgra.try_reserve_exact(frame_size).is_err() {
             report(
                 &shared,
                 &pipeline_error(
@@ -2043,8 +2047,8 @@ fn video_reader(
             finish(&shared);
             return;
         }
-        rgba.resize(frame_size, 0);
-        let chunk = read_chunk(&mut stdout, &mut rgba);
+        bgra.resize(frame_size, 0);
+        let chunk = read_chunk(&mut stdout, &mut bgra);
         if chunk.filled > 0 {
             shared.progress[0].fetch_add(1, Ordering::SeqCst);
         }
@@ -2208,6 +2212,13 @@ fn video_reader(
                         FrameAction::Show => break,
                         FrameAction::Wait(d) => std::thread::sleep(d.min(PACE_CHECK)),
                         FrameAction::Drop => {
+                            // The decoder is behind the wall clock (slow 4K
+                            // source or a stall). Re-anchor a video-only clock
+                            // to this frame so playback continues at the
+                            // achievable rate instead of dropping forever.
+                            if !shared.audio_present.load(Ordering::SeqCst) {
+                                shared.rebase_clock(Instant::now(), media_pts, speed, false);
+                            }
                             dropped_late = true;
                             break;
                         }
@@ -2220,7 +2231,7 @@ fn video_reader(
                 let mut frame = VideoFrame {
                     width: w,
                     height: h,
-                    rgba,
+                    bgra,
                 };
                 loop {
                     match tx.try_send(frame) {
@@ -2259,7 +2270,7 @@ fn video_reader(
             let mut frame = VideoFrame {
                 width: w,
                 height: h,
-                rgba,
+                bgra,
             };
             loop {
                 match tx.try_send(frame) {
@@ -3065,6 +3076,21 @@ fn ffmpeg_spawn_error(role: &str, path: &Path, error: io::Error) -> EngineError 
     )
 }
 
+/// Preserve the aspect ratio while keeping the native BGRA pipeline within
+/// `NATIVE_MAX_HEIGHT`. Even dimensions avoid chroma/row alignment surprises.
+fn render_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let w = width.max(2) & !1;
+    let h = height.max(2) & !1;
+    if h <= NATIVE_MAX_HEIGHT {
+        return (w, h);
+    }
+    let scale = NATIVE_MAX_HEIGHT as f64 / h as f64;
+    (
+        (w as f64 * scale).round().max(2.0) as u32 & !1,
+        NATIVE_MAX_HEIGHT & !1,
+    )
+}
+
 fn video_frame_size(width: u32, height: u32) -> Result<usize, EngineError> {
     if width == 0 || height == 0 {
         return Err(EngineError::fatal(
@@ -3079,7 +3105,7 @@ fn video_frame_size(width: u32, height: u32) -> Result<usize, EngineError> {
         .ok_or_else(|| {
             EngineError::fatal(
                 EngineErrorKind::VideoGeometry,
-                format!("video dimensions {width}x{height} overflow the RGBA frame size"),
+                format!("video dimensions {width}x{height} overflow the BGRA frame size"),
             )
         })?;
     if size > MAX_FRAME_BYTES {
@@ -3135,11 +3161,11 @@ mod tests {
     use super::{
         advance_played_frames, atempo_filters, chapter_state_at, chapter_step,
         create_subtitle_cache_dir, decode_pcm, generation_current, read_bounded_line, read_chunk,
-        set_error, stderr_reader, subtitle_asset_format, video_frame_size, video_reader,
-        AudioClockState, ChapterState, Engine, EngineCommand, EngineCommands, EngineError,
-        EngineErrorKind, EngineErrorSeverity, EngineReply, EngineRequest, MediaInfo, Pipeline,
-        Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo, TrackSelection,
-        VideoFormat,
+        render_dimensions, set_error, stderr_reader, subtitle_asset_format, video_frame_size,
+        video_reader, AudioClockState, ChapterState, Engine, EngineCommand, EngineCommands,
+        EngineError, EngineErrorKind, EngineErrorSeverity, EngineReply, EngineRequest, MediaInfo,
+        Pipeline, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo,
+        TrackSelection, VideoFormat,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3573,6 +3599,17 @@ mod tests {
     }
 
     #[test]
+    fn native_render_height_is_capped_and_aspect_preserved() {
+        assert_eq!(render_dimensions(1920, 1080), (1920, 1080));
+        assert_eq!(render_dimensions(3840, 2160), (1920, 1080));
+        assert_eq!(render_dimensions(4096, 2160), (2048, 1080));
+        assert_eq!(render_dimensions(2560, 1440), (1920, 1080));
+        assert_eq!(render_dimensions(1920, 1200), (1728, 1080));
+        assert_eq!(render_dimensions(1280, 720), (1280, 720));
+        assert_eq!(render_dimensions(0, 0), (2, 2));
+    }
+
+    #[test]
     fn fatal_errors_replace_fallback_warnings() {
         let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
         set_error(
@@ -3660,9 +3697,9 @@ mod tests {
         let mut received = 0;
         while let Ok(frame) = rx.recv() {
             assert_eq!((frame.width, frame.height), (W, H));
-            assert_eq!(frame.rgba.len(), frame_size);
-            assert_eq!(frame.rgba[0], (received % 251) as u8);
-            assert!(frame.rgba[1..].iter().all(|&byte| byte == 0x5a));
+            assert_eq!(frame.bgra.len(), frame_size);
+            assert_eq!(frame.bgra[0], (received % 251) as u8);
+            assert!(frame.bgra[1..].iter().all(|&byte| byte == 0x5a));
             received += 1;
         }
         worker.join().expect("frame path reader");
@@ -3709,8 +3746,8 @@ mod tests {
 
         let mut received = 0;
         while let Ok(frame) = rx.recv() {
-            assert_eq!(frame.rgba.len(), frame_size);
-            assert_eq!(frame.rgba[0], 0x5a);
+            assert_eq!(frame.bgra.len(), frame_size);
+            assert_eq!(frame.bgra[0], 0x5a);
             received += 1;
         }
         worker.join().expect("large frame reader");

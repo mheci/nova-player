@@ -3646,7 +3646,7 @@ impl LinuxPlayer {
         if let Some(playback) = &self.playback {
             if let Some(frame) = playback.try_recv_frame() {
                 self.video_size = Some((frame.width as f32, frame.height as f32));
-                self.image = frame_to_image(&frame);
+                self.image = frame_to_image(frame);
                 self.sync_pip_video(cx);
             }
         }
@@ -4307,12 +4307,9 @@ fn entry_label(path: &Path) -> String {
         .to_owned()
 }
 
-fn frame_to_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
-    let mut rgba = frame.rgba.clone();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // RGBA -> BGRA, matching GPUI's RenderImage
-    }
-    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, rgba)?;
+fn frame_to_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
+    // The engine emits BGRA, which is exactly what GPUI uploads.
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
     let frame = Frame::new(buffer);
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
 }

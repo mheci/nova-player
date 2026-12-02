@@ -6836,8 +6836,11 @@ impl GpuiPlayer {
     fn settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let card = div()
             .occlude()
-            .w(px(560.0))
-            .max_h(relative(0.86))
+            .w(px(760.0))
+            .max_w(relative(0.92))
+            .h(relative(0.78))
+            .min_h(px(360.0))
+            .max_h(px(720.0))
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
@@ -7665,12 +7668,9 @@ fn fmt_time(secs: f64) -> String {
     }
 }
 
-fn frame_to_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
-    let mut rgba = frame.rgba.clone();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // RGBA -> BGRA, matching GPUI's RenderImage
-    }
-    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, rgba)?;
+fn frame_to_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
+    // The engine emits BGRA, which is exactly what GPUI uploads.
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
     let frame = Frame::new(buffer);
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
 }
@@ -7840,7 +7840,7 @@ impl Render for GpuiPlayer {
         if let Some(playback) = &self.playback {
             if let Some(frame) = playback.try_recv_frame() {
                 self.video_size = Some((frame.width as f32, frame.height as f32));
-                self.image = frame_to_image(&frame);
+                self.image = frame_to_image(frame);
                 self.sync_pip_video(cx);
             }
             live = !self.paused;

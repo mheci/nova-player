@@ -744,10 +744,13 @@ impl SettingsView {
                 .unwrap_or_else(|| div().into_any_element())
         })
         .flex_1()
+        .w_full()
         .min_h(px(0.0));
         div()
             .flex_1()
             .min_h(px(0.0))
+            .flex()
+            .flex_col()
             .px(px(12.0))
             .pb(px(12.0))
             .when(count == 0, |this| {

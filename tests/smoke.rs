@@ -442,7 +442,7 @@ fn decodes_a_real_frame() {
 
     let frame = wait_for_frame(&engine).expect("a decoded frame");
     assert_eq!((frame.width, frame.height), (64, 48));
-    assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+    assert_eq!(frame.bgra.len(), 64 * 48 * 4);
 }
 
 #[test]
@@ -470,7 +470,7 @@ fn http_url_probe_playback_404_and_no_resume() {
     )
     .expect("open HTTP media");
     let frame = wait_for_frame(&engine).expect("HTTP video frame");
-    assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+    assert_eq!(frame.bgra.len(), 64 * 48 * 4);
     drop(engine);
 
     let settings = Settings {
@@ -818,7 +818,7 @@ fn probe_rotates_dimensions_and_reports_failures() {
     .expect("open rotated video");
     let frame = wait_for_frame(&engine).expect("decoded rotated frame");
     assert_eq!((frame.width, frame.height), (32, 64));
-    assert_eq!(frame.rgba.len(), 32 * 64 * 4);
+    assert_eq!(frame.bgra.len(), 32 * 64 * 4);
     assert!(
         engine.error().is_none(),
         "rotation pipeline error: {:?}",
@@ -1367,8 +1367,8 @@ fn release_timing_open_and_frame_drain() {
     while Instant::now() < deadline {
         if let Some(frame) = engine.try_recv_frame() {
             assert_eq!((frame.width, frame.height), (64, 48));
-            assert_eq!(frame.rgba.len(), 64 * 48 * 4);
-            frame_bytes += frame.rgba.len();
+            assert_eq!(frame.bgra.len(), 64 * 48 * 4);
+            frame_bytes += frame.bgra.len();
             frames += 1;
         } else if engine.eof_reached() {
             break;
