@@ -3975,6 +3975,10 @@ impl Render for LinuxPlayer {
             self.focused_once = true;
         }
         self.poll_torrent(window);
+        if self.update_rx.is_some() {
+            // Keep polling until the background check reports back.
+            window.request_animation_frame();
+        }
         if self.show_magnet {
             self.sync_magnet_view(cx);
         }

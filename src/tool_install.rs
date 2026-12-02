@@ -269,45 +269,54 @@ pub fn install(
 fn install_zip(bytes: &[u8], dir: &Path) -> Result<Vec<PathBuf>, ToolInstallError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| ToolInstallError::Io(error.to_string()))?;
-    let mut written = Vec::new();
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|error| ToolInstallError::Io(error.to_string()))?;
-        if entry.is_dir() {
-            continue;
+    // Extract into a staging folder first: a bad archive must not leave a
+    // half-replaced ffmpeg/ffprobe pair behind.
+    let staging = dir.join(".nova-tool-staging");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let result = (|| {
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|error| ToolInstallError::Io(error.to_string()))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry
+                .name()
+                .map_err(|error| ToolInstallError::Io(error.to_string()))?
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            if !FFMPEG_MEMBERS.contains(&name.as_str()) {
+                continue;
+            }
+            if entry.size() > MAX_ASSET_BYTES {
+                return Err(ToolInstallError::TooLarge);
+            }
+            let mut data = Vec::with_capacity(entry.size() as usize);
+            entry
+                .read_to_end(&mut data)
+                .map_err(|error| ToolInstallError::Io(error.to_string()))?;
+            fs::write(staging.join(&name), &data)?;
         }
-        let name = entry
-            .name()
-            .map_err(|error| ToolInstallError::Io(error.to_string()))?
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        if !FFMPEG_MEMBERS.contains(&name.as_str()) {
-            continue;
+        if !staging.join("ffmpeg.exe").is_file() || !staging.join("ffprobe.exe").is_file() {
+            return Err(ToolInstallError::MissingExecutable);
         }
-        if entry.size() > MAX_ASSET_BYTES {
-            return Err(ToolInstallError::TooLarge);
+        let mut written = Vec::new();
+        for name in FFMPEG_MEMBERS {
+            let staged = staging.join(name);
+            if staged.is_file() {
+                let target = dir.join(name);
+                write_atomic(&target, &fs::read(&staged)?)?;
+                written.push(target);
+            }
         }
-        let mut data = Vec::with_capacity(entry.size() as usize);
-        entry
-            .read_to_end(&mut data)
-            .map_err(|error| ToolInstallError::Io(error.to_string()))?;
-        let target = dir.join(&name);
-        write_atomic(&target, &data)?;
-        written.push(target);
-    }
-    if !written
-        .iter()
-        .any(|path| path.file_name().is_some_and(|name| name == "ffmpeg.exe"))
-        || !written
-            .iter()
-            .any(|path| path.file_name().is_some_and(|name| name == "ffprobe.exe"))
-    {
-        return Err(ToolInstallError::MissingExecutable);
-    }
-    Ok(written)
+        Ok(written)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolInstallError> {
