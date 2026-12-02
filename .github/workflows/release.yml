@@ -477,6 +477,14 @@ jobs:
           }
           $assets = @($setup[0].FullName, $portable[0].FullName, $linux[0].FullName)
           $assets += $debs.FullName + $rpms.FullName + $arch.FullName
+          # Self-update verifies every asset against this file before installing.
+          $sumsPath = Join-Path 'dist' 'SHA256SUMS.txt'
+          $sumLines = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $asset)"
+          }
+          [System.IO.File]::WriteAllLines($sumsPath, $sumLines, [System.Text.UTF8Encoding]::new($false))
+          $assets += $sumsPath
           gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $env:RELEASE_TAG --draft=$env:RELEASE_DRAFT --prerelease=$env:RELEASE_PRERELEASE

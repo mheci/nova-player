@@ -68,6 +68,8 @@ pub mod library_sources;
 pub mod library_suggestions;
 pub mod library_ui;
 pub mod library_worker;
+#[cfg(not(windows))]
+pub mod linux_update;
 pub mod magnet_ui;
 pub mod match_model;
 pub mod media_info_panel;
@@ -163,6 +165,7 @@ pub mod taskbar;
 pub mod text_edit;
 pub mod thumbnail_gc;
 pub mod thumbnail_service;
+pub mod tool_install;
 pub mod tool_updates;
 pub mod torrent;
 pub mod track_model;

@@ -63,7 +63,9 @@ windows = { version = "0.62", features = [
 [target.'cfg(not(windows))'.dependencies]
 async-io = "2.6"
 futures-lite = "2.6"
+keyring = { version = "4.2", default-features = false, features = ["v1", "zbus-secret-service-keyring-store"] }
 mpris-server = "0.11"
+tar = "0.4"
 
 # gpui 0.2.2 -> stacksafe 0.1.4 -> stacksafe-macro 0.1.4 pulls proc-macro-error2,
 # whose E0365 future-incompat warning will become a hard error in a future Rust.

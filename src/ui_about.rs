@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::diagnostics_bundle::{BundlePreview, EngineVersions};
+use crate::tool_updates::{ToolUpdate, ToolUpdateStatus};
 use crate::update_check::UpdatePlan;
 use crate::update_notification::{sanitize_release_notes, UpdateState};
 
@@ -85,6 +86,12 @@ impl AboutInfo {
 pub enum AboutEvent {
     /// Host: run a manual update check.
     CheckUpdates,
+    /// Host: download and install the backend tools with newer upstream builds.
+    UpdateTools,
+    /// Host: download the offered Nova release.
+    DownloadUpdate,
+    /// Host: run the downloaded installer and restart.
+    InstallUpdate,
     /// Host: open the validated release page for the offered update.
     OpenReleasePage,
     /// Host: persist the offered version as ignored.
@@ -104,6 +111,9 @@ pub enum AboutEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Control {
     CheckUpdates,
+    UpdateTools,
+    DownloadUpdate,
+    InstallUpdate,
     OpenReleasePage,
     IgnoreVersion,
     CopyVersionInfo,
@@ -116,6 +126,9 @@ impl Control {
     fn label(&self) -> String {
         match self {
             Self::CheckUpdates => "Check for updates".to_owned(),
+            Self::UpdateTools => "Update tools".to_owned(),
+            Self::DownloadUpdate => "Download update".to_owned(),
+            Self::InstallUpdate => "Install and restart".to_owned(),
             Self::OpenReleasePage => "View release".to_owned(),
             Self::IgnoreVersion => "Skip this version".to_owned(),
             Self::CopyVersionInfo => "Copy version info".to_owned(),
@@ -132,6 +145,8 @@ impl Control {
 pub struct AboutState {
     info: AboutInfo,
     update: UpdateState,
+    tool_updates: Vec<ToolUpdate>,
+    tool_status: Option<String>,
     notes: String,
     diagnostics: Option<BundlePreview>,
     focus: usize,
@@ -143,6 +158,8 @@ impl AboutState {
         Self {
             info,
             update: UpdateState::Idle,
+            tool_updates: Vec::new(),
+            tool_status: None,
             notes: String::new(),
             diagnostics: None,
             focus: 0,
@@ -167,6 +184,46 @@ impl AboutState {
     /// Host-fed installed tool versions; no process is launched here.
     pub fn set_engines(&mut self, engines: crate::diagnostics_bundle::EngineVersions) {
         self.info.engines = engines;
+    }
+
+    /// Host-fed tool update report. Only the summary crosses into the view.
+    pub fn set_tool_updates(&mut self, updates: Vec<ToolUpdate>) {
+        self.tool_updates = updates;
+        self.clamp_focus();
+    }
+
+    /// Host-fed progress or result line for the tool installer.
+    pub fn set_tool_status(&mut self, status: Option<String>) {
+        self.tool_status = status;
+    }
+
+    pub fn tool_status(&self) -> Option<&str> {
+        self.tool_status.as_deref()
+    }
+
+    /// Report summary for one tool, or the plain installed version.
+    pub fn tool_value(&self, label: &str, installed: Option<&str>) -> String {
+        self.tool_updates
+            .iter()
+            .find(|tool| tool.label == label)
+            .map(ToolUpdate::summary)
+            .unwrap_or_else(|| engine_version(installed))
+    }
+
+    /// Tools Nova can replace itself; mpv is offered as a release-page link.
+    pub fn installable_tool_updates(&self) -> usize {
+        self.tool_updates
+            .iter()
+            .filter(|tool| {
+                tool.status == ToolUpdateStatus::UpdateAvailable
+                    && matches!(
+                        tool.tool,
+                        crate::health_check::Tool::YtDlp
+                            | crate::health_check::Tool::Rqbit
+                            | crate::health_check::Tool::Ffmpeg
+                    )
+            })
+            .count()
     }
 
     /// Host feeds release notes; they are sanitized and preview-bounded here.
@@ -199,6 +256,7 @@ impl AboutState {
     fn plan(&self) -> Option<&UpdatePlan> {
         match &self.update {
             UpdateState::DownloadingMetadata { plan, .. }
+            | UpdateState::Downloading { plan }
             | UpdateState::Available { plan }
             | UpdateState::ReadyToInstall { plan } => Some(plan),
             _ => None,
@@ -225,6 +283,9 @@ impl AboutState {
             UpdateState::DownloadingMetadata { plan, .. } => {
                 format!("Preparing release details for {}.", plan.latest)
             }
+            UpdateState::Downloading { plan } => {
+                format!("Downloading Nova Player {}.", plan.latest)
+            }
             UpdateState::Available { plan } => format!(
                 "Version {} is available (current {}).",
                 plan.latest, plan.current
@@ -241,6 +302,18 @@ impl AboutState {
     /// only while a plan is available.
     fn controls(&self) -> Vec<Control> {
         let mut controls = vec![Control::CheckUpdates];
+        if self.installable_tool_updates() > 0 {
+            controls.push(Control::UpdateTools);
+        }
+        match &self.update {
+            UpdateState::Available { .. } => controls.push(Control::DownloadUpdate),
+            // The Wayland host stages and swaps the tarball itself; only the
+            // Windows installer needs an explicit install step.
+            UpdateState::ReadyToInstall { .. } if cfg!(windows) => {
+                controls.push(Control::InstallUpdate)
+            }
+            _ => {}
+        }
         if self.plan().is_some() {
             controls.push(Control::OpenReleasePage);
             controls.push(Control::IgnoreVersion);
@@ -267,6 +340,9 @@ impl AboutState {
     fn activate(&mut self, control: &Control) {
         let event = match control {
             Control::CheckUpdates => AboutEvent::CheckUpdates,
+            Control::UpdateTools => AboutEvent::UpdateTools,
+            Control::DownloadUpdate => AboutEvent::DownloadUpdate,
+            Control::InstallUpdate => AboutEvent::InstallUpdate,
             Control::OpenReleasePage => AboutEvent::OpenReleasePage,
             Control::IgnoreVersion => AboutEvent::IgnoreVersion,
             Control::CopyVersionInfo => AboutEvent::CopyVersionInfo,
@@ -388,19 +464,23 @@ impl Render for AboutView {
             .child(row("Build", self.state.info().build.clone()))
             .child(row(
                 "mpv",
-                engine_version(self.state.info().engines.mpv.as_deref()),
+                self.state
+                    .tool_value("mpv", self.state.info().engines.mpv.as_deref()),
             ))
             .child(row(
                 "FFmpeg",
-                engine_version(self.state.info().engines.ffmpeg.as_deref()),
+                self.state
+                    .tool_value("FFmpeg", self.state.info().engines.ffmpeg.as_deref()),
             ))
             .child(row(
                 "yt-dlp",
-                engine_version(self.state.info().engines.yt_dlp.as_deref()),
+                self.state
+                    .tool_value("yt-dlp", self.state.info().engines.yt_dlp.as_deref()),
             ))
             .child(row(
                 "rqbit",
-                engine_version(self.state.info().engines.rqbit.as_deref()),
+                self.state
+                    .tool_value("rqbit", self.state.info().engines.rqbit.as_deref()),
             ))
             .child(row("License", self.state.info().license.clone()))
             .child(row("Credits", self.state.info().credits.clone()))
@@ -439,7 +519,11 @@ impl Render for AboutView {
             .child(row("Installed", self.state.current_version()))
             .when_some(self.state.latest_version(), |this, latest| {
                 this.child(row("Latest", latest))
-            });
+            })
+            .when_some(
+                self.state.tool_status().map(str::to_owned),
+                |this, status| this.child(row("Tools", status)),
+            );
         if !self.state.release_notes_preview().is_empty() {
             body = body.child(
                 div()
@@ -458,6 +542,9 @@ impl Render for AboutView {
             if matches!(
                 control,
                 Control::CheckUpdates
+                    | Control::UpdateTools
+                    | Control::DownloadUpdate
+                    | Control::InstallUpdate
                     | Control::OpenReleasePage
                     | Control::IgnoreVersion
                     | Control::CopyVersionInfo
@@ -725,6 +812,39 @@ mod tests {
     }
 
     #[test]
+    fn tool_updates_offer_an_install_control() {
+        use crate::health_check::Tool;
+        use crate::tool_updates::{ToolUpdate, ToolUpdateStatus};
+
+        let mut state = AboutState::new(info());
+        assert!(!state.controls().contains(&Control::UpdateTools));
+        state.set_tool_updates(vec![
+            ToolUpdate {
+                tool: Tool::YtDlp,
+                label: "yt-dlp",
+                installed: Some("2026.11.23".into()),
+                latest: Some("2026.12.01".into()),
+                status: ToolUpdateStatus::UpdateAvailable,
+            },
+            ToolUpdate {
+                tool: Tool::Mpv,
+                label: "mpv",
+                installed: Some("0.42".into()),
+                latest: Some("20261201".into()),
+                status: ToolUpdateStatus::UpdateAvailable,
+            },
+        ]);
+        assert_eq!(state.installable_tool_updates(), 1);
+        assert!(state.controls().contains(&Control::UpdateTools));
+        assert_eq!(
+            state.tool_value("yt-dlp", None),
+            "yt-dlp 2026.11.23 -> 2026.12.01"
+        );
+        state.activate(&Control::UpdateTools);
+        assert_eq!(state.events(), vec![AboutEvent::UpdateTools]);
+    }
+
+    #[test]
     fn actions_emit_the_matching_host_events() {
         let mut state = AboutState::new(info());
         state.set_update(UpdateState::Available {
@@ -742,6 +862,7 @@ mod tests {
             state.events(),
             vec![
                 AboutEvent::CheckUpdates,
+                AboutEvent::DownloadUpdate,
                 AboutEvent::OpenReleasePage,
                 AboutEvent::IgnoreVersion,
                 AboutEvent::CopyVersionInfo,

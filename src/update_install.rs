@@ -423,6 +423,7 @@ pub fn plan_update(
                 rollback: PORTABLE_ROLLBACK,
             }
         }
+        AssetKind::PortableTarGz => return Err(InstallError::UnsupportedOs),
         AssetKind::Checksums => return Err(InstallError::NoSuitableAsset),
     };
 

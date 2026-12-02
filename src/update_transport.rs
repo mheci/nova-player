@@ -206,12 +206,23 @@ fn check_with(
         current,
         &policy,
         now_unix_secs,
-        Target::WINDOWS_X64,
+        current_target(),
         preference,
     )? {
         CheckResult::Checked(plan) => Ok(plan),
         // `user_initiated` makes throttling impossible here.
         CheckResult::Throttled { .. } => Err(UpdateError::Http),
+    }
+}
+
+fn current_target() -> Target {
+    #[cfg(target_os = "linux")]
+    {
+        Target::LINUX_X64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Target::WINDOWS_X64
     }
 }
 
@@ -266,29 +277,141 @@ impl crate::update_install::DownloadTransport for UreqFetchTransport {
         &self,
         request: &crate::update_install::FetchRequest,
     ) -> Result<crate::update_install::FetchResponse, String> {
-        update_check::validate_download_url(&request.url)
-            .map_err(|_| "update URL is not allowed".to_owned())?;
-        let mut call = self
-            .agent
-            .get(&request.url)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/octet-stream");
-        if request.resume_from > 0 {
-            call = call.header("Range", &format!("bytes={}-", request.resume_from));
+        // GitHub serves release assets through a redirect to its asset CDN.
+        // Follow it one hop at a time, validating every target.
+        let mut current = request.url.clone();
+        for _ in 0..=5 {
+            update_check::validate_download_url(&current)
+                .map_err(|_| "update URL is not allowed".to_owned())?;
+            let mut call = self
+                .agent
+                .get(&current)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/octet-stream");
+            if request.resume_from > 0 {
+                call = call.header("Range", &format!("bytes={}-", request.resume_from));
+            }
+            let response = call
+                .call()
+                .map_err(|_| "update request failed".to_owned())?;
+            let status = response.status().as_u16();
+            if (300..400).contains(&status) {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| "update redirect has no target".to_owned())?;
+                current = location.to_owned();
+                continue;
+            }
+            let mut body = Vec::new();
+            use std::io::Read;
+            response
+                .into_body()
+                .into_reader()
+                .take(request.expected_len.saturating_add(1))
+                .read_to_end(&mut body)
+                .map_err(|_| "update body could not be read".to_owned())?;
+            return Ok(crate::update_install::FetchResponse { status, body });
         }
-        let response = call
-            .call()
-            .map_err(|_| "update request failed".to_owned())?;
-        let status = response.status().as_u16();
-        let mut body = Vec::new();
-        use std::io::Read;
-        response
-            .into_body()
-            .into_reader()
-            .take(request.expected_len.saturating_add(1))
-            .read_to_end(&mut body)
-            .map_err(|_| "update body could not be read".to_owned())?;
-        Ok(crate::update_install::FetchResponse { status, body })
+        Err("update redirect limit exceeded".to_owned())
+    }
+}
+
+/// Fetches a vendor tool release document or asset. Redirects are followed one
+/// hop at a time and only to allowlisted hosts; bodies are bounded by caller.
+pub struct ToolHttp {
+    agent: ureq::Agent,
+}
+
+impl ToolHttp {
+    pub fn new() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(TOTAL_TIMEOUT))
+            .build()
+            .into();
+        Self { agent }
+    }
+}
+
+impl Default for ToolHttp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn tool_host_allowed(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "www.gyan.dev"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+impl crate::tool_install::HttpGet for ToolHttp {
+    fn get(
+        &self,
+        url: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, crate::tool_install::ToolInstallError> {
+        use crate::tool_install::ToolInstallError;
+        let mut current = url.to_owned();
+        for _ in 0..=5 {
+            if !tool_host_allowed(&current) {
+                return Err(ToolInstallError::InvalidUrl);
+            }
+            let response = self
+                .agent
+                .get(&current)
+                .header("User-Agent", USER_AGENT)
+                .header(
+                    "Accept",
+                    "application/vnd.github+json, application/octet-stream, text/plain",
+                )
+                .call()
+                .map_err(|_| ToolInstallError::Http)?;
+            let status = response.status().as_u16();
+            if (300..400).contains(&status) {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or(ToolInstallError::InvalidUrl)?;
+                current = location.to_owned();
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(ToolInstallError::Http);
+            }
+            let mut body = Vec::new();
+            use std::io::Read;
+            response
+                .into_body()
+                .into_reader()
+                .take(max_bytes.saturating_add(1))
+                .read_to_end(&mut body)
+                .map_err(|_| ToolInstallError::Http)?;
+            if body.len() as u64 > max_bytes {
+                return Err(ToolInstallError::TooLarge);
+            }
+            return Ok(body);
+        }
+        Err(ToolInstallError::InvalidUrl)
     }
 }
 

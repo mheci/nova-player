@@ -208,9 +208,9 @@ impl TaskbarState {
     /// an update error is shown as an error bar and badge.
     pub fn from_update(state: &UpdateState) -> Self {
         let (progress, overlay) = match state {
-            UpdateState::Checking { .. } | UpdateState::DownloadingMetadata { .. } => {
-                (Progress::Indeterminate, None)
-            }
+            UpdateState::Checking { .. }
+            | UpdateState::DownloadingMetadata { .. }
+            | UpdateState::Downloading { .. } => (Progress::Indeterminate, None),
             UpdateState::Error { .. } => (Progress::Error, Some(OverlayIcon::Error)),
             UpdateState::Idle
             | UpdateState::Available { .. }

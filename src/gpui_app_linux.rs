@@ -102,6 +102,18 @@ struct MagnetOpenResult {
     result: Result<TorrentResolved, String>,
 }
 
+/// Result of the portable-tarball self-update thread.
+enum LinuxUpdateResult {
+    UpToDate,
+    Staged {
+        plan: crate::update_check::UpdatePlan,
+        version: String,
+        staged: PathBuf,
+        swapped: bool,
+    },
+    Error(String),
+}
+
 pub struct LinuxPlayer {
     playback: Option<Playback>,
     playing_source: Option<PathBuf>,
@@ -163,6 +175,8 @@ pub struct LinuxPlayer {
     palette: Entity<CommandPaletteView>,
     about: Entity<AboutView>,
     show_about: bool,
+    update_rx: Option<Receiver<LinuxUpdateResult>>,
+    update_plan: Option<crate::update_check::UpdatePlan>,
     first_run_view: Entity<FirstRunView>,
     show_first_run: bool,
     provider_config: ProviderConfig,
@@ -325,6 +339,8 @@ impl LinuxPlayer {
             palette,
             about,
             show_about: false,
+            update_rx: None,
+            update_plan: None,
             first_run_view,
             show_first_run,
             provider_config,
@@ -1815,17 +1831,141 @@ impl LinuxPlayer {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                     self.notice = Some("Version information copied".into());
                 }
-                AboutEvent::CheckUpdates => {
-                    self.notice = Some("Update checks are not connected in this view.".into());
+                AboutEvent::CheckUpdates => self.start_update_check(cx),
+                AboutEvent::UpdateTools => {
+                    self.notice =
+                        Some("Backend tools are installed by your package manager.".into());
+                }
+                AboutEvent::DownloadUpdate => self.start_update_check(cx),
+                AboutEvent::InstallUpdate => {
+                    self.notice = Some("Restart Nova to use the staged update.".into());
                 }
                 AboutEvent::IgnoreVersion => {
-                    self.notice = Some("Update state is not connected in this view.".into());
+                    if let Some(plan) = self.update_plan.take() {
+                        let canonical = plan.latest.canonical();
+                        if !self
+                            .settings
+                            .update_notifications
+                            .ignored_versions
+                            .iter()
+                            .any(|version| {
+                                version.trim().trim_start_matches(['v', 'V']) == canonical
+                            })
+                        {
+                            self.settings
+                                .update_notifications
+                                .ignored_versions
+                                .push(canonical);
+                        }
+                        self.settings_writer.submit(self.settings.clone());
+                        self.about.update(cx, |view, cx| {
+                            view.state_mut()
+                                .set_update(crate::update_notification::UpdateState::Idle);
+                            cx.notify();
+                        });
+                    }
                 }
                 AboutEvent::ExportDiagnostics => {
                     self.notice = Some("Diagnostics export is not connected in this view.".into());
                 }
                 AboutEvent::Close => self.show_about = false,
             }
+        }
+    }
+
+    /// Check, verify, stage and (for portable installs) swap the Wayland
+    /// tarball. Package-managed binaries are left to the package manager.
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.update_rx.is_some() {
+            self.notice = Some("An update check is already running.".into());
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.notice = Some("Checking for updates…".into());
+        let ignored = self.settings.update_notifications.ignored_versions.clone();
+        self.about.update(cx, |view, cx| {
+            view.state_mut()
+                .set_update(crate::update_notification::UpdateState::Checking { token: 0 });
+            cx.notify();
+        });
+        std::thread::spawn(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let current = crate::update_check::Version::current();
+            let result = match crate::update_transport::check_latest(
+                &current,
+                crate::update_check::ReleasePreference::StableOnly,
+                &ignored,
+                now,
+            ) {
+                Ok(plan) if plan.update_available => stage_update(plan),
+                Ok(_) => LinuxUpdateResult::UpToDate,
+                Err(error) => LinuxUpdateResult::Error(error.to_string()),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_update(&mut self, cx: &mut Context<Self>) {
+        let received = self.update_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(LinuxUpdateResult::UpToDate)) => {
+                self.update_rx = None;
+                self.notice = Some("Nova is up to date.".into());
+                self.about.update(cx, |view, cx| {
+                    view.state_mut()
+                        .set_update(crate::update_notification::UpdateState::UpToDate);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            Some(Ok(LinuxUpdateResult::Staged {
+                plan,
+                version,
+                staged,
+                swapped,
+            })) => {
+                self.update_rx = None;
+                self.update_plan = Some(plan.clone());
+                let message = if swapped {
+                    format!("Nova {version} is ready; restart to apply it.")
+                } else {
+                    format!(
+                        "Nova {version} is staged at {}; your package manager owns the installed binary.",
+                        staged.display()
+                    )
+                };
+                crate::diag::info(format_args!("update staged: {version} (swapped={swapped})"));
+                self.notice = Some(message.into());
+                self.about.update(cx, |view, cx| {
+                    view.state_mut().set_update(
+                        crate::update_notification::UpdateState::ReadyToInstall { plan },
+                    );
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            Some(Ok(LinuxUpdateResult::Error(error))) => {
+                self.update_rx = None;
+                crate::diag::info(format_args!("update failed: {error}"));
+                self.notice = Some(format!("Update failed: {error}").into());
+                self.about.update(cx, |view, cx| {
+                    view.state_mut()
+                        .set_update(crate::update_notification::UpdateState::Error {
+                            error: crate::update_check::UpdateError::Http,
+                        });
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {}
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.update_rx = None;
+            }
+            None => {}
         }
     }
 
@@ -3787,6 +3927,47 @@ impl LinuxPlayer {
     }
 }
 
+/// Fetch, verify, stage and, when possible, swap the portable tarball.
+fn stage_update(plan: crate::update_check::UpdatePlan) -> LinuxUpdateResult {
+    use crate::update_install::{DownloadTransport, FetchRequest};
+
+    let transport = crate::update_transport::UreqFetchTransport::new();
+    let fetch = |url: &str, expected_len: u64| {
+        transport
+            .fetch(&FetchRequest {
+                url: url.to_owned(),
+                resume_from: 0,
+                expected_len,
+            })
+            .map(|response| response.body)
+    };
+    let staged = (|| {
+        let checksums_url = plan.checksums_url.clone().ok_or("no checksums")?;
+        let checksums = fetch(&checksums_url, 256 * 1024)?;
+        let update = crate::linux_update::plan(&plan, &String::from_utf8_lossy(&checksums))
+            .map_err(|error| error.to_string())?;
+        let bytes = fetch(&update.url, update.size)?;
+        let root = crate::app_dirs::data_dir()
+            .join("nova-player")
+            .join("updates");
+        let staged = crate::linux_update::stage(&update, &bytes, &root)
+            .map_err(|error| error.to_string())?;
+        let current = std::env::current_exe().map_err(|error| error.to_string())?;
+        let swapped =
+            crate::linux_update::swap(&current, &staged).map_err(|error| error.to_string())?;
+        Ok::<_, String>((update.version, staged, swapped))
+    })();
+    match staged {
+        Ok((version, staged, swapped)) => LinuxUpdateResult::Staged {
+            plan,
+            version,
+            staged,
+            swapped,
+        },
+        Err(error) => LinuxUpdateResult::Error(error),
+    }
+}
+
 impl Render for LinuxPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focused_once {
@@ -3801,6 +3982,7 @@ impl Render for LinuxPlayer {
         self.drain_magnet_events(cx);
         self.drain_playlist_events(cx);
         self.poll_library(cx);
+        self.poll_update(cx);
         self.drain_settings_events(cx);
         self.drain_library_view_events(cx);
         self.drain_metadata_events(cx);

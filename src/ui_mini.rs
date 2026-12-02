@@ -12,14 +12,14 @@
 //!     (or `None` for the blank frame).
 //!   - `events` drains intents; `handle_key` forwards the host window's keys.
 //!   - On `MiniEvent::DragWindow` the host may call `window.start_window_move()`
-//!     when it uses client-side decorations (the native Windows titlebar needs
-//!     no action).
+//!     (Wayland/X11). The title row also declares a `WindowControlArea::Drag`
+//!     hitbox, which is how Windows gets a native window move.
 
 use gpui::prelude::*;
 use gpui::{
     div, px, relative, rgb, AnyView, App, ClickEvent, Context, FocusHandle, Focusable,
     KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    Window,
+    Window, WindowControlArea,
 };
 
 use crate::mini_player::{metadata_label, TransportState};
@@ -489,6 +489,7 @@ impl Render for MiniView {
                     .items_center()
                     .gap(px(6.0))
                     .cursor_pointer()
+                    .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {

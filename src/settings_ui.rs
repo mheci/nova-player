@@ -13,6 +13,7 @@
 //! Keybindings are staged as action-name -> chord maps and resolved through
 //! [`Keymap`]; credential rows carry presence only, never a secret.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -743,6 +744,10 @@ pub struct SettingsUiState {
     key_draft: BTreeMap<String, Vec<String>>,
     credential: BTreeMap<RowId, bool>,
     errors: BTreeMap<RowId, String>,
+    /// Rebuilt after an edit, not on every render; the Advanced page has 782
+    /// rows and the render loop asks for these on each frame.
+    dirty_cache: OnceCell<BTreeSet<RowId>>,
+    errors_cache: OnceCell<BTreeMap<RowId, String>>,
     query: String,
     nav: Navigation,
 }
@@ -778,6 +783,8 @@ impl SettingsUiState {
             key_draft: keys,
             credential,
             errors: BTreeMap::new(),
+            dirty_cache: OnceCell::new(),
+            errors_cache: OnceCell::new(),
             query: String::new(),
             nav,
         }
@@ -895,6 +902,7 @@ impl SettingsUiState {
     /// survive while the host has not changed that action, so an external
     /// keymap update cannot silently discard a user's pending edit.
     pub fn update_keymap(&mut self, keymap: &Keymap) {
+        self.invalidate();
         let fresh = keymap.to_map();
         let staged: BTreeMap<String, Vec<String>> = self
             .key_draft
@@ -939,6 +947,7 @@ impl SettingsUiState {
     }
 
     fn stage(&mut self, id: &str, value: RowValue) -> Result<(), String> {
+        self.invalidate();
         let Some(row) = self.row(id).cloned() else {
             return Err(format!("unknown row: {id}"));
         };
@@ -1001,13 +1010,20 @@ impl SettingsUiState {
         if let Some(error) = self.errors.get(id) {
             return Some(error.clone());
         }
-        self.key_conflict_errors().get(id).cloned()
+        self.validation_errors_ref().get(id).cloned()
     }
 
     pub fn validation_errors(&self) -> BTreeMap<RowId, String> {
-        let mut errors = self.errors.clone();
-        errors.extend(self.key_conflict_errors());
-        errors
+        self.validation_errors_ref().clone()
+    }
+
+    /// Cached view of [`Self::validation_errors`] for the render loop.
+    pub fn validation_errors_ref(&self) -> &BTreeMap<RowId, String> {
+        self.errors_cache.get_or_init(|| {
+            let mut errors = self.errors.clone();
+            errors.extend(self.key_conflict_errors());
+            errors
+        })
     }
 
     fn key_conflict_errors(&self) -> BTreeMap<RowId, String> {
@@ -1128,7 +1144,7 @@ impl SettingsUiState {
     // ---- dirty tracking -------------------------------------------------
 
     pub fn is_dirty(&self) -> bool {
-        !self.diff().is_empty()
+        !self.dirty_rows_ref().is_empty()
     }
 
     pub fn diff(&self) -> Diff {
@@ -1155,11 +1171,25 @@ impl SettingsUiState {
     }
 
     pub fn dirty_rows(&self) -> Vec<RowId> {
-        let diff = self.diff();
-        let mut ids: BTreeSet<RowId> = diff.typed.keys().cloned().collect();
-        ids.extend(diff.mpv.keys().map(|name| format!("mpv.{name}")));
-        ids.extend(diff.keys.keys().map(|name| format!("key.{name}")));
-        ids.into_iter().collect()
+        self.dirty_rows_ref().iter().cloned().collect()
+    }
+
+    /// Cached view of [`Self::dirty_rows`] for the render loop.
+    pub fn dirty_rows_ref(&self) -> &BTreeSet<RowId> {
+        self.dirty_cache.get_or_init(|| {
+            let diff = self.diff();
+            let mut ids: BTreeSet<RowId> = diff.typed.keys().cloned().collect();
+            ids.extend(diff.mpv.keys().map(|name| format!("mpv.{name}")));
+            ids.extend(diff.keys.keys().map(|name| format!("key.{name}")));
+            ids
+        })
+    }
+
+    /// Every staged mutation funnels through here, so the render loop never
+    /// rebuilds the dirty set or the error map.
+    fn invalidate(&mut self) {
+        self.dirty_cache.take();
+        self.errors_cache.take();
     }
 
     fn diff_for(&self, ids: &[RowId]) -> Diff {
@@ -1195,6 +1225,7 @@ impl SettingsUiState {
     /// Apply one row's staged value to the committed snapshot. Returns what
     /// was applied; blocked (disabled or invalid) rows return an empty diff.
     pub fn apply_row(&mut self, id: &str) -> Diff {
+        self.invalidate();
         let Some(row) = self.row(id).cloned() else {
             return Diff::default();
         };
@@ -1222,11 +1253,13 @@ impl SettingsUiState {
             RowMapping::Credential(_) | RowMapping::Trigger => {}
         }
         self.errors.remove(id);
+        self.invalidate();
         report
     }
 
     /// Apply all staged changes on one page.
     pub fn apply_page(&mut self, page: PageId) -> Diff {
+        self.invalidate();
         let ids: Vec<RowId> = self
             .rows_on_page(page)
             .iter()
@@ -1261,6 +1294,7 @@ impl SettingsUiState {
         for id in &ids {
             self.errors.remove(id);
         }
+        self.invalidate();
         report
     }
 
@@ -1271,6 +1305,7 @@ impl SettingsUiState {
     }
 
     fn apply_page_for_all(&mut self) -> Diff {
+        self.invalidate();
         let report = self.diff();
         for row in self.rows.clone() {
             if let RowMapping::Typed(field) = row.mapping {
@@ -1292,6 +1327,7 @@ impl SettingsUiState {
             }
         }
         self.errors.clear();
+        self.invalidate();
         report
     }
 
@@ -1309,6 +1345,7 @@ impl SettingsUiState {
 
     /// Discard one row's staged value, returning it to the committed value.
     pub fn reset_row(&mut self, id: &str) {
+        self.invalidate();
         let Some(row) = self.row(id).cloned() else {
             return;
         };
@@ -1326,6 +1363,7 @@ impl SettingsUiState {
 
     /// Discard all staged changes on one page.
     pub fn reset_page(&mut self, page: PageId) {
+        self.invalidate();
         for row in self.rows.clone() {
             if row.page != page {
                 continue;
@@ -1356,6 +1394,7 @@ impl SettingsUiState {
         self.mpv.discard();
         self.key_draft = self.key_base.clone();
         self.errors.clear();
+        self.invalidate();
     }
 
     fn reset_key(&mut self, action: Action) {
@@ -1373,6 +1412,7 @@ impl SettingsUiState {
     /// Restore one row from the original snapshot, undoing both staged and
     /// applied changes.
     pub fn revert_row(&mut self, id: &str) {
+        self.invalidate();
         let Some(row) = self.row(id).cloned() else {
             return;
         };
@@ -1412,6 +1452,7 @@ impl SettingsUiState {
 
     /// Restore a whole page from the original snapshot.
     pub fn revert_page(&mut self, page: PageId) {
+        self.invalidate();
         for row in self.rows.clone() {
             if row.page != page {
                 continue;
@@ -1446,6 +1487,7 @@ impl SettingsUiState {
 
     /// Restore everything to the state at construction.
     pub fn revert_all(&mut self) {
+        self.invalidate();
         self.base = self.open.clone();
         self.draft = self.open.clone();
         self.mpv = OptionEditorState::new(&self.base);
@@ -2021,5 +2063,83 @@ mod tests {
             Some("unmute to adjust volume".into())
         );
         assert!(state.apply_all().len() >= 2);
+    }
+
+    #[test]
+    fn dirty_and_error_caches_follow_every_edit() {
+        let mut state = state();
+        assert!(state.dirty_rows_ref().is_empty());
+        assert!(state.validation_errors_ref().is_empty());
+
+        state.set_toggle("playback.muted", true).unwrap();
+        assert!(state.dirty_rows_ref().contains("playback.muted"));
+        state.reset_row("playback.muted");
+        assert!(state.dirty_rows_ref().is_empty());
+
+        assert!(state.set_number("playback.speed", 0.0).is_err());
+        assert!(state.validation_errors_ref().contains_key("playback.speed"));
+        state.set_number("playback.speed", 2.0).unwrap();
+        assert!(!state.validation_errors_ref().contains_key("playback.speed"));
+        assert!(state.dirty_rows_ref().contains("playback.speed"));
+
+        state.apply_all();
+        assert!(state.dirty_rows_ref().is_empty());
+        assert!(!state.is_dirty());
+    }
+
+    #[test]
+    #[ignore = "manual perf probe: cargo test -- --ignored --nocapture advanced_page"]
+    fn advanced_page_render_model_stays_under_budget() {
+        use std::time::{Duration, Instant};
+
+        // Every key present, as in a settings file written by a long-lived install.
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        let settings: Settings = serde_json::from_str(&json).unwrap();
+        let keymap = Keymap::new();
+
+        let opened = Instant::now();
+        let mut state = SettingsUiState::new(&settings, &keymap);
+        let open_time = opened.elapsed();
+        state.select_page(PageId::Advanced);
+        let rows = state.visible_rows_ref().len();
+
+        let frames = 200u32;
+        let started = Instant::now();
+        for _ in 0..frames {
+            // An edit frame: the view rebuilds one snapshot per visible row.
+            let visible = state.visible_rows_ref();
+            let dirty = state.dirty_rows_ref();
+            let errors = state.validation_errors_ref();
+            for id in visible {
+                let Some(row) = state.row(id) else { continue };
+                let _ = row.id.clone();
+                let _ = state.value(id);
+                let _ = state.disabled_reason(id);
+                let _ = errors.get(id);
+                let _ = dirty.contains(id);
+            }
+        }
+        let edit_frame = started.elapsed() / frames;
+
+        let steady = Instant::now();
+        for _ in 0..frames {
+            // A steady frame: cached refs, no per-row work.
+            let _ = state.visible_rows_ref();
+            let _ = state.dirty_rows_ref();
+            let _ = state.validation_errors_ref();
+        }
+        let steady_frame = steady.elapsed() / frames;
+
+        println!(
+            "advanced rows: {rows}; open: {open_time:?}; edit frame: {edit_frame:?}; steady frame: {steady_frame:?}"
+        );
+        assert!(
+            edit_frame < Duration::from_millis(4),
+            "advanced page snapshot rebuild is {edit_frame:?} per edit frame"
+        );
+        assert!(
+            steady_frame < Duration::from_micros(100),
+            "advanced page steady frame is {steady_frame:?}"
+        );
     }
 }

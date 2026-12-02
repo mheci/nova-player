@@ -7,7 +7,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, App, ClickEvent, Context, ElementId, FontWeight, Keystroke, Render, Window,
+    div, list, px, rgb, App, ClickEvent, Context, ElementId, FontWeight, Keystroke, ListAlignment,
+    ListState, Render, WeakEntity, Window,
 };
 
 use crate::keymap::Keymap;
@@ -52,6 +53,18 @@ struct InlineEdit {
     field: TextEditState,
 }
 
+/// Everything a visible row needs to draw, captured once per frame.
+struct RowSnapshot {
+    row: Row,
+    value: Option<RowValue>,
+    focused: bool,
+    dirty: bool,
+    error: Option<String>,
+    disabled: Option<String>,
+    /// Cursor-marked display text while this row is being edited.
+    edit_display: Option<String>,
+}
+
 /// GPUI shell around [`SettingsUiState`].
 pub struct SettingsView {
     state: SettingsUiState,
@@ -61,6 +74,15 @@ pub struct SettingsView {
     editing: Option<InlineEdit>,
     edit_error: Option<String>,
     confirm_close: bool,
+    /// Virtualized row list: only visible rows are built each frame.
+    rows_list: ListState,
+    /// What the list was last measured against; a change forces a re-measure.
+    rows_shape: (usize, Option<RowId>, usize, usize),
+    /// Bumped by every edit or navigation; the snapshot list is rebuilt only
+    /// when this changes, not on every frame.
+    rows_revision: u64,
+    snapshots: Option<std::rc::Rc<Vec<RowSnapshot>>>,
+    snapshots_key: (u64, usize),
 }
 
 impl SettingsView {
@@ -77,11 +99,27 @@ impl SettingsView {
             editing: None,
             edit_error: None,
             confirm_close: false,
+            rows_list: ListState::new(0, ListAlignment::Top, px(240.0)),
+            rows_shape: (0, None, 0, 0),
+            rows_revision: 0,
+            snapshots: None,
+            snapshots_key: (0, 0),
         }
     }
 
     pub fn state(&self) -> &SettingsUiState {
         &self.state
+    }
+
+    /// Keep the keyboard-focused row inside the virtualized viewport.
+    fn reveal_focused(&self) {
+        self.rows_list
+            .scroll_to_reveal_item(self.state.navigation().cursor);
+    }
+
+    /// Invalidate the cached row snapshots; called by every mutation path.
+    fn bump_rows(&mut self) {
+        self.rows_revision = self.rows_revision.wrapping_add(1);
     }
 
     /// Drain queued host effects in emission order.
@@ -113,11 +151,13 @@ impl SettingsView {
     /// Host-fed presence flags. Only booleans cross the credential boundary.
     pub fn refresh_credentials(&mut self, presence: impl IntoIterator<Item = (RowId, bool)>) {
         self.state.refresh_credentials(presence);
+        self.bump_rows();
     }
 
     /// Host-fed keymap replacement; staged key edits are rebased onto it.
     pub fn set_keymap(&mut self, keymap: &Keymap) {
         self.state.update_keymap(keymap);
+        self.bump_rows();
         if self.editing.as_ref().is_some_and(|edit| {
             self.state
                 .row(&edit.row)
@@ -130,6 +170,7 @@ impl SettingsView {
 
     /// Commit staged changes. A clean or blocked panel is a no-op.
     pub fn apply(&mut self) -> bool {
+        self.bump_rows();
         if !self.state.is_dirty()
             || self
                 .state
@@ -156,6 +197,7 @@ impl SettingsView {
     /// Discard staged and applied changes back to the snapshot at construction.
     pub fn revert(&mut self) {
         self.state.revert_all();
+        self.bump_rows();
         self.editing = None;
         self.edit_error = None;
         self.confirm_close = false;
@@ -163,18 +205,21 @@ impl SettingsView {
 
     /// Ask the host to reset defaults; persistence stays host-side.
     pub fn reset(&mut self) {
+        self.bump_rows();
         self.push(SettingsEvent::Reset);
         self.confirm_close = false;
     }
 
     pub fn select_page(&mut self, page: PageId) {
         self.state.select_page(page);
+        self.bump_rows();
         self.editing = None;
     }
 
     pub fn set_search_text(&mut self, query: &str) {
         self.search.set_text(query);
         self.state.set_query(query);
+        self.bump_rows();
     }
 
     /// Stage the result of a host `OpenPath` picker on its path row.
@@ -185,6 +230,14 @@ impl SettingsView {
 
     /// `true` means the panel consumed the key and the host must not dispatch it.
     pub fn handle_key(&mut self, keystroke: &Keystroke) -> bool {
+        let handled = self.handle_key_inner(keystroke);
+        if handled {
+            self.bump_rows();
+        }
+        handled
+    }
+
+    fn handle_key_inner(&mut self, keystroke: &Keystroke) -> bool {
         let key = keystroke.key.as_str();
         let ctrl = keystroke.modifiers.control;
         let shift = keystroke.modifiers.shift;
@@ -274,18 +327,22 @@ impl SettingsView {
         match key {
             "up" => {
                 self.state.move_up();
+                self.reveal_focused();
                 true
             }
             "down" => {
                 self.state.move_down();
+                self.reveal_focused();
                 true
             }
             "pageup" => {
                 self.state.page_up();
+                self.reveal_focused();
                 true
             }
             "pagedown" => {
                 self.state.page_down();
+                self.reveal_focused();
                 true
             }
             "enter" | "return" => {
@@ -363,6 +420,7 @@ impl SettingsView {
 
     fn touch(&mut self) {
         self.confirm_close = false;
+        self.bump_rows();
     }
 
     fn push(&mut self, event: SettingsEvent) {
@@ -432,6 +490,7 @@ impl SettingsView {
     }
 
     fn begin_edit(&mut self, id: &RowId, initial: Option<char>) {
+        self.bump_rows();
         let seed = match self.state.value(id) {
             Some(RowValue::Text(text))
             | Some(RowValue::Path(text))
@@ -463,11 +522,13 @@ impl SettingsView {
     }
 
     fn cancel_edit(&mut self) {
+        self.bump_rows();
         self.editing = None;
         self.edit_error = None;
     }
 
     fn commit_edit(&mut self) {
+        self.bump_rows();
         let Some(edit) = self.editing.as_ref() else {
             return;
         };
@@ -517,7 +578,7 @@ impl SettingsView {
                     .text_color(rgb(MUTED))
                     .child("SETTINGS"),
             );
-        let dirty = self.state.dirty_rows();
+        let dirty = self.state.dirty_rows_ref();
         for &page in PageId::ALL {
             let selected = self.state.navigation().page == page;
             let page_dirty = dirty
@@ -558,6 +619,7 @@ impl SettingsView {
     }
 
     fn search_bar(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let view = cx.entity().downgrade();
         let text = self.search.text();
         let cursor = self.search.cursor();
         let display = if self.searching && !text.is_empty() {
@@ -613,7 +675,7 @@ impl SettingsView {
                 "settings-search-clear".into(),
                 "x",
                 false,
-                cx,
+                &view,
                 |this, _| {
                     this.search.set_text("");
                     this.state.set_query("");
@@ -625,6 +687,7 @@ impl SettingsView {
     }
 
     fn warning(&self, cx: &Context<Self>) -> gpui::Div {
+        let view = cx.entity().downgrade();
         div()
             .mx(px(12.0))
             .mb(px(8.0))
@@ -645,7 +708,7 @@ impl SettingsView {
                 "settings-close-discard".into(),
                 "Discard",
                 false,
-                cx,
+                &view,
                 |this, _| {
                     this.push(SettingsEvent::Close);
                     this.confirm_close = false;
@@ -653,60 +716,92 @@ impl SettingsView {
             ))
     }
 
-    fn rows(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let visible = self.state.visible_rows_ref();
-        let focused = self.state.focused_row();
-        let dirty: Vec<RowId> = self.state.dirty_rows();
-        let errors = self.state.validation_errors();
-        let mut list = div()
-            .id("settings-rows")
+    fn rows(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let key = (self.rows_revision, self.state.visible_rows_ref().len());
+        if self.snapshots_key != key || self.snapshots.is_none() {
+            let fresh = std::rc::Rc::new(self.row_snapshots());
+            self.snapshots = Some(fresh);
+            self.snapshots_key = key;
+        }
+        let snapshots = self.snapshots.clone().unwrap_or_default();
+        let count = snapshots.len();
+        let shape = (
+            count,
+            self.editing.as_ref().map(|edit| edit.row.clone()),
+            self.state.dirty_rows_ref().len(),
+            self.state.validation_errors_ref().len(),
+        );
+        if shape != self.rows_shape {
+            self.rows_shape = shape;
+            self.rows_list.reset(count);
+        }
+        let view = cx.entity().downgrade();
+        let list = list(self.rows_list.clone(), move |index, _, _| {
+            snapshots
+                .get(index)
+                .map(|row| Self::row_element(row, &view))
+                .unwrap_or_else(|| div().into_any_element())
+        })
+        .flex_1()
+        .min_h(px(0.0));
+        div()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll()
             .px(px(12.0))
-            .pb(px(12.0));
-        if visible.is_empty() {
-            list = list.child(
-                div()
-                    .py(px(24.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
-                    .child("No matching settings"),
-            );
-        }
-        for id in visible {
-            let Some(row) = self.state.row(id).cloned() else {
-                continue;
-            };
-            let error = if self.editing.as_ref().is_some_and(|edit| &edit.row == id) {
-                self.edit_error
-                    .as_deref()
-                    .or_else(|| errors.get(id).map(String::as_str))
-            } else {
-                errors.get(id).map(String::as_str)
-            };
-            list = list.child(self.row_element(
-                &row,
-                focused.as_deref() == Some(id.as_str()),
-                dirty.contains(id),
-                error,
-                cx,
-            ));
-        }
-        list
+            .pb(px(12.0))
+            .when(count == 0, |this| {
+                this.child(
+                    div()
+                        .py(px(24.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(MUTED))
+                        .child("No matching settings"),
+                )
+            })
+            .when(count > 0, |this| this.child(list))
     }
 
-    fn row_element(
-        &self,
-        row: &Row,
-        focused: bool,
-        dirty: bool,
-        error: Option<&str>,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    /// One display snapshot per visible row. The list builds elements from
+    /// these for visible indices only, so a frame never touches all 782 rows.
+    fn row_snapshots(&self) -> Vec<RowSnapshot> {
+        let dirty = self.state.dirty_rows_ref();
+        let errors = self.state.validation_errors_ref();
+        let focused = self.state.focused_row();
+        self.state
+            .visible_rows_ref()
+            .iter()
+            .filter_map(|id| {
+                let row = self.state.row(id)?.clone();
+                let edit_display =
+                    self.editing
+                        .as_ref()
+                        .filter(|edit| &edit.row == id)
+                        .map(|edit| {
+                            let text = edit.field.text();
+                            let cursor = edit.field.cursor();
+                            format!("{}|{}", &text[..cursor], &text[cursor..])
+                        });
+                let error = if edit_display.is_some() {
+                    self.edit_error.clone().or_else(|| errors.get(id).cloned())
+                } else {
+                    errors.get(id).cloned()
+                };
+                Some(RowSnapshot {
+                    value: self.state.value(id),
+                    focused: focused.as_deref() == Some(id.as_str()),
+                    dirty: dirty.contains(id),
+                    error,
+                    disabled: self.state.disabled_reason(id),
+                    edit_display,
+                    row,
+                })
+            })
+            .collect()
+    }
+
+    fn row_element(snapshot: &RowSnapshot, view: &WeakEntity<SettingsView>) -> gpui::AnyElement {
+        let row = &snapshot.row;
         let id = row.id.clone();
-        let disabled = self.state.disabled_reason(&row.id);
-        let value = self.state.value(&row.id);
         let mut label = div()
             .flex_1()
             .min_w(px(0.0))
@@ -721,30 +816,30 @@ impl SettingsView {
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(if disabled.is_some() {
+                            .text_color(if snapshot.disabled.is_some() {
                                 rgb(MUTED)
                             } else {
                                 rgb(TEXT)
                             })
                             .child(row.label.clone()),
                     )
-                    .when(dirty, |this| {
+                    .when(snapshot.dirty, |this| {
                         this.child(div().size(px(5.0)).rounded_full().bg(rgb(ACCENT)))
                     }),
             );
-        if let Some(message) = error {
+        if let Some(message) = &snapshot.error {
             label = label.child(
                 div()
                     .text_size(px(10.0))
                     .text_color(rgb(ERROR))
-                    .child(message.to_owned()),
+                    .child(message.clone()),
             );
-        } else if let Some(reason) = disabled {
+        } else if let Some(reason) = &snapshot.disabled {
             label = label.child(
                 div()
                     .text_size(px(10.0))
                     .text_color(rgb(0x74747e))
-                    .child(reason),
+                    .child(reason.clone()),
             );
         }
         div()
@@ -758,22 +853,28 @@ impl SettingsView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .bg(if focused { rgb(0x1c1c23) } else { rgb(SURFACE) })
+            .bg(if snapshot.focused {
+                rgb(0x1c1c23)
+            } else {
+                rgb(SURFACE)
+            })
             .cursor_pointer()
             .hover(|style| style.bg(rgb(0x1d1d24)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(weak_click(view, move |this, _| {
                 this.state.focus_row(&id);
-                cx.notify();
             }))
             .child(label)
-            .child(self.control(row, value, cx))
+            .child(Self::control(snapshot, view))
+            .into_any_element()
     }
 
-    fn control(&self, row: &Row, value: Option<RowValue>, cx: &Context<Self>) -> gpui::AnyElement {
+    fn control(snapshot: &RowSnapshot, view: &WeakEntity<SettingsView>) -> gpui::AnyElement {
+        let row = &snapshot.row;
+        let value = &snapshot.value;
         let id = row.id.clone();
         match row.kind {
             RowKind::Toggle => {
-                let on = matches!(value, Some(RowValue::Toggle(value)) if value);
+                let on = matches!(value, Some(RowValue::Toggle(true)));
                 div()
                     .id(ElementId::Name(
                         format!("settings-toggle-{}", row.id).into(),
@@ -787,15 +888,14 @@ impl SettingsView {
                     .items_center()
                     .when(on, |this| this.justify_end())
                     .child(div().size(px(16.0)).rounded_full().bg(rgb(0xf2f2f4)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(weak_click(view, move |this, _| {
                         this.activate_row(&id);
-                        cx.notify();
                     }))
                     .into_any_element()
             }
             RowKind::Choice => {
                 let current = match value {
-                    Some(RowValue::Choice(value)) => value,
+                    Some(RowValue::Choice(value)) => value.clone(),
                     _ => row.choices.first().cloned().unwrap_or_default(),
                 };
                 div()
@@ -818,20 +918,16 @@ impl SettingsView {
                             .text_color(rgb(MUTED))
                             .child(ICON_CHEVRON),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(weak_click(view, move |this, _| {
                         this.cycle_choice(&id, 1);
-                        cx.notify();
                     }))
                     .into_any_element()
             }
             RowKind::Text | RowKind::Number | RowKind::Path | RowKind::Keybinding => {
-                let editing = self.editing.as_ref().filter(|edit| edit.row == row.id);
-                let display = if let Some(edit) = editing {
-                    let text = edit.field.text();
-                    let cursor = edit.field.cursor();
-                    format!("{}|{}", &text[..cursor], &text[cursor..])
-                } else {
-                    match &value {
+                let display = snapshot
+                    .edit_display
+                    .clone()
+                    .unwrap_or_else(|| match value {
                         Some(RowValue::Text(text))
                         | Some(RowValue::Path(text))
                         | Some(RowValue::Keybinding(text)) => {
@@ -843,9 +939,8 @@ impl SettingsView {
                         }
                         Some(RowValue::Number(number)) => format!("{number}"),
                         _ => "—".to_owned(),
-                    }
-                };
-                let active = editing.is_some();
+                    });
+                let active = snapshot.edit_display.is_some();
                 let mut field = div()
                     .id(ElementId::Name(format!("settings-field-{}", row.id).into()))
                     .h(px(26.0))
@@ -866,9 +961,8 @@ impl SettingsView {
                             .text_color(if active { rgb(TEXT) } else { rgb(0xc6c6cd) })
                             .child(display),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(weak_click(view, move |this, _| {
                         this.begin_edit(&id, None);
-                        cx.notify();
                     }));
                 if row.kind == RowKind::Path {
                     let kind = row.path_rule.map(|rule| rule.kind).unwrap_or(PathKind::Any);
@@ -877,7 +971,7 @@ impl SettingsView {
                         format!("settings-browse-{}", row.id),
                         "Browse",
                         false,
-                        cx,
+                        view,
                         move |this, _| {
                             this.push(SettingsEvent::OpenPath {
                                 id: row_id.clone(),
@@ -908,7 +1002,7 @@ impl SettingsView {
                         format!("settings-credential-set-{}", row.id),
                         if configured { "Change" } else { "Set" },
                         false,
-                        cx,
+                        view,
                         move |this, _| {
                             this.push(SettingsEvent::ConfigureCredential(key.clone()));
                         },
@@ -919,7 +1013,7 @@ impl SettingsView {
                         format!("settings-credential-clear-{}", row.id),
                         "Clear",
                         false,
-                        cx,
+                        view,
                         move |this, _| this.push(SettingsEvent::ClearCredential(clear.clone())),
                     ));
                 }
@@ -929,7 +1023,7 @@ impl SettingsView {
                 format!("settings-action-{}", row.id),
                 "Run",
                 false,
-                cx,
+                view,
                 move |this, _| this.activate_row(&id),
             )
             .into_any_element(),
@@ -937,7 +1031,8 @@ impl SettingsView {
     }
 
     fn footer(&self, cx: &Context<Self>) -> gpui::Div {
-        let changes = self.state.diff().len();
+        let view = cx.entity().downgrade();
+        let changes = self.state.dirty_rows_ref().len();
         let summary = if changes == 0 {
             "No unsaved changes".to_owned()
         } else {
@@ -974,7 +1069,7 @@ impl SettingsView {
                         "settings-revert".into(),
                         "Revert",
                         false,
-                        cx,
+                        &view,
                         |this, _| {
                             this.revert();
                         },
@@ -983,7 +1078,7 @@ impl SettingsView {
                         "settings-reset".into(),
                         "Reset",
                         false,
-                        cx,
+                        &view,
                         |this, _| {
                             this.reset();
                         },
@@ -992,7 +1087,7 @@ impl SettingsView {
                         "settings-apply".into(),
                         "Apply",
                         true,
-                        cx,
+                        &view,
                         |this, _| {
                             this.apply();
                         },
@@ -1028,9 +1123,10 @@ fn button(
     id: String,
     label: &'static str,
     accent: bool,
-    cx: &Context<SettingsView>,
+    view: &WeakEntity<SettingsView>,
     on_click: impl Fn(&mut SettingsView, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let view = view.clone();
     div()
         .id(ElementId::Name(id.into()))
         .h(px(24.0))
@@ -1045,9 +1141,26 @@ fn button(
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
         .child(label)
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_click(this, cx);
-        }))
+        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| {
+                on_click(this, cx);
+                cx.notify();
+            });
+        })
+}
+
+/// Bind a handler to a weak view handle so list items can outlive one frame.
+fn weak_click(
+    view: &WeakEntity<SettingsView>,
+    handler: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let view = view.clone();
+    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        let _ = view.update(cx, |this, cx| {
+            handler(this, cx);
+            cx.notify();
+        });
+    }
 }
 
 /// Prefer the typed character so shifted symbols reach the text editors.

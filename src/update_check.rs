@@ -272,9 +272,14 @@ pub struct Target {
 }
 
 impl Target {
-    /// The only build Nova publishes: untagged assets are this target.
+    /// The Windows build Nova publishes: untagged assets are this target.
     pub const WINDOWS_X64: Self = Self {
         os: Os::Windows,
+        arch: Arch::X64,
+    };
+    /// The portable Wayland tarball.
+    pub const LINUX_X64: Self = Self {
+        os: Os::Linux,
         arch: Arch::X64,
     };
 }
@@ -283,6 +288,8 @@ impl Target {
 pub enum AssetKind {
     SetupExe,
     PortableZip,
+    /// `NovaPlayer-Linux-x86_64-<version>.tar.gz`
+    PortableTarGz,
     Checksums,
 }
 
@@ -290,6 +297,8 @@ fn classify_asset(name: &str) -> Option<AssetKind> {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("sha256sums") {
         Some(AssetKind::Checksums)
+    } else if lower.ends_with(".tar.gz") {
+        Some(AssetKind::PortableTarGz)
     } else if lower.ends_with(".zip") {
         Some(AssetKind::PortableZip)
     } else if lower.ends_with(".exe") && lower.contains("setup") {
@@ -359,11 +368,13 @@ fn select_assets<'a>(release: &'a GithubRelease, target: Target) -> Option<Selec
                     checksums = Some(asset);
                 }
             }
-            Some(kind @ (AssetKind::PortableZip | AssetKind::SetupExe)) => {
+            Some(
+                kind @ (AssetKind::PortableZip | AssetKind::SetupExe | AssetKind::PortableTarGz),
+            ) => {
                 if !matches_target(&asset.name, target) {
                     continue;
                 }
-                // The portable ZIP is preferred: no installer executes.
+                // The portable archive is preferred: no installer executes.
                 let upgrade = primary.is_none_or(|current: &GithubAsset| {
                     classify_asset(&current.name) == Some(AssetKind::SetupExe)
                         && kind == AssetKind::PortableZip
@@ -402,14 +413,18 @@ fn url_parts(url: &str) -> Result<UrlParts<'_>, UpdateError> {
     Ok(UrlParts { host })
 }
 
-/// Only https on `github.com` or `objects.githubusercontent.com` is accepted
-/// for download and checksum URLs. No redirects are followed by this module.
+/// Only https on `github.com`, its asset CDN or `objects.githubusercontent.com`
+/// is accepted for download and checksum URLs. Redirects are followed by the
+/// transport, one validated hop at a time.
 pub fn validate_download_url(url: &str) -> Result<(), UpdateError> {
     let parts = url_parts(url)?;
     if parts.host.eq_ignore_ascii_case("github.com")
         || parts
             .host
             .eq_ignore_ascii_case("objects.githubusercontent.com")
+        || parts
+            .host
+            .eq_ignore_ascii_case("release-assets.githubusercontent.com")
     {
         Ok(())
     } else {
@@ -874,6 +889,41 @@ mod tests {
     }
 
     #[test]
+    fn linux_tarball_and_setup_are_selected_per_target() {
+        let assets = [
+            asset(
+                "NovaPlayer-Setup-0.5.0.exe",
+                100,
+                &format!("{HOST}/v0.5.0/NovaPlayer-Setup-0.5.0.exe"),
+            ),
+            asset(
+                "NovaPlayer-Linux-x86_64-0.5.0.tar.gz",
+                200,
+                &format!("{HOST}/v0.5.0/NovaPlayer-Linux-x86_64-0.5.0.tar.gz"),
+            ),
+            asset(
+                "SHA256SUMS.txt",
+                10,
+                &format!("{HOST}/v0.5.0/SHA256SUMS.txt"),
+            ),
+        ]
+        .join(",");
+        let releases = parse_releases(release("v0.5.0", false, &assets).as_bytes()).unwrap();
+        let latest = Version::parse("0.5.0").unwrap();
+        let current = Version::parse("0.4.0").unwrap();
+
+        let windows = build_plan(&releases[0], &latest, &current, Target::WINDOWS_X64).unwrap();
+        assert_eq!(windows.asset.as_ref().unwrap().kind, AssetKind::SetupExe);
+        assert!(windows.checksums_url.is_some());
+
+        let linux = build_plan(&releases[0], &latest, &current, Target::LINUX_X64).unwrap();
+        let chosen = linux.asset.unwrap();
+        assert_eq!(chosen.name, "NovaPlayer-Linux-x86_64-0.5.0.tar.gz");
+        assert_eq!(chosen.kind, AssetKind::PortableTarGz);
+        assert!(linux.checksums_url.is_some());
+    }
+
+    #[test]
     fn ignored_versions_suppress_the_plan() {
         let mut policy = CheckPolicy {
             ignored_versions: vec!["v0.3.0".into()],
@@ -1013,6 +1063,7 @@ mod tests {
         }
         validate_download_url("https://github.com/mheci/nova-player/a").unwrap();
         validate_download_url("https://objects.githubusercontent.com/a").unwrap();
+        validate_download_url("https://release-assets.githubusercontent.com/a").unwrap();
         assert!(validate_release_page("https://objects.githubusercontent.com/a").is_err());
 
         // A foreign asset URL cannot enter the plan even when JSON is valid.

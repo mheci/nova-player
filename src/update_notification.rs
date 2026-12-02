@@ -233,6 +233,10 @@ pub enum UpdateState {
         plan: UpdatePlan,
         token: u64,
     },
+    /// Host-reported download in progress.
+    Downloading {
+        plan: UpdatePlan,
+    },
     Available {
         plan: UpdatePlan,
     },

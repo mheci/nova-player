@@ -69,6 +69,7 @@ fn phase_of(state: &UpdateState) -> Option<Phase> {
         UpdateState::Idle => None,
         UpdateState::Checking { token } => Some(Phase::Checking(*token)),
         UpdateState::DownloadingMetadata { token, .. } => Some(Phase::Downloading(*token)),
+        UpdateState::Downloading { .. } => Some(Phase::Downloading(0)),
         UpdateState::Available { plan } => Some(Phase::Available(plan.latest.canonical())),
         UpdateState::ReadyToInstall { plan } => Some(Phase::Ready(plan.latest.canonical())),
         UpdateState::UpToDate => Some(Phase::UpToDate),
@@ -91,9 +92,9 @@ fn duration_of(state: &UpdateState) -> Duration {
 fn actions_for(state: &UpdateState) -> &'static [Action] {
     match state {
         UpdateState::Idle | UpdateState::Checking { .. } => &[],
-        UpdateState::DownloadingMetadata { .. } | UpdateState::ReadyToInstall { .. } => {
-            &[Action::OpenReleasePage, Action::DismissVersion]
-        }
+        UpdateState::DownloadingMetadata { .. }
+        | UpdateState::Downloading { .. }
+        | UpdateState::ReadyToInstall { .. } => &[Action::OpenReleasePage, Action::DismissVersion],
         UpdateState::Available { .. } => &[
             Action::OpenReleasePage,
             Action::RemindLater,
@@ -207,6 +208,7 @@ impl UpdateBannerState {
     fn plan(&self) -> Option<&UpdatePlan> {
         match &self.state {
             UpdateState::DownloadingMetadata { plan, .. }
+            | UpdateState::Downloading { plan }
             | UpdateState::Available { plan }
             | UpdateState::ReadyToInstall { plan } => Some(plan),
             _ => None,
@@ -292,6 +294,7 @@ impl UpdateBannerState {
             UpdateState::Idle => "",
             UpdateState::Checking { .. } => "Checking for updates",
             UpdateState::DownloadingMetadata { .. } => "Preparing update",
+            UpdateState::Downloading { .. } => "Downloading update",
             UpdateState::Available { .. } => "Update available",
             UpdateState::ReadyToInstall { .. } => "Update ready to install",
             UpdateState::UpToDate => "Up to date",
@@ -305,6 +308,9 @@ impl UpdateBannerState {
             UpdateState::Checking { .. } => "Looking for a newer release…".to_owned(),
             UpdateState::DownloadingMetadata { plan, .. } => {
                 format!("Fetching release details for {}.", plan.latest)
+            }
+            UpdateState::Downloading { plan } => {
+                format!("Downloading Nova Player {}.", plan.latest)
             }
             UpdateState::Available { plan } => format!(
                 "Nova Player {} is available (current {}).",

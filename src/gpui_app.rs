@@ -13,8 +13,8 @@ use gpui::{
     div, img, point, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds,
     ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use image::Frame;
 use smallvec::SmallVec;
@@ -568,9 +568,12 @@ pub struct GpuiPlayer {
     last_toast_notice: Option<SharedString>,
     updater: Option<UpdateService>,
     update_plan: Option<UpdatePlan>,
+    ready_update_path: Option<std::path::PathBuf>,
     about_update: NotificationUpdateState,
     manual_update_check: bool,
     tool_updates_rx: Option<Receiver<ToolUpdateReport>>,
+    tool_report: Option<ToolUpdateReport>,
+    tool_install_rx: Option<Receiver<Result<Vec<String>, String>>>,
     engine_versions: EngineVersions,
     tool_check_manual: bool,
 }
@@ -807,9 +810,12 @@ impl GpuiPlayer {
             last_toast_notice: None,
             updater,
             update_plan: None,
+            ready_update_path: None,
             about_update: NotificationUpdateState::Idle,
             manual_update_check: false,
             tool_updates_rx: None,
+            tool_report: None,
+            tool_install_rx: None,
             engine_versions: EngineVersions::default(),
             tool_check_manual: false,
         };
@@ -846,6 +852,7 @@ impl GpuiPlayer {
                 .update(cx, |this, cx| {
                     this.poll_updater(cx);
                     this.poll_tool_updates(cx);
+                    this.poll_tool_install(cx);
                 })
                 .is_err()
             {
@@ -2155,9 +2162,17 @@ impl GpuiPlayer {
                     }
                     manual = false;
                 }
-                Transition::Progress { .. }
-                | Transition::Downloaded { .. }
-                | Transition::Idle { .. } => {}
+                Transition::Progress { .. } => {}
+                Transition::Downloaded { version, path } => {
+                    crate::diag::info(format_args!("update downloaded: {version}"));
+                    self.ready_update_path = Some(std::path::PathBuf::from(&path));
+                    if let Some(plan) = self.update_plan.clone() {
+                        self.set_about_update(NotificationUpdateState::ReadyToInstall { plan }, cx);
+                    }
+                    self.notice = Some(format!("Nova Player {version} downloaded").into());
+                    manual = false;
+                }
+                Transition::Idle { .. } => {}
             }
         }
         self.manual_update_check = manual;
@@ -2168,6 +2183,34 @@ impl GpuiPlayer {
             }
         }
         cx.notify();
+    }
+
+    /// Launch the verified installer staged under Nova's updates folder.
+    fn install_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.ready_update_path.clone() else {
+            self.notice = Some("No downloaded update is ready.".into());
+            return;
+        };
+        let staged = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && path
+                .components()
+                .any(|component| component.as_os_str().eq_ignore_ascii_case("updates"));
+        if !staged {
+            self.notice = Some("The downloaded update is not in Nova's updates folder.".into());
+            return;
+        }
+        match std::process::Command::new(&path)
+            .args(crate::update_install::SETUP_ARGS)
+            .spawn()
+        {
+            Ok(_) => cx.quit(),
+            Err(error) => {
+                crate::diag::info(format_args!("installer launch failed: {error}"));
+                self.notice = Some("The installer could not be started.".into());
+            }
+        }
     }
 
     fn start_tool_update_check(&mut self, manual: bool) {
@@ -2204,6 +2247,7 @@ impl GpuiPlayer {
         match received {
             Some(Ok(report)) => {
                 self.tool_updates_rx = None;
+                self.tool_report = Some(report.clone());
                 self.engine_versions = report.engines();
                 let summary = report
                     .tools
@@ -2213,8 +2257,10 @@ impl GpuiPlayer {
                     .join("; ");
                 crate::diag::info(format_args!("backend tools: {summary}"));
                 let engines = self.engine_versions.clone();
+                let tools = report.tools.clone();
                 self.about.update(cx, |view, cx| {
                     view.state_mut().set_engines(engines);
+                    view.state_mut().set_tool_updates(tools);
                     cx.notify();
                 });
                 match report.notice() {
@@ -2234,6 +2280,104 @@ impl GpuiPlayer {
             Some(Err(TryRecvError::Disconnected)) => {
                 self.tool_updates_rx = None;
                 self.tool_check_manual = false;
+            }
+            None => {}
+        }
+    }
+
+    /// Download and install every tool with a newer upstream build. The thread
+    /// verifies each asset before replacing a file; the UI only sees the result.
+    fn start_tool_install(&mut self, cx: &mut Context<Self>) {
+        if self.tool_install_rx.is_some() {
+            return;
+        }
+        let Some(report) = self.tool_report.clone() else {
+            return;
+        };
+        let tools: Vec<crate::health_check::Tool> = report
+            .tools
+            .iter()
+            .filter(|tool| tool.status == crate::tool_updates::ToolUpdateStatus::UpdateAvailable)
+            .map(|tool| tool.tool)
+            .filter(|tool| {
+                matches!(
+                    tool,
+                    crate::health_check::Tool::YtDlp
+                        | crate::health_check::Tool::Rqbit
+                        | crate::health_check::Tool::Ffmpeg
+                )
+            })
+            .collect();
+        if tools.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tool_install_rx = Some(rx);
+        self.about.update(cx, |view, cx| {
+            view.state_mut()
+                .set_tool_status(Some("Updating tools…".into()));
+            cx.notify();
+        });
+        std::thread::spawn(move || {
+            let http = crate::update_transport::ToolHttp::new();
+            let dir = match std::env::current_exe()
+                .ok()
+                .and_then(|exe| crate::runtime::install_dir(&exe).ok())
+            {
+                Some(dir) => dir,
+                None => {
+                    let _ = tx.send(Err("Nova's tools folder is not writable".into()));
+                    return;
+                }
+            };
+            let mut updated = Vec::new();
+            for tool in tools {
+                match crate::tool_install::update_tool(&http, tool, &dir) {
+                    Ok(line) => updated.push(line),
+                    Err(error) => {
+                        let _ = tx.send(Err(format!(
+                            "{}: {error}",
+                            crate::tool_install::tool_label(tool)
+                        )));
+                        return;
+                    }
+                }
+            }
+            crate::runtime::prepend_tools_to_path(&dir);
+            let _ = tx.send(Ok(updated));
+        });
+    }
+
+    fn poll_tool_install(&mut self, cx: &mut Context<Self>) {
+        let received = self.tool_install_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(Ok(updated))) => {
+                self.tool_install_rx = None;
+                let summary = updated.join(", ");
+                crate::diag::info(format_args!("updated backend tools: {summary}"));
+                self.notice = Some(format!("Updated {summary}").into());
+                self.about.update(cx, |view, cx| {
+                    view.state_mut()
+                        .set_tool_status(Some(format!("Updated {summary}")));
+                    cx.notify();
+                });
+                self.start_tool_update_check(false);
+                cx.notify();
+            }
+            Some(Ok(Err(error))) => {
+                self.tool_install_rx = None;
+                crate::diag::info(format_args!("backend tool update failed: {error}"));
+                self.notice = Some(format!("Tool update failed: {error}").into());
+                self.about.update(cx, |view, cx| {
+                    view.state_mut()
+                        .set_tool_status(Some(format!("Failed: {error}")));
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            Some(Err(TryRecvError::Empty)) => {}
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.tool_install_rx = None;
             }
             None => {}
         }
@@ -2298,6 +2442,20 @@ impl GpuiPlayer {
                     self.start_tool_update_check(true);
                     self.notice = Some("Checking for updates".into());
                 }
+                AboutEvent::UpdateTools => {
+                    self.notice = Some("Updating backend tools…".into());
+                    self.start_tool_install(cx);
+                }
+                AboutEvent::DownloadUpdate => {
+                    if let Some(updater) = &self.updater {
+                        let _ = updater.download();
+                    }
+                    if let Some(plan) = self.update_plan.clone() {
+                        self.set_about_update(NotificationUpdateState::Downloading { plan }, cx);
+                    }
+                    self.notice = Some("Downloading update…".into());
+                }
+                AboutEvent::InstallUpdate => self.install_downloaded_update(cx),
                 AboutEvent::IgnoreVersion => {
                     if let Some(plan) = self.update_plan.take() {
                         let canonical = plan.latest.canonical();
@@ -6445,6 +6603,7 @@ impl GpuiPlayer {
                     .items_center()
                     .justify_center()
                     .cursor_move()
+                    .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag))
                     .child(
                         div()
@@ -6529,6 +6688,7 @@ impl GpuiPlayer {
                             .flex_1()
                             .h_full()
                             .cursor_move()
+                            .window_control_area(WindowControlArea::Drag)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag)),
                     )
                     .child(self.icon_button(
@@ -7603,6 +7763,7 @@ impl Render for GpuiPlayer {
         self.drain_first_run_events(cx);
         self.poll_updater(cx);
         self.poll_tool_updates(cx);
+        self.poll_tool_install(cx);
         self.sync_toasts(cx);
         if self.osd.read(cx).visible() {
             window.request_animation_frame();
