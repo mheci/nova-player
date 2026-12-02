@@ -2105,8 +2105,10 @@ impl GpuiPlayer {
 
     fn set_about_update(&mut self, state: NotificationUpdateState, cx: &mut Context<Self>) {
         self.about_update = state.clone();
-        self.about
-            .update(cx, |view, _| view.state_mut().set_update(state));
+        self.about.update(cx, |view, cx| {
+            view.state_mut().set_update(state);
+            cx.notify();
+        });
     }
 
     fn poll_updater(&mut self, cx: &mut Context<Self>) {
@@ -2211,8 +2213,10 @@ impl GpuiPlayer {
                     .join("; ");
                 crate::diag::info(format_args!("backend tools: {summary}"));
                 let engines = self.engine_versions.clone();
-                self.about
-                    .update(cx, |view, _| view.state_mut().set_engines(engines));
+                self.about.update(cx, |view, cx| {
+                    view.state_mut().set_engines(engines);
+                    cx.notify();
+                });
                 match report.notice() {
                     Some(notice) => {
                         crate::diag::info(format_args!("{notice}"));
@@ -2242,9 +2246,10 @@ impl GpuiPlayer {
         self.open_submenu = None;
         let engines = self.engine_versions.clone();
         let update = self.about_update.clone();
-        self.about.update(cx, |view, _| {
+        self.about.update(cx, |view, cx| {
             view.state_mut().set_engines(engines);
             view.state_mut().set_update(update);
+            cx.notify();
         });
         self.start_tool_update_check(false);
         self.show_about = true;
@@ -4986,8 +4991,6 @@ impl GpuiPlayer {
     }
 
     fn seek_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // The HUD row also starts a window move; seeking must win here.
-        cx.stop_propagation();
         self.seek_drag = true;
         if self.playback_duration() <= 0.0 {
             return;
@@ -6456,8 +6459,6 @@ impl GpuiPlayer {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .cursor_move()
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag))
                     .child(
                         div()
                             .w(px(46.0))
