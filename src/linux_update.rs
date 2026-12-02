@@ -218,6 +218,10 @@ mod tests {
         tampered[0] ^= 0xff;
         assert_eq!(
             stage(&update, &tampered, &root),
+            Err(LinuxUpdateError::ChecksumMismatch)
+        );
+        assert_eq!(
+            stage(&update, &bytes[..bytes.len() - 1], &root),
             Err(LinuxUpdateError::SizeMismatch)
         );
 
