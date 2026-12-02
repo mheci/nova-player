@@ -27,11 +27,11 @@ use crate::url_prompt::{
 };
 use crate::ytdlp::Quality;
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xff9aa2;
 const MASK: char = '•';
 
@@ -722,7 +722,7 @@ impl Render for OpenDialogView {
             .shadow_lg()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .text_color(rgb(TEXT))
             .child(
                 div()
@@ -790,12 +790,12 @@ impl OpenDialogView {
                     .text_size(px(11.5))
                     .cursor_pointer()
                     .bg(if selected {
-                        rgb(0x232a3a)
+                        rgb(0x2e2e2e)
                     } else {
-                        rgb(0x1d1d24)
+                        rgb(0x2a2a2a)
                     })
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xc0c0c8) })
-                    .hover(|style| style.bg(rgb(0x292931)).text_color(rgb(TEXT)))
+                    .text_color(if selected { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_mode(mode);
@@ -826,7 +826,7 @@ impl OpenDialogView {
                     .h(px(38.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x1a1a20))
+                    .bg(rgb(0x262626))
                     .border_1()
                     .border_color(if self.focus == FieldFocus::Source {
                         rgb(ACCENT)
@@ -889,10 +889,10 @@ impl OpenDialogView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(11.5))
-                    .bg(if active { rgb(0x232a3a) } else { rgb(SURFACE) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xc0c0c8) })
+                    .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x222229)))
+                    .hover(|style| style.bg(rgb(0x262626)))
                     .child(div().w(px(14.0)).text_color(rgb(ACCENT)).child(if active {
                         "●"
                     } else {
@@ -937,9 +937,9 @@ impl OpenDialogView {
                             .flex_col()
                             .gap(px(2.0))
                             .text_size(px(11.5))
-                            .bg(if active { rgb(0x232a3a) } else { rgb(SURFACE) })
+                            .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x222229)))
+                            .hover(|style| style.bg(rgb(0x262626)))
                             .child(label)
                             .child(
                                 div()
@@ -1008,9 +1008,9 @@ impl OpenDialogView {
                             .items_center()
                             .gap(px(8.0))
                             .text_size(px(11.5))
-                            .bg(if active { rgb(0x232a3a) } else { rgb(SURFACE) })
+                            .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x222229)))
+                            .hover(|style| style.bg(rgb(0x262626)))
                             .child(
                                 div()
                                     .w(px(34.0))
@@ -1065,7 +1065,7 @@ impl OpenDialogView {
             .py(px(10.0))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(0x121218))
+            .bg(rgb(0x181818))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1121,6 +1121,7 @@ impl OpenDialogView {
                             .border_1()
                             .border_color(if remember { rgb(ACCENT) } else { rgb(BORDER) })
                             .bg(if remember { rgb(ACCENT) } else { rgb(SURFACE) })
+                            .text_color(if remember { rgb(0x141414) } else { rgb(TEXT) })
                             .child(if remember { "✓" } else { "" }),
                     )
                     .child("Remember on this device")
@@ -1147,7 +1148,7 @@ impl OpenDialogView {
             .h(px(32.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()
@@ -1191,7 +1192,7 @@ impl OpenDialogView {
                             .h(px(30.0))
                             .px(px(12.0))
                             .rounded_md()
-                            .bg(rgb(0x2a2a32))
+                            .bg(rgb(0x333333))
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -1209,7 +1210,7 @@ impl OpenDialogView {
                                 .h(px(30.0))
                                 .px(px(12.0))
                                 .rounded_md()
-                                .bg(rgb(0x2a2a32))
+                                .bg(rgb(0x333333))
                                 .flex()
                                 .items_center()
                                 .text_size(px(11.5))
@@ -1227,8 +1228,8 @@ impl OpenDialogView {
                             .h(px(30.0))
                             .px(px(14.0))
                             .rounded_md()
-                            .bg(if can_open { rgb(ACCENT) } else { rgb(0x30303a) })
-                            .text_color(if can_open { rgb(0x101018) } else { rgb(MUTED) })
+                            .bg(if can_open { rgb(ACCENT) } else { rgb(0x363636) })
+                            .text_color(if can_open { rgb(0x181818) } else { rgb(MUTED) })
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -1257,7 +1258,7 @@ fn section_label(text: &'static str) -> gpui::Div {
     div()
         .text_size(px(9.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x74747e))
+        .text_color(rgb(0x6f6f6f))
         .child(text.to_ascii_uppercase())
 }
 

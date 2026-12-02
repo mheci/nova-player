@@ -25,11 +25,11 @@ use crate::video_adjust::{
     AdjustCommand, Aspect, CropPreset, MpvAdjustments, Rotation, ZOOM_MAX, ZOOM_MIN,
 };
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 
 const TRASH_DIR: &str = ".nova-trash";
 const ZOOM_STEP: f32 = 0.25;
@@ -743,18 +743,18 @@ fn tool_button(
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if active { rgb(0x0d0d10) } else { rgb(0xc6c6cf) })
+        .text_color(if active { rgb(0x141414) } else { rgb(0xd4d4d4) })
         .bg(if active {
             rgb(ACCENT)
         } else if enabled {
-            rgb(0x2a2a32)
+            rgb(0x333333)
         } else {
-            rgb(0x202027)
+            rgb(0x242424)
         });
     if enabled {
         button = button
             .cursor_pointer()
-            .hover(|style| style.bg(if active { rgb(ACCENT) } else { rgb(0x34343e) }));
+            .hover(|style| style.bg(if active { rgb(ACCENT) } else { rgb(0x363636) }));
     } else {
         button = button.text_color(rgb(MUTED));
     }
@@ -774,7 +774,7 @@ fn section_label(text: impl Into<SharedString>) -> gpui::Div {
         .mb(px(4.0))
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x74747e))
+        .text_color(rgb(0x6f6f6f))
         .child(text.into().to_uppercase())
 }
 
@@ -786,7 +786,7 @@ fn compact_row(label: impl Into<SharedString>, value: impl Into<SharedString>) -
         .justify_between()
         .gap(px(8.0))
         .border_b_1()
-        .border_color(rgb(0x232329))
+        .border_color(rgb(0x2a2a2a))
         .child(
             div()
                 .flex_shrink_0()
@@ -810,7 +810,7 @@ fn empty_note(text: impl Into<SharedString>) -> gpui::Div {
         .px(px(10.0))
         .py(px(16.0))
         .rounded_md()
-        .bg(rgb(0x202027))
+        .bg(rgb(0x242424))
         .text_size(px(11.5))
         .text_color(rgb(MUTED))
         .child(text.into())
@@ -830,7 +830,7 @@ fn choice_row(
         .justify_between()
         .gap(px(8.0))
         .border_b_1()
-        .border_color(rgb(0x232329))
+        .border_color(rgb(0x2a2a2a))
         .child(
             div()
                 .w(px(90.0))
@@ -868,7 +868,7 @@ fn toggle_row(
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(rgb(0x232329))
+        .border_color(rgb(0x2a2a2a))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             action(&mut this.state);
@@ -880,12 +880,16 @@ fn toggle_row(
                 .w(px(34.0))
                 .h(px(18.0))
                 .rounded_full()
-                .bg(if value { rgb(ACCENT) } else { rgb(0x3a3a44) })
+                .bg(if value { rgb(ACCENT) } else { rgb(0x3a3a3a) })
                 .p(px(2.0))
                 .flex()
                 .items_center()
                 .when(value, |this| this.justify_end())
-                .child(div().size(px(14.0)).rounded_full().bg(rgb(0xf2f2f4))),
+                .child(div().size(px(14.0)).rounded_full().bg(if value {
+                    rgb(0x141414)
+                } else {
+                    rgb(0xfafafa)
+                })),
         )
 }
 
@@ -905,7 +909,7 @@ fn stepper_row(
         .justify_between()
         .gap(px(8.0))
         .border_b_1()
-        .border_color(rgb(0x232329))
+        .border_color(rgb(0x2a2a2a))
         .child(
             div()
                 .w(px(90.0))
@@ -926,7 +930,7 @@ fn stepper_row(
                         .w(px(110.0))
                         .h(px(4.0))
                         .rounded_full()
-                        .bg(rgb(0x31313a))
+                        .bg(rgb(0x3a3a3a))
                         .child(
                             div()
                                 .h(px(4.0))
@@ -1036,8 +1040,8 @@ impl MediaToolsView {
                 .justify_between()
                 .rounded_md()
                 .text_size(px(11.5))
-                .text_color(if focused { rgb(TEXT) } else { rgb(0xc6c6cf) })
-                .bg(if focused { rgb(0x232a3a) } else { rgb(SURFACE) })
+                .text_color(if focused { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                .bg(if focused { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1055,7 +1059,7 @@ impl MediaToolsView {
             }
             header = header
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x22222a)))
+                .hover(|style| style.bg(rgb(0x262626)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let _ = this.state.toggle_info_section(index);
                     let _ = this.state.focus_info(index, None);
@@ -1085,7 +1089,7 @@ impl MediaToolsView {
                             ))
                             .px(px(12.0))
                             .cursor_pointer()
-                            .bg(if active { rgb(0x232a3a) } else { rgb(SURFACE) })
+                            .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let _ = this.state.focus_info(index, Some(row_index));
                                 cx.notify();
@@ -1632,7 +1636,7 @@ impl MediaToolsView {
                             .flex_col()
                             .justify_center()
                             .gap(px(4.0))
-                            .bg(if active { rgb(0x232a3a) } else { rgb(0x1a1a20) })
+                            .bg(if active { rgb(0x2e2e2e) } else { rgb(0x262626) })
                             .border_1()
                             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
                             .cursor_pointer()
@@ -1665,7 +1669,7 @@ impl MediaToolsView {
                         .id(ElementId::named_usize("media-tools-shot-row", index))
                         .px(px(8.0))
                         .rounded_md()
-                        .bg(if active { rgb(0x232a3a) } else { rgb(SURFACE) })
+                        .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let _ = this.state.select_screenshot(index);
@@ -1758,7 +1762,7 @@ impl Render for MediaToolsView {
             .shadow_lg()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {

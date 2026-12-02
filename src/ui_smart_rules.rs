@@ -15,11 +15,11 @@ use crate::smart_playlists::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xf0717d;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_CHEVRON: &str = "\u{e76c}";
@@ -766,9 +766,9 @@ impl Render for SmartRulesView {
             .flex_col()
             .gap(px(10.0))
             .p(px(16.0))
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .child(self.header(cx))
             .child(self.rules(cx))
             .child(self.options(cx))
@@ -1001,7 +1001,7 @@ impl SmartRulesView {
             .gap(px(8.0))
             .p(px(8.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(rgb(BORDER))
             .child(
@@ -1084,8 +1084,8 @@ impl SmartRulesView {
             .rounded_md()
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
-            .bg(if primary { rgb(ACCENT) } else { rgb(0x1a1a20) })
-            .text_color(if primary { rgb(0x101018) } else { rgb(TEXT) })
+            .bg(if primary { rgb(ACCENT) } else { rgb(0x262626) })
+            .text_color(if primary { rgb(0x181818) } else { rgb(TEXT) })
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .flex()
@@ -1094,9 +1094,9 @@ impl SmartRulesView {
             .cursor_pointer()
             .hover(|style| {
                 style.bg(if primary {
-                    rgb(0x8fb4ff)
+                    rgb(0xfafafa)
                 } else {
-                    rgb(0x222229)
+                    rgb(0x262626)
                 })
             })
             .child(text.to_owned())
@@ -1117,7 +1117,7 @@ impl SmartRulesView {
             .px(px(8.0))
             .min_w(px(96.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()
@@ -1127,7 +1127,7 @@ impl SmartRulesView {
             .text_size(px(11.5))
             .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x222229)))
+            .hover(|style| style.bg(rgb(0x262626)))
             .child(text.to_owned())
             .child(
                 div()
@@ -1156,7 +1156,7 @@ impl SmartRulesView {
             .flex_1()
             .min_w(px(0.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()

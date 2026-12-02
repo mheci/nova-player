@@ -16,11 +16,11 @@ use gpui::{
 use crate::keymap::{Action, Binding, KeyChord, Keymap, Modifiers};
 use crate::settings::Settings;
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xf0717d;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
@@ -495,13 +495,13 @@ impl KeybindingsView {
             .min_h(px(40.0))
             .px(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x232329))
+            .border_color(rgb(0x2a2a2a))
             .flex()
             .items_center()
             .gap(px(12.0))
-            .bg(if focused { rgb(0x1c1c23) } else { rgb(SURFACE) })
+            .bg(if focused { rgb(0x272727) } else { rgb(SURFACE) })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x1d1d24)))
+            .hover(|style| style.bg(rgb(0x2a2a2a)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.focus_action(action);
                 cx.notify();
@@ -513,7 +513,7 @@ impl KeybindingsView {
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(0xc6c6cd))
+                    .text_color(rgb(0xd4d4d4))
                     .child(action.name().to_owned())
                     .when(row.changed, |this| {
                         this.child(div().size(px(5.0)).rounded_full().bg(rgb(ACCENT)))
@@ -550,9 +550,9 @@ impl Render for KeybindingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .child(
                 div()
                     .px(px(16.0))
@@ -594,7 +594,7 @@ impl Render for KeybindingsView {
                     .mb(px(8.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x1a1a20))
+                    .bg(rgb(0x262626))
                     .border_1()
                     .border_color(if self.searching {
                         rgb(ACCENT)
@@ -642,7 +642,7 @@ impl Render for KeybindingsView {
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded_md()
-                        .bg(rgb(0x1b2333))
+                        .bg(rgb(0x262626))
                         .border_1()
                         .border_color(rgb(ACCENT))
                         .text_size(px(11.0))
@@ -736,14 +736,14 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(if accent { rgb(0x2b3a5c) } else { rgb(0x24242b) })
+        .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if accent { rgb(ACCENT) } else { rgb(0xc6c6cf) })
+        .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this, cx);

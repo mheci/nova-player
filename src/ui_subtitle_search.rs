@@ -17,14 +17,14 @@ use crate::subtitle_provider::{SearchQuery, SubtitleResult};
 use crate::subtitle_search::SubtitleCandidate;
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const PANEL: u32 = 0x1a1a20;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const PANEL: u32 = 0x262626;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const DANGER: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 const PAGE_SIZE: usize = 8;
 
 /// Stable identifier for an online row: its OpenSubtitles file id.
@@ -710,7 +710,7 @@ impl SubtitleSearchView {
             .rounded_md()
             .flex()
             .items_center()
-            .bg(if selected { rgb(0x232a3a) } else { rgb(PANEL) })
+            .bg(if selected { rgb(0x2e2e2e) } else { rgb(PANEL) })
             .border_l_2()
             .border_color(if selected { rgb(ACCENT) } else { rgb(PANEL) })
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -723,7 +723,7 @@ impl SubtitleSearchView {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .text_size(px(11.5))
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xc6c6cd) })
+                    .text_color(if selected { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .child(self.row_text(index)),
             )
             .into_any_element()
@@ -756,7 +756,7 @@ impl SubtitleSearchView {
             .when(width.is_none(), |this| this.flex_1().min_w(px(0.0)))
             .px(px(8.0))
             .rounded_sm()
-            .bg(if focused { rgb(0x2d2d37) } else { rgb(PANEL) })
+            .bg(if focused { rgb(0x343434) } else { rgb(PANEL) })
             .border_1()
             .border_color(rgb(if focused { ACCENT } else { BORDER }))
             .flex()
@@ -784,22 +784,22 @@ fn button(
         .px(px(10.0))
         .rounded_md()
         .bg(if enabled {
-            rgb(0x24242b)
+            rgb(0x2a2a2a)
         } else {
-            rgb(0x1d1d22)
+            rgb(0x232323)
         })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
         .text_color(if enabled {
-            rgb(0xc6c6cf)
+            rgb(0xd4d4d4)
         } else {
-            rgb(0x6a6a73)
+            rgb(0x6f6f6f)
         })
         .when(enabled, |this| {
             this.cursor_pointer()
-                .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+                .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         })
         .child(label.to_owned())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

@@ -31,15 +31,15 @@ use crate::first_run::{
     PowerDefaults, Result as FirstRunResult, Step,
 };
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
-const TRACK: u32 = 0x31313a;
-const BUTTON: u32 = 0x24242b;
-const BUTTON_HOVER: u32 = 0x2d2d37;
-const FONT: &str = "Segoe UI";
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
+const TRACK: u32 = 0x3a3a3a;
+const BUTTON: u32 = 0x2a2a2a;
+const BUTTON_HOVER: u32 = 0x343434;
+const FONT: &str = "Geist";
 
 /// Host effects. The wizard state advances itself so the user sees immediate
 /// feedback; the host applies the effect and owns persistence.
@@ -592,7 +592,7 @@ impl FirstRunView {
                                 div()
                                     .flex_1()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0xc6c6cd))
+                                    .text_color(rgb(0xd4d4d4))
                                     .child(path.to_string_lossy().into_owned()),
                             )
                             .child(button(
@@ -890,7 +890,7 @@ fn button(
         .h(px(28.0))
         .px(px(12.0))
         .rounded_md()
-        .bg(if focused { rgb(0x232a3a) } else { rgb(BUTTON) })
+        .bg(if focused { rgb(0x2e2e2e) } else { rgb(BUTTON) })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
         .flex()
@@ -900,7 +900,7 @@ fn button(
         .text_color(if focused {
             rgb(0xffffff)
         } else {
-            rgb(0xc6c6cf)
+            rgb(0xd4d4d4)
         })
         .cursor_pointer()
         .hover(|style| style.bg(rgb(BUTTON_HOVER)).text_color(rgb(0xffffff)))
@@ -915,7 +915,7 @@ fn button(
 fn copy(text: &'static str) -> gpui::AnyElement {
     div()
         .text_size(px(11.5))
-        .text_color(rgb(0xc6c6cd))
+        .text_color(rgb(0xd4d4d4))
         .child(text)
         .into_any_element()
 }
@@ -960,9 +960,9 @@ fn choice(
         .py(px(8.0))
         .rounded_md()
         .bg(if selected {
-            rgb(0x232a3a)
+            rgb(0x2e2e2e)
         } else {
-            rgb(0x1a1a20)
+            rgb(0x262626)
         })
         .border_1()
         .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
@@ -1012,7 +1012,7 @@ fn summary_row(label: &'static str, value: impl Into<SharedString>) -> gpui::Any
         .py(px(2.0))
         .text_size(px(11.5))
         .child(div().w(px(130.0)).text_color(rgb(MUTED)).child(label))
-        .child(div().flex_1().text_color(rgb(0xc6c6cd)).child(value.into()))
+        .child(div().flex_1().text_color(rgb(0xd4d4d4)).child(value.into()))
         .into_any_element()
 }
 

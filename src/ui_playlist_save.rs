@@ -21,13 +21,13 @@ use gpui::{
 use crate::playlist_pls::is_pls;
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 
 /// Playlist format offered by the save form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,9 +562,9 @@ impl PlaylistSaveView {
                     .items_center()
                     .text_size(px(12.0))
                     .cursor_pointer()
-                    .bg(if active { rgb(0x232a3a) } else { rgb(0x1d1d24) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xc0c0c8) })
-                    .hover(|style| style.bg(rgb(0x292931)).text_color(rgb(TEXT)))
+                    .bg(if active { rgb(0x2e2e2e) } else { rgb(0x2a2a2a) })
+                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_mode(mode);
@@ -705,7 +705,7 @@ impl PlaylistSaveView {
                             .h(px(28.0))
                             .px(px(10.0))
                             .rounded_md()
-                            .bg(rgb(0x2a2a32))
+                            .bg(rgb(0x333333))
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
@@ -765,9 +765,9 @@ impl PlaylistSaveView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(11.5))
-                    .bg(if active { rgb(0x232a3a) } else { rgb(SURFACE) })
+                    .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x222229)))
+                    .hover(|style| style.bg(rgb(0x262626)))
                     .child(
                         div()
                             .w(px(38.0))
@@ -808,9 +808,9 @@ impl PlaylistSaveView {
                     .items_center()
                     .text_size(px(11.5))
                     .cursor_pointer()
-                    .bg(if active { rgb(0x232a3a) } else { rgb(0x1d1d24) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xc0c0c8) })
-                    .hover(|style| style.bg(rgb(0x292931)).text_color(rgb(TEXT)))
+                    .bg(if active { rgb(0x2e2e2e) } else { rgb(0x2a2a2a) })
+                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
                     .child(format.label())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_format(format);
@@ -848,7 +848,7 @@ impl PlaylistSaveView {
                     .h(px(36.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x1a1a20))
+                    .bg(rgb(0x262626))
                     .border_1()
                     .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
                     .flex()
@@ -890,6 +890,7 @@ impl PlaylistSaveView {
                     .border_1()
                     .border_color(if checked { rgb(ACCENT) } else { rgb(BORDER) })
                     .bg(if checked { rgb(ACCENT) } else { rgb(SURFACE) })
+                    .text_color(if checked { rgb(0x141414) } else { rgb(TEXT) })
                     .child(if checked { "✓" } else { "" }),
             )
             .child(label)
@@ -937,7 +938,7 @@ impl PlaylistSaveView {
                             .h(px(30.0))
                             .px(px(12.0))
                             .rounded_md()
-                            .bg(rgb(0x2a2a32))
+                            .bg(rgb(0x333333))
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -955,7 +956,7 @@ impl PlaylistSaveView {
                             .px(px(14.0))
                             .rounded_md()
                             .bg(rgb(ACCENT))
-                            .text_color(rgb(0x101018))
+                            .text_color(rgb(0x181818))
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -975,7 +976,7 @@ fn section_label(text: &str) -> gpui::Div {
     div()
         .text_size(px(9.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x74747e))
+        .text_color(rgb(0x6f6f6f))
         .child(text.to_ascii_uppercase())
 }
 

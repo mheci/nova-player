@@ -25,6 +25,14 @@ under ignored `vendor/`; they are not committed to the repository.
 Transitive dependencies are pinned in `Cargo.lock`; use
 `cargo tree` / `cargo metadata` for the complete list.
 
+## Bundled fonts
+
+- **Geist** (Regular, Medium, SemiBold and Bold) by Vercel and Basement Studio,
+  licensed under the SIL Open Font License 1.1. The font files are embedded in
+  the binary from `assets/fonts/`; the license text is
+  `assets/fonts/OFL.txt`. The OFL permits bundling and redistribution and
+  requires the license to travel with the fonts.
+
 ## Runtime tools
 
 The portable EXE does not bundle runtime tools. The Windows Setup can

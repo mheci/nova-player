@@ -19,15 +19,15 @@ use crate::update_notification::{
     ERROR_BANNER_DURATION,
 };
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR_SURFACE: u32 = 0x2a1316;
 const ERROR_BORDER: u32 = 0x5a2228;
 const ERROR_TEXT: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 
 /// Maximum characters of the release-notes preview shown in the banner.
 pub const NOTES_PREVIEW_CHARS: usize = 160;
@@ -469,7 +469,7 @@ impl Render for UpdateBannerView {
                     .text_color(if error {
                         rgb(ERROR_TEXT)
                     } else {
-                        rgb(0xc8c8cf)
+                        rgb(0xd4d4d4)
                     })
                     .child(self.state.message()),
             );
@@ -534,9 +534,9 @@ fn button(
         .px(px(9.0))
         .rounded_md()
         .bg(if focused {
-            rgb(0x232a3a)
+            rgb(0x2e2e2e)
         } else {
-            rgb(0x24242b)
+            rgb(0x2a2a2a)
         })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -544,9 +544,9 @@ fn button(
         .items_center()
         .justify_center()
         .text_size(px(10.5))
-        .text_color(rgb(0xc6c6cf))
+        .text_color(rgb(0xd4d4d4))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this);

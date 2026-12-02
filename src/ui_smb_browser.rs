@@ -19,13 +19,13 @@ use gpui::{
 use crate::smb_browser::{self, BrowserError, Entry, EntryKind};
 use crate::text_edit::{self, EditEvent, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xff9aa2;
-const SELECTED: u32 = 0x232a3a;
+const SELECTED: u32 = 0x2e2e2e;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 
 const ICON_FOLDER: &str = "\u{e8b7}";
@@ -506,7 +506,7 @@ impl Render for SmbBrowserView {
             .shadow_lg()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .text_color(rgb(TEXT))
             .child(
                 div()
@@ -537,10 +537,10 @@ impl Render for SmbBrowserView {
                                     .px(px(10.0))
                                     .py(px(5.0))
                                     .rounded_md()
-                                    .bg(rgb(0x24242b))
+                                    .bg(rgb(0x2a2a2a))
                                     .text_size(px(10.5))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(0x2d2d37)))
+                                    .hover(|style| style.bg(rgb(0x343434)))
                                     .child("Close")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.cancel();
@@ -627,7 +627,7 @@ impl SmbBrowserView {
                 .h(px(34.0))
                 .px(px(10.0))
                 .rounded_md()
-                .bg(rgb(0x1a1a20))
+                .bg(rgb(0x262626))
                 .border_1()
                 .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
                 .flex()
@@ -669,11 +669,11 @@ impl SmbBrowserView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if enabled { 0x1d1d24 } else { 0x151518 }))
+                .bg(rgb(if enabled { 0x2a2a2a } else { 0x1f1f1f }))
                 .text_color(rgb(if enabled { TEXT } else { MUTED }))
                 .text_size(px(12.0))
                 .when(enabled, |this| {
-                    this.cursor_pointer().hover(|s| s.bg(rgb(0x292931)))
+                    this.cursor_pointer().hover(|s| s.bg(rgb(0x303030)))
                 })
                 .child(glyph)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx))),
@@ -693,7 +693,7 @@ impl SmbBrowserView {
         let crumbs = self.breadcrumb();
         for (index, path) in crumbs.iter().enumerate() {
             if index > 0 {
-                row = row.child(div().text_color(rgb(0x55555e)).child("›"));
+                row = row.child(div().text_color(rgb(0x5a5a5a)).child("›"));
             }
             row = row.child(
                 div()
@@ -704,7 +704,7 @@ impl SmbBrowserView {
                     .text_color(rgb(if index + 1 == crumbs.len() {
                         TEXT
                     } else {
-                        0xa9a9b3
+                        0xababab
                     }))
                     .child(path.file_name().map_or_else(
                         || path.to_string_lossy().into_owned(),
@@ -762,9 +762,9 @@ impl SmbBrowserView {
                     .gap(px(10.0))
                     .text_size(px(11.5))
                     .bg(if active { rgb(SELECTED) } else { rgb(SURFACE) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xc0c0c8) })
+                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x222229)))
+                    .hover(|style| style.bg(rgb(0x262626)))
                     .child(
                         div()
                             .w(px(18.0))

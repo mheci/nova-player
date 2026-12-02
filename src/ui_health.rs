@@ -15,12 +15,12 @@ use gpui::{
 use crate::diagnostics_bundle::BundlePreview;
 use crate::health_check::{CheckResult, HealthReport, Severity, Status};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
-const FONT: &str = "Segoe UI";
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
+const FONT: &str = "Geist";
 
 /// Bound on an error message supplied by the host.
 const MAX_ERROR_CHARS: usize = 240;
@@ -591,7 +591,7 @@ impl Render for HealthView {
             let mut check_row = div()
                 .py(px(4.0))
                 .border_b_1()
-                .border_color(rgb(0x22222a))
+                .border_color(rgb(0x262626))
                 .flex()
                 .gap(px(8.0))
                 .child(
@@ -613,7 +613,7 @@ impl Render for HealthView {
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(0xc8c8cf))
+                                .text_color(rgb(0xd4d4d4))
                                 .child(message),
                         ),
                 );
@@ -640,7 +640,7 @@ impl Render for HealthView {
                         .flex()
                         .justify_between()
                         .text_size(px(10.5))
-                        .text_color(rgb(0xc8c8cf))
+                        .text_color(rgb(0xd4d4d4))
                         .child(name)
                         .child(format!("{size} B")),
                 );
@@ -777,9 +777,9 @@ fn control_button(
         .px(px(9.0))
         .rounded_md()
         .bg(if focused {
-            rgb(0x232a3a)
+            rgb(0x2e2e2e)
         } else {
-            rgb(0x24242b)
+            rgb(0x2a2a2a)
         })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -790,10 +790,10 @@ fn control_button(
         .text_color(if focused {
             rgb(0xffffff)
         } else {
-            rgb(0xc6c6cf)
+            rgb(0xd4d4d4)
         })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(&mut this.state);
@@ -820,7 +820,7 @@ fn row(label: &'static str, value: String) -> gpui::AnyElement {
         .py(px(2.0))
         .text_size(px(11.5))
         .child(div().w(px(96.0)).text_color(rgb(MUTED)).child(label))
-        .child(div().flex_1().text_color(rgb(0xc8c8cf)).child(value))
+        .child(div().flex_1().text_color(rgb(0xd4d4d4)).child(value))
         .into_any_element()
 }
 

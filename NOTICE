@@ -24,5 +24,6 @@ src/mpv_options.rs contains factual mpv option names, argument forms and choice
 tokens extracted from mpv's public documentation. Manual prose is deliberately
 not copied. mpv itself is a separate external program.
 
-Segoe UI / Segoe Fluent Icons are provided by Windows and are never
-redistributed.
+Segoe Fluent Icons is provided by Windows and is never redistributed. The UI
+typeface is Geist (SIL OFL 1.1), embedded from assets\fonts together with its
+license; see assets\fonts\OFL.txt and THIRD-PARTY.md.

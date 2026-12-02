@@ -40,6 +40,7 @@ pub mod enrichment_prod;
 pub mod enrichment_service;
 pub mod file_dialogs;
 pub mod first_run;
+pub mod fonts;
 pub mod fs_watch;
 pub mod ftp_browse;
 #[cfg(windows)]

@@ -18,13 +18,13 @@ use crate::text_edit::{self, KeyEdit, TextEditState};
 
 pub use crate::playlist_ui::SortMode;
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const DANGER: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_QUEUE: &str = "\u{e8fd}";
 const PAGE_SIZE: usize = 12;
@@ -440,7 +440,7 @@ impl PlaylistView {
                         div()
                             .font_family(ICON_FONT)
                             .text_size(px(13.0))
-                            .text_color(rgb(0xa9a9b3))
+                            .text_color(rgb(0xababab))
                             .child(ICON_QUEUE),
                     )
                     .child(
@@ -505,7 +505,7 @@ impl PlaylistView {
             .mt(px(8.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(if self.editing {
                 rgb(ACCENT)
@@ -641,9 +641,9 @@ impl PlaylistView {
             .items_center()
             .gap(px(8.0))
             .bg(if selected {
-                rgb(0x2a3347)
+                rgb(0x2a2a2a)
             } else if current {
-                rgb(0x232a3a)
+                rgb(0x2e2e2e)
             } else {
                 rgb(SURFACE)
             })
@@ -651,9 +651,9 @@ impl PlaylistView {
             .cursor_pointer()
             .hover(|style| {
                 style.bg(if selected {
-                    rgb(0x313b52)
+                    rgb(0x333333)
                 } else {
-                    rgb(0x22222a)
+                    rgb(0x262626)
                 })
             })
             .child(
@@ -666,7 +666,7 @@ impl PlaylistView {
             .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(if current {
                 rgb(ACCENT)
             } else {
-                rgb(0x2a2a32)
+                rgb(0x333333)
             }))
             .child(
                 div()
@@ -675,7 +675,7 @@ impl PlaylistView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_color(if current { rgb(TEXT) } else { rgb(0xc0c0c8) })
+                    .text_color(if current { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .child(row.title.clone()),
             )
             .child(
@@ -804,7 +804,7 @@ impl PlaylistView {
             .child(
                 div()
                     .text_size(px(8.5))
-                    .text_color(rgb(0x74747e))
+                    .text_color(rgb(0x6f6f6f))
                     .child("↑↓ Nav · Ctrl+↑↓ Move · Enter Play · Del Remove · Esc Close"),
             )
     }
@@ -828,18 +828,18 @@ fn button(
         .justify_center()
         .text_size(px(9.5))
         .text_color(if !enabled {
-            rgb(0x6f6f78)
+            rgb(0x6f6f6f)
         } else if active {
-            rgb(0x101018)
+            rgb(0x181818)
         } else {
-            rgb(0xc6c6cf)
+            rgb(0xd4d4d4)
         })
         .bg(if !enabled {
-            rgb(0x1c1c22)
+            rgb(0x232323)
         } else if active {
             rgb(ACCENT)
         } else {
-            rgb(0x22222a)
+            rgb(0x262626)
         })
         .child(label.into());
     if enabled {

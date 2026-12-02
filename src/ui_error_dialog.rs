@@ -16,17 +16,17 @@ use gpui::{
 use crate::diagnostics_bundle::redact_text;
 use crate::playback_errors::{IssueSeverity, PlaybackIssue, RecoveryAction, MAX_BODY_LEN};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR_SURFACE: u32 = 0x201216;
 const ERROR_BORDER: u32 = 0x5a2228;
 const ERROR_TEXT: u32 = 0xff9aa2;
 const WARNING_TEXT: u32 = 0xffc857;
 const SUCCESS_TEXT: u32 = 0x6fd6a2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 
 /// Longest copyable diagnostics string produced by [`ErrorDialogState::copy_text`].
 pub const MAX_COPY_CHARS: usize = 1024;
@@ -518,7 +518,7 @@ impl Render for ErrorDialogView {
                     .px(px(18.0))
                     .py(px(12.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(0xc6c6cd))
+                    .text_color(rgb(0xd4d4d4))
                     .child(self.state.body().to_owned()),
             );
 
@@ -532,7 +532,7 @@ impl Render for ErrorDialogView {
                             .mb(px(10.0))
                             .p(px(10.0))
                             .rounded_md()
-                            .bg(rgb(0x101014))
+                            .bg(rgb(0x161616))
                             .text_size(px(11.0))
                             .text_color(rgb(MUTED))
                             .child(detail.to_owned()),
@@ -586,9 +586,9 @@ impl ErrorDialogView {
             .px(px(12.0))
             .rounded_md()
             .bg(if focused {
-                rgb(0x232a3a)
+                rgb(0x2e2e2e)
             } else {
-                rgb(0x24242b)
+                rgb(0x2a2a2a)
             })
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -596,9 +596,9 @@ impl ErrorDialogView {
             .items_center()
             .justify_center()
             .text_size(px(11.5))
-            .text_color(rgb(0xc6c6cf))
+            .text_color(rgb(0xd4d4d4))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+            .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 on_click(this);
@@ -646,7 +646,7 @@ impl ErrorDialogView {
             .items_center()
             .gap(px(8.0))
             .text_size(px(11.5))
-            .text_color(rgb(0xc6c6cd))
+            .text_color(rgb(0xd4d4d4))
             .cursor_pointer()
             .child(
                 div()
@@ -655,7 +655,7 @@ impl ErrorDialogView {
                     .rounded_sm()
                     .border_1()
                     .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
-                    .bg(if checked { rgb(ACCENT) } else { rgb(0x24242b) }),
+                    .bg(if checked { rgb(ACCENT) } else { rgb(0x2a2a2a) }),
             )
             .child("Ask once before switching engine")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

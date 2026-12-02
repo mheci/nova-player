@@ -18,11 +18,11 @@ use crate::provider_config::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xf0717d;
 
 /// Common language tags offered by the choice row. The host may supply any
@@ -471,12 +471,12 @@ impl ProviderConfigView {
             .min_h(px(42.0))
             .px(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x232329))
+            .border_color(rgb(0x2a2a2a))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .bg(if focused { rgb(0x1c1c23) } else { rgb(SURFACE) })
+            .bg(if focused { rgb(0x272727) } else { rgb(SURFACE) })
             .child(div().text_size(px(12.0)).child(label))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.notify()))
     }
@@ -502,12 +502,16 @@ impl ProviderConfigView {
                 .w(px(36.0))
                 .h(px(20.0))
                 .rounded_full()
-                .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a44) })
+                .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a3a) })
                 .p(px(2.0))
                 .flex()
                 .items_center()
                 .when(on, |this| this.justify_end())
-                .child(div().size(px(16.0)).rounded_full().bg(rgb(0xf2f2f4)))
+                .child(div().size(px(16.0)).rounded_full().bg(if on {
+                    rgb(0x141414)
+                } else {
+                    rgb(0xfafafa)
+                }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_enabled(provider, !on);
                     cx.notify();
@@ -636,7 +640,7 @@ impl ProviderConfigView {
                     .h(px(26.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x24242b))
+                    .bg(rgb(0x2a2a2a))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -734,7 +738,7 @@ impl ProviderConfigView {
                             .h(px(32.0))
                             .px(px(10.0))
                             .rounded_md()
-                            .bg(rgb(0x1a1a20))
+                            .bg(rgb(0x262626))
                             .border_1()
                             .border_color(rgb(ACCENT))
                             .flex()
@@ -807,23 +811,23 @@ impl ProviderConfigView {
             .h(px(24.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(if accent { rgb(0x2b3a5c) } else { rgb(0x24242b) })
+            .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(11.0))
             .text_color(if !enabled {
-                rgb(0x666670)
+                rgb(0x6f6f6f)
             } else if accent {
-                rgb(ACCENT)
+                rgb(0x141414)
             } else {
-                rgb(0xc6c6cf)
+                rgb(0xd4d4d4)
             })
             .child(label);
         if enabled {
             button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+                .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_click(this, cx);
                     cx.notify();
@@ -840,9 +844,9 @@ impl Render for ProviderConfigView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .child(
                 div()
                     .flex()

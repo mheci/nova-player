@@ -105,11 +105,11 @@ use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
 use crate::win32_tray::{self, TrayEvent, TrayIcon};
 use crate::window_state::{DisplayState, Rect, WindowState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 
 const ICON_PLAY: &str = "\u{e768}";
@@ -4679,9 +4679,9 @@ impl GpuiPlayer {
                                 .px(px(14.0))
                                 .py(px(7.0))
                                 .rounded_md()
-                                .bg(rgb(0x24242b))
+                                .bg(rgb(0x2a2a2a))
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x2d2d37)))
+                                .hover(|style| style.bg(rgb(0x343434)))
                                 .child(decline)
                                 .on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.start_over(cx)),
@@ -4694,7 +4694,7 @@ impl GpuiPlayer {
                                 .py(px(7.0))
                                 .rounded_md()
                                 .bg(rgb(ACCENT))
-                                .text_color(rgb(0x0d0d10))
+                                .text_color(rgb(0x141414))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(|style| style.opacity(0.9))
@@ -5675,7 +5675,7 @@ impl GpuiPlayer {
                         .px(px(8.0))
                         .h(px(20.0))
                         .rounded_full()
-                        .bg(rgb(0x1d1d24))
+                        .bg(rgb(0x2a2a2a))
                         .flex()
                         .items_center()
                         .text_size(px(10.0))
@@ -5707,10 +5707,10 @@ impl GpuiPlayer {
                     .flex()
                     .items_center()
                     .text_size(px(12.5))
-                    .text_color(if open { rgb(TEXT) } else { rgb(0xc6c6cd) })
-                    .bg(if open { rgb(0x26262e) } else { rgb(SURFACE) })
+                    .text_color(if open { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .bg(if open { rgb(0x2c2c2c) } else { rgb(SURFACE) })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x222229)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(0x262626)).text_color(rgb(TEXT)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open_menu = if this.open_menu == Some(menu) {
@@ -5742,7 +5742,7 @@ impl GpuiPlayer {
             .left(px(0.0))
             .w(px(252.0))
             .py(px(6.0))
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_lg()
@@ -6327,13 +6327,13 @@ impl GpuiPlayer {
             .text_size(px(12.5))
             .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x292931)))
+            .hover(|s| s.bg(rgb(0x303030)))
             .child(
                 div()
                     .w(px(16.0))
                     .font_family(ICON_FONT)
                     .text_size(px(13.0))
-                    .text_color(rgb(0xa9a9b3))
+                    .text_color(rgb(0xababab))
                     .child(icon),
             )
             .child(div().flex_1().child(label))
@@ -6341,7 +6341,7 @@ impl GpuiPlayer {
                 this.child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(0x74747e))
+                        .text_color(rgb(0x6f6f6f))
                         .child(shortcut),
                 )
             })
@@ -6395,7 +6395,7 @@ impl GpuiPlayer {
                         .max_h(px(320.0))
                         .overflow_y_scroll()
                         .py(px(6.0))
-                        .bg(rgb(0x1a1a20))
+                        .bg(rgb(0x262626))
                         .border_1()
                         .border_color(rgb(BORDER))
                         .rounded_lg()
@@ -6615,7 +6615,7 @@ impl GpuiPlayer {
                             .w(px(32.0))
                             .h(px(3.0))
                             .rounded_full()
-                            .bg(rgb(0x3b3b45)),
+                            .bg(rgb(0x4a4a4a)),
                     ),
             )
             .child(
@@ -6648,7 +6648,7 @@ impl GpuiPlayer {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgb(0x31313a))
+                                    .bg(rgb(0x3a3a3a))
                                     .child(
                                         div()
                                             .absolute()
@@ -6724,7 +6724,7 @@ impl GpuiPlayer {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgb(0x31313a))
+                                    .bg(rgb(0x3a3a3a))
                                     .child(
                                         div()
                                             .absolute()
@@ -6734,9 +6734,9 @@ impl GpuiPlayer {
                                             .w(relative(volume))
                                             .rounded_full()
                                             .bg(if self.settings.muted {
-                                                rgb(0x6a6a74)
+                                                rgb(0x6f6f6f)
                                             } else {
-                                                rgb(0xd6d6dc)
+                                                rgb(0xd4d4d4)
                                             }),
                                     ),
                             ),
@@ -6778,8 +6778,8 @@ impl GpuiPlayer {
             .id("play")
             .size(px(38.0))
             .rounded_full()
-            .bg(rgb(0xececf0))
-            .text_color(rgb(0x111114))
+            .bg(rgb(0xfafafa))
+            .text_color(rgb(0x161616))
             .flex()
             .items_center()
             .justify_center()
@@ -6807,9 +6807,9 @@ impl GpuiPlayer {
             .justify_center()
             .font_family(ICON_FONT)
             .text_size(px(14.0))
-            .text_color(rgb(0xd2d2d9))
+            .text_color(rgb(0xd4d4d4))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x26262e)).text_color(rgb(0xffffff)))
+            .hover(|s| s.bg(rgb(0x2c2c2c)).text_color(rgb(0xffffff)))
             .child(icon)
             .on_click(on_click)
     }
@@ -6821,14 +6821,14 @@ impl GpuiPlayer {
             .min_w(px(46.0))
             .px(px(8.0))
             .rounded_full()
-            .bg(rgb(0x24242b))
+            .bg(rgb(0x2a2a2a))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.5))
-            .text_color(rgb(0xc6c6cf))
+            .text_color(rgb(0xd4d4d4))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+            .hover(|s| s.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
             .child(fmt_speed(self.settings.speed))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_speed(cx)))
     }
@@ -7081,7 +7081,7 @@ impl GpuiPlayer {
                     .px(px(18.0))
                     .py(px(12.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(0xc6c6cd))
+                    .text_color(rgb(0xd4d4d4))
                     .child(format!(
                         "{}. Reopen “{}” at {} with the native FFmpeg engine?",
                         request.reason,
@@ -7102,7 +7102,7 @@ impl GpuiPlayer {
                             .h(px(30.0))
                             .px(px(12.0))
                             .rounded_md()
-                            .bg(rgb(0x2a2a32))
+                            .bg(rgb(0x333333))
                             .flex()
                             .items_center()
                             .text_size(px(12.0))
@@ -7120,7 +7120,7 @@ impl GpuiPlayer {
                             .px(px(12.0))
                             .rounded_md()
                             .bg(rgb(ACCENT))
-                            .text_color(rgb(0x101018))
+                            .text_color(rgb(0x181818))
                             .border_2()
                             .border_color(rgb(TEXT))
                             .flex()
@@ -7231,7 +7231,7 @@ impl GpuiPlayer {
                     .justify_center()
                     .text_size(px(30.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0x0d0d10))
+                    .text_color(rgb(0x141414))
                     .child("N"),
             )
             .child(
@@ -7252,7 +7252,7 @@ impl GpuiPlayer {
                     .flex()
                     .gap(px(18.0))
                     .text_size(px(10.5))
-                    .text_color(rgb(0x6f6f78))
+                    .text_color(rgb(0x6f6f6f))
                     .child("O  Open")
                     .child("T  Torrent")
                     .child("Ctrl+S  Settings"),
@@ -7264,11 +7264,11 @@ impl GpuiPlayer {
                     .px(px(14.0))
                     .py(px(7.0))
                     .rounded_md()
-                    .bg(rgb(0x24242b))
+                    .bg(rgb(0x2a2a2a))
                     .text_size(px(11.5))
-                    .text_color(rgb(0xc6c6cf))
+                    .text_color(rgb(0xd4d4d4))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x2d2d37)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(0x343434)).text_color(rgb(TEXT)))
                     .child("Browse library")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if !this.settings.library_enabled {
@@ -7543,11 +7543,11 @@ fn help_row(keys: &'static str, action: &'static str) -> gpui::Div {
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(rgb(0x232329))
+        .border_color(rgb(0x2a2a2a))
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(rgb(0xc8c8cf))
+                .text_color(rgb(0xd4d4d4))
                 .child(keys),
         )
         .child(
@@ -7565,7 +7565,7 @@ fn info_row(label: &'static str, value: impl Into<gpui::SharedString>) -> gpui::
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(rgb(0x232329))
+        .border_color(rgb(0x2a2a2a))
         .child(
             div()
                 .text_size(px(11.5))
@@ -7983,10 +7983,10 @@ impl Render for GpuiPlayer {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
             .text_size(px(13.0 * ui_scale))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -8299,6 +8299,9 @@ pub fn run() {
     let settings = Settings::load();
     let window_state = WindowState::load();
     Application::new().run(move |cx: &mut App| {
+        if let Err(error) = cx.text_system().add_fonts(crate::fonts::geist()) {
+            crate::diag::warn(format_args!("Geist font registration failed: {error}"));
+        }
         let bounds = if window_state.main.normal_bounds.is_some() {
             // Restore the user's own placement; the OS owns the window once open.
             let restored = window_state

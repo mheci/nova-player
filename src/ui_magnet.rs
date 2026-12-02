@@ -18,13 +18,13 @@ use crate::library_ui::KeyStep;
 use crate::magnet_ui::{self, PlayRequest, TorrentFile, TorrentProgress, FALLBACK_NAME};
 use crate::playback_errors::PlaybackIssue;
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const DANGER: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 const PAGE_SIZE: usize = 8;
 
 /// Actions the host must perform. None is performed by the view.
@@ -537,7 +537,7 @@ impl MagnetView {
                     .w_full()
                     .h(px(5.0))
                     .rounded_full()
-                    .bg(rgb(0x31313a))
+                    .bg(rgb(0x3a3a3a))
                     .child(
                         div()
                             .absolute()
@@ -588,10 +588,10 @@ impl MagnetView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(11.0))
-                    .bg(if focused { rgb(0x232a3a) } else { rgb(SURFACE) })
+                    .bg(if focused { rgb(0x2e2e2e) } else { rgb(SURFACE) })
                     .when(selectable && playable, |this| {
                         this.cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x292931)))
+                            .hover(|style| style.bg(rgb(0x303030)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if this.state.toggle_file(index) {
                                     cx.notify();
@@ -608,7 +608,7 @@ impl MagnetView {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(if playable { rgb(MUTED) } else { rgb(0x6f6f78) })
+                            .text_color(if playable { rgb(MUTED) } else { rgb(0x6f6f6f) })
                             .child(if playable {
                                 format_size(file.size)
                             } else {
@@ -721,12 +721,12 @@ impl MagnetView {
             .items_center()
             .justify_center()
             .text_size(px(11.0))
-            .bg(rgb(if enabled { 0x2a2a32 } else { 0x202027 }))
+            .bg(rgb(if enabled { 0x333333 } else { 0x242424 }))
             .text_color(if enabled { rgb(TEXT) } else { rgb(MUTED) });
         if enabled {
             button = button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x34343e)));
+                .hover(|style| style.bg(rgb(0x363636)));
         }
         button
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

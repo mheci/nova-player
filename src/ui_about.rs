@@ -17,12 +17,12 @@ use crate::tool_updates::{ToolUpdate, ToolUpdateStatus};
 use crate::update_check::UpdatePlan;
 use crate::update_notification::{sanitize_release_notes, UpdateState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
-const FONT: &str = "Segoe UI";
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
+const FONT: &str = "Geist";
 
 /// Bound on the release-notes preview shown in the dialog.
 pub const NOTES_PREVIEW_CHARS: usize = 320;
@@ -505,7 +505,7 @@ impl Render for AboutView {
                             div()
                                 .flex_1()
                                 .text_size(px(10.5))
-                                .text_color(rgb(0xc8c8cf))
+                                .text_color(rgb(0xd4d4d4))
                                 .child(url.clone()),
                         )
                         .child(self.control_button(control, index, focus, cx)),
@@ -528,7 +528,7 @@ impl Render for AboutView {
             body = body.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(0xc8c8cf))
+                    .text_color(rgb(0xd4d4d4))
                     .child(self.state.release_notes_preview().to_owned()),
             );
         }
@@ -571,7 +571,7 @@ impl Render for AboutView {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(rgb(0xc8c8cf))
+                            .text_color(rgb(0xd4d4d4))
                             .child(truncate(&preview.text, DIAG_PREVIEW_CHARS)),
                     );
             }
@@ -668,9 +668,9 @@ fn action_button(
         .px(px(9.0))
         .rounded_md()
         .bg(if focused {
-            rgb(0x232a3a)
+            rgb(0x2e2e2e)
         } else {
-            rgb(0x24242b)
+            rgb(0x2a2a2a)
         })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -681,10 +681,10 @@ fn action_button(
         .text_color(if focused {
             rgb(0xffffff)
         } else {
-            rgb(0xc6c6cf)
+            rgb(0xd4d4d4)
         })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this);
@@ -711,7 +711,7 @@ fn row(label: &'static str, value: String) -> gpui::AnyElement {
         .py(px(2.0))
         .text_size(px(11.5))
         .child(div().w(px(96.0)).text_color(rgb(MUTED)).child(label))
-        .child(div().flex_1().text_color(rgb(0xc8c8cf)).child(value))
+        .child(div().flex_1().text_color(rgb(0xd4d4d4)).child(value))
         .into_any_element()
 }
 

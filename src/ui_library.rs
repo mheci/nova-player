@@ -22,11 +22,11 @@ use crate::library_ui::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
 const ICON_CHECK: &str = "\u{e73e}";
@@ -568,9 +568,9 @@ impl Render for LibraryView {
         div()
             .size_full()
             .flex()
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -637,7 +637,7 @@ impl LibraryView {
                             .text_size(px(10.5))
                             .text_color(rgb(MUTED))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x292931)).text_color(rgb(TEXT)))
+                            .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
                             .child("Close")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.events.push(LibraryEvent::Close);
@@ -659,14 +659,14 @@ impl LibraryView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xb8b8c2) })
+                    .text_color(if selected { rgb(TEXT) } else { rgb(0xbdbdbd) })
                     .bg(if selected {
-                        rgb(0x232a3a)
+                        rgb(0x2e2e2e)
                     } else {
                         rgb(SURFACE)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x222229)).text_color(rgb(TEXT)))
+                    .hover(|style| style.bg(rgb(0x262626)).text_color(rgb(TEXT)))
                     .child(div().flex_1().child(nav.label()))
                     .child(
                         div()
@@ -703,9 +703,9 @@ impl LibraryView {
                         .flex()
                         .items_center()
                         .text_size(px(11.5))
-                        .text_color(rgb(0xc6c6cf))
+                        .text_color(rgb(0xd4d4d4))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x222229)))
+                        .hover(|style| style.bg(rgb(0x262626)))
                         .child(
                             div()
                                 .flex_1()
@@ -731,7 +731,7 @@ impl LibraryView {
             .justify_center()
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0x101018))
+            .text_color(rgb(0x181818))
             .bg(rgb(ACCENT))
             .child(if self.loading { "Cancel scan" } else { "Scan" });
         if self.loading {
@@ -745,7 +745,7 @@ impl LibraryView {
                 cx.notify();
             })))
         } else {
-            panel.child(scan.bg(rgb(0x30303a)).text_color(rgb(MUTED)))
+            panel.child(scan.bg(rgb(0x363636)).text_color(rgb(MUTED)))
         }
     }
 
@@ -765,7 +765,7 @@ impl LibraryView {
             .m(px(12.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(if self.searching {
                 rgb(ACCENT)
@@ -846,7 +846,7 @@ impl LibraryView {
         bar.child(div().flex_1()).child(
             div()
                 .text_size(px(10.0))
-                .text_color(rgb(0x74747e))
+                .text_color(rgb(0x6f6f6f))
                 .child(format!("{} items", self.ui.visible_rows().len())),
         )
     }
@@ -899,13 +899,13 @@ impl LibraryView {
             });
         let panel = status_panel("No media yet", body, false).child(if self.sources.is_empty() {
             button
-                .bg(rgb(0x30303a))
+                .bg(rgb(0x363636))
                 .text_color(rgb(MUTED))
                 .into_any_element()
         } else {
             button
                 .bg(rgb(ACCENT))
-                .text_color(rgb(0x101018))
+                .text_color(rgb(0x181818))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.scan_all();
@@ -966,14 +966,14 @@ impl LibraryView {
         let border = if selected {
             rgb(ACCENT)
         } else if current {
-            rgb(0x515166)
+            rgb(0x5a5a5a)
         } else {
             rgb(BORDER)
         };
         let background = if selected {
-            rgb(0x243052)
+            rgb(0x2e2e2e)
         } else {
-            rgb(0x1a1a20)
+            rgb(0x262626)
         };
         let poster = self.poster_for_row(row).cloned();
         let title = row.label.clone();
@@ -991,7 +991,7 @@ impl LibraryView {
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(0x666680)))
+            .hover(|style| style.border_color(rgb(0x6f6f6f)))
             .child(if let Some(path) = poster {
                 img(path)
                     .w_full()
@@ -1005,8 +1005,8 @@ impl LibraryView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(0x24242b))
-                    .text_color(rgb(0x6f6f7c))
+                    .bg(rgb(0x2a2a2a))
+                    .text_color(rgb(0x6f6f6f))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.chars().next().unwrap_or('?').to_string())
                     .into_any_element()
@@ -1083,9 +1083,9 @@ impl LibraryView {
         let selected = self.ui.selected_keys().contains(&row.key);
         let current = self.ui.cursor() == Some(index);
         let background = if selected {
-            rgb(0x243052)
+            rgb(0x2e2e2e)
         } else if current {
-            rgb(0x202029)
+            rgb(0x262626)
         } else {
             rgb(SURFACE)
         };
@@ -1104,7 +1104,7 @@ impl LibraryView {
             .items_center()
             .gap(px(10.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x24242b)))
+            .hover(|style| style.bg(rgb(0x2a2a2a)))
             .child(if let Some(path) = poster {
                 img(path)
                     .w(px(28.0))
@@ -1116,7 +1116,7 @@ impl LibraryView {
                     .w(px(28.0))
                     .h(px(40.0))
                     .rounded_sm()
-                    .bg(rgb(0x2a2a32))
+                    .bg(rgb(0x333333))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1253,7 +1253,7 @@ impl LibraryView {
                             )),
                     )
                     .child(
-                        div().text_size(px(11.5)).text_color(rgb(0xc6c6cf)).child(
+                        div().text_size(px(11.5)).text_color(rgb(0xd4d4d4)).child(
                             detail
                                 .overview
                                 .clone()
@@ -1261,7 +1261,7 @@ impl LibraryView {
                         ),
                     )
                     .child(section_label("Genres"))
-                    .child(div().text_size(px(11.5)).text_color(rgb(0xc6c6cf)).child(
+                    .child(div().text_size(px(11.5)).text_color(rgb(0xd4d4d4)).child(
                         if detail.genres.is_empty() {
                             "Not classified".to_owned()
                         } else {
@@ -1289,7 +1289,7 @@ impl LibraryView {
             .right(px(12.0))
             .w(px(232.0))
             .p(px(5.0))
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_lg()
@@ -1324,12 +1324,12 @@ impl LibraryView {
                 .justify_between()
                 .gap(px(8.0))
                 .text_size(px(11.5))
-                .text_color(if enabled { rgb(TEXT) } else { rgb(0x6f6f78) })
+                .text_color(if enabled { rgb(TEXT) } else { rgb(0x6f6f6f) })
                 .child(action_label(kind));
             if enabled {
                 item = item
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x292931)))
+                    .hover(|style| style.bg(rgb(0x303030)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.activate_action(kind);
                         cx.notify();
@@ -1339,7 +1339,7 @@ impl LibraryView {
                     div()
                         .max_w(px(110.0))
                         .text_size(px(8.5))
-                        .text_color(rgb(0x6f6f78))
+                        .text_color(rgb(0x6f6f6f))
                         .child(reason),
                 );
             }
@@ -1359,7 +1359,7 @@ impl LibraryView {
             .items_center()
             .gap(px(16.0))
             .text_size(px(9.5))
-            .text_color(rgb(0x74747e))
+            .text_color(rgb(0x6f6f6f))
             .child("Ctrl+F  Search")
             .child("Arrows  Navigate")
             .child("Enter  Open / play")
@@ -1395,7 +1395,7 @@ fn section_label(text: &'static str) -> gpui::Div {
         .mb(px(4.0))
         .text_size(px(9.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x74747e))
+        .text_color(rgb(0x6f6f6f))
         .child(text.to_ascii_uppercase())
 }
 

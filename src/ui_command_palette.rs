@@ -19,14 +19,14 @@ use crate::command_palette::{
 };
 use crate::text_edit::{self, KeyEdit};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
-const ROW_ACTIVE: u32 = 0x24304a;
-const ROW_HOVER: u32 = 0x1d1d24;
-const DISABLED: u32 = 0x6b6b75;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
+const ROW_ACTIVE: u32 = 0x2e2e2e;
+const ROW_HOVER: u32 = 0x2a2a2a;
+const DISABLED: u32 = 0x6f6f6f;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
 
@@ -319,7 +319,7 @@ impl Render for CommandPaletteView {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .font_family("Segoe UI")
+                    .font_family("Geist")
                     .text_color(rgb(TEXT))
                     .child(self.search_field())
                     .child(self.result_list(cx))

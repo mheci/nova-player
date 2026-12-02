@@ -25,14 +25,14 @@ use gpui::{
 use crate::mini_player::{metadata_label, TransportState};
 use crate::player::format_time;
 
-const SURFACE: u32 = 0x151518;
-const PANEL: u32 = 0x1a1a20;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
-const TRACK: u32 = 0x31313a;
-const FONT: &str = "Segoe UI";
+const SURFACE: u32 = 0x1f1f1f;
+const PANEL: u32 = 0x262626;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
+const TRACK: u32 = 0x3a3a3a;
+const FONT: &str = "Geist";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_PLAY: &str = "\u{e768}";
 const ICON_PAUSE: &str = "\u{e769}";
@@ -420,9 +420,9 @@ fn control(
         .justify_center()
         .font_family(ICON_FONT)
         .text_size(px(13.0))
-        .text_color(rgb(0xd2d2d9))
+        .text_color(rgb(0xd4d4d4))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x26262e)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x2c2c2c)).text_color(rgb(0xffffff)))
         .child(icon)
         .on_click(on_click)
 }
@@ -570,8 +570,8 @@ impl Render for MiniView {
                             .id("mini-play")
                             .size(px(PLAY_BTN))
                             .rounded_full()
-                            .bg(rgb(0xececf0))
-                            .text_color(rgb(0x111114))
+                            .bg(rgb(0xfafafa))
+                            .text_color(rgb(0x161616))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -628,7 +628,7 @@ impl Render for MiniView {
                                             .h(px(4.0))
                                             .w(relative(volume))
                                             .rounded_full()
-                                            .bg(if muted { rgb(0x6a6a74) } else { rgb(0xd6d6dc) }),
+                                            .bg(if muted { rgb(0x6f6f6f) } else { rgb(0xd4d4d4) }),
                                     ),
                             ),
                     )

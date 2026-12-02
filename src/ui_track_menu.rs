@@ -17,14 +17,14 @@ use crate::probe::{ChapterInfo, MediaInfo};
 use crate::subtitle_service::Candidate;
 use crate::track_model::SubtitleChoice;
 
-const SURFACE: u32 = 0x151518;
-const PANEL: u32 = 0x1a1a20;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const PANEL: u32 = 0x262626;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const DANGER: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_CHECK: &str = "\u{e73e}";
 /// Seconds per subtitle-delay step in the popup and its keyboard shortcuts.
@@ -677,17 +677,17 @@ impl TrackMenuView {
             .text_size(px(11.5))
             .cursor_pointer()
             .bg(if focused {
-                rgb(0x2a3347)
+                rgb(0x2a2a2a)
             } else if row.selected {
-                rgb(0x232a3a)
+                rgb(0x2e2e2e)
             } else {
                 rgb(SURFACE)
             })
             .hover(|style| {
                 style.bg(if focused {
-                    rgb(0x2a3347)
+                    rgb(0x2a2a2a)
                 } else {
-                    rgb(0x222229)
+                    rgb(0x262626)
                 })
             })
             .child(
@@ -761,14 +761,14 @@ fn button(
         .justify_center()
         .text_size(px(9.5))
         .text_color(if enabled {
-            rgb(0xc6c6cf)
+            rgb(0xd4d4d4)
         } else {
-            rgb(0x6f6f78)
+            rgb(0x6f6f6f)
         })
         .bg(if enabled {
-            rgb(0x22222a)
+            rgb(0x262626)
         } else {
-            rgb(0x1c1c22)
+            rgb(0x232323)
         })
         .child(label.into());
     if enabled {

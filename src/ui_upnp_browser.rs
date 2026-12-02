@@ -20,13 +20,13 @@ use gpui::{
 use crate::net_upnp::{self, DeviceDescription, DiscoveredDevice};
 use crate::net_upnp_browse::{BrowsePage, EntryKind, MediaEntry, ROOT_ID};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xff9aa2;
-const SELECTED: u32 = 0x232a3a;
+const SELECTED: u32 = 0x2e2e2e;
 
 const MAX_DEVICES: usize = 64;
 const MAX_LABEL: usize = 96;
@@ -774,7 +774,7 @@ impl Render for UpnpBrowserView {
             .shadow_lg()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .text_color(rgb(TEXT))
             .child(
                 div()
@@ -868,11 +868,11 @@ impl UpnpBrowserView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if enabled { 0x1d1d24 } else { 0x151518 }))
+                .bg(rgb(if enabled { 0x2a2a2a } else { 0x1f1f1f }))
                 .text_color(rgb(if enabled { TEXT } else { MUTED }))
                 .text_size(px(12.0))
                 .when(enabled, |this| {
-                    this.cursor_pointer().hover(|style| style.bg(rgb(0x292931)))
+                    this.cursor_pointer().hover(|style| style.bg(rgb(0x303030)))
                 })
                 .child(glyph)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx))),
@@ -899,7 +899,7 @@ impl UpnpBrowserView {
         let crumbs = self.breadcrumb();
         for (index, (_, title)) in crumbs.iter().enumerate() {
             if index > 0 {
-                row = row.child(div().text_color(rgb(0x55555e)).child("›"));
+                row = row.child(div().text_color(rgb(0x5a5a5a)).child("›"));
             }
             row = row.child(
                 div()
@@ -910,7 +910,7 @@ impl UpnpBrowserView {
                     .text_color(rgb(if index + 1 == crumbs.len() {
                         TEXT
                     } else {
-                        0xa9a9b3
+                        0xababab
                     }))
                     .child(title.clone()),
             );
@@ -975,9 +975,9 @@ impl UpnpBrowserView {
                     .flex_col()
                     .gap(px(2.0))
                     .bg(if active { rgb(SELECTED) } else { rgb(SURFACE) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xc0c0c8) })
+                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x222229)))
+                    .hover(|style| style.bg(rgb(0x262626)))
                     .child(div().text_size(px(12.0)).child(label))
                     .child(
                         div()
@@ -1032,9 +1032,9 @@ impl UpnpBrowserView {
                     .gap(px(10.0))
                     .text_size(px(11.5))
                     .bg(if active { rgb(SELECTED) } else { rgb(SURFACE) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xc0c0c8) })
+                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x222229)))
+                    .hover(|style| style.bg(rgb(0x262626)))
                     .child(
                         div()
                             .w(px(18.0))
@@ -1085,7 +1085,7 @@ impl UpnpBrowserView {
                     .rounded_md()
                     .flex()
                     .justify_center()
-                    .bg(rgb(0x1d1d24))
+                    .bg(rgb(0x2a2a2a))
                     .text_size(px(11.0))
                     .cursor_pointer()
                     .child("Load more…")

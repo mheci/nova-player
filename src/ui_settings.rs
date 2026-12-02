@@ -18,11 +18,11 @@ use crate::settings_ui::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xf0717d;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
@@ -597,14 +597,14 @@ impl SettingsView {
                     .justify_between()
                     .gap(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xb8b8c2) })
+                    .text_color(if selected { rgb(TEXT) } else { rgb(0xbdbdbd) })
                     .bg(if selected {
-                        rgb(0x232a3a)
+                        rgb(0x2e2e2e)
                     } else {
                         rgb(SURFACE)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x1d1d24)))
+                    .hover(|style| style.bg(rgb(0x2a2a2a)))
                     .child(page.label())
                     .when(page_dirty, |this| {
                         this.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT)))
@@ -635,7 +635,7 @@ impl SettingsView {
             .m(px(12.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x1a1a20))
+            .bg(rgb(0x262626))
             .border_1()
             .border_color(if self.searching {
                 rgb(ACCENT)
@@ -839,7 +839,7 @@ impl SettingsView {
             label = label.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(rgb(0x74747e))
+                    .text_color(rgb(0x6f6f6f))
                     .child(reason.clone()),
             );
         }
@@ -849,18 +849,18 @@ impl SettingsView {
             .px(px(8.0))
             .py(px(6.0))
             .border_b_1()
-            .border_color(rgb(0x232329))
+            .border_color(rgb(0x2a2a2a))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .bg(if snapshot.focused {
-                rgb(0x1c1c23)
+                rgb(0x272727)
             } else {
                 rgb(SURFACE)
             })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x1d1d24)))
+            .hover(|style| style.bg(rgb(0x2a2a2a)))
             .on_click(weak_click(view, move |this, _| {
                 this.state.focus_row(&id);
             }))
@@ -883,12 +883,16 @@ impl SettingsView {
                     .w(px(36.0))
                     .h(px(20.0))
                     .rounded_full()
-                    .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a44) })
+                    .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a3a) })
                     .p(px(2.0))
                     .flex()
                     .items_center()
                     .when(on, |this| this.justify_end())
-                    .child(div().size(px(16.0)).rounded_full().bg(rgb(0xf2f2f4)))
+                    .child(div().size(px(16.0)).rounded_full().bg(if on {
+                        rgb(0x141414)
+                    } else {
+                        rgb(0xfafafa)
+                    }))
                     .on_click(weak_click(view, move |this, _| {
                         this.activate_row(&id);
                     }))
@@ -906,7 +910,7 @@ impl SettingsView {
                     .h(px(26.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x24242b))
+                    .bg(rgb(0x2a2a2a))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -948,7 +952,7 @@ impl SettingsView {
                     .min_w(px(120.0))
                     .px(px(8.0))
                     .rounded_md()
-                    .bg(rgb(0x1a1a20))
+                    .bg(rgb(0x262626))
                     .border_1()
                     .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
                     .flex()
@@ -959,7 +963,7 @@ impl SettingsView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(11.5))
-                            .text_color(if active { rgb(TEXT) } else { rgb(0xc6c6cd) })
+                            .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
                             .child(display),
                     )
                     .on_click(weak_click(view, move |this, _| {
@@ -1102,9 +1106,9 @@ impl Render for SettingsView {
         div()
             .size_full()
             .flex()
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -1133,14 +1137,14 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(if accent { rgb(0x2b3a5c) } else { rgb(0x24242b) })
+        .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if accent { rgb(ACCENT) } else { rgb(0xc6c6cf) })
+        .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         .child(label)
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |this, cx| {

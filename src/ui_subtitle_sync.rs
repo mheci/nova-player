@@ -18,14 +18,14 @@ use crate::subtitle_sync::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x151518;
-const PANEL: u32 = 0x1a1a20;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const PANEL: u32 = 0x262626;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const DANGER: u32 = 0xff9aa2;
-const FONT: &str = "Segoe UI";
+const FONT: &str = "Geist";
 const PAGE_SIZE: usize = 12;
 const MAX_VISIBLE_WARNINGS: usize = 3;
 const SHIFT_STEPS: [i64; 6] = [-500, -100, -50, 50, 100, 500];
@@ -739,7 +739,7 @@ impl SubtitleSyncView {
             .items_center()
             .gap(px(8.0))
             .bg(if selected || current {
-                rgb(0x232a3a)
+                rgb(0x2e2e2e)
             } else {
                 rgb(PANEL)
             })
@@ -765,7 +765,7 @@ impl SubtitleSyncView {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .text_size(px(11.5))
-                    .text_color(if current { rgb(TEXT) } else { rgb(0xc6c6cd) })
+                    .text_color(if current { rgb(TEXT) } else { rgb(0xd4d4d4) })
                     .child(label),
             )
             .into_any_element()
@@ -794,7 +794,7 @@ impl SubtitleSyncView {
             .h(px(24.0))
             .px(px(4.0))
             .rounded_sm()
-            .bg(if editing { rgb(0x2d2d37) } else { rgb(SURFACE) })
+            .bg(if editing { rgb(0x343434) } else { rgb(SURFACE) })
             .flex()
             .items_center()
             .justify_center()
@@ -815,7 +815,7 @@ impl SubtitleSyncView {
             .h(px(24.0))
             .px(px(6.0))
             .rounded_sm()
-            .bg(if editing { rgb(0x2d2d37) } else { rgb(PANEL) })
+            .bg(if editing { rgb(0x343434) } else { rgb(PANEL) })
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
@@ -841,14 +841,14 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(rgb(0x24242b))
+        .bg(rgb(0x2a2a2a))
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(rgb(0xc6c6cf))
+        .text_color(rgb(0xd4d4d4))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2d2d37)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this, cx);

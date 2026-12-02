@@ -14,11 +14,11 @@ use crate::text_edit::{self, KeyEdit, TextEditState};
 use gpui::prelude::*;
 use gpui::{div, px, rgb, ClickEvent, Context, ElementId, FontWeight, Keystroke, Render, Window};
 
-const SURFACE: u32 = 0x151518;
-const BORDER: u32 = 0x2a2a32;
-const TEXT: u32 = 0xe8e8ec;
-const MUTED: u32 = 0x8b8b95;
-const ACCENT: u32 = 0x7aa2ff;
+const SURFACE: u32 = 0x1f1f1f;
+const BORDER: u32 = 0x333333;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0x9a9a9a;
+const ACCENT: u32 = 0xfafafa;
 const ERROR: u32 = 0xff9aa2;
 
 /// Requests the host fulfils against its own bookmark store and playback.
@@ -443,9 +443,9 @@ impl Render for BookmarksView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0b0b0c))
+            .bg(rgb(0x141414))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family("Geist")
             .child(self.header(cx))
             .when(self.error.is_some(), |this| this.child(self.error_bar()))
             .child(if self.rows.is_empty() {
@@ -518,21 +518,21 @@ impl BookmarksView {
             .border_1()
             .border_color(rgb(BORDER))
             .bg(if enabled {
-                rgb(0x24242b)
+                rgb(0x2a2a2a)
             } else {
-                rgb(0x1a1a20)
+                rgb(0x262626)
             })
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if enabled { rgb(TEXT) } else { rgb(0x6f6f78) })
+            .text_color(if enabled { rgb(TEXT) } else { rgb(0x6f6f6f) })
             .child(label);
         if enabled {
             button = button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x30303a)))
+                .hover(|style| style.bg(rgb(0x363636)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.activate(action);
                     cx.notify();
@@ -599,7 +599,7 @@ impl BookmarksView {
             .border_1()
             .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
             .bg(if selected {
-                rgb(0x243052)
+                rgb(0x2e2e2e)
             } else {
                 rgb(SURFACE)
             })
@@ -607,7 +607,7 @@ impl BookmarksView {
             .items_center()
             .gap(px(12.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x24242b)))
+            .hover(|style| style.bg(rgb(0x2a2a2a)))
             .child(
                 div()
                     .w(px(68.0))
@@ -668,7 +668,7 @@ impl BookmarksView {
             .items_center()
             .gap(px(14.0))
             .text_size(px(9.5))
-            .text_color(rgb(0x74747e))
+            .text_color(rgb(0x6f6f6f))
             .child("Up/Down  Navigate")
             .child("Enter  Seek")
             .child("F2  Rename")
