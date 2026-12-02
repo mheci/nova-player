@@ -103,7 +103,7 @@ impl CredentialStore {
         validate_key(key)?;
         match entry(key)?.get_password() {
             Ok(secret) => Ok(Some(secret)),
-            Err(error) if matches!(error, keyring::Error::NoEntry) => {
+            Err(keyring::Error::NoEntry) => {
                 let Some(secret) = read_map()?.remove(&format!("{TARGET_PREFIX}{key}")) else {
                     return Ok(None);
                 };
@@ -126,7 +126,7 @@ impl CredentialStore {
         validate_key(key)?;
         let keyring_deleted = match entry(key)?.delete_credential() {
             Ok(()) => true,
-            Err(error) if matches!(error, keyring::Error::NoEntry) => false,
+            Err(keyring::Error::NoEntry) => false,
             Err(error) if is_unavailable(&error) => false,
             Err(error) => return Err(keyring_error("delete", error)),
         };

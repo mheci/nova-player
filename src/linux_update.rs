@@ -243,7 +243,7 @@ mod tests {
         let staged = root.join("staged");
         fs::write(&current, b"old").unwrap();
         fs::write(&staged, b"new").unwrap();
-        assert_eq!(swap(&current, &staged).unwrap(), true);
+        assert!(swap(&current, &staged).unwrap());
         assert_eq!(fs::read(&current).unwrap(), b"new");
         let _ = fs::remove_dir_all(&root);
     }
