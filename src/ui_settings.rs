@@ -77,7 +77,7 @@ pub struct SettingsView {
     /// Virtualized row list: only visible rows are built each frame.
     rows_list: ListState,
     /// What the list was last measured against; a change forces a re-measure.
-    rows_shape: (usize, Option<RowId>, usize, usize),
+    rows_shape: (usize, Option<RowId>, usize, usize, String),
     /// Bumped by every edit or navigation; the snapshot list is rebuilt only
     /// when this changes, not on every frame.
     rows_revision: u64,
@@ -100,7 +100,7 @@ impl SettingsView {
             edit_error: None,
             confirm_close: false,
             rows_list: ListState::new(0, ListAlignment::Top, px(240.0)),
-            rows_shape: (0, None, 0, 0),
+            rows_shape: (0, None, 0, 0, String::new()),
             rows_revision: 0,
             snapshots: None,
             snapshots_key: (0, 0),
@@ -730,6 +730,7 @@ impl SettingsView {
             self.editing.as_ref().map(|edit| edit.row.clone()),
             self.state.dirty_rows_ref().len(),
             self.state.validation_errors_ref().len(),
+            self.state.query().to_owned(),
         );
         if shape != self.rows_shape {
             self.rows_shape = shape;
