@@ -65,6 +65,9 @@ jobs:
       - name: cargo check (Wayland host)
         run: cargo check --locked --lib --bins
 
+      - name: cargo check (nova-d3d11-wgpu, empty on Linux)
+        run: cargo check --locked -p nova-d3d11-wgpu --all-targets
+
       - name: clippy (Wayland host)
         run: cargo clippy --locked --lib --bins -- -D warnings
 
@@ -166,3 +169,13 @@ jobs:
       - name: cargo test
         shell: pwsh
         run: cargo test --locked
+
+      # The crate is already a workspace member via `crates/*`; this explicit
+      # step makes the D3D11->wgpu bridge build and its GPU-pixel/fence tests
+      # visible in CI instead of relying on the workspace-wide `cargo test`.
+      - name: nova-d3d11-wgpu (D3D11 -> wgpu bridge)
+        shell: pwsh
+        run: |
+          cargo test --locked -p nova-d3d11-wgpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p nova-d3d11-wgpu --all-targets -- -D warnings

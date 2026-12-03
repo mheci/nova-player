@@ -4325,6 +4325,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-d3d11-wgpu"
+version = "0.1.0"
+dependencies = [
+ "pollster 1.0.3",
+ "wgpu",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "nova-e2e"
 version = "0.1.0"
 dependencies = [
