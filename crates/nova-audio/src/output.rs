@@ -209,12 +209,16 @@ impl AudioOutput {
         }
     }
 
-    /// Resume an already started stream. A stream that never started is a
-    /// no-op: `Feeder` will still prefill and call `start()` first.
+    /// Resume an already started stream, but only once its ring holds the
+    /// prefill target. A stream that never started (or was cleared by a seek)
+    /// is a no-op: `Feeder` prefills and calls `start()` first.
     pub fn resume(&mut self) -> Result<(), AudioError> {
         match self {
             AudioOutput::Device(device) => {
-                if device.started {
+                let prefill = device
+                    .buffer_policy
+                    .prefill_samples(device.sample_rate, device.channels as usize);
+                if device.started && device.ring.available() >= prefill {
                     device.play()?;
                 }
                 Ok(())

@@ -131,6 +131,10 @@ fn main() {
         stats.media_queue_full
     );
     println!(
+        "audio: underruns {}  overruns {}  resyncs {}",
+        stats.audio_underruns, stats.audio_overruns, stats.audio_resyncs
+    );
+    println!(
         "decode+render: p50 {}us  p99 {}us  samples {}",
         timing.p50_us, timing.p99_us, timing.samples
     );

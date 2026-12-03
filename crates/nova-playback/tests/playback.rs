@@ -109,7 +109,10 @@ fn seek_is_async_and_stale_completion_is_ignored() {
     assert!(!events.contains(&PlaybackEvent::SeekCompleted));
     assert_eq!(core.state(), PlaybackState::Seeking);
     let before_completion = core.media_time();
-    assert!(approx(before_completion, 0.3, 0.15));
+    assert!(
+        approx(before_completion, 0.3, 0.15),
+        "media {before_completion} after a 300 ms run"
+    );
     assert!(core.ring_available() > 0, "pre-seek audio is still queued");
 
     // A stale worker completion changes nothing, including the queued audio.
@@ -320,7 +323,9 @@ fn short_and_exact_eof_sources_end_without_hanging() {
 fn seek_during_pause_resets_epoch_and_resume_advances() {
     let mut core = core();
     core.run_for(Duration::from_millis(200)).unwrap();
-    assert!(core.clock().played_samples() > 0);
+    // Headless has no device sample counter; the wall-anchored media clock is
+    // the progress signal. The audio epoch is still reset by the seek below.
+    assert!(core.media_time() > 0.1);
     core.command(PlaybackCommand::Pause);
     let old_generation = core.seek_generation();
 
