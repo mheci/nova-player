@@ -1,0 +1,21 @@
+[package]
+name = "nova-audio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Pure-Rust audio output spike for Nova: bounded ring buffer, device output, downmix, resampling, volume/mute, headless path"
+license = "MIT"
+
+[dependencies]
+cpal = "0.18"
+rubato = "5.1"
+
+[dev-dependencies]
+
+[[bin]]
+name = "audio_probe"
+path = "src/bin/audio_probe.rs"
+
+[lib]
+name = "nova_audio"
+path = "src/lib.rs"

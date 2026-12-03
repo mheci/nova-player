@@ -1,0 +1,18 @@
+[package]
+name = "nova-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Pure-Rust playback engine core for Nova: clock, presentation scheduling, bounded frame queue, transport state machine, codec traits"
+license = "MIT"
+
+[lib]
+name = "nova_engine"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

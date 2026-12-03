@@ -1,14 +1,14 @@
 Nova Player is licensed under the MIT license (see LICENSE).
 
-The portable EXE does not bundle FFmpeg, mpv or yt-dlp. The Windows Setup
+The portable EXE does not bundle FFmpeg, yt-dlp or rqbit. The Windows Setup
 can install separate third-party tools under tools\:
 
 - FFmpeg / ffprobe from Gyan Doshi's release-full build (GPL-3.0-or-later).
-- mpv from shinchiro/mpv-winbuild-cmake (GPL-2.0-or-later, with bundled
-  dependencies keeping their own licenses).
 - yt-dlp (Unlicense). The official Windows executable is PyInstaller-based and
   includes components under additional licenses listed in its third-party
   license file.
+- rqbit (Apache-2.0). Its statically linked Rust dependencies keep their own
+  licenses.
 
 When bundled tools are installed, their exact versions, archive URLs, SHA256
 hashes, license texts and upstream source URLs are under licenses\. See

@@ -22,11 +22,7 @@ use crate::library_ui::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
 const ICON_CHECK: &str = "\u{e73e}";
@@ -44,6 +40,7 @@ pub enum LibraryEvent {
     Match(Vec<PathBuf>),
     Reveal(PathBuf),
     Remove(Vec<PathBuf>),
+    ManageSources,
     Close,
 }
 
@@ -387,6 +384,11 @@ impl LibraryView {
         self.events.push(LibraryEvent::CancelScan);
     }
 
+    /// Queue a host request to open the library source manager.
+    pub fn open_sources(&mut self) {
+        self.events.push(LibraryEvent::ManageSources);
+    }
+
     pub fn handle_key(&mut self, keystroke: &Keystroke) -> bool {
         let key = keystroke.key.as_str();
         let ctrl = keystroke.modifiers.control;
@@ -568,7 +570,7 @@ impl Render for LibraryView {
         div()
             .size_full()
             .flex()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.sidebar(cx))
@@ -630,19 +632,45 @@ impl LibraryView {
                     .child(section_label("Library"))
                     .child(
                         div()
-                            .id("library-close")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded_md()
-                            .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
-                            .child("Close")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.events.push(LibraryEvent::Close);
-                                cx.notify();
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("library-sources-open")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded_md()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT))
+                                    })
+                                    .child("Sources")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.open_sources();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("library-close")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded_md()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT))
+                                    })
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.events.push(LibraryEvent::Close);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         for (nav, count) in counts {
@@ -659,19 +687,19 @@ impl LibraryView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xbdbdbd) })
+                    .text_color(if selected { rgb(TEXT) } else { rgb(TEXT_DIM) })
                     .bg(if selected {
-                        rgb(0x2e2e2e)
+                        rgb(SURFACE_HOVER)
                     } else {
                         rgb(SURFACE)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x262626)).text_color(rgb(TEXT)))
+                    .hover(|style| style.bg(rgb(SURFACE_ALT)).text_color(rgb(TEXT)))
                     .child(div().flex_1().child(nav.label()))
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(count.to_string()),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -687,7 +715,7 @@ impl LibraryView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("No sources added"),
             );
         } else {
@@ -703,9 +731,9 @@ impl LibraryView {
                         .flex()
                         .items_center()
                         .text_size(px(11.5))
-                        .text_color(rgb(0xd4d4d4))
+                        .text_color(rgb(TEXT))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x262626)))
+                        .hover(|style| style.bg(rgb(SURFACE_ALT)))
                         .child(
                             div()
                                 .flex_1()
@@ -731,9 +759,15 @@ impl LibraryView {
             .justify_center()
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0x181818))
+            .text_color(rgb(ON_ACCENT))
             .bg(rgb(ACCENT))
-            .child(if self.loading { "Cancel scan" } else { "Scan" });
+            .child(if self.loading {
+                "Cancel scan"
+            } else if self.sources.is_empty() {
+                "Add folder"
+            } else {
+                "Scan"
+            });
         if self.loading {
             panel.child(scan.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.cancel_scan();
@@ -745,7 +779,14 @@ impl LibraryView {
                 cx.notify();
             })))
         } else {
-            panel.child(scan.bg(rgb(0x363636)).text_color(rgb(MUTED)))
+            panel.child(
+                scan.cursor_pointer()
+                    .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_sources();
+                        cx.notify();
+                    })),
+            )
         }
     }
 
@@ -765,7 +806,7 @@ impl LibraryView {
             .m(px(12.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if self.searching {
                 rgb(ACCENT)
@@ -784,7 +825,7 @@ impl LibraryView {
                 div()
                     .font_family(ICON_FONT)
                     .text_size(px(13.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(ICON_SEARCH),
             )
             .child(
@@ -794,7 +835,7 @@ impl LibraryView {
                     .whitespace_nowrap()
                     .text_size(px(12.0))
                     .text_color(if text.is_empty() {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     } else {
                         rgb(TEXT)
                     })
@@ -805,7 +846,7 @@ impl LibraryView {
                 div()
                     .id("library-search-clear")
                     .text_size(px(15.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .cursor_pointer()
                     .child("x")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -827,7 +868,7 @@ impl LibraryView {
             .items_center()
             .gap(px(6.0))
             .text_size(px(11.0))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(TEXT_DIM))
             .child(
                 div()
                     .id("library-breadcrumb-root")
@@ -846,7 +887,7 @@ impl LibraryView {
         bar.child(div().flex_1()).child(
             div()
                 .text_size(px(10.0))
-                .text_color(rgb(0x6f6f6f))
+                .text_color(rgb(MUTED))
                 .child(format!("{} items", self.ui.visible_rows().len())),
         )
     }
@@ -877,7 +918,7 @@ impl LibraryView {
 
     fn empty_panel(&self, cx: &Context<Self>) -> gpui::Div {
         let body = if self.sources.is_empty() {
-            "The host has not added any library sources."
+            "Add a folder to your library to start browsing."
         } else {
             "Choose Scan to index your library folders."
         };
@@ -893,19 +934,25 @@ impl LibraryView {
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .child(if self.sources.is_empty() {
-                "No library folders configured"
+                "Add folder"
             } else {
                 "Scan library"
             });
         let panel = status_panel("No media yet", body, false).child(if self.sources.is_empty() {
             button
-                .bg(rgb(0x363636))
-                .text_color(rgb(MUTED))
+                .bg(rgb(ACCENT))
+                .text_color(rgb(ON_ACCENT))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_sources();
+                    cx.notify();
+                }))
                 .into_any_element()
         } else {
             button
                 .bg(rgb(ACCENT))
-                .text_color(rgb(0x181818))
+                .text_color(rgb(ON_ACCENT))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.scan_all();
@@ -966,14 +1013,14 @@ impl LibraryView {
         let border = if selected {
             rgb(ACCENT)
         } else if current {
-            rgb(0x5a5a5a)
+            rgb(MUTED)
         } else {
             rgb(BORDER)
         };
         let background = if selected {
-            rgb(0x2e2e2e)
+            rgb(SURFACE_HOVER)
         } else {
-            rgb(0x262626)
+            rgb(SURFACE_ALT)
         };
         let poster = self.poster_for_row(row).cloned();
         let title = row.label.clone();
@@ -991,7 +1038,7 @@ impl LibraryView {
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(0x6f6f6f)))
+            .hover(|style| style.border_color(rgb(MUTED)))
             .child(if let Some(path) = poster {
                 img(path)
                     .w_full()
@@ -1005,8 +1052,8 @@ impl LibraryView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(0x2a2a2a))
-                    .text_color(rgb(0x6f6f6f))
+                    .bg(rgb(SURFACE_ALT))
+                    .text_color(rgb(MUTED))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.chars().next().unwrap_or('?').to_string())
                     .into_any_element()
@@ -1034,7 +1081,7 @@ impl LibraryView {
                             .items_center()
                             .justify_between()
                             .text_size(px(9.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(if watched {
                                 "Watched".to_owned()
                             } else {
@@ -1083,9 +1130,9 @@ impl LibraryView {
         let selected = self.ui.selected_keys().contains(&row.key);
         let current = self.ui.cursor() == Some(index);
         let background = if selected {
-            rgb(0x2e2e2e)
+            rgb(SURFACE_HOVER)
         } else if current {
-            rgb(0x262626)
+            rgb(SURFACE_ALT)
         } else {
             rgb(SURFACE)
         };
@@ -1104,7 +1151,7 @@ impl LibraryView {
             .items_center()
             .gap(px(10.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x2a2a2a)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)))
             .child(if let Some(path) = poster {
                 img(path)
                     .w(px(28.0))
@@ -1116,11 +1163,11 @@ impl LibraryView {
                     .w(px(28.0))
                     .h(px(40.0))
                     .rounded_sm()
-                    .bg(rgb(0x333333))
+                    .bg(rgb(BORDER))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(if row.watched { ICON_CHECK } else { "" })
                     .into_any_element()
             })
@@ -1143,7 +1190,7 @@ impl LibraryView {
                     .child(
                         div()
                             .text_size(px(9.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -1157,7 +1204,7 @@ impl LibraryView {
             .child(
                 div()
                     .text_size(px(9.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format!("{} file(s)", row.file_count)),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1199,7 +1246,7 @@ impl LibraryView {
                     div()
                         .py(px(24.0))
                         .text_size(px(12.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child("Select an item to see details."),
                 );
             }
@@ -1208,7 +1255,7 @@ impl LibraryView {
                     div()
                         .py(px(24.0))
                         .text_size(px(12.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child("Loading details..."),
                 );
             }
@@ -1217,7 +1264,7 @@ impl LibraryView {
                     div()
                         .py(px(24.0))
                         .text_size(px(12.0))
-                        .text_color(rgb(0xff9aa2))
+                        .text_color(rgb(DANGER))
                         .child(reason),
                 );
             }
@@ -1241,7 +1288,7 @@ impl LibraryView {
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!(
                                 "{}{}{}",
                                 detail.year.map(|year| year.to_string()).unwrap_or_default(),
@@ -1253,7 +1300,7 @@ impl LibraryView {
                             )),
                     )
                     .child(
-                        div().text_size(px(11.5)).text_color(rgb(0xd4d4d4)).child(
+                        div().text_size(px(11.5)).text_color(rgb(TEXT)).child(
                             detail
                                 .overview
                                 .clone()
@@ -1261,7 +1308,7 @@ impl LibraryView {
                         ),
                     )
                     .child(section_label("Genres"))
-                    .child(div().text_size(px(11.5)).text_color(rgb(0xd4d4d4)).child(
+                    .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(
                         if detail.genres.is_empty() {
                             "Not classified".to_owned()
                         } else {
@@ -1269,7 +1316,7 @@ impl LibraryView {
                         },
                     ))
                     .child(section_label("Artwork"))
-                    .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(
+                    .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
                         if let Some(hint) = detail.artwork.first() {
                             format!("{}: {}", artwork_role_label(hint.role), hint.path.display())
                         } else {
@@ -1289,7 +1336,7 @@ impl LibraryView {
             .right(px(12.0))
             .w(px(232.0))
             .p(px(5.0))
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_lg()
@@ -1303,7 +1350,7 @@ impl LibraryView {
                     .py(px(5.0))
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("LIBRARY ACTIONS"),
             );
         for action in self.ui.context_actions() {
@@ -1324,12 +1371,12 @@ impl LibraryView {
                 .justify_between()
                 .gap(px(8.0))
                 .text_size(px(11.5))
-                .text_color(if enabled { rgb(TEXT) } else { rgb(0x6f6f6f) })
+                .text_color(if enabled { rgb(TEXT) } else { rgb(MUTED) })
                 .child(action_label(kind));
             if enabled {
                 item = item
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x303030)))
+                    .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.activate_action(kind);
                         cx.notify();
@@ -1339,7 +1386,7 @@ impl LibraryView {
                     div()
                         .max_w(px(110.0))
                         .text_size(px(8.5))
-                        .text_color(rgb(0x6f6f6f))
+                        .text_color(rgb(MUTED))
                         .child(reason),
                 );
             }
@@ -1359,7 +1406,7 @@ impl LibraryView {
             .items_center()
             .gap(px(16.0))
             .text_size(px(9.5))
-            .text_color(rgb(0x6f6f6f))
+            .text_color(rgb(MUTED))
             .child("Ctrl+F  Search")
             .child("Arrows  Navigate")
             .child("Enter  Open / play")
@@ -1395,7 +1442,7 @@ fn section_label(text: &'static str) -> gpui::Div {
         .mb(px(4.0))
         .text_size(px(9.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x6f6f6f))
+        .text_color(rgb(MUTED))
         .child(text.to_ascii_uppercase())
 }
 
@@ -1413,14 +1460,14 @@ fn status_panel(title: &'static str, body: impl Into<String>, error: bool) -> gp
             div()
                 .text_size(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if error { rgb(0xff9aa2) } else { rgb(TEXT) })
+                .text_color(if error { rgb(DANGER) } else { rgb(TEXT) })
                 .child(title),
         )
         .child(
             div()
                 .max_w(px(420.0))
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(body.into()),
         )
 }
@@ -1561,6 +1608,14 @@ mod tests {
                 LibraryEvent::Remove(vec![path]),
             ]
         );
+        assert!(view.events().is_empty());
+    }
+
+    #[test]
+    fn open_sources_pushes_manage_sources_event() {
+        let mut view = LibraryView::new(Vec::new());
+        view.open_sources();
+        assert_eq!(view.events(), vec![LibraryEvent::ManageSources]);
         assert!(view.events().is_empty());
     }
 

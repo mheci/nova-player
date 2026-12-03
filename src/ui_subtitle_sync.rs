@@ -18,13 +18,7 @@ use crate::subtitle_sync::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const PANEL: u32 = 0x262626;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const DANGER: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const PAGE_SIZE: usize = 12;
 const MAX_VISIBLE_WARNINGS: usize = 3;
@@ -547,7 +541,7 @@ impl Render for SubtitleSyncView {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child(format!("{} cues", self.editor.len())),
                             ),
                     )
@@ -570,7 +564,7 @@ impl Render for SubtitleSyncView {
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Shift"),
                     )
                     .children(SHIFT_STEPS.iter().map(|delta| {
@@ -587,7 +581,7 @@ impl Render for SubtitleSyncView {
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Scale"),
                     )
                     .child(self.scale_field(cx))
@@ -609,7 +603,7 @@ impl Render for SubtitleSyncView {
                     div()
                         .px(px(16.0))
                         .py(px(6.0))
-                        .bg(rgb(0x2a2024))
+                        .bg(rgb(SURFACE_ALT))
                         .border_b_1()
                         .border_color(rgb(BORDER))
                         .text_size(px(10.5))
@@ -654,7 +648,7 @@ impl Render for SubtitleSyncView {
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(12.0))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(TEXT_DIM))
                                 .child("No subtitle cues loaded"),
                         )
                     }),
@@ -667,9 +661,9 @@ impl Render for SubtitleSyncView {
                     .border_color(rgb(BORDER))
                     .text_size(px(10.5))
                     .text_color(if self.is_dirty() {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     } else {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     })
                     .child(diff),
             )
@@ -739,12 +733,16 @@ impl SubtitleSyncView {
             .items_center()
             .gap(px(8.0))
             .bg(if selected || current {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
-                rgb(PANEL)
+                rgb(SURFACE_ALT)
             })
             .border_l_2()
-            .border_color(if current { rgb(ACCENT) } else { rgb(PANEL) })
+            .border_color(if current {
+                rgb(ACCENT)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select(index);
                 cx.notify();
@@ -753,11 +751,16 @@ impl SubtitleSyncView {
                 div()
                     .w(px(22.0))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format!("{}", index + 1)),
             )
             .child(self.time_cell(index, TimeField::Start, cx))
-            .child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child("→"))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT_DIM))
+                    .child("→"),
+            )
             .child(self.time_cell(index, TimeField::End, cx))
             .child(
                 div()
@@ -765,7 +768,7 @@ impl SubtitleSyncView {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .text_size(px(11.5))
-                    .text_color(if current { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .text_color(rgb(TEXT))
                     .child(label),
             )
             .into_any_element()
@@ -794,7 +797,11 @@ impl SubtitleSyncView {
             .h(px(24.0))
             .px(px(4.0))
             .rounded_sm()
-            .bg(if editing { rgb(0x343434) } else { rgb(SURFACE) })
+            .bg(if editing {
+                rgb(SURFACE_HOVER)
+            } else {
+                rgb(SURFACE)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -815,7 +822,11 @@ impl SubtitleSyncView {
             .h(px(24.0))
             .px(px(6.0))
             .rounded_sm()
-            .bg(if editing { rgb(0x343434) } else { rgb(PANEL) })
+            .bg(if editing {
+                rgb(SURFACE_HOVER)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
@@ -841,14 +852,14 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(rgb(0x2a2a2a))
+        .bg(rgb(SURFACE_ALT))
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(rgb(0xd4d4d4))
+        .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this, cx);

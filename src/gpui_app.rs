@@ -105,11 +105,7 @@ use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
 use crate::win32_tray::{self, TrayEvent, TrayIcon};
 use crate::window_state::{DisplayState, Rect, WindowState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 
 const ICON_PLAY: &str = "\u{e768}";
@@ -169,6 +165,7 @@ enum LibraryHostAction {
     SetWatched(Vec<PathBuf>, bool),
     Reveal(PathBuf),
     Hide(Vec<PathBuf>),
+    ManageSources,
     Close,
     Unavailable(&'static str),
 }
@@ -188,6 +185,7 @@ fn library_event_action(event: LibraryEvent, watched: bool) -> LibraryHostAction
         }
         LibraryEvent::Reveal(path) => LibraryHostAction::Reveal(path),
         LibraryEvent::Remove(paths) => LibraryHostAction::Hide(paths),
+        LibraryEvent::ManageSources => LibraryHostAction::ManageSources,
         LibraryEvent::Close => LibraryHostAction::Close,
     }
 }
@@ -3901,6 +3899,12 @@ impl GpuiPlayer {
                 self.library.update(cx, |view, _| view.remove_paths(&paths));
                 self.notice = Some("Hidden from the library view; files were not deleted.".into());
             }
+            LibraryHostAction::ManageSources => {
+                self.show_sources = true;
+                self.show_queue = false;
+                self.show_library = true;
+                self.close_menus();
+            }
             LibraryHostAction::Close => {
                 self.show_library = false;
                 self.show_queue = false;
@@ -4362,11 +4366,16 @@ impl GpuiPlayer {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(heading),
                 )
-                .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(body))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_DIM))
+                        .child(body),
+                )
                 .child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child("Enter  resume  ·  Esc  start over"),
                 )
                 .child(
@@ -4380,9 +4389,9 @@ impl GpuiPlayer {
                                 .px(px(14.0))
                                 .py(px(7.0))
                                 .rounded_md()
-                                .bg(rgb(0x2a2a2a))
+                                .bg(rgb(SURFACE_ALT))
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x343434)))
+                                .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                                 .child(decline)
                                 .on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.start_over(cx)),
@@ -4395,10 +4404,10 @@ impl GpuiPlayer {
                                 .py(px(7.0))
                                 .rounded_md()
                                 .bg(rgb(ACCENT))
-                                .text_color(rgb(0x141414))
+                                .text_color(rgb(ON_ACCENT))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .hover(|style| style.opacity(0.9))
+                                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
                                 .child(accept)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.resume_from_saved(cx)
@@ -5354,7 +5363,7 @@ impl GpuiPlayer {
                     .max_w(px(540.0))
                     .overflow_hidden()
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(self.title.to_string()),
             )
             .when(self.playlist.len() > 1, |this| {
@@ -5364,11 +5373,11 @@ impl GpuiPlayer {
                         .px(px(8.0))
                         .h(px(20.0))
                         .rounded_full()
-                        .bg(rgb(0x2a2a2a))
+                        .bg(rgb(SURFACE_ALT))
                         .flex()
                         .items_center()
                         .text_size(px(10.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(format!(
                             "{} / {}",
                             self.playlist_index + 1,
@@ -5396,10 +5405,14 @@ impl GpuiPlayer {
                     .flex()
                     .items_center()
                     .text_size(px(12.5))
-                    .text_color(if open { rgb(TEXT) } else { rgb(0xd4d4d4) })
-                    .bg(if open { rgb(0x2c2c2c) } else { rgb(SURFACE) })
+                    .text_color(rgb(TEXT))
+                    .bg(if open {
+                        rgb(SURFACE_HOVER)
+                    } else {
+                        rgb(SURFACE)
+                    })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x262626)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(SURFACE_ALT)).text_color(rgb(TEXT)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open_menu = if this.open_menu == Some(menu) {
@@ -5431,7 +5444,7 @@ impl GpuiPlayer {
             .left(px(0.0))
             .w(px(252.0))
             .py(px(6.0))
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_lg()
@@ -6014,13 +6027,13 @@ impl GpuiPlayer {
             .text_size(px(12.5))
             .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x303030)))
+            .hover(|s| s.bg(rgb(SURFACE_HOVER)))
             .child(
                 div()
                     .w(px(16.0))
                     .font_family(ICON_FONT)
                     .text_size(px(13.0))
-                    .text_color(rgb(0xababab))
+                    .text_color(rgb(TEXT_DIM))
                     .child(icon),
             )
             .child(div().flex_1().child(label))
@@ -6028,7 +6041,7 @@ impl GpuiPlayer {
                 this.child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(0x6f6f6f))
+                        .text_color(rgb(MUTED))
                         .child(shortcut),
                 )
             })
@@ -6082,7 +6095,7 @@ impl GpuiPlayer {
                         .max_h(px(320.0))
                         .overflow_y_scroll()
                         .py(px(6.0))
-                        .bg(rgb(0x262626))
+                        .bg(rgb(SURFACE_ALT))
                         .border_1()
                         .border_color(rgb(BORDER))
                         .rounded_lg()
@@ -6294,13 +6307,7 @@ impl GpuiPlayer {
                     .cursor_move()
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::start_window_drag))
-                    .child(
-                        div()
-                            .w(px(32.0))
-                            .h(px(3.0))
-                            .rounded_full()
-                            .bg(rgb(0x4a4a4a)),
-                    ),
+                    .child(div().w(px(32.0)).h(px(3.0)).rounded_full().bg(rgb(MUTED))),
             )
             .child(
                 div()
@@ -6311,7 +6318,7 @@ impl GpuiPlayer {
                         div()
                             .w(px(46.0))
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(fmt_time(shown_position)),
                     )
                     .child(
@@ -6332,7 +6339,7 @@ impl GpuiPlayer {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgb(0x3a3a3a))
+                                    .bg(rgb(SURFACE_HOVER))
                                     .child(
                                         div()
                                             .absolute()
@@ -6349,7 +6356,7 @@ impl GpuiPlayer {
                         div()
                             .w(px(46.0))
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(fmt_time(duration)),
                     ),
             )
@@ -6408,7 +6415,7 @@ impl GpuiPlayer {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgb(0x3a3a3a))
+                                    .bg(rgb(SURFACE_HOVER))
                                     .child(
                                         div()
                                             .absolute()
@@ -6418,9 +6425,9 @@ impl GpuiPlayer {
                                             .w(relative(volume))
                                             .rounded_full()
                                             .bg(if self.settings.muted {
-                                                rgb(0x6f6f6f)
+                                                rgb(MUTED)
                                             } else {
-                                                rgb(0xd4d4d4)
+                                                rgb(TEXT)
                                             }),
                                     ),
                             ),
@@ -6462,15 +6469,15 @@ impl GpuiPlayer {
             .id("play")
             .size(px(38.0))
             .rounded_full()
-            .bg(rgb(0xfafafa))
-            .text_color(rgb(0x161616))
+            .bg(rgb(TEXT))
+            .text_color(rgb(BG))
             .flex()
             .items_center()
             .justify_center()
             .font_family(ICON_FONT)
             .text_size(px(15.0))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0xffffff)))
+            .hover(|s| s.bg(rgb(TEXT)))
             .child(if self.paused { ICON_PLAY } else { ICON_PAUSE })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx)))
     }
@@ -6491,9 +6498,9 @@ impl GpuiPlayer {
             .justify_center()
             .font_family(ICON_FONT)
             .text_size(px(14.0))
-            .text_color(rgb(0xd4d4d4))
+            .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2c2c2c)).text_color(rgb(0xffffff)))
+            .hover(|s| s.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
             .child(icon)
             .on_click(on_click)
     }
@@ -6505,14 +6512,14 @@ impl GpuiPlayer {
             .min_w(px(46.0))
             .px(px(8.0))
             .rounded_full()
-            .bg(rgb(0x2a2a2a))
+            .bg(rgb(SURFACE_ALT))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.5))
-            .text_color(rgb(0xd4d4d4))
+            .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+            .hover(|s| s.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
             .child(fmt_speed(self.settings.speed))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_speed(cx)))
     }
@@ -6555,7 +6562,7 @@ impl GpuiPlayer {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child("Playback, library and watch history"),
                             ),
                     )
@@ -6801,7 +6808,7 @@ impl GpuiPlayer {
                     .justify_center()
                     .text_size(px(30.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0x141414))
+                    .text_color(rgb(ON_ACCENT))
                     .child("N"),
             )
             .child(
@@ -6813,7 +6820,7 @@ impl GpuiPlayer {
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Open a file, playlist, or magnet link to begin"),
             )
             .child(
@@ -6822,7 +6829,7 @@ impl GpuiPlayer {
                     .flex()
                     .gap(px(18.0))
                     .text_size(px(10.5))
-                    .text_color(rgb(0x6f6f6f))
+                    .text_color(rgb(MUTED))
                     .child("O  Open")
                     .child("T  Torrent")
                     .child("Ctrl+S  Settings"),
@@ -6834,15 +6841,20 @@ impl GpuiPlayer {
                     .px(px(14.0))
                     .py(px(7.0))
                     .rounded_md()
-                    .bg(rgb(0x2a2a2a))
+                    .bg(rgb(SURFACE_ALT))
                     .text_size(px(11.5))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x343434)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
                     .child("Browse library")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if !this.settings.library_enabled {
                             this.notice = Some("Library is disabled in settings.".into());
+                        } else if this.library_sources.visible().is_empty() {
+                            this.show_sources = true;
+                            this.show_queue = false;
+                            this.show_library = true;
+                            this.close_menus();
                         } else {
                             this.show_library = true;
                             this.show_queue = false;
@@ -6881,7 +6893,7 @@ impl GpuiPlayer {
                         div()
                             .font_family(ICON_FONT)
                             .text_size(px(16.0))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_TEXT))
                             .child(ICON_DOWNLOAD),
                     )
                     .child(div().text_size(px(12.5)).child(status)),
@@ -7098,17 +7110,12 @@ fn help_row(keys: &'static str, action: &'static str) -> gpui::Div {
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(rgb(0x2a2a2a))
+        .border_color(rgb(SURFACE_ALT))
+        .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(keys))
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(rgb(0xd4d4d4))
-                .child(keys),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(action),
         )
 }
@@ -7120,11 +7127,11 @@ fn info_row(label: &'static str, value: impl Into<gpui::SharedString>) -> gpui::
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(rgb(0x2a2a2a))
+        .border_color(rgb(SURFACE_ALT))
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(label),
         )
         .child(
@@ -7468,7 +7475,7 @@ impl Render for GpuiPlayer {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_size(px(13.0 * ui_scale))
             .font_family("Geist")
@@ -7541,7 +7548,7 @@ impl Render for GpuiPlayer {
                                         .py(px(4.0))
                                         .rounded_md()
                                         .bg(rgba(0x000000d8))
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(rgb(TEXT))
                                         .text_size(px(19.0))
                                         .child(text),
                                 ),
@@ -8062,6 +8069,10 @@ mod library_host_tests {
         assert_eq!(
             library_event_action(LibraryEvent::Match(vec![]), false),
             LibraryHostAction::Unavailable("metadata matching is not connected")
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::ManageSources, false),
+            LibraryHostAction::ManageSources
         );
         assert_eq!(
             library_event_action(LibraryEvent::Close, false),

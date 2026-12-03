@@ -17,11 +17,7 @@ use crate::tool_updates::{ToolUpdate, ToolUpdateStatus};
 use crate::update_check::UpdatePlan;
 use crate::update_notification::{sanitize_release_notes, UpdateState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
+use crate::palette::*;
 const FONT: &str = "Geist";
 
 /// Bound on the release-notes preview shown in the dialog.
@@ -493,14 +489,14 @@ impl Render for AboutView {
                             div()
                                 .w(px(96.0))
                                 .text_size(px(11.5))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(TEXT_DIM))
                                 .child((*label).to_owned()),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .text_size(px(10.5))
-                                .text_color(rgb(0xd4d4d4))
+                                .text_color(rgb(TEXT))
                                 .child(url.clone()),
                         )
                         .child(self.control_button(control, index, focus, cx)),
@@ -523,7 +519,7 @@ impl Render for AboutView {
             body = body.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .child(self.state.release_notes_preview().to_owned()),
             );
         }
@@ -556,7 +552,7 @@ impl Render for AboutView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!(
                                 "{} files, {} bytes (redacted preview)",
                                 preview.entries.len(),
@@ -566,7 +562,7 @@ impl Render for AboutView {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(rgb(0xd4d4d4))
+                            .text_color(rgb(TEXT))
                             .child(truncate(&preview.text, DIAG_PREVIEW_CHARS)),
                     );
             }
@@ -574,7 +570,7 @@ impl Render for AboutView {
                 body = body.child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child("No diagnostics preview supplied."),
                 );
             }
@@ -633,7 +629,7 @@ impl Render for AboutView {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Tab to navigate · Enter to activate · Esc to close"),
             );
 
@@ -663,9 +659,9 @@ fn action_button(
         .px(px(9.0))
         .rounded_md()
         .bg(if focused {
-            rgb(0x2e2e2e)
+            rgb(SURFACE_HOVER)
         } else {
-            rgb(0x2a2a2a)
+            rgb(SURFACE_ALT)
         })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -673,13 +669,9 @@ fn action_button(
         .items_center()
         .justify_center()
         .text_size(px(10.5))
-        .text_color(if focused {
-            rgb(0xffffff)
-        } else {
-            rgb(0xd4d4d4)
-        })
+        .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this);
@@ -694,7 +686,7 @@ fn section(label: &'static str) -> gpui::AnyElement {
         .pb(px(4.0))
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(ACCENT_TEXT))
         .child(label)
         .into_any_element()
 }
@@ -705,8 +697,8 @@ fn row(label: &'static str, value: String) -> gpui::AnyElement {
         .gap(px(8.0))
         .py(px(2.0))
         .text_size(px(11.5))
-        .child(div().w(px(96.0)).text_color(rgb(MUTED)).child(label))
-        .child(div().flex_1().text_color(rgb(0xd4d4d4)).child(value))
+        .child(div().w(px(96.0)).text_color(rgb(TEXT_DIM)).child(label))
+        .child(div().flex_1().text_color(rgb(TEXT)).child(value))
         .into_any_element()
 }
 

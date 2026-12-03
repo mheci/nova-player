@@ -5,7 +5,7 @@
 A native video/audio player for Windows 11 and Wayland/X11 desktops, written in
 Rust. Windows uses a Win32/Mica GPUI host; Linux uses GPUI's Wayland backend with
 fractional scaling, viewporter, xdg-decoration, xdg-activation and MPRIS. Both
-front ends share the native FFmpeg engine and the optional **mpv** backend.
+front ends share the native FFmpeg engine.
 
 Highlights:
 
@@ -37,7 +37,7 @@ Stable builds ship as:
 
 The binaries are unsigned, so Windows SmartScreen may warn about an unknown
 publisher. The portable EXE needs FFmpeg and ffprobe on `PATH`; the Setup can
-bundle FFmpeg, mpv, yt-dlp and rqbit under `tools\`. The Linux packages need
+bundle FFmpeg, yt-dlp and rqbit under `tools\`. The Linux packages need
 FFmpeg/ffprobe on `PATH`; see `packaging/linux/README-linux.txt`.
 
 ## Build from source
@@ -49,7 +49,7 @@ Requirements:
 - Windows 10/11 x64
 - Rust 1.95+ and Cargo
 - FFmpeg and ffprobe on `PATH` for the native backend and smoke tests
-- optional: mpv, yt-dlp, rqbit
+- optional: yt-dlp, rqbit
 
 ```powershell
 cargo build --locked --release
@@ -81,7 +81,7 @@ Requirements:
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libxcb-xkb-dev libssl-dev`
-- FFmpeg and ffprobe on `PATH`; optional rqbit, yt-dlp, mpv
+- FFmpeg and ffprobe on `PATH`; optional rqbit, yt-dlp
 
 ```bash
 cargo build --locked --release --bin nova-player
@@ -123,7 +123,7 @@ The flake exposes `packages.default`, `devShells.default` and
 }
 ```
 
-The Nix package wraps `ffmpeg`, `mpv`, `yt-dlp` and `xdg-utils` on `PATH`.
+The Nix package wraps `ffmpeg`, `yt-dlp` and `xdg-utils` on `PATH`.
 Set `NOVA_RQBIT` for magnet streaming if rqbit is installed separately.
 
 ## Test
@@ -141,8 +141,8 @@ Linux:
 NOVA_MUTE=1 cargo test --locked --lib
 ```
 
-Headless runs must set `NOVA_MUTE=1`. Tests that need FFmpeg, mpv, yt-dlp or
-rqbit skip when those tools are unavailable.
+Headless runs must set `NOVA_MUTE=1`. Tests that need FFmpeg, yt-dlp or rqbit
+skip when those tools are unavailable.
 
 All file and folder selectors use the system picker: the native Windows common
 item dialog on Windows and the XDG desktop portal on Wayland/X11. The views only
@@ -209,7 +209,7 @@ Windows and Linux CI run the full Rust checks.
 ## Layout
 
 - `src\` - playback engines, library, UI and platform integration
-- `tests\` - headless playback, mpv, yt-dlp and smoke tests
+- `tests\` - headless playback, yt-dlp and smoke tests
 - `installer\` - Inno Setup script
 - `packaging\linux\` - desktop file, icon, Linux notes and package scripts
 - `flake.nix` - Nix package, dev shell and NixOS module

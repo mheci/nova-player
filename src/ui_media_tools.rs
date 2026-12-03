@@ -25,11 +25,7 @@ use crate::video_adjust::{
     AdjustCommand, Aspect, CropPreset, Rotation, VideoAdjustments, ZOOM_MAX, ZOOM_MIN,
 };
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
+use crate::palette::*;
 
 const TRASH_DIR: &str = ".nova-trash";
 const ZOOM_STEP: f32 = 0.25;
@@ -743,20 +739,26 @@ fn tool_button(
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if active { rgb(0x141414) } else { rgb(0xd4d4d4) })
+        .text_color(if active { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .bg(if active {
             rgb(ACCENT)
         } else if enabled {
-            rgb(0x333333)
+            rgb(BORDER)
         } else {
-            rgb(0x242424)
+            rgb(SURFACE_ALT)
         });
     if enabled {
-        button = button
-            .cursor_pointer()
-            .hover(|style| style.bg(if active { rgb(ACCENT) } else { rgb(0x363636) }));
+        button = button.cursor_pointer().hover(|style| {
+            style
+                .bg(if active {
+                    rgb(ACCENT_HOVER)
+                } else {
+                    rgb(SURFACE_HOVER)
+                })
+                .text_color(if active { rgb(ON_ACCENT) } else { rgb(TEXT) })
+        });
     } else {
-        button = button.text_color(rgb(MUTED));
+        button = button.text_color(rgb(TEXT_DIM));
     }
     button
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -774,7 +776,7 @@ fn section_label(text: impl Into<SharedString>) -> gpui::Div {
         .mb(px(4.0))
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x6f6f6f))
+        .text_color(rgb(MUTED))
         .child(text.into().to_uppercase())
 }
 
@@ -786,12 +788,12 @@ fn compact_row(label: impl Into<SharedString>, value: impl Into<SharedString>) -
         .justify_between()
         .gap(px(8.0))
         .border_b_1()
-        .border_color(rgb(0x2a2a2a))
+        .border_color(rgb(SURFACE_ALT))
         .child(
             div()
                 .flex_shrink_0()
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(label.into()),
         )
         .child(
@@ -810,9 +812,9 @@ fn empty_note(text: impl Into<SharedString>) -> gpui::Div {
         .px(px(10.0))
         .py(px(16.0))
         .rounded_md()
-        .bg(rgb(0x242424))
+        .bg(rgb(SURFACE_ALT))
         .text_size(px(11.5))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(TEXT_DIM))
         .child(text.into())
 }
 
@@ -830,13 +832,13 @@ fn choice_row(
         .justify_between()
         .gap(px(8.0))
         .border_b_1()
-        .border_color(rgb(0x2a2a2a))
+        .border_color(rgb(SURFACE_ALT))
         .child(
             div()
                 .w(px(90.0))
                 .flex_shrink_0()
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(label),
         );
     let mut buttons = div().flex_1().min_w(px(0.0)).flex().gap(px(4.0));
@@ -868,7 +870,7 @@ fn toggle_row(
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(rgb(0x2a2a2a))
+        .border_color(rgb(SURFACE_ALT))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             action(&mut this.state);
@@ -880,15 +882,19 @@ fn toggle_row(
                 .w(px(34.0))
                 .h(px(18.0))
                 .rounded_full()
-                .bg(if value { rgb(ACCENT) } else { rgb(0x3a3a3a) })
+                .bg(if value {
+                    rgb(ACCENT)
+                } else {
+                    rgb(SURFACE_DISABLED)
+                })
                 .p(px(2.0))
                 .flex()
                 .items_center()
                 .when(value, |this| this.justify_end())
                 .child(div().size(px(14.0)).rounded_full().bg(if value {
-                    rgb(0x141414)
+                    rgb(BG)
                 } else {
-                    rgb(0xfafafa)
+                    rgb(TEXT)
                 })),
         )
 }
@@ -909,13 +915,13 @@ fn stepper_row(
         .justify_between()
         .gap(px(8.0))
         .border_b_1()
-        .border_color(rgb(0x2a2a2a))
+        .border_color(rgb(SURFACE_ALT))
         .child(
             div()
                 .w(px(90.0))
                 .flex_shrink_0()
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(label),
         )
         .child(
@@ -930,7 +936,7 @@ fn stepper_row(
                         .w(px(110.0))
                         .h(px(4.0))
                         .rounded_full()
-                        .bg(rgb(0x3a3a3a))
+                        .bg(rgb(SURFACE_HOVER))
                         .child(
                             div()
                                 .h(px(4.0))
@@ -1040,8 +1046,12 @@ impl MediaToolsView {
                 .justify_between()
                 .rounded_md()
                 .text_size(px(11.5))
-                .text_color(if focused { rgb(TEXT) } else { rgb(0xd4d4d4) })
-                .bg(if focused { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                .text_color(rgb(TEXT))
+                .bg(if focused {
+                    rgb(SURFACE_HOVER)
+                } else {
+                    rgb(SURFACE)
+                })
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1051,7 +1061,7 @@ impl MediaToolsView {
                 header = header.child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(reason.clone()),
                 );
                 body = body.child(header);
@@ -1059,7 +1069,7 @@ impl MediaToolsView {
             }
             header = header
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x262626)))
+                .hover(|style| style.bg(rgb(SURFACE_ALT)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let _ = this.state.toggle_info_section(index);
                     let _ = this.state.focus_info(index, None);
@@ -1068,7 +1078,7 @@ impl MediaToolsView {
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(if section.expanded { "−" } else { "+" }),
                 );
             body = body.child(header);
@@ -1089,7 +1099,11 @@ impl MediaToolsView {
                             ))
                             .px(px(12.0))
                             .cursor_pointer()
-                            .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                            .bg(if active {
+                                rgb(SURFACE_HOVER)
+                            } else {
+                                rgb(SURFACE)
+                            })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let _ = this.state.focus_info(index, Some(row_index));
                                 cx.notify();
@@ -1602,7 +1616,7 @@ impl MediaToolsView {
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(format!("{} screenshots", self.state.screenshots.len())),
                 )
                 .child(tool_button(
@@ -1636,7 +1650,11 @@ impl MediaToolsView {
                             .flex_col()
                             .justify_center()
                             .gap(px(4.0))
-                            .bg(if active { rgb(0x2e2e2e) } else { rgb(0x262626) })
+                            .bg(if active {
+                                rgb(SURFACE_HOVER)
+                            } else {
+                                rgb(SURFACE_ALT)
+                            })
                             .border_1()
                             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
                             .cursor_pointer()
@@ -1651,7 +1669,7 @@ impl MediaToolsView {
                                     .text_color(rgb(TEXT))
                                     .child(shot.media_name.clone()),
                             )
-                            .child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child(
+                            .child(div().text_size(px(10.0)).text_color(rgb(TEXT_DIM)).child(
                                 match shot.dimensions {
                                     Some((w, h)) => format!("{w}×{h}"),
                                     None => "unknown".into(),
@@ -1669,7 +1687,11 @@ impl MediaToolsView {
                         .id(ElementId::named_usize("media-tools-shot-row", index))
                         .px(px(8.0))
                         .rounded_md()
-                        .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                        .bg(if active {
+                            rgb(SURFACE_HOVER)
+                        } else {
+                            rgb(SURFACE)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let _ = this.state.select_screenshot(index);
@@ -1837,7 +1859,7 @@ impl Render for MediaToolsView {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Tab/←→ switch · ↑↓ move · Enter apply · +/- step · Ctrl+C copy info · Esc close"),
             )
     }

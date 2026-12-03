@@ -19,11 +19,7 @@ use crate::library_ui::{BrowserItem, BrowserRow, KeyStep, LibraryUi, SelectModif
 use crate::player::path_key;
 use crate::text_edit::{self, EditEvent, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_CHECK: &str = "\u{e73e}";
 const PAGE_SIZE: usize = 10;
@@ -683,7 +679,7 @@ impl Render for CollectionsView {
         div()
             .size_full()
             .flex()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.sidebar(cx))
@@ -724,7 +720,7 @@ impl CollectionsView {
                     .justify_center()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x181818))
+                    .text_color(rgb(ON_ACCENT))
                     .bg(rgb(ACCENT))
                     .cursor_pointer()
                     .child("New collection")
@@ -752,7 +748,7 @@ impl CollectionsView {
                 div()
                     .mt(px(8.0))
                     .text_size(px(10.0))
-                    .text_color(rgb(0xff9aa2))
+                    .text_color(rgb(DANGER))
                     .child(error.to_owned()),
             );
         }
@@ -777,18 +773,18 @@ impl CollectionsView {
             .items_center()
             .gap(px(7.0))
             .text_size(px(11.5))
-            .text_color(if selected { rgb(TEXT) } else { rgb(0xbdbdbd) })
+            .text_color(if selected { rgb(TEXT) } else { rgb(TEXT_DIM) })
             .bg(if selected {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else if current {
-                rgb(0x262626)
+                rgb(SURFACE_ALT)
             } else {
                 rgb(SURFACE)
             })
             .border_1()
             .border_color(if selected { rgb(ACCENT) } else { rgb(SURFACE) })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x262626)).text_color(rgb(TEXT)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)).text_color(rgb(TEXT)))
             .child(
                 div()
                     .w(px(8.0))
@@ -810,7 +806,7 @@ impl CollectionsView {
             row = row.child(
                 div()
                     .text_size(px(9.0))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(ACCENT_TEXT))
                     .child("smart"),
             );
         }
@@ -821,14 +817,14 @@ impl CollectionsView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .text_size(px(9.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(collection.tag.clone()),
             );
         }
         row.child(
             div()
                 .text_size(px(10.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(self.membership_count(collection).to_string()),
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -866,12 +862,12 @@ impl CollectionsView {
             .rounded_md()
             .flex()
             .items_center()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(ACCENT))
             .text_size(px(11.5))
             .text_color(if text.is_empty() {
-                rgb(MUTED)
+                rgb(TEXT_DIM)
             } else {
                 rgb(TEXT)
             })
@@ -914,7 +910,7 @@ impl CollectionsView {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!("{count} item(s)")),
                     )
                     .child(div().flex_1())
@@ -985,9 +981,9 @@ impl CollectionsView {
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded_md()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .text_size(px(10.5))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .child(format!("Smart rule: {}", smart_rule_summary(rule))),
             );
         }
@@ -1015,16 +1011,16 @@ impl CollectionsView {
             .child(label);
         if enabled {
             button
-                .bg(rgb(0x303030))
+                .bg(rgb(SURFACE_HOVER))
                 .text_color(rgb(TEXT))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x3a3a3a)))
+                .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.run_tool(action);
                     cx.notify();
                 }))
         } else {
-            button.bg(rgb(0x242424)).text_color(rgb(MUTED))
+            button.bg(rgb(SURFACE_ALT)).text_color(rgb(TEXT_DIM))
         }
     }
 
@@ -1097,15 +1093,15 @@ impl CollectionsView {
             .h(px(206.0))
             .rounded_md()
             .bg(if selected {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
-                rgb(0x262626)
+                rgb(SURFACE_ALT)
             })
             .border_1()
             .border_color(if selected {
                 rgb(ACCENT)
             } else if current {
-                rgb(0x5a5a5a)
+                rgb(MUTED)
             } else {
                 rgb(BORDER)
             })
@@ -1113,7 +1109,7 @@ impl CollectionsView {
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(0x6f6f6f)))
+            .hover(|style| style.border_color(rgb(MUTED)))
             .child(if let Some(path) = poster {
                 img(path)
                     .w_full()
@@ -1127,8 +1123,8 @@ impl CollectionsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(0x2a2a2a))
-                    .text_color(rgb(0x6f6f6f))
+                    .bg(rgb(SURFACE_ALT))
+                    .text_color(rgb(MUTED))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.chars().next().unwrap_or('?').to_string())
                     .into_any_element()
@@ -1149,16 +1145,13 @@ impl CollectionsView {
                             .text_ellipsis()
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(MUTED))
-                            .child(if row.watched {
-                                "Watched".to_owned()
-                            } else {
-                                sublabel
-                            }),
-                    ),
+                    .child(div().text_size(px(9.5)).text_color(rgb(TEXT_DIM)).child(
+                        if row.watched {
+                            "Watched".to_owned()
+                        } else {
+                            sublabel
+                        },
+                    )),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_item(index);
@@ -1211,9 +1204,9 @@ impl CollectionsView {
             .px(px(8.0))
             .rounded_md()
             .bg(if selected {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else if current {
-                rgb(0x262626)
+                rgb(SURFACE_ALT)
             } else {
                 rgb(SURFACE)
             })
@@ -1223,7 +1216,7 @@ impl CollectionsView {
             .items_center()
             .gap(px(10.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x2a2a2a)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)))
             .child(if let Some(path) = poster {
                 img(path)
                     .w(px(28.0))
@@ -1235,11 +1228,11 @@ impl CollectionsView {
                     .w(px(28.0))
                     .h(px(40.0))
                     .rounded_sm()
-                    .bg(rgb(0x333333))
+                    .bg(rgb(BORDER))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(if row.watched { ICON_CHECK } else { "" })
                     .into_any_element()
             })
@@ -1262,7 +1255,7 @@ impl CollectionsView {
                     .child(
                         div()
                             .text_size(px(9.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -1276,7 +1269,7 @@ impl CollectionsView {
             .child(
                 div()
                     .text_size(px(9.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .font_family(ICON_FONT)
                     .child(""),
             )
@@ -1307,7 +1300,7 @@ impl CollectionsView {
             .items_center()
             .gap(px(16.0))
             .text_size(px(9.5))
-            .text_color(rgb(0x6f6f6f))
+            .text_color(rgb(MUTED))
             .child("Tab  Switch pane")
             .child("Arrows  Navigate")
             .child("Enter  Select / play")
@@ -1376,7 +1369,7 @@ fn section_label(text: &'static str) -> gpui::Div {
         .mb(px(4.0))
         .text_size(px(9.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x6f6f6f))
+        .text_color(rgb(MUTED))
         .child(text.to_ascii_uppercase())
 }
 
@@ -1394,14 +1387,14 @@ fn status_panel(title: &'static str, body: String, error: bool) -> gpui::Div {
             div()
                 .text_size(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if error { rgb(0xff9aa2) } else { rgb(TEXT) })
+                .text_color(if error { rgb(DANGER) } else { rgb(TEXT) })
                 .child(title),
         )
         .child(
             div()
                 .max_w(px(420.0))
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(body),
         )
 }

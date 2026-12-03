@@ -16,13 +16,7 @@ use gpui::{
 use crate::network_auth::PendingPrompt;
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const FIELD_SURFACE: u32 = 0x262626;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const MASK: char = '•';
 const MAX_ERROR_CHARS: usize = 160;
@@ -442,7 +436,7 @@ impl Render for AuthPromptView {
                             .px(px(18.0))
                             .pt(px(4.0))
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!("Realm: {realm} · {attempts} attempts remaining")),
                     )
                     .child(self.field(
@@ -487,7 +481,7 @@ impl Render for AuthPromptView {
                                     .border_1()
                                     .border_color(if remember { rgb(ACCENT) } else { rgb(BORDER) })
                                     .bg(if remember { rgb(ACCENT) } else { rgb(SURFACE) })
-                                    .text_color(if remember { rgb(0x141414) } else { rgb(TEXT) })
+                                    .text_color(if remember { rgb(ON_ACCENT) } else { rgb(TEXT) })
                                     .child(if remember { "✓" } else { "" }),
                             )
                             .child("Remember on this device")
@@ -502,7 +496,7 @@ impl Render for AuthPromptView {
                                 .px(px(18.0))
                                 .pt(px(8.0))
                                 .text_size(px(11.0))
-                                .text_color(rgb(ERROR))
+                                .text_color(rgb(DANGER))
                                 .child(error),
                         )
                     })
@@ -554,13 +548,13 @@ impl AuthPromptView {
             .h(px(32.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(FIELD_SURFACE))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()
             .items_center()
             .text_size(px(11.5))
-            .text_color(if filled { rgb(TEXT) } else { rgb(MUTED) })
+            .text_color(if filled { rgb(TEXT) } else { rgb(TEXT_DIM) })
             .child(value.to_owned())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.state.focus_field(target);
@@ -582,9 +576,9 @@ impl AuthPromptView {
             .px(px(14.0))
             .rounded_md()
             .bg(if focused {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
-                rgb(0x2a2a2a)
+                rgb(SURFACE_ALT)
             })
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -592,9 +586,9 @@ impl AuthPromptView {
             .items_center()
             .justify_center()
             .text_size(px(11.5))
-            .text_color(rgb(0xd4d4d4))
+            .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+            .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 on_click(this);

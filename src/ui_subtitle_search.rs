@@ -17,13 +17,7 @@ use crate::subtitle_provider::{SearchQuery, SubtitleResult};
 use crate::subtitle_search::SubtitleCandidate;
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const PANEL: u32 = 0x262626;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const DANGER: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const PAGE_SIZE: usize = 8;
 
@@ -565,7 +559,7 @@ impl Render for SubtitleSearchView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Subtitles"),
                             )
-                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(
+                            .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
                                 format!(
                                     "{} local · {} online",
                                     self.local.len(),
@@ -586,11 +580,11 @@ impl Render for SubtitleSearchView {
                     div()
                         .px(px(16.0))
                         .py(px(6.0))
-                        .bg(rgb(0x2a2420))
+                        .bg(rgb(SURFACE_ALT))
                         .border_b_1()
                         .border_color(rgb(BORDER))
                         .text_size(px(10.5))
-                        .text_color(rgb(0xffc98a))
+                        .text_color(rgb(SECONDARY))
                         .child("Online search needs an OpenSubtitles API key"),
                 )
             })
@@ -666,7 +660,7 @@ impl Render for SubtitleSearchView {
                         .items_center()
                         .justify_center()
                         .text_size(px(11.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(status),
                 )
             })
@@ -683,7 +677,7 @@ impl Render for SubtitleSearchView {
                         div()
                             .flex_1()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Tab edits · Up/Down rows · Enter use · Esc close"),
                     )
                     .child(button(
@@ -710,9 +704,17 @@ impl SubtitleSearchView {
             .rounded_md()
             .flex()
             .items_center()
-            .bg(if selected { rgb(0x2e2e2e) } else { rgb(PANEL) })
+            .bg(if selected {
+                rgb(SURFACE_HOVER)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .border_l_2()
-            .border_color(if selected { rgb(ACCENT) } else { rgb(PANEL) })
+            .border_color(if selected {
+                rgb(ACCENT)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_row(index);
                 cx.notify();
@@ -723,7 +725,7 @@ impl SubtitleSearchView {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .text_size(px(11.5))
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .text_color(rgb(TEXT))
                     .child(self.row_text(index)),
             )
             .into_any_element()
@@ -756,13 +758,21 @@ impl SubtitleSearchView {
             .when(width.is_none(), |this| this.flex_1().min_w(px(0.0)))
             .px(px(8.0))
             .rounded_sm()
-            .bg(if focused { rgb(0x343434) } else { rgb(PANEL) })
+            .bg(if focused {
+                rgb(SURFACE_HOVER)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .border_1()
             .border_color(rgb(if focused { ACCENT } else { BORDER }))
             .flex()
             .items_center()
             .text_size(px(11.5))
-            .text_color(if placeholder { rgb(MUTED) } else { rgb(TEXT) })
+            .text_color(if placeholder {
+                rgb(TEXT_DIM)
+            } else {
+                rgb(TEXT)
+            })
             .child(text)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.begin_edit(field);
@@ -784,22 +794,18 @@ fn button(
         .px(px(10.0))
         .rounded_md()
         .bg(if enabled {
-            rgb(0x2a2a2a)
+            rgb(SURFACE_ALT)
         } else {
-            rgb(0x232323)
+            rgb(SURFACE_DISABLED)
         })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if enabled {
-            rgb(0xd4d4d4)
-        } else {
-            rgb(0x6f6f6f)
-        })
+        .text_color(if enabled { rgb(TEXT) } else { rgb(MUTED) })
         .when(enabled, |this| {
             this.cursor_pointer()
-                .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+                .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         })
         .child(label.to_owned())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

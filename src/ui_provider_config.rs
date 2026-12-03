@@ -18,12 +18,7 @@ use crate::provider_config::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xf0717d;
+use crate::palette::*;
 
 /// Common language tags offered by the choice row. The host may supply any
 /// tag through [`ProviderConfigView::set_language`].
@@ -471,12 +466,16 @@ impl ProviderConfigView {
             .min_h(px(42.0))
             .px(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x2a2a2a))
+            .border_color(rgb(SURFACE_ALT))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .bg(if focused { rgb(0x272727) } else { rgb(SURFACE) })
+            .bg(if focused {
+                rgb(SURFACE_ALT)
+            } else {
+                rgb(SURFACE)
+            })
             .child(div().text_size(px(12.0)).child(label))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.notify()))
     }
@@ -502,16 +501,21 @@ impl ProviderConfigView {
                 .w(px(36.0))
                 .h(px(20.0))
                 .rounded_full()
-                .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a3a) })
+                .bg(if on {
+                    rgb(ACCENT)
+                } else {
+                    rgb(SURFACE_DISABLED)
+                })
                 .p(px(2.0))
                 .flex()
                 .items_center()
                 .when(on, |this| this.justify_end())
-                .child(div().size(px(16.0)).rounded_full().bg(if on {
-                    rgb(0x141414)
-                } else {
-                    rgb(0xfafafa)
-                }))
+                .child(
+                    div()
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(if on { rgb(BG) } else { rgb(TEXT) }),
+                )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_enabled(provider, !on);
                     cx.notify();
@@ -547,11 +551,11 @@ impl ProviderConfigView {
                     div()
                         .text_size(px(11.0))
                         .text_color(if configured {
-                            rgb(ACCENT)
+                            rgb(ACCENT_TEXT)
                         } else if presence == KeyPresence::InvalidFormat {
-                            rgb(ERROR)
+                            rgb(DANGER)
                         } else {
-                            rgb(MUTED)
+                            rgb(TEXT_DIM)
                         })
                         .child(presence_label),
                 )
@@ -605,11 +609,11 @@ impl ProviderConfigView {
                     div()
                         .text_size(px(11.0))
                         .text_color(if failed {
-                            rgb(ERROR)
+                            rgb(DANGER)
                         } else if self.test_phase(provider) == TestPhase::Ok {
-                            rgb(ACCENT)
+                            rgb(ACCENT_TEXT)
                         } else {
-                            rgb(MUTED)
+                            rgb(TEXT_DIM)
                         })
                         .child(status),
                 )
@@ -640,7 +644,7 @@ impl ProviderConfigView {
                     .h(px(26.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x2a2a2a))
+                    .bg(rgb(SURFACE_ALT))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -721,7 +725,7 @@ impl ProviderConfigView {
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Stored for this Windows user; never shown again."),
                     ),
             )
@@ -738,7 +742,7 @@ impl ProviderConfigView {
                             .h(px(32.0))
                             .px(px(10.0))
                             .rounded_md()
-                            .bg(rgb(0x262626))
+                            .bg(rgb(SURFACE_ALT))
                             .border_1()
                             .border_color(rgb(ACCENT))
                             .flex()
@@ -752,7 +756,7 @@ impl ProviderConfigView {
                         this.child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(ERROR))
+                                .text_color(rgb(DANGER))
                                 .child(message),
                         )
                     }),
@@ -811,23 +815,37 @@ impl ProviderConfigView {
             .h(px(24.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
+            .bg(if !enabled {
+                rgb(SURFACE_DISABLED)
+            } else if accent {
+                rgb(ACCENT)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(11.0))
             .text_color(if !enabled {
-                rgb(0x6f6f6f)
+                rgb(MUTED)
             } else if accent {
-                rgb(0x141414)
+                rgb(ON_ACCENT)
             } else {
-                rgb(0xd4d4d4)
+                rgb(TEXT)
             })
             .child(label);
         if enabled {
             button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+                .hover(|style| {
+                    style
+                        .bg(if accent {
+                            rgb(ACCENT_HOVER)
+                        } else {
+                            rgb(SURFACE_HOVER)
+                        })
+                        .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_click(this, cx);
                     cx.notify();
@@ -844,7 +862,7 @@ impl Render for ProviderConfigView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(
@@ -871,7 +889,7 @@ impl Render for ProviderConfigView {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child("Opt-in enrichment · local data stays authoritative"),
                             ),
                     )
@@ -938,7 +956,7 @@ impl Render for ProviderConfigView {
                         div()
                             .py(px(8.0))
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(
                                 "Manual pins win. Local NFO, tags and filename values beat \
                                  provider values. Providers fill gaps only, and an automatic \
@@ -959,7 +977,7 @@ impl Render for ProviderConfigView {
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Tab moves focus · Enter activates · Esc closes"),
                     )
                     .child(self.button(

@@ -103,6 +103,7 @@ pub mod network_monitor_win32;
 pub mod network_source_ui;
 pub mod nfo_writer;
 pub mod osd;
+pub mod palette;
 pub mod platform;
 pub mod playback;
 pub mod playback_errors;

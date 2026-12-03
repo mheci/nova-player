@@ -15,16 +15,7 @@ use gpui::{
 use crate::diagnostics_bundle::redact_text;
 use crate::playback_errors::{IssueSeverity, PlaybackIssue, RecoveryAction, MAX_BODY_LEN};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR_SURFACE: u32 = 0x201216;
-const ERROR_BORDER: u32 = 0x5a2228;
-const ERROR_TEXT: u32 = 0xff9aa2;
-const WARNING_TEXT: u32 = 0xffc857;
-const SUCCESS_TEXT: u32 = 0x6fd6a2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 
 /// Longest copyable diagnostics string produced by [`ErrorDialogState::copy_text`].
@@ -180,12 +171,12 @@ impl ErrorDialogState {
     fn severity_color(&self) -> u32 {
         match &self.content {
             Content::Issue(issue) => match issue.severity() {
-                IssueSeverity::Error => ERROR_TEXT,
-                IssueSeverity::Warning => WARNING_TEXT,
+                IssueSeverity::Error => DANGER,
+                IssueSeverity::Warning => SECONDARY,
             },
             Content::Notice { kind, .. } => match kind {
-                NoticeKind::Success => SUCCESS_TEXT,
-                NoticeKind::Info => ACCENT,
+                NoticeKind::Success => FOCUS,
+                NoticeKind::Info => ACCENT_TEXT,
             },
         }
     }
@@ -429,13 +420,13 @@ impl Render for ErrorDialogView {
             .occlude()
             .w(px(520.0))
             .bg(if self.state.issue().is_some() {
-                rgb(ERROR_SURFACE)
+                rgb(SURFACE_ALT)
             } else {
                 rgb(SURFACE)
             })
             .border_1()
             .border_color(if self.state.issue().is_some() {
-                rgb(ERROR_BORDER)
+                rgb(DANGER)
             } else {
                 rgb(BORDER)
             })
@@ -472,7 +463,7 @@ impl Render for ErrorDialogView {
                     .px(px(18.0))
                     .py(px(12.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .child(self.state.body().to_owned()),
             );
 
@@ -486,9 +477,9 @@ impl Render for ErrorDialogView {
                             .mb(px(10.0))
                             .p(px(10.0))
                             .rounded_md()
-                            .bg(rgb(0x161616))
+                            .bg(rgb(BG))
                             .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(detail.to_owned()),
                     )
                 });
@@ -536,9 +527,9 @@ impl ErrorDialogView {
             .px(px(12.0))
             .rounded_md()
             .bg(if focused {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
-                rgb(0x2a2a2a)
+                rgb(SURFACE_ALT)
             })
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -546,9 +537,9 @@ impl ErrorDialogView {
             .items_center()
             .justify_center()
             .text_size(px(11.5))
-            .text_color(rgb(0xd4d4d4))
+            .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+            .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 on_click(this);
