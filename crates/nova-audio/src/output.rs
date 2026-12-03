@@ -4,13 +4,32 @@ use crate::volume::Volume;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Clone, Copy)]
+pub struct BufferPolicy {
+    /// Total ring capacity in milliseconds.
+    pub capacity_ms: u32,
+    /// Prefill target in milliseconds.
+    pub prefill_ms: u32,
+}
+
+impl Default for BufferPolicy {
+    fn default() -> Self {
+        Self {
+            capacity_ms: 300,
+            prefill_ms: 120,
+        }
+    }
+}
+
 pub struct DeviceOutput {
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: u16,
+    pub buffer_policy: BufferPolicy,
     ring: Arc<RingBuffer>,
     volume: Volume,
     stream: Option<cpal::Stream>,
+    started: bool,
     lost: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
 }
@@ -32,7 +51,7 @@ impl AudioOutput {
         if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
             return Ok(AudioOutput::Headless(HeadlessOutput::new()));
         }
-        DeviceOutput::open().map(AudioOutput::Device)
+        DeviceOutput::open_with_policy(BufferPolicy::default()).map(AudioOutput::Device)
     }
 
     pub fn open_headless() -> Self {
@@ -40,7 +59,14 @@ impl AudioOutput {
     }
 
     pub fn open_device() -> Result<Self, AudioError> {
-        DeviceOutput::open().map(AudioOutput::Device)
+        DeviceOutput::open_with_policy(BufferPolicy::default()).map(AudioOutput::Device)
+    }
+
+    pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
+        if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
+            return Ok(AudioOutput::Headless(HeadlessOutput::new()));
+        }
+        DeviceOutput::open_with_policy(policy).map(AudioOutput::Device)
     }
 
     pub fn ring(&self) -> Arc<RingBuffer> {
@@ -103,6 +129,36 @@ impl AudioOutput {
         matches!(self, AudioOutput::Headless(_))
     }
 
+    pub fn start(&mut self) -> Result<(), AudioError> {
+        match self {
+            AudioOutput::Device(d) => d.start(),
+            AudioOutput::Headless(_) => Ok(()),
+        }
+    }
+
+    pub fn clear_lost(&self) {
+        match self {
+            AudioOutput::Device(d) => d.clear_lost(),
+            AudioOutput::Headless(_) => {}
+        }
+    }
+
+    pub fn reopen(&mut self) -> Result<(), AudioError> {
+        if let AudioOutput::Device(d) = self {
+            let policy = d.buffer_policy;
+            let new = DeviceOutput::open_with_policy(policy)?;
+            *d = new;
+        }
+        Ok(())
+    }
+
+    pub fn buffer_policy(&self) -> BufferPolicy {
+        match self {
+            AudioOutput::Device(d) => d.buffer_policy,
+            AudioOutput::Headless(_) => BufferPolicy::default(),
+        }
+    }
+
     pub fn is_lost(&self) -> bool {
         match self {
             AudioOutput::Device(d) => d.lost.load(Ordering::Relaxed),
@@ -128,7 +184,11 @@ impl AudioOutput {
 
 impl DeviceOutput {
     pub fn open() -> Result<Self, AudioError> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        Self::open_with_policy(BufferPolicy::default())
+    }
+
+    pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
+        use cpal::traits::{DeviceTrait, HostTrait};
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
         let device_name = device
@@ -166,9 +226,10 @@ impl DeviceOutput {
         let sample_rate_u32 = config.sample_rate;
         let channels = config.channels;
 
-        let ring = Arc::new(RingBuffer::new(
-            (sample_rate_u32 as usize * channels as usize * 2).max(8192),
-        ));
+        let capacity = (sample_rate_u32 as usize * channels as usize * policy.capacity_ms as usize
+            / 1000)
+            .max(channels as usize * 4);
+        let ring = Arc::new(RingBuffer::with_channels(capacity, channels as usize));
         let volume = Volume::new();
         let lost = Arc::new(AtomicBool::new(false));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -206,17 +267,15 @@ impl DeviceOutput {
             )
             .map_err(|e| AudioError::Device(e.to_string()))?;
 
-        stream
-            .play()
-            .map_err(|e| AudioError::Device(e.to_string()))?;
-
         Ok(DeviceOutput {
             device_name,
             sample_rate: sample_rate_u32,
             channels,
+            buffer_policy: policy,
             ring,
             volume,
             stream: Some(stream),
+            started: false,
             lost,
             error,
         })
@@ -234,8 +293,31 @@ impl HeadlessOutput {
         Self {
             sample_rate: 48000,
             channels: 2,
-            ring: Arc::new(RingBuffer::new(48000 * 2 * 2)),
+            ring: Arc::new(RingBuffer::with_channels(48000 * 2 * 2, 2)),
             volume: Volume::new(),
+        }
+    }
+}
+
+impl DeviceOutput {
+    pub fn start(&mut self) -> Result<(), AudioError> {
+        use cpal::traits::StreamTrait;
+        if self.started {
+            return Ok(());
+        }
+        if let Some(stream) = &self.stream {
+            stream
+                .play()
+                .map_err(|e| AudioError::Device(e.to_string()))?;
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    pub fn clear_lost(&self) {
+        self.lost.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = self.error.lock() {
+            *g = None;
         }
     }
 }

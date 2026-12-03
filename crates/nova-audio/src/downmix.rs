@@ -10,10 +10,9 @@
 //! L = 1.0*L + 0.7071*C + 0.5*Ls + 0.5*Lb + 0.5*LFE
 //! R = 1.0*R + 0.7071*C + 0.5*Rs + 0.5*Rb + 0.5*LFE
 //! ```
-//! This follows the common ITU-R BS.775-style energy-preserving sum with
-//! 0.7071 = 1/sqrt(2) for center/surround. It is a simplified matrix: FFmpeg
-//! may apply additional LFE attenuation or phase terms; differences are bounded
-//! and output is hard-clamped to [-1, 1].
+//! LFE is excluded (coefficient 0), matching FFmpeg's default downmix and ITU
+//! guidance. The matrix is a simplified common form, not strictly
+//! energy-preserving; full-scale correlated input is hard-clamped to [-1, 1].
 
 /// Supported input channel layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,32 +56,28 @@ pub fn downmix_frame(input: &[f32], layout: ChannelLayout) -> [f32; 2] {
             let l = *input.first().unwrap_or(&0.0);
             let r = *input.get(1).unwrap_or(&0.0);
             let c = *input.get(2).unwrap_or(&0.0);
-            let lfe = *input.get(3).unwrap_or(&0.0);
+            let _lfe = *input.get(3).unwrap_or(&0.0);
             let ls = *input.get(4).unwrap_or(&0.0);
             let rs = *input.get(5).unwrap_or(&0.0);
-            // Documented matrix (ITU-ish): 0.707 center/surround, 0.5 LFE
-            let left = l
-                + std::f32::consts::FRAC_1_SQRT_2 * c
-                + std::f32::consts::FRAC_1_SQRT_2 * ls
-                + 0.5 * lfe;
-            let right = r
-                + std::f32::consts::FRAC_1_SQRT_2 * c
-                + std::f32::consts::FRAC_1_SQRT_2 * rs
-                + 0.5 * lfe;
+            // FFmpeg/ITU-style: center/surround at 1/sqrt(2), LFE excluded.
+            let left =
+                l + std::f32::consts::FRAC_1_SQRT_2 * c + std::f32::consts::FRAC_1_SQRT_2 * ls;
+            let right =
+                r + std::f32::consts::FRAC_1_SQRT_2 * c + std::f32::consts::FRAC_1_SQRT_2 * rs;
             [clamp_sample(left), clamp_sample(right)]
         }
-        // 7.1 order: L, R, C, LFE, Ls, Rs, Lb, Rb
+        // FFmpeg 7.1 order: FL, FR, FC, LFE, BL, BR, SL, SR
         ChannelLayout::Surround71 => {
-            let l = *input.first().unwrap_or(&0.0);
-            let r = *input.get(1).unwrap_or(&0.0);
-            let c = *input.get(2).unwrap_or(&0.0);
-            let lfe = *input.get(3).unwrap_or(&0.0);
-            let ls = *input.get(4).unwrap_or(&0.0);
-            let rs = *input.get(5).unwrap_or(&0.0);
-            let lb = *input.get(6).unwrap_or(&0.0);
-            let rb = *input.get(7).unwrap_or(&0.0);
-            let left = l + std::f32::consts::FRAC_1_SQRT_2 * c + 0.5 * ls + 0.5 * lb + 0.5 * lfe;
-            let right = r + std::f32::consts::FRAC_1_SQRT_2 * c + 0.5 * rs + 0.5 * rb + 0.5 * lfe;
+            let fl = *input.first().unwrap_or(&0.0);
+            let fr = *input.get(1).unwrap_or(&0.0);
+            let fc = *input.get(2).unwrap_or(&0.0);
+            let _lfe = *input.get(3).unwrap_or(&0.0);
+            let bl = *input.get(4).unwrap_or(&0.0);
+            let br = *input.get(5).unwrap_or(&0.0);
+            let sl = *input.get(6).unwrap_or(&0.0);
+            let sr = *input.get(7).unwrap_or(&0.0);
+            let left = fl + std::f32::consts::FRAC_1_SQRT_2 * fc + 0.5 * sl + 0.5 * bl;
+            let right = fr + std::f32::consts::FRAC_1_SQRT_2 * fc + 0.5 * sr + 0.5 * br;
             [clamp_sample(left), clamp_sample(right)]
         }
     }
