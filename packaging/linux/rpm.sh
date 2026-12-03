@@ -30,12 +30,11 @@ Source4:        LICENSE
 BuildArch:      x86_64
 Requires:       /usr/bin/ffmpeg
 Recommends:     xdg-desktop-portal
-Recommends:     mpv
 Recommends:     yt-dlp
 
 %description
-Nova Player plays local and network media with a native FFmpeg engine and an
-optional mpv backend. It supports magnet links with per-file selection, resume
+Nova Player plays local and network media with a native FFmpeg engine. It
+supports magnet links with per-file selection, resume
 prompts, a queue, subtitles and a separate picture-in-picture window.
 
 %install

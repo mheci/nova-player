@@ -3,8 +3,8 @@
   Downloads, verifies and stages the third-party tools bundled by the Nova Setup.
 
 .DESCRIPTION
-  Uses official Gyan, shinchiro/mpv-winbuild-cmake, yt-dlp, rqbit and 7-Zip
-  release metadata. Downloads are cached under vendor\. A valid tools-manifest.json and
+  Uses official Gyan, yt-dlp, rqbit and 7-Zip release metadata. Downloads are
+  cached under vendor\. A valid tools-manifest.json and
   its files are reused without network access. -RefreshVendor resolves upstream
   again and downloads only changed archives. No bundled runtime binary is executed.
 
@@ -182,8 +182,8 @@ function Test-VendorCache {
         $manifest = Get-Content -LiteralPath $candidate -Raw | ConvertFrom-Json
         if ($manifest.schemaVersion -ne 1) { return $false }
         $tools = @($manifest.tools)
-        if ($tools.Count -ne 4) { return $false }
-        foreach ($requiredTool in @('FFmpeg', 'mpv', 'yt-dlp', 'rqbit')) {
+        if ($tools.Count -ne 3) { return $false }
+        foreach ($requiredTool in @('FFmpeg', 'yt-dlp', 'rqbit')) {
             if (@($tools | Where-Object { $_.tool -eq $requiredTool }).Count -ne 1) { return $false }
         }
         foreach ($tool in $tools) {
@@ -382,48 +382,6 @@ try {
     }
     $ffmpegTool = New-ToolManifest -Tool 'FFmpeg' -Version $ffmpegVersion -ArchiveUrl $ffmpegUrl -ArchiveHash $ffmpegHash -ArchiveSize (Get-Item -LiteralPath $ffmpegArchive).Length -License 'GPL-3.0-or-later' -SourceUrl $ffmpegSource -RuntimeFiles $ffmpegRuntime -LicenseFiles $ffmpegLicenseFiles -WorkRoot $work
 
-    Write-Step 'Fetching shinchiro mpv x86_64'
-    $mpvRelease = Get-ApiJson 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
-    $mpvAsset = Get-RequiredAsset -Release $mpvRelease -Pattern '^mpv-x86_64-\d{8}-git-[0-9a-f]+\.7z$'
-    if ($mpvAsset.Name -notmatch '^mpv-x86_64-(\d{8})-git-([0-9a-f]+)\.7z$') { throw "Unexpected mpv asset name: $($mpvAsset.Name)" }
-    $mpvVersion = "$($Matches[1])-$($Matches[2])"
-    $mpvRevision = $Matches[2]
-    $mpvArchive = Join-Path $cache $mpvAsset.Name
-    Get-CacheFile -Url $mpvAsset.Url -Path $mpvArchive -ExpectedHash $mpvAsset.Hash -ExpectedSize $mpvAsset.Size | Out-Null
-    $mpvExtract = Join-Path $work 'extract\mpv'
-    Expand-SevenZip -Archive $mpvArchive -Destination $mpvExtract -SevenZr $sevenZr.Path
-    $mpvExe = @(Get-ChildItem -LiteralPath $mpvExtract -Recurse -File -Filter 'mpv.exe')
-    if ($mpvExe.Count -ne 1) { throw "Expected one mpv.exe in the release archive, found $($mpvExe.Count)." }
-    $mpvDir = $mpvExe[0].DirectoryName
-    $mpvRuntime = @()
-    $mpvRootFiles = @(Get-ChildItem -LiteralPath $mpvDir -File | Where-Object { $_.Extension -in @('.exe', '.dll', '.com') })
-    foreach ($source in $mpvRootFiles) {
-        $destination = Join-Path $tools $source.Name
-        Copy-Item -LiteralPath $source.FullName -Destination $destination
-        if ($source.Extension -in @('.exe', '.dll')) { Assert-X64Executable -Path $destination }
-        $mpvRuntime += $destination
-    }
-    foreach ($directoryName in @('shaders', 'fonts')) {
-        $sourceDir = Join-Path $mpvDir $directoryName
-        if (Test-Path -LiteralPath $sourceDir -PathType Container) {
-            $destinationDir = Join-Path $tools $directoryName
-            Copy-Item -LiteralPath $sourceDir -Destination $destinationDir -Recurse -Force
-            $mpvRuntime += @(Get-ChildItem -LiteralPath $destinationDir -Recurse -File | ForEach-Object { $_.FullName })
-        }
-    }
-    if (@($mpvRuntime | Where-Object { [System.IO.Path]::GetExtension($_) -eq '.dll' }).Count -eq 0) {
-        throw 'The mpv archive contains no runtime DLLs.'
-    }
-    $mpvLicenseFiles = @()
-    foreach ($name in @('Copyright', 'LICENSE.GPL', 'LICENSE.LGPL')) {
-        $url = "https://raw.githubusercontent.com/mpv-player/mpv/$mpvRevision/$name"
-        $text = Get-TextUrl $url
-        $destination = Join-Path $licenses "mpv-$name.txt"
-        [System.IO.File]::WriteAllText($destination, $text, [System.Text.UTF8Encoding]::new($false))
-        $mpvLicenseFiles += $destination
-    }
-    $mpvTool = New-ToolManifest -Tool 'mpv' -Version $mpvVersion -ArchiveUrl $mpvAsset.Url -ArchiveHash $mpvAsset.Hash -ArchiveSize $mpvAsset.Size -License 'GPL-2.0-or-later; bundled dependencies retain their own licenses' -SourceUrl "https://github.com/mpv-player/mpv/tree/$mpvRevision" -RuntimeFiles $mpvRuntime -LicenseFiles $mpvLicenseFiles -WorkRoot $work
-
     Write-Step 'Fetching yt-dlp and verifying SHA2-256SUMS'
     $ytdlpRelease = Get-ApiJson 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
     $ytdlpAsset = Get-RequiredAsset -Release $ytdlpRelease -Pattern '^yt-dlp\.exe$'
@@ -466,7 +424,7 @@ try {
     $manifest = [ordered]@{
         schemaVersion = 1
         generatedUtc = [DateTime]::UtcNow.ToString('o')
-        tools = @($ffmpegTool, $mpvTool, $ytdlpTool, $rqbitTool)
+        tools = @($ffmpegTool, $ytdlpTool, $rqbitTool)
         extractor = [pscustomobject]@{
             tool = '7zr'
             version = $sevenZr.Version
@@ -493,9 +451,6 @@ try {
         $offer += "  Source: $($tool.sourceUrl)"
         if ($tool.tool -eq 'FFmpeg') {
             $offer += "  Build scripts: https://github.com/GyanD/codexffmpeg/releases/tag/$($tool.version)"
-        }
-        if ($tool.tool -eq 'mpv') {
-            $offer += "  Windows build: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/$($mpvRelease.tag_name)"
         }
         $offer += ''
     }

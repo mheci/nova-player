@@ -55,7 +55,6 @@ try {
     Test-RequiredTool -Name 'rustc'
     Test-RequiredTool -Name 'ffmpeg'
     Test-RequiredTool -Name 'ffprobe'
-    Test-RequiredTool -Name 'mpv' -Optional
 
     $manifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
     if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') {

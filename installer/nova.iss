@@ -10,9 +10,6 @@
 #ifndef FFmpegVersion
   #error Define FFmpegVersion from vendor/tools-manifest.json.
 #endif
-#ifndef MpvVersion
-  #error Define MpvVersion from vendor/tools-manifest.json.
-#endif
 #ifndef YtdlpVersion
   #error Define YtdlpVersion from vendor/tools-manifest.json.
 #endif
@@ -33,7 +30,7 @@ AppVerName=Nova Player {#AppVersionFull}
 AppVersion={#AppVersion}
 AppPublisher=mheci
 AppCopyright=Copyright (c) 2026 mheci
-AppComments=Optional bundled FFmpeg {#FFmpegVersion}, mpv {#MpvVersion}, yt-dlp {#YtdlpVersion}, rqbit {#RqbitVersion}. Licenses when installed: {app}\licenses
+AppComments=Optional bundled FFmpeg {#FFmpegVersion}, yt-dlp {#YtdlpVersion}, rqbit {#RqbitVersion}. Licenses when installed: {app}\licenses
 DefaultDirName={autopf}\Nova Player
 DefaultGroupName=Nova Player
 SourceDir={#StageDir}
@@ -369,14 +366,12 @@ begin
   Notes := 'Nova Player has been installed.' + #13#10#13#10;
   if (not ToolAvailable('ffmpeg.exe', '')) or (not ToolAvailable('ffprobe.exe', '')) then
     Notes := Notes + 'The native backend needs FFmpeg and ffprobe. Install them separately: winget install --id Gyan.FFmpeg' + #13#10;
-  if not ToolAvailable('mpv.exe', 'NOVA_MPV') then
-    Notes := Notes + 'The optional mpv backend was not found by Setup. Install shinchiro.mpv or set NOVA_MPV / Settings > Backend.' + #13#10;
   if not ToolAvailable('yt-dlp.exe', 'NOVA_YTDLP') then
     Notes := Notes + 'Optional URL playback needs yt-dlp. Install it separately or set NOVA_YTDLP / Settings > Backend.' + #13#10;
   if not ToolAvailable('rqbit.exe', 'NOVA_RQBIT') then
     Notes := Notes + 'Torrent magnet streaming needs rqbit. Install it separately or set NOVA_RQBIT.' + #13#10;
   if WizardIsTaskSelected('bundledtools') then
-    Notes := Notes + 'Bundled tools: FFmpeg {#FFmpegVersion} (GPL), mpv {#MpvVersion} (GPL), yt-dlp {#YtdlpVersion} (Unlicense), rqbit {#RqbitVersion} (Apache-2.0). Licenses and source offers are in ' + ExpandConstant('{app}\licenses') + '.' + #13#10;
+    Notes := Notes + 'Bundled tools: FFmpeg {#FFmpegVersion} (GPL), yt-dlp {#YtdlpVersion} (Unlicense), rqbit {#RqbitVersion} (Apache-2.0). Licenses and source offers are in ' + ExpandConstant('{app}\licenses') + '.' + #13#10;
   if WizardIsTaskSelected('associate') then
     Notes := Notes + 'Windows 10/11 may ask you to confirm Nova Player in Settings > Apps > Default apps. Existing defaults were not changed.' + #13#10;
   if WizardIsTaskSelected('startup') then
