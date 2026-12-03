@@ -167,7 +167,7 @@ impl DeviceOutput {
         let channels = config.channels;
 
         let ring = Arc::new(RingBuffer::new(
-            (sample_rate_u32 as usize * channels as usize).max(4096),
+            (sample_rate_u32 as usize * channels as usize * 2).max(8192),
         ));
         let volume = Volume::new();
         let lost = Arc::new(AtomicBool::new(false));
@@ -234,7 +234,7 @@ impl HeadlessOutput {
         Self {
             sample_rate: 48000,
             channels: 2,
-            ring: Arc::new(RingBuffer::new(48000 * 2)),
+            ring: Arc::new(RingBuffer::new(48000 * 2 * 2)),
             volume: Volume::new(),
         }
     }

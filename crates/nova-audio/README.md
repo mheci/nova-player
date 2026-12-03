@@ -15,6 +15,6 @@ Pure-Rust audio output spike for Nova Player.
 
 - No decoder; callers feed PCM.
 - Downmix matrices are simplified (documented coefficients); not bit-exact to FFmpeg.
-- Device format is F32 only; other formats error.
+- Device format is F32 only; I16/U16/F64 are rejected at open with `AudioError::Format`.
 - Ring buffer is SPSC; single producer/consumer assumed.
 - Headless mode has no device and no playback.

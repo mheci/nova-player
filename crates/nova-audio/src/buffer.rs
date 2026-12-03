@@ -8,6 +8,12 @@ pub struct RingBuffer {
     read: AtomicUsize,
     overruns: AtomicU64,
     underruns: AtomicU64,
+    callbacks: AtomicU64,
+    requested_samples: AtomicU64,
+    written_samples: AtomicU64,
+    pushed_samples: AtomicU64,
+    push_calls: AtomicU64,
+    min_available: AtomicU64,
 }
 
 impl RingBuffer {
@@ -24,6 +30,12 @@ impl RingBuffer {
             read: AtomicUsize::new(0),
             overruns: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            requested_samples: AtomicU64::new(0),
+            written_samples: AtomicU64::new(0),
+            pushed_samples: AtomicU64::new(0),
+            push_calls: AtomicU64::new(0),
+            min_available: AtomicU64::new(cap as u64),
         }
     }
 
@@ -42,6 +54,9 @@ impl RingBuffer {
         }
         self.write
             .store(w.wrapping_add(to_write), Ordering::Release);
+        self.pushed_samples
+            .fetch_add(to_write as u64, Ordering::Relaxed);
+        self.push_calls.fetch_add(1, Ordering::Relaxed);
         if to_write < data.len() {
             self.overruns
                 .fetch_add((data.len() - to_write) as u64, Ordering::Relaxed);
@@ -60,6 +75,13 @@ impl RingBuffer {
         for slot in out.iter_mut().skip(to_read) {
             *slot = 0.0;
         }
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+        self.requested_samples
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+        self.written_samples
+            .fetch_add(to_read as u64, Ordering::Relaxed);
+        self.min_available
+            .fetch_min(avail as u64, Ordering::Relaxed);
         self.read.store(r.wrapping_add(to_read), Ordering::Release);
         if to_read < out.len() {
             self.underruns
@@ -80,6 +102,30 @@ impl RingBuffer {
         let w = self.write.load(Ordering::Acquire);
         let r = self.read.load(Ordering::Acquire);
         w.wrapping_sub(r).min(self.capacity)
+    }
+
+    pub fn callbacks(&self) -> u64 {
+        self.callbacks.load(Ordering::Relaxed)
+    }
+
+    pub fn requested_samples(&self) -> u64 {
+        self.requested_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn written_samples(&self) -> u64 {
+        self.written_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn pushed_samples(&self) -> u64 {
+        self.pushed_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn push_calls(&self) -> u64 {
+        self.push_calls.load(Ordering::Relaxed)
+    }
+
+    pub fn min_available(&self) -> u64 {
+        self.min_available.load(Ordering::Relaxed)
     }
 }
 
@@ -118,5 +164,30 @@ mod tests {
         let mut o2 = [0.0; 4];
         rb.pop_into(&mut o2);
         assert_eq!(o2, [3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn simulated_realtime_zero_errors() {
+        // Deterministic fake sink: producer and consumer run at the same rate.
+        let cap = 960;
+        let rb = RingBuffer::new(cap);
+        let chunk = 96usize;
+        // Prefill half.
+        while rb.available() < cap / 2 {
+            let buf = vec![0.25f32; chunk];
+            rb.push(&buf);
+        }
+        // Run 3 seconds worth at 48k? Use chunk steps.
+        let steps = 100usize;
+        for _ in 0..steps {
+            // producer emits one chunk
+            let buf = vec![0.25f32; chunk];
+            rb.push(&buf);
+            // consumer consumes one chunk
+            let mut out = vec![0.0f32; chunk];
+            rb.pop_into(&mut out);
+        }
+        assert_eq!(rb.overruns(), 0);
+        assert_eq!(rb.underruns(), 0);
     }
 }

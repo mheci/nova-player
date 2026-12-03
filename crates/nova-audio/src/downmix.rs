@@ -1,4 +1,19 @@
 //! Channel layout handling and downmix matrices.
+//!
+//! Downmix matrix (5.1 -> stereo), coefficients clamped to [-1, 1] output:
+//! ```text
+//! L = 1.0*L + 0.7071*C + 0.7071*Ls + 0.5*LFE
+//! R = 1.0*R + 0.7071*C + 0.7071*Rs + 0.5*LFE
+//! ```
+//! 7.1 -> stereo:
+//! ```text
+//! L = 1.0*L + 0.7071*C + 0.5*Ls + 0.5*Lb + 0.5*LFE
+//! R = 1.0*R + 0.7071*C + 0.5*Rs + 0.5*Rb + 0.5*LFE
+//! ```
+//! This follows the common ITU-R BS.775-style energy-preserving sum with
+//! 0.7071 = 1/sqrt(2) for center/surround. It is a simplified matrix: FFmpeg
+//! may apply additional LFE attenuation or phase terms; differences are bounded
+//! and output is hard-clamped to [-1, 1].
 
 /// Supported input channel layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,5 +145,14 @@ mod tests {
         let out = downmix_frame(&frame, ChannelLayout::Surround71);
         assert!(out[0] > 0.4 && out[0] < 0.6);
         assert_eq!(out[1], 0.0);
+    }
+
+    #[test]
+    fn clipping_full_scale() {
+        let frame = vec![1.0f32; 6];
+        let out = downmix_frame(&frame, ChannelLayout::Surround51);
+        assert_eq!(out, [1.0, 1.0]);
+        // not NaN/wrapped
+        assert!(out[0].is_finite() && out[1].is_finite());
     }
 }
