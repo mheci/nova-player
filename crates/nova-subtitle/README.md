@@ -99,7 +99,9 @@ use nova_subtitle::{parse_auto, RenderOptions, Renderer};
 
 let track = parse_auto(std::fs::read_to_string("movie.ass")?)?;
 let mut renderer = Renderer::new();
-let bitmap = renderer.render_track_at(&track, 12.5, 1920, 1080, &RenderOptions::default());
+let bitmap = renderer
+    .render_track_at(&track, 12.5, 1920, 1080, &RenderOptions::default())
+    .expect("valid canvas");
 bitmap.write_png("frame.png")?;
 ```
 
@@ -111,8 +113,9 @@ cargo clippy -p nova-subtitle --all-targets -- -D warnings
 ```
 
 Tests cover time lookup and boundaries, overlapping events, SRT/ASS parse
-errors, style inheritance and fallback, inline tag parsing, bitmap dimensions,
-alpha coverage and content bounds, `\pos`/`\an` placement, colour output,
-translucent shadows, clipping, and malformed input without panics. Rendering
-assertions check painted-pixel counts and bounds rather than exact glyph
-shapes, because system fonts differ between machines.
+errors, style inheritance and fallback, empty style tables, inline tag parsing,
+multi-byte text around tag boundaries, canvas-size overflow, out-of-bounds
+pixel reads, bitmap dimensions, alpha coverage and content bounds, `\pos`/`\an`
+placement, colour output, translucent shadows, clipping, and malformed input
+without panics. Rendering assertions check painted-pixel counts and bounds
+rather than exact glyph shapes, because system fonts differ between machines.

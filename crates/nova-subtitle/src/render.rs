@@ -41,6 +41,8 @@ impl Renderer {
     }
 
     /// Render every cue active at `seconds` into a new bitmap.
+    ///
+    /// Returns `None` when the canvas size overflows or cannot be allocated.
     pub fn render_track_at(
         &mut self,
         track: &Track,
@@ -48,19 +50,21 @@ impl Renderer {
         width: u32,
         height: u32,
         options: &RenderOptions,
-    ) -> Bitmap {
+    ) -> Option<Bitmap> {
         let mut bitmap = Bitmap::new(
             width,
             height,
             options.background.unwrap_or(Rgba::TRANSPARENT),
-        );
+        )?;
         for event in track.active_at(seconds) {
             self.draw_event(&mut bitmap, track, event);
         }
-        bitmap
+        Some(bitmap)
     }
 
     /// Render one cue into a new bitmap.
+    ///
+    /// Returns `None` when the canvas size overflows or cannot be allocated.
     pub fn render_event(
         &mut self,
         track: &Track,
@@ -68,14 +72,14 @@ impl Renderer {
         width: u32,
         height: u32,
         options: &RenderOptions,
-    ) -> Bitmap {
+    ) -> Option<Bitmap> {
         let mut bitmap = Bitmap::new(
             width,
             height,
             options.background.unwrap_or(Rgba::TRANSPARENT),
-        );
+        )?;
         self.draw_event(&mut bitmap, track, event);
-        bitmap
+        Some(bitmap)
     }
 
     fn draw_event(&mut self, bitmap: &mut Bitmap, track: &Track, event: &Event) {

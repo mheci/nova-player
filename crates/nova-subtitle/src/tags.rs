@@ -103,14 +103,13 @@ pub fn parse_ass_text(text: &str, style: &Style, styles: &[Style]) -> StyledText
                     index += 1;
                 }
             }
-            _ => {
-                let ch = text[index..]
-                    .chars()
-                    .next()
-                    .expect("index is a char boundary");
-                buffer.push(ch);
-                index += ch.len_utf8();
-            }
+            _ => match text.get(index..).and_then(|rest| rest.chars().next()) {
+                Some(ch) => {
+                    buffer.push(ch);
+                    index += ch.len_utf8();
+                }
+                None => break,
+            },
         }
     }
 
@@ -282,6 +281,20 @@ mod tests {
         assert_eq!(z.colour, Some(Rgba::rgb(0, 255, 0)));
         assert_eq!(z.bold, Some(true));
         assert_eq!(z.font_size, Some(90.0));
+    }
+
+    #[test]
+    fn multibyte_text_around_tag_boundaries_is_preserved() {
+        for (text, expected) in [
+            ("é{\\b1}ü", "éü"),
+            ("日本{\\i1}語", "日本語"),
+            ("😀{\\c&H00FFFF&}🎬", "😀🎬"),
+            ("é{ü", "é{ü"),
+        ] {
+            let parsed = parse_ass_text(text, &style(), &[]);
+            let joined: String = parsed.spans.iter().map(|span| span.text.as_str()).collect();
+            assert_eq!(joined, expected, "input: {text}");
+        }
     }
 
     #[test]

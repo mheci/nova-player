@@ -15,7 +15,9 @@ fn renderer() -> std::sync::MutexGuard<'static, Renderer> {
 #[test]
 fn srt_bitmap_has_text_inside_canvas() {
     let track = parse_auto(SRT_FIXTURE).unwrap();
-    let bitmap = renderer().render_track_at(&track, 1.5, 960, 540, &RenderOptions::default());
+    let bitmap = renderer()
+        .render_track_at(&track, 1.5, 960, 540, &RenderOptions::default())
+        .unwrap();
 
     assert_eq!(bitmap.width, 960);
     assert_eq!(bitmap.height, 540);
@@ -40,7 +42,9 @@ fn ass_position_colour_and_alpha_render() {
         .iter()
         .find(|event| event.text.contains("Centered"))
         .unwrap();
-    let bitmap = renderer().render_event(&track, event, 960, 540, &RenderOptions::default());
+    let bitmap = renderer()
+        .render_event(&track, event, 960, 540, &RenderOptions::default())
+        .unwrap();
 
     let (x, y, width, height) = bitmap.content_bounds().expect("visible text");
     let centre_x = x + width / 2;
@@ -75,8 +79,18 @@ fn ass_position_colour_and_alpha_render() {
 #[test]
 fn tiny_canvas_clips_without_panicking() {
     let track = parse_auto(ASS_FIXTURE).unwrap();
-    let bitmap = renderer().render_track_at(&track, 3.0, 32, 18, &RenderOptions::default());
+    let bitmap = renderer()
+        .render_track_at(&track, 3.0, 32, 18, &RenderOptions::default())
+        .unwrap();
     assert_eq!(bitmap.pixels.len(), 32 * 18 * 4);
+}
+
+#[test]
+fn oversized_canvas_returns_none_instead_of_panicking() {
+    let track = parse_auto(SRT_FIXTURE).unwrap();
+    let bitmap =
+        renderer().render_track_at(&track, 1.5, u32::MAX, u32::MAX, &RenderOptions::default());
+    assert!(bitmap.is_none());
 }
 
 #[test]
@@ -89,7 +103,9 @@ fn malformed_input_renders_without_panicking() {
     let mut renderer = renderer();
     for document in documents {
         if let Ok(track) = parse_auto(document) {
-            let bitmap = renderer.render_track_at(&track, 1.5, 320, 180, &RenderOptions::default());
+            let bitmap = renderer
+                .render_track_at(&track, 1.5, 320, 180, &RenderOptions::default())
+                .unwrap();
             assert_eq!(bitmap.pixels.len(), 320 * 180 * 4);
         }
     }

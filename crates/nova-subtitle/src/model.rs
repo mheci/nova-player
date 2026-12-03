@@ -1,6 +1,7 @@
 //! Shared subtitle model: colours, styles, events and tracks.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 /// Straight-alpha RGBA colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,14 +275,19 @@ impl Track {
     }
 
     pub fn default_style(&self) -> &Style {
-        // `Track::new` and `ensure_default_style` keep this invariant.
-        &self.styles[0]
+        static FALLBACK: OnceLock<Style> = OnceLock::new();
+        match self.styles.first() {
+            Some(style) => style,
+            None => FALLBACK.get_or_init(Style::fallback),
+        }
     }
 
     /// Resolve the event's style, falling back to `Default` for unknown names.
     pub fn style_for(&self, event: &Event) -> &Style {
-        self.style(&event.style)
-            .unwrap_or_else(|| self.default_style())
+        match self.style(&event.style) {
+            Some(style) => style,
+            None => self.default_style(),
+        }
     }
 
     /// Put `Default` first so unknown style references have a stable fallback.
@@ -375,5 +381,28 @@ mod tests {
         assert!(event.is_active(1.0));
         assert!(event.is_active(1.999));
         assert!(!event.is_active(2.0));
+    }
+
+    #[test]
+    fn default_style_is_safe_with_an_empty_style_table() {
+        let mut track = Track::new(SubtitleFormat::Ass);
+        assert_eq!(track.default_style().name, "Default");
+
+        track.styles.clear();
+        let fallback = track.default_style();
+        assert_eq!(fallback.name, "Default");
+        assert_eq!(fallback.font_size, Style::fallback().font_size);
+
+        let event = Event {
+            layer: 0,
+            start: 0.0,
+            end: 1.0,
+            text: "x".into(),
+            style: "missing".into(),
+            margin_l: None,
+            margin_r: None,
+            margin_v: None,
+        };
+        assert_eq!(track.style_for(&event).name, "Default");
     }
 }

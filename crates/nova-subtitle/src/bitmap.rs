@@ -13,16 +13,23 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
-    pub fn new(width: u32, height: u32, fill: Rgba) -> Self {
-        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        for _ in 0..width as usize * height as usize {
+    /// Allocate an RGBA canvas filled with `fill`.
+    ///
+    /// Returns `None` when `width * height * 4` overflows `usize` or the
+    /// allocation cannot be reserved. A zero-sized canvas is valid.
+    pub fn new(width: u32, height: u32, fill: Rgba) -> Option<Self> {
+        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        let byte_len = pixel_count.checked_mul(4)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(byte_len).ok()?;
+        for _ in 0..pixel_count {
             pixels.extend_from_slice(&[fill.r, fill.g, fill.b, fill.a]);
         }
-        Self {
+        Some(Self {
             width,
             height,
             pixels,
-        }
+        })
     }
 
     pub fn rgba(&self) -> &[u8] {
@@ -47,7 +54,10 @@ impl Bitmap {
         let mut found = false;
         for y in 0..self.height {
             for x in 0..self.width {
-                if self.pixel(x, y).a > 0 {
+                if self
+                    .pixel(x as i32, y as i32)
+                    .is_some_and(|pixel| pixel.a > 0)
+                {
                     found = true;
                     min_x = min_x.min(x);
                     min_y = min_y.min(y);
@@ -59,14 +69,24 @@ impl Bitmap {
         found.then(|| (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
     }
 
-    pub fn pixel(&self, x: u32, y: u32) -> Rgba {
-        let index = (y as usize * self.width as usize + x as usize) * 4;
-        Rgba {
-            r: self.pixels[index],
-            g: self.pixels[index + 1],
-            b: self.pixels[index + 2],
-            a: self.pixels[index + 3],
+    /// Read one pixel, or `None` for negative or out-of-range coordinates.
+    pub fn pixel(&self, x: i32, y: i32) -> Option<Rgba> {
+        let x = u32::try_from(x).ok()?;
+        let y = u32::try_from(y).ok()?;
+        if x >= self.width || y >= self.height {
+            return None;
         }
+        let index = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let pixels = self.pixels.get(index..index.checked_add(4)?)?;
+        Some(Rgba {
+            r: pixels[0],
+            g: pixels[1],
+            b: pixels[2],
+            a: pixels[3],
+        })
     }
 
     pub(crate) fn blend(&mut self, x: i32, y: i32, colour: Rgba) {
@@ -111,26 +131,45 @@ mod tests {
 
     #[test]
     fn blends_source_over_dest_and_clips_out_of_bounds() {
-        let mut bitmap = Bitmap::new(2, 2, Rgba::TRANSPARENT);
+        let mut bitmap = Bitmap::new(2, 2, Rgba::TRANSPARENT).unwrap();
         bitmap.blend(0, 0, Rgba::with_alpha(255, 0, 0, 128));
-        let pixel = bitmap.pixel(0, 0);
+        let pixel = bitmap.pixel(0, 0).unwrap();
         assert_eq!(pixel.a, 128);
         assert!(pixel.r > 250);
 
         bitmap.blend(1, 1, Rgba::with_alpha(0, 255, 0, 128));
         bitmap.blend(-1, 0, Rgba::WHITE);
         bitmap.blend(2, 0, Rgba::WHITE);
-        assert_eq!(bitmap.pixel(1, 1).a, 128);
+        assert_eq!(bitmap.pixel(1, 1).unwrap().a, 128);
         assert_eq!(bitmap.non_transparent_pixels(), 2);
         assert_eq!(bitmap.content_bounds(), Some((0, 0, 2, 2)));
     }
 
     #[test]
     fn opaque_destination_keeps_alpha_full() {
-        let mut bitmap = Bitmap::new(1, 1, Rgba::rgb(0, 0, 255));
+        let mut bitmap = Bitmap::new(1, 1, Rgba::rgb(0, 0, 255)).unwrap();
         bitmap.blend(0, 0, Rgba::with_alpha(255, 0, 0, 128));
-        let pixel = bitmap.pixel(0, 0);
+        let pixel = bitmap.pixel(0, 0).unwrap();
         assert_eq!(pixel.a, 255);
         assert!(pixel.r > 100 && pixel.b > 100);
+    }
+
+    #[test]
+    fn rejects_dimensions_that_overflow() {
+        assert!(Bitmap::new(u32::MAX, u32::MAX, Rgba::WHITE).is_none());
+        assert!(Bitmap::new(0, 0, Rgba::WHITE).is_some());
+    }
+
+    #[test]
+    fn pixel_returns_none_outside_the_canvas() {
+        let bitmap = Bitmap::new(2, 2, Rgba::BLACK).unwrap();
+        assert!(bitmap.pixel(-1, 0).is_none());
+        assert!(bitmap.pixel(0, -1).is_none());
+        assert!(bitmap.pixel(0, 0).is_some());
+        assert!(bitmap.pixel(1, 1).is_some());
+        assert!(bitmap.pixel(2, 0).is_none());
+        assert!(bitmap.pixel(0, 2).is_none());
+        assert!(bitmap.pixel(2, 2).is_none());
+        assert!(bitmap.pixel(i32::MAX, i32::MAX).is_none());
     }
 }

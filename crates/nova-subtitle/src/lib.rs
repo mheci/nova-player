@@ -12,7 +12,9 @@
 //!
 //! let track = parse_auto(include_str!("../fixtures/basic.srt")).unwrap();
 //! let mut renderer = Renderer::new();
-//! let bitmap = renderer.render_track_at(&track, 1.5, 1920, 1080, &RenderOptions::default());
+//! let bitmap = renderer
+//!     .render_track_at(&track, 1.5, 1920, 1080, &RenderOptions::default())
+//!     .unwrap();
 //! bitmap.write_png("frame.png").unwrap();
 //! ```
 

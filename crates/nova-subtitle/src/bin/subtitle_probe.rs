@@ -41,7 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!();
     for (file, track, time, label) in renders {
-        let bitmap = renderer.render_track_at(track, time, 1920, 1080, &options);
+        let bitmap = renderer
+            .render_track_at(track, time, 1920, 1080, &options)
+            .ok_or_else(|| std::io::Error::other("subtitle bitmap size overflow"))?;
         let path = out_dir.join(file);
         bitmap.write_png(&path)?;
         let absolute: &Path = &std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
