@@ -14,9 +14,10 @@ param(
   [int]$WindowY = -1,
   [int]$WindowWidth = 1280,
   [int]$WindowHeight = 720,
-  [int]$SampleIntervalMs = 500,
+  [int]$SampleIntervalMs = 1000,
   [switch]$SkipNova,
-  [switch]$SkipMpv
+  [switch]$SkipMpv,
+  [switch]$BuildNova
 )
 
 Set-StrictMode -Version Latest
@@ -83,17 +84,49 @@ public static class Win32Bench {
 
 function Get-TargetScreen {
   $screens = [System.Windows.Forms.Screen]::AllScreens
-  $match = $screens | Where-Object { $_.DeviceName -like "*$DisplayTarget*" } | Select-Object -First 1
-  if (-not $match) {
-    # Try display config friendly name via WMI/CIM display path is awkward; fall back to primary and warn.
-    $match = $screens | Where-Object { $_.Primary } | Select-Object -First 1
-    return @{ Screen = $match; Warning = "DisplayTarget '$DisplayTarget' not found by device name; fell back to primary $($match.DeviceName)" }
+  $screenList = @($screens | ForEach-Object {
+    '{0} primary={1} bounds={2},{3},{4},{5}' -f $_.DeviceName,$_.Primary,$_.Bounds.X,$_.Bounds.Y,$_.Bounds.Width,$_.Bounds.Height
+  })
+  Write-Host "Detected screens:"
+  foreach ($sl in $screenList) { Write-Host "  $sl" }
+
+  $match = $null
+  if ($DisplayTarget -eq 'DP-2') {
+    # Explicit DP-2 mapping: secondary AOC, non-primary. Prefer known coords, then non-primary 1920x1080, then any non-primary.
+    $match = $screens | Where-Object { -not $_.Primary -and $_.Bounds.X -eq 2560 -and $_.Bounds.Y -eq 217 -and $_.Bounds.Width -eq 1920 -and $_.Bounds.Height -eq 1080 } | Select-Object -First 1
+    if (-not $match) {
+      $match = $screens | Where-Object { -not $_.Primary -and $_.DeviceName -eq '\\.\DISPLAY1' } | Select-Object -First 1
+    }
+    if (-not $match) {
+      $match = $screens | Where-Object { -not $_.Primary } | Select-Object -First 1
+    }
+    if (-not $match) {
+      throw "DisplayTarget 'DP-2' requested but no non-primary screen found. Refusing to use primary. Screens: $($screenList -join '; ')"
+    }
+    if ($match.Primary) {
+      throw "DisplayTarget 'DP-2' resolved to primary screen $($match.DeviceName). Refusing to use primary. Screens: $($screenList -join '; ')"
+    }
+  } else {
+    $match = $screens | Where-Object { $_.DeviceName -like "*$DisplayTarget*" } | Select-Object -First 1
+    if (-not $match) {
+      throw "DisplayTarget '$DisplayTarget' not found. Screens: $($screenList -join '; ')"
+    }
   }
-  return @{ Screen = $match; Warning = $null }
+
+  $chosen = '{0} primary={1} bounds={2},{3},{4},{5}' -f $match.DeviceName,$match.Primary,$match.Bounds.X,$match.Bounds.Y,$match.Bounds.Width,$match.Bounds.Height
+  Write-Host "Chosen screen: $chosen"
+  return @{ Screen = $match; Warning = $null; Chosen = $chosen }
 }
 
+$script:ProcTreeCache = @{}
 function Get-ProcessTree {
   param([int]$RootPid)
+  $now = [DateTime]::UtcNow
+  $cacheKey = [string]$RootPid
+  if ($script:ProcTreeCache.ContainsKey($cacheKey)) {
+    $entry = $script:ProcTreeCache[$cacheKey]
+    if (($now - $entry.At).TotalSeconds -lt 5) { return @($entry.Tree) }
+  }
   $all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name
   $set = New-Object 'System.Collections.Generic.HashSet[int]'
   $queue = New-Object 'System.Collections.Generic.Queue[int]'
@@ -106,7 +139,9 @@ function Get-ProcessTree {
       }
     }
   }
-  return @($set)
+  $tree = @($set)
+  $script:ProcTreeCache[$cacheKey] = @{ At = $now; Tree = $tree }
+  return $tree
 }
 
 function Get-MainWindowHandle {
@@ -252,16 +287,21 @@ function Send-MpvCommand {
 
 function Get-MpvStats {
   param([string]$PipeName)
-  $stats = @{ PresentedFps = $null; DroppedFrames = $null; VoDelayedFrames = $null; DecoderFrameDropCount = $null; Avsync = $null }
-  foreach ($prop in @(
-    @{k='PresentedFps'; n='estimated-vf-fps'},
-    @{k='DroppedFrames'; n='frame-drop-count'},
-    @{k='VoDelayedFrames'; n='vo-delayed-frame-count'},
+  $props = @(
+    @{k='EstimatedVfFps'; n='estimated-vf-fps'},
+    @{k='FrameDropCount'; n='frame-drop-count'},
+    @{k='MistimedFrameCount'; n='mistimed-frame-count'},
+    @{k='VoDropFrameCount'; n='vo-drop-frame-count'},
     @{k='DecoderFrameDropCount'; n='decoder-frame-drop-count'},
-    @{k='Avsync'; n='avsync'}
-  )) {
-    $r = Send-MpvCommand -PipeName $PipeName -Command @{ command = @('get_property', $prop.n) }
-    if ($r -and $r.error -eq 'success') { $stats[$prop.k] = $r.data }
+    @{k='VoDelayedFrameCount'; n='vo-delayed-frame-count'}
+  )
+  $stats = @{}
+  foreach ($p in $props) { $stats[$p.k] = $null; $stats[$p.k + 'Error'] = $null }
+  foreach ($p in $props) {
+    $r = Send-MpvCommand -PipeName $PipeName -Command @{ command = @('get_property', $p.n) }
+    if ($r -and $r.error -eq 'success') { $stats[$p.k] = $r.data }
+    elseif ($r) { $stats[$p.k + 'Error'] = [string]$r.error }
+    else { $stats[$p.k + 'Error'] = 'no-ipc-response' }
   }
   return $stats
 }
@@ -333,11 +373,10 @@ function Invoke-BenchRun {
     [string]$MpvPipeName = $null,
     [string]$StdoutLog,
     [string]$StderrLog,
-    [string]$MetricsSource
+    [string]$MetricsSource,
+    $Screen
   )
-  $screenInfo = Get-TargetScreen
-  $screen = $screenInfo.Screen
-  if ($screenInfo.Warning) { Write-Warning $screenInfo.Warning }
+  $screen = $Screen
   $xOff = if ($WindowX -ge 0) { $WindowX } else { 40 + (Get-Random -Minimum 0 -Maximum 120) }
   $yOff = if ($WindowY -ge 0) { $WindowY } else { 40 + (Get-Random -Minimum 0 -Maximum 120) }
 
@@ -364,9 +403,18 @@ function Invoke-BenchRun {
     $prevCpu = $null
     $prevT = $null
     $lastMpvStats = $null
-    while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt ($DurationSeconds + 5)) {
-      Start-Sleep -Milliseconds $SampleIntervalMs
+    $deadlineSec = [double]$DurationSeconds
+    $nextTick = [double]$SampleIntervalMs / 1000.0
+    # baseline CPU sample
+    $baseM = Sample-ProcessMetrics -RootPid $rootPid
+    $prevCpu = $baseM.CpuSeconds
+    $prevT = $sw.Elapsed.TotalSeconds
+    while ($sw.Elapsed.TotalSeconds -lt $deadlineSec) {
+      $sleepMs = [int][math]::Max(0, ($nextTick - $sw.Elapsed.TotalSeconds) * 1000)
+      if ($sleepMs -gt 0) { Start-Sleep -Milliseconds $sleepMs }
       $now = $sw.Elapsed.TotalSeconds
+      if ($now -gt $deadlineSec + 0.5) { break }
+      $procAlive = -not $p.HasExited
       $m = Sample-ProcessMetrics -RootPid $rootPid
       $cpuPct = $null
       if ($null -ne $prevCpu -and $null -ne $prevT) {
@@ -375,9 +423,9 @@ function Invoke-BenchRun {
       }
       $prevCpu = $m.CpuSeconds
       $prevT = $now
-      if ($MpvPipeName) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
+      if ($MpvPipeName -and $procAlive) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
       $samples.Add([pscustomobject]@{
-        t = $now
+        t = [math]::Round($now,3)
         cpu_pct = $cpuPct
         ws_mb = $m.WorkingSetBytes / 1MB
         priv_mb = $m.PrivateBytes / 1MB
@@ -387,9 +435,14 @@ function Invoke-BenchRun {
         gpu_total_pct = $m.GpuEngineTotalPct
         gpu_avail = $m.GpuCountersAvailable
         pids = ($m.Pids -join ',')
+        alive = $procAlive
       }) | Out-Null
-      if ($sw.Elapsed.TotalSeconds -ge $DurationSeconds) { break }
+      $nextTick += ([double]$SampleIntervalMs / 1000.0)
+      if ($samples.Count -ge [int]([math]::Ceiling($deadlineSec * 1000.0 / $SampleIntervalMs))) { break }
     }
+    $exitedEarly = $p.HasExited
+    if ($MpvPipeName -and -not $p.HasExited) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
+    if ($exitedEarly) { $note += "; process exited before deadline (wall=$([math]::Round($sw.Elapsed.TotalSeconds,3))s)" }
 
     if (-not $p.HasExited) {
       try { Stop-Process -Id $rootPid -Force -ErrorAction SilentlyContinue } catch {}
@@ -406,20 +459,40 @@ function Invoke-BenchRun {
     $g3d = @($samples | ForEach-Object { [double]$_.gpu3d_pct })
 
     $presentedFps = $null; $dropped = $null; $late = $null
+    $mpvMetricNote = ''
     if ($lastMpvStats) {
-      $presentedFps = Parse-NumberOrNull $lastMpvStats.PresentedFps
-      $droppedRaw = Parse-NumberOrNull $lastMpvStats.DroppedFrames
+      $presentedFps = Parse-NumberOrNull $lastMpvStats.EstimatedVfFps
+      $dropped = Parse-NumberOrNull $lastMpvStats.FrameDropCount
+      $late = Parse-NumberOrNull $lastMpvStats.MistimedFrameCount
+      $voDrop = Parse-NumberOrNull $lastMpvStats.VoDropFrameCount
       $decoderDrop = Parse-NumberOrNull $lastMpvStats.DecoderFrameDropCount
-      $dropped = $droppedRaw
-      $late = Parse-NumberOrNull $lastMpvStats.VoDelayedFrames
-      if ($null -ne $decoderDrop -and $null -ne $dropped) { $note += "; mpv decoder-drop=$decoderDrop vo-drop=$dropped" }
+      $voDelayed = Parse-NumberOrNull $lastMpvStats.VoDelayedFrameCount
+      $parts = @()
+      $parts += "estimated-vf-fps=$(if($null -ne $presentedFps){$presentedFps}else{$lastMpvStats.EstimatedVfFpsError})"
+      $parts += "frame-drop-count=$(if($null -ne $dropped){$dropped}else{$lastMpvStats.FrameDropCountError})"
+      $parts += "mistimed-frame-count=$(if($null -ne $late){$late}else{$lastMpvStats.MistimedFrameCountError})"
+      $parts += "vo-drop-frame-count=$(if($null -ne $voDrop){$voDrop}else{$lastMpvStats.VoDropFrameCountError})"
+      if ($null -ne $decoderDrop) { $parts += "decoder-frame-drop-count=$decoderDrop" }
+      if ($null -ne $voDelayed) { $parts += "vo-delayed-frame-count=$voDelayed" }
+      $mpvMetricNote = 'mpv-metrics: ' + ($parts -join ', ')
+    } elseif ($Player -eq 'mpv') {
+      $mpvMetricNote = 'mpv-metrics: IPC unavailable (no stats captured)'
     }
 
-    # Fallback: parse mpv logs for dropped/late if IPC unavailable
+    # Fallback: parse mpv logs if IPC unavailable
     if ($Player -eq 'mpv' -and $null -eq $dropped -and (Test-Path $StderrLog)) {
       $log = Get-Content $StderrLog -Raw -ErrorAction SilentlyContinue
-      if ($log -match 'Dropped:\s*(\d+)') { $dropped = [double]$Matches[1] }
-      if ($log -match 'VO-delayed:\s*(\d+)') { $late = [double]$Matches[1] }
+      if ($log -match 'Dropped:\s*(\d+)') { $dropped = [double]$Matches[1]; $mpvMetricNote += '; stderr parsed Dropped' }
+    }
+    if ($Player -eq 'mpv' -and $null -eq $presentedFps -and (Test-Path $StdoutLog)) {
+      $slog = Get-Content $StdoutLog -Raw -ErrorAction SilentlyContinue
+      if ($slog -match 'fps=([0-9.]+)') { $presentedFps = [double]$Matches[1]; $mpvMetricNote += '; stdout parsed fps' }
+    }
+    if ($mpvMetricNote) { $note += '; ' + $mpvMetricNote }
+    if ($Player -eq 'mpv') {
+      if ($null -eq $presentedFps) { $note += '; presented_fps unavailable: no IPC/log value' }
+      if ($null -eq $dropped) { $note += '; dropped_frames unavailable: no IPC/log value' }
+      if ($null -eq $late) { $note += '; late_frames(mistimed-frame-count) unavailable: no IPC/log value' }
     }
 
     $status = if ($samples.Count -gt 0) { 'ok' } else { 'no-samples' }
@@ -464,7 +537,9 @@ if ($nova.Note) { $notes.Add($nova.Note) }
 $screenInfo = Get-TargetScreen
 if ($screenInfo.Warning) { $notes.Add($screenInfo.Warning) }
 $screen = $screenInfo.Screen
-$notes.Add("target screen: $($screen.DeviceName) bounds=$($screen.Bounds.X),$($screen.Bounds.Y),$($screen.Bounds.Width),$($screen.Bounds.Height) primary=$($screen.Primary)")
+$screenDesc = '{0} primary={1} bounds={2},{3},{4},{5}' -f $screen.DeviceName,$screen.Primary,$screen.Bounds.X,$screen.Bounds.Y,$screen.Bounds.Width,$screen.Bounds.Height
+$notes.Add("target screen: $screenDesc")
+Write-Host "Target screen: $screenDesc"
 
 # mpv baseline
 if (-not $SkipMpv) {
@@ -475,12 +550,12 @@ if (-not $SkipMpv) {
     '--interpolation',
     '--no-osc',
     '--quiet',
-    "--end=$DurationSeconds",
+    '--start=0',
+    "--length=$DurationSeconds",
     '--force-window=immediate',
     '--keep-open=no',
     '--pause=no',
     "--input-ipc-server=\\.\pipe\$pipeName",
-    '--term-status-msg=STATUS fps=${estimated-vf-fps} drop=${frame-drop-count} vodelay=${vo-delayed-frame-count} t=${time-pos}',
     '--osd-level=0',
     "--geometry=${WindowWidth}x${WindowHeight}",
     $File
@@ -489,15 +564,32 @@ if (-not $SkipMpv) {
   $stderr = Join-Path $OutDir "gpu-compare-$timestamp-mpv.stderr.log"
   Write-Host "Running mpv baseline: $mpv"
   Write-Host "  args: $($mpvArgs -join ' ')"
-  $row = Invoke-BenchRun -Player 'mpv' -Exe $mpv -ArgList $mpvArgs -MpvPipeName $pipeName -StdoutLog $stdout -StderrLog $stderr -MetricsSource 'Get-Process/Win32_Process + GPU Performance Counters + mpv IPC/log'
+  $row = Invoke-BenchRun -Player 'mpv' -Exe $mpv -ArgList $mpvArgs -MpvPipeName $pipeName -StdoutLog $stdout -StderrLog $stderr -MetricsSource 'Get-Process/Win32_Process + GPU Performance Counters + mpv IPC (estimated-vf-fps,frame-drop-count,mistimed-frame-count,vo-drop-frame-count)' -Screen $screen
   $rows.Add($row) | Out-Null
-  Write-Host "mpv done: status=$($row.status) wall=$($row.wall_duration_s)s cpu_avg=$($row.cpu_avg_pct)% ws_avg=$($row.working_set_avg_mb)MB"
+  Write-Host "mpv done: status=$($row.status) wall=$($row.wall_duration_s)s cpu_avg=$($row.cpu_avg_pct)% ws_avg=$($row.working_set_avg_mb)MB samples=$($row.samples)"
 }
 
 # Nova/render_probe
 if (-not $SkipNova) {
+  $novaCrate = Join-Path $RepoRoot 'crates\nova-gpu-player'
+  $novaBuilt = $false
+  if ($nova.Missing -and (Test-Path $novaCrate)) {
+    $notes.Add("crates/nova-gpu-player exists")
+    if ($BuildNova) {
+      Write-Host "Building nova-gpu-player: cargo build --release -p nova-gpu-player"
+      & cargo build --release -p nova-gpu-player
+      if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p nova-gpu-player failed with exit code $LASTEXITCODE" }
+      $nova = Find-Nova
+      $novaBuilt = $true
+    } else {
+      $notes.Add('crates/nova-gpu-player exists but -BuildNova not set; skipping build and reporting missing-binary')
+    }
+  }
+
   if ($nova.Missing) {
     $notes.Add('Nova GPU player binary missing; mpv baseline only. Harness is prepared for nova-gpu-player.exe or render_probe.exe.')
+    $missingNote = $nova.Note
+    if ((Test-Path $novaCrate) -and -not $BuildNova) { $missingNote += '; crates/nova-gpu-player exists, pass -BuildNova to build' }
     $rows.Add([pscustomobject]@{
       timestamp = (Get-Date).ToString('o')
       player = 'nova-gpu-player'
@@ -524,7 +616,7 @@ if (-not $SkipNova) {
       late_frames = ''
       metrics_source = 'N/A'
       status = 'missing-binary'
-      note = $nova.Note
+      note = $missingNote
     }) | Out-Null
   } else {
     $novaArgs = @()
@@ -534,7 +626,7 @@ if (-not $SkipNova) {
       $novaMetrics += '; render_probe stdout summary'
       $notes.Add('render_probe fallback renders synthetic YUV frames, not the media file; metrics are not directly comparable to mpv media playback.')
     } else {
-      # nova-gpu-player: try common arg patterns; keep transparent. Preferred pattern: --file <path> --seconds <n>
+      # nova-gpu-player: assumed CLI; adjust if binary uses different interface.
       $novaArgs = @('--file', $File, '--seconds', "$DurationSeconds")
       $notes.Add('nova-gpu-player args assumed: --file <file> --seconds <n>; adjust if binary uses different CLI.')
     }
@@ -542,7 +634,7 @@ if (-not $SkipNova) {
     $stderr = Join-Path $OutDir "gpu-compare-$timestamp-$($nova.Kind).stderr.log"
     Write-Host "Running $($nova.Kind): $($nova.Path)"
     Write-Host "  args: $($novaArgs -join ' ')"
-    $row = Invoke-BenchRun -Player $nova.Kind -Exe $nova.Path -ArgList $novaArgs -MpvPipeName $null -StdoutLog $stdout -StderrLog $stderr -MetricsSource $novaMetrics
+    $row = Invoke-BenchRun -Player $nova.Kind -Exe $nova.Path -ArgList $novaArgs -MpvPipeName $null -StdoutLog $stdout -StderrLog $stderr -MetricsSource $novaMetrics -Screen $screen
     # Parse render_probe summary if present
     if ($nova.Kind -eq 'render_probe' -and (Test-Path $stdout)) {
       $out = Get-Content $stdout -Raw -ErrorAction SilentlyContinue
@@ -565,7 +657,19 @@ $columns = @(
   'metrics_source','status','note'
 )
 
+# Assert schema integrity: no duplicate columns, header/row field count equal
+$colCount = $columns.Count
+$uniqueCols = @($columns | Select-Object -Unique)
+if ($uniqueCols.Count -ne $colCount) { throw "CSV schema has duplicate columns: $($columns -join ',')" }
+foreach ($r in $rows) {
+  $vals = @($columns | ForEach-Object { $r.$_ })
+  if ($vals.Count -ne $colCount) { throw "CSV row field count mismatch for player=$($r.player): got $($vals.Count) expected $colCount" }
+}
 $rows | Select-Object $columns | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+# Verify written CSV header count
+$writtenHeader = (Get-Content -Path $csvPath -TotalCount 1)
+$writtenCols = @($writtenHeader -split ',')
+if ($writtenCols.Count -ne $colCount) { throw "Written CSV header count mismatch: got $($writtenCols.Count) expected $colCount" }
 
 $md = @()
 $md += "# GPU Compare Benchmark"
