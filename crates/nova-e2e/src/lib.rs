@@ -15,6 +15,8 @@ use nova_render::gpu::RenderError;
 use nova_render::offscreen::{ColorSpace, OffscreenRenderer};
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Default renderer refresh period handed to the playback core.
@@ -116,6 +118,7 @@ pub struct ProbeReport {
     pub selected_frames: u64,
     pub rendered_frames: u64,
     pub readbacks: u64,
+    pub pixel_checks: u64,
     pub present: u64,
     pub wait: u64,
     pub decision_drops: u64,
@@ -203,14 +206,29 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
         Duration::from_secs_f64(1.0 / options.refresh_hz),
     )
     .map_err(|error| ProbeError::Playback(error.to_string()))?;
-    let renderer = OffscreenRenderer::new().map_err(ProbeError::Render)?;
-    warm_renderer(&renderer)?;
+    let (render_tx, render_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let render_join = std::thread::spawn(move || render_worker(render_rx, ready_tx));
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = render_join.join();
+            return Err(ProbeError::Render(error));
+        }
+        Err(_) => {
+            let _ = render_join.join();
+            return Err(ProbeError::Render(RenderError::Other(
+                "render worker exited during setup".into(),
+            )));
+        }
+    }
     let mut probe = Probe {
         media,
         core,
         audio,
         video,
-        renderer,
+        render_tx,
+        render_join: Some(render_join),
         refresh_hz: options.refresh_hz,
         channels,
         sample_rate,
@@ -220,6 +238,7 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
         selected: 0,
         rendered: 0,
         readbacks: 0,
+        pixel_checks: 0,
         present: 0,
         wait: 0,
         decision_drops: 0,
@@ -281,6 +300,7 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
         selected_frames: probe.selected,
         rendered_frames: probe.rendered,
         readbacks: probe.readbacks,
+        pixel_checks: probe.pixel_checks,
         present: probe.present,
         wait: probe.wait,
         decision_drops: probe.decision_drops,
@@ -305,6 +325,23 @@ struct PendingFrame {
     present_at: Instant,
 }
 
+enum RenderCommand {
+    Frame { frame: VideoFrame, check: bool },
+    Flush { done: SyncSender<RenderSummary> },
+    Shutdown,
+}
+
+#[derive(Default)]
+struct RenderSummary {
+    rendered: u64,
+    readbacks: u64,
+    pixel_checks: u64,
+    errors: usize,
+    width: u32,
+    height: u32,
+    rgba_len: usize,
+}
+
 struct Window {
     wall: f64,
     media_start: f64,
@@ -322,7 +359,8 @@ struct Probe {
     core: PlaybackCore,
     audio: MediaAudioSource,
     video: MediaVideoSource,
-    renderer: OffscreenRenderer,
+    render_tx: mpsc::Sender<RenderCommand>,
+    render_join: Option<JoinHandle<()>>,
     refresh_hz: f64,
     channels: usize,
     sample_rate: u32,
@@ -334,6 +372,7 @@ struct Probe {
     selected: u64,
     rendered: u64,
     readbacks: u64,
+    pixel_checks: u64,
     present: u64,
     wait: u64,
     decision_drops: u64,
@@ -363,7 +402,7 @@ impl Probe {
         let mut tick_remaining = tick_secs;
         let mut pending_wall = 0.0f64;
 
-        while Instant::now() < deadline {
+        loop {
             // Wake for the refresh, or earlier for a deferred presentation
             // deadline, never for a media advance larger than one refresh.
             let wake = if pending_wall > 1e-6 {
@@ -376,11 +415,13 @@ impl Probe {
             };
             sleep_until(wake);
             let now = Instant::now();
+            // Account for the wake even when it lands past the deadline, so
+            // the end-of-window catch-up can repay a slow iteration.
+            pending_wall += now.duration_since(last_tick).as_secs_f64();
+            last_tick = now;
             if now >= deadline {
                 break;
             }
-            pending_wall += now.duration_since(last_tick).as_secs_f64();
-            last_tick = now;
             // Spend wall time into the current refresh budget. A slow
             // readback leaves a remainder that the next iterations repay,
             // one refresh at a time.
@@ -433,11 +474,19 @@ impl Probe {
                 }
             }
         }
+        // Repay any wall time a slow readback or CPU stall left unspent.
+        // Each pass is still capped at one refresh.
+        while pending_wall > 1e-6 && !self.eof {
+            let take = pending_wall.min(tick_secs);
+            pending_wall -= take;
+            self.advance_audio(Instant::now(), take);
+        }
         // The pacing window ends here; flushing presentation-deadline frames
         // after the deadline must not be counted as media-time drift.
         let wall = started.elapsed().as_secs_f64();
         let media_end = self.core.media_time();
         self.drain_pending(Instant::now(), true, &mut rendered)?;
+        self.flush_renderer(rendered)?;
 
         let counters_after = self.core.video_counters();
         Ok(Window {
@@ -469,8 +518,8 @@ impl Probe {
                 .pending
                 .pop_front()
                 .expect("front checked immediately above");
-            let readback = self.rendered.is_multiple_of(READBACK_EVERY);
-            self.render_frame(&pending.frame, readback)?;
+            let check = self.rendered.is_multiple_of(READBACK_EVERY);
+            self.queue_frame(pending.frame, check);
             self.rendered = self.rendered.saturating_add(1);
             *rendered = rendered.saturating_add(1);
         }
@@ -589,70 +638,140 @@ impl Probe {
         })
     }
 
-    fn render_frame(&mut self, frame: &VideoFrame, readback: bool) -> Result<(), ProbeError> {
-        if readback {
-            let rgba = self
-                .renderer
-                .render_yuv(
-                    frame.width as u32,
-                    frame.height as u32,
-                    &frame.y,
-                    &frame.u,
-                    &frame.v,
-                    frame.stride,
-                    frame.width / 2,
-                    ColorSpace::Bt709Limited,
-                )
-                .map_err(ProbeError::Render)?;
-            self.readbacks = self.readbacks.saturating_add(1);
-            self.check_rgba(&rgba, frame.width, frame.height);
-        } else {
-            self.renderer
-                .render_yuv_no_readback(
-                    frame.width as u32,
-                    frame.height as u32,
-                    &frame.y,
-                    &frame.u,
-                    &frame.v,
-                    frame.stride,
-                    frame.width / 2,
-                    ColorSpace::Bt709Limited,
-                )
-                .map_err(ProbeError::Render)?;
+    fn queue_frame(&mut self, frame: VideoFrame, check: bool) {
+        if self
+            .render_tx
+            .send(RenderCommand::Frame { frame, check })
+            .is_err()
+        {
+            self.run_errors = self.run_errors.saturating_add(1);
+        }
+    }
+
+    /// Wait for the render thread to finish the window's frames and collect its
+    /// pixel-check counters. This runs after the pacing window, so a slow
+    /// 1080p readback cannot stall selection or drift the clock.
+    fn flush_renderer(&mut self, rendered: u64) -> Result<(), ProbeError> {
+        let (done, wait) = mpsc::sync_channel(1);
+        if self.render_tx.send(RenderCommand::Flush { done }).is_err() {
+            self.run_errors = self.run_errors.saturating_add(1);
+            return Ok(());
+        }
+        let summary = wait.recv().map_err(|_| {
+            ProbeError::Render(RenderError::Other("render worker did not flush".into()))
+        })?;
+        if summary.rendered != rendered {
+            self.run_errors = self.run_errors.saturating_add(1);
+        }
+        self.readbacks = self.readbacks.saturating_add(summary.readbacks);
+        self.pixel_checks = self.pixel_checks.saturating_add(summary.pixel_checks);
+        self.run_errors = self.run_errors.saturating_add(summary.errors);
+        if summary.rgba_len > 0 {
+            self.rgba_len = summary.rgba_len;
+            self.width = summary.width;
+            self.height = summary.height;
         }
         Ok(())
     }
 
-    fn check_rgba(&mut self, rgba: &[u8], width: usize, height: usize) {
-        let expected = width.saturating_mul(height).saturating_mul(4);
-        if rgba.len() != expected {
-            self.run_errors = self.run_errors.saturating_add(1);
+    fn shutdown_renderer(&mut self) {
+        let _ = self.render_tx.send(RenderCommand::Shutdown);
+        if let Some(handle) = self.render_join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.shutdown_renderer();
+    }
+}
+
+fn render_worker(rx: Receiver<RenderCommand>, ready: SyncSender<Result<(), RenderError>>) {
+    let renderer = match OffscreenRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            let _ = ready.send(Err(error));
             return;
         }
-        if self.rgba_len == 0 {
-            self.rgba_len = rgba.len();
-            self.width = width as u32;
-            self.height = height as u32;
-        }
-        for (index, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
-            if index % 1024 == 0 && pixel[3] != 255 {
-                self.run_errors = self.run_errors.saturating_add(1);
-                return;
+    };
+    if let Err(error) = warm_renderer(&renderer) {
+        let _ = ready.send(Err(error));
+        return;
+    }
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+
+    let mut summary = RenderSummary::default();
+    while let Ok(command) = rx.recv() {
+        match command {
+            RenderCommand::Frame { frame, check } => {
+                if check {
+                    match renderer.render_yuv(
+                        frame.width as u32,
+                        frame.height as u32,
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                        frame.stride,
+                        frame.width / 2,
+                        ColorSpace::Bt709Limited,
+                    ) {
+                        Ok(rgba) => {
+                            summary.readbacks = summary.readbacks.saturating_add(1);
+                            summary.pixel_checks = summary.pixel_checks.saturating_add(1);
+                            let expected =
+                                frame.width.saturating_mul(frame.height).saturating_mul(4);
+                            if summary.rgba_len == 0 {
+                                summary.width = frame.width as u32;
+                                summary.height = frame.height as u32;
+                                summary.rgba_len = rgba.len();
+                            }
+                            if rgba.len() != expected
+                                || rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 255)
+                            {
+                                summary.errors = summary.errors.saturating_add(1);
+                            }
+                        }
+                        Err(_) => summary.errors = summary.errors.saturating_add(1),
+                    }
+                } else if renderer
+                    .render_yuv_no_readback(
+                        frame.width as u32,
+                        frame.height as u32,
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                        frame.stride,
+                        frame.width / 2,
+                        ColorSpace::Bt709Limited,
+                    )
+                    .is_err()
+                {
+                    summary.errors = summary.errors.saturating_add(1);
+                }
+                summary.rendered = summary.rendered.saturating_add(1);
             }
+            RenderCommand::Flush { done } => {
+                let out = std::mem::take(&mut summary);
+                let _ = done.send(out);
+            }
+            RenderCommand::Shutdown => break,
         }
     }
 }
 
 /// Compile the pipeline and warm the readback path before the pacing clock
 /// starts, so first-frame shader setup is not charged as media drift.
-fn warm_renderer(renderer: &OffscreenRenderer) -> Result<(), ProbeError> {
+fn warm_renderer(renderer: &OffscreenRenderer) -> Result<(), RenderError> {
     let y = [16u8; 4];
     let u = [128u8; 1];
     let v = [128u8; 1];
     renderer
         .render_yuv(2, 2, &y, &u, &v, 2, 1, ColorSpace::Bt709Limited)
         .map(|_| ())
-        .map_err(ProbeError::Render)
 }
 
 /// Sleep until `deadline`, spinning the last `SPIN_WINDOW` so the refresh

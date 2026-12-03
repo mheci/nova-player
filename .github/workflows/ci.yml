@@ -155,6 +155,8 @@ jobs:
 
       - name: e2e probe (nova-e2e)
         shell: pwsh
+        env:
+          NOVA_E2E_REQUIRE_GPU: "1"
         run: |
           cargo test --locked -p nova-e2e
           cargo clippy --locked -p nova-e2e --all-targets -- -D warnings

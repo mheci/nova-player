@@ -75,6 +75,10 @@ fn assert_clean(name: &str, report: &ProbeReport) {
     );
     assert_eq!(report.decision_drops, 0, "{name}: selected frame dropped");
     assert!(report.readbacks > 0, "{name}: no pixel-check readback");
+    assert_eq!(
+        report.pixel_checks, report.readbacks,
+        "{name}: every readback must be pixel-checked"
+    );
     assert!(report.video_frames > 0, "{name}: no video decoded");
     assert!(report.audio_blocks > 0, "{name}: no audio decoded");
     assert!(report.selected_frames > 0, "{name}: no frame selected");
@@ -195,6 +199,57 @@ fn h264_ten_seconds_240_hz_meets_pacing() {
 #[test]
 fn hevc_ten_seconds_240_hz_meets_pacing() {
     run_pacing("hevc", "hevc_32s.mp4", 10.0, 240.0);
+}
+
+#[test]
+fn h264_1080p_three_seconds_240_hz_meets_pacing() {
+    run_pacing("h264 1080p", "h264_1080p_3s.mp4", 3.0, 240.0);
+}
+
+#[test]
+fn fixture_1080p_first_frames_have_expected_pixels() {
+    for (name, expected) in [
+        ("h264_1080p_3s.mp4", [0u8, 161, 0]),
+        ("hevc_1080p_3s.mp4", [0, 161, 0]),
+    ] {
+        let Some(frame) = first_frame_or_skip(name) else {
+            return;
+        };
+        assert!(frame.pts.abs() < 1e-6, "{name}: first pts {}", frame.pts);
+        assert_eq!(frame.width, 1920, "{name}: width");
+        assert_eq!(frame.height, 1080, "{name}: height");
+        assert_eq!(
+            frame.rgba.len(),
+            frame.width as usize * frame.height as usize * 4,
+            "{name}: RGBA length"
+        );
+        assert!(
+            frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255),
+            "{name}: alpha must be opaque"
+        );
+        assert!(
+            frame.rgba.iter().any(|byte| *byte != 0),
+            "{name}: rendered frame is all zero"
+        );
+        // 20 px into the blue block, away from the chroma edge at center.
+        let center =
+            ((frame.height as usize / 2) * frame.width as usize + frame.width as usize / 2 + 20)
+                * 4;
+        let got = &frame.rgba[center..center + 3];
+        println!("{name}: center pixel {got:?} expected {expected:?}");
+        for (channel, want) in expected.iter().enumerate() {
+            assert!(
+                got[channel].abs_diff(*want) <= 16,
+                "{name}: center channel {channel}: expected {want}, got {}",
+                got[channel]
+            );
+        }
+    }
 }
 
 #[test]

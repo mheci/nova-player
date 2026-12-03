@@ -93,10 +93,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.queued_bytes
     );
     println!(
-        "render: selected={} rendered={} readbacks={} present={} wait={} drop={} frame={}x{} rgba_len={}",
+        "render: selected={} rendered={} readbacks={} pixel_checks={} present={} wait={} drop={} frame={}x{} rgba_len={}",
         report.selected_frames,
         report.rendered_frames,
         report.readbacks,
+        report.pixel_checks,
         report.present,
         report.wait,
         report.decision_drops,

@@ -230,48 +230,54 @@ impl OffscreenRenderer {
         let frame = cache
             .as_mut()
             .ok_or_else(|| RenderError::Other("offscreen cache missing".into()))?;
-        packed_plane(
+        let y_changed = packed_plane(
             y,
             width as usize,
             height as usize,
             y_stride,
             &mut frame.packed[0],
         )?;
-        packed_plane(
+        let u_changed = packed_plane(
             u,
             dims.uv_width as usize,
             dims.uv_height as usize,
             uv_stride,
             &mut frame.packed[1],
         )?;
-        packed_plane(
+        let v_changed = packed_plane(
             v,
             dims.uv_width as usize,
             dims.uv_height as usize,
             uv_stride,
             &mut frame.packed[2],
         )?;
-        upload_plane(
-            &self.queue,
-            &frame.planes[0],
-            &frame.packed[0],
-            width,
-            height,
-        );
-        upload_plane(
-            &self.queue,
-            &frame.planes[1],
-            &frame.packed[1],
-            dims.uv_width,
-            dims.uv_height,
-        );
-        upload_plane(
-            &self.queue,
-            &frame.planes[2],
-            &frame.packed[2],
-            dims.uv_width,
-            dims.uv_height,
-        );
+        if y_changed {
+            upload_plane(
+                &self.queue,
+                &frame.planes[0],
+                &frame.packed[0],
+                width,
+                height,
+            );
+        }
+        if u_changed {
+            upload_plane(
+                &self.queue,
+                &frame.planes[1],
+                &frame.packed[1],
+                dims.uv_width,
+                dims.uv_height,
+            );
+        }
+        if v_changed {
+            upload_plane(
+                &self.queue,
+                &frame.planes[2],
+                &frame.packed[2],
+                dims.uv_width,
+                dims.uv_height,
+            );
+        }
 
         let mut encoder = self
             .device
@@ -554,7 +560,7 @@ fn packed_plane(
     height: usize,
     stride: usize,
     packed: &mut Vec<u8>,
-) -> Result<(), RenderError> {
+) -> Result<bool, RenderError> {
     if stride < width {
         return Err(RenderError::InvalidPlane(
             "stride is smaller than the plane width".into(),
@@ -572,6 +578,15 @@ fn packed_plane(
     let total = width
         .checked_mul(height)
         .ok_or_else(|| RenderError::InvalidPlane("plane size overflows usize".into()))?;
+    let unchanged = packed.len() == total
+        && (0..height).all(|row| {
+            let start = row * stride;
+            data.get(start..start + width)
+                .is_some_and(|bytes| bytes == &packed[row * width..(row + 1) * width])
+        });
+    if unchanged {
+        return Ok(false);
+    }
     packed.clear();
     packed.reserve(total);
     for row in 0..height {
@@ -581,7 +596,7 @@ fn packed_plane(
             .ok_or_else(|| RenderError::InvalidPlane("row exceeds plane length".into()))?;
         packed.extend_from_slice(bytes);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
