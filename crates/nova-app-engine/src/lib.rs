@@ -937,13 +937,10 @@ impl Worker {
             };
             if self.core.is_headless() {
                 if playing {
+                    // `run_for` slept the step; keep the schedule instead of
+                    // rebasing it, so a sleep/decode overshoot is fed back as
+                    // catch-up in the next step rather than lost.
                     next_tick += step;
-                    let now = Instant::now();
-                    if now < next_tick {
-                        thread::sleep(next_tick.saturating_duration_since(now));
-                    } else {
-                        next_tick = now;
-                    }
                 } else {
                     next_tick = Instant::now() + self.period;
                 }

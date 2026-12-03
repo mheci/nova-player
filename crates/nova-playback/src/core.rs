@@ -631,6 +631,17 @@ impl PlaybackCore {
             self.clock.rebase(finished, media, speed, true);
             self.clock.reset_audio_epoch();
             prefill_frames = feed.prefill_frames;
+            // Sleep out the requested interval so direct callers (and the
+            // headless Worker) cannot run the media clock ahead of wall time.
+            // A source that ended early must not hold the caller for the rest
+            // of the interval.
+            if !feed.eof {
+                let deadline = started + duration;
+                let now = Instant::now();
+                if now < deadline {
+                    thread::sleep(deadline.saturating_duration_since(now));
+                }
+            }
         } else {
             let target = self.feeder.fill_target();
             let deadline = started + duration;
