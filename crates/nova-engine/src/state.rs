@@ -42,6 +42,7 @@ pub struct Transport {
     speed: f64,
     volume: f64,
     seek_target: Option<f64>,
+    seek_paused: bool,
 }
 
 impl Transport {
@@ -51,6 +52,7 @@ impl Transport {
             speed: 1.0,
             volume: 1.0,
             seek_target: None,
+            seek_paused: false,
         }
     }
 
@@ -81,14 +83,19 @@ impl Transport {
             Command::Load { .. } => {
                 self.state = PlaybackState::Loading;
                 self.seek_target = None;
+                self.seek_paused = false;
                 events.push(Event::StateChanged(PlaybackState::Loading));
             }
             Command::Play => {
+                self.seek_paused = false;
                 self.state = PlaybackState::Playing;
                 events.push(Event::StateChanged(PlaybackState::Playing));
             }
             Command::Pause => {
                 if self.state == PlaybackState::Playing || self.state == PlaybackState::Seeking {
+                    if self.state == PlaybackState::Seeking {
+                        self.seek_paused = true;
+                    }
                     self.state = PlaybackState::Paused;
                     events.push(Event::StateChanged(PlaybackState::Paused));
                 }
@@ -99,6 +106,7 @@ impl Transport {
                 } else {
                     0.0
                 };
+                self.seek_paused = self.state == PlaybackState::Paused;
                 self.seek_target = Some(pos);
                 self.state = PlaybackState::Seeking;
                 events.push(Event::StateChanged(PlaybackState::Seeking));
@@ -130,10 +138,17 @@ impl Transport {
                 }
             }
             Command::MarkSeeked => {
-                if self.state == PlaybackState::Seeking {
-                    self.state = PlaybackState::Playing;
+                if self.seek_target.is_some() {
+                    let paused = self.seek_paused;
+                    if paused {
+                        self.state = PlaybackState::Paused;
+                        events.push(Event::StateChanged(PlaybackState::Paused));
+                    } else {
+                        self.state = PlaybackState::Playing;
+                        events.push(Event::StateChanged(PlaybackState::Playing));
+                    }
                     self.seek_target = None;
-                    events.push(Event::StateChanged(PlaybackState::Playing));
+                    self.seek_paused = false;
                     events.push(Event::SeekCompleted);
                 }
             }
@@ -263,6 +278,58 @@ mod tests {
         assert_eq!(t.state(), PlaybackState::Playing);
         t.handle(Command::Pause);
         assert_eq!(t.state(), PlaybackState::Paused);
+    }
+
+    #[test]
+    fn seek_from_paused_completes_paused() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
+        t.handle(Command::Pause);
+        t.handle(Command::Seek {
+            position_seconds: 2.0,
+        });
+        let ev = t.handle(Command::MarkSeeked);
+        assert_eq!(t.state(), PlaybackState::Paused);
+        assert_eq!(t.seek_target(), None);
+        assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
+    }
+
+    #[test]
+    fn seek_pause_then_complete_paused() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
+        t.handle(Command::Seek {
+            position_seconds: 2.0,
+        });
+        t.handle(Command::Pause);
+        let ev = t.handle(Command::MarkSeeked);
+        assert_eq!(t.state(), PlaybackState::Paused);
+        assert_eq!(t.seek_target(), None);
+        assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
+    }
+
+    #[test]
+    fn play_clears_seek_paused_intent() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
+        t.handle(Command::Seek {
+            position_seconds: 2.0,
+        });
+        t.handle(Command::Pause);
+        // Play clears paused-after-seek intent and moves to Playing
+        t.handle(Command::Play);
+        t.handle(Command::Seek {
+            position_seconds: 3.0,
+        });
+        let ev = t.handle(Command::MarkSeeked);
+        assert_eq!(t.state(), PlaybackState::Playing);
+        assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
     }
 
     #[test]

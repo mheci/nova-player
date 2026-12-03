@@ -9,6 +9,13 @@ pub enum ReleaseAction {
     Drop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentAction {
+    Present,
+    WaitUntil(Instant),
+    Drop,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PresentationScheduler {
     origin: Instant,
@@ -100,6 +107,20 @@ impl PresentationScheduler {
             ReleaseAction::WaitUntil(release)
         } else {
             ReleaseAction::Release
+        }
+    }
+
+    /// Present decision: a renderer must never present before `present_at`.
+    pub fn present_decision(&self, now: Instant, deadline: Instant) -> PresentAction {
+        let late_deadline = deadline.checked_add(self.late_drop).unwrap_or(deadline);
+        if now > late_deadline {
+            return PresentAction::Drop;
+        }
+        let present = self.present_at(deadline);
+        if now < present {
+            PresentAction::WaitUntil(present)
+        } else {
+            PresentAction::Present
         }
     }
 }
@@ -200,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn not_presentable_before_nearest_refresh() {
+    fn present_decision_waits_until_refresh() {
         let origin = Instant::now();
         let sched = PresentationScheduler::with_origin(
             origin,
@@ -210,12 +231,17 @@ mod tests {
         );
         let deadline = origin + Duration::from_millis(24);
         let present = sched.present_at(deadline);
-        let now = present
-            .checked_sub(Duration::from_millis(1))
+        let one_ns_before = present
+            .checked_sub(Duration::from_nanos(1))
             .unwrap_or(present);
-        assert!(now < present);
-        // Presentation must wait for present_at, even if release already happened.
-        assert!(now < sched.present_at(deadline));
+        assert_eq!(
+            sched.present_decision(one_ns_before, deadline),
+            PresentAction::WaitUntil(present)
+        );
+        assert_eq!(
+            sched.present_decision(present, deadline),
+            PresentAction::Present
+        );
     }
 
     #[test]
@@ -245,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn now_before_origin() {
+    fn present_decision_before_origin() {
         let origin = Instant::now();
         let sched = PresentationScheduler::with_origin(
             origin,
@@ -253,10 +279,28 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(10),
         );
-        let before = origin.checked_sub(Duration::from_millis(5)).unwrap();
+        let before = origin
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or(origin);
+        let deadline = origin
+            .checked_sub(Duration::from_millis(2))
+            .unwrap_or(origin);
+        let _ = sched.present_decision(before, deadline);
+        let _ = sched.present_decision(origin, deadline);
+    }
+
+    #[test]
+    fn present_decision_late_drop() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
         let deadline = origin + Duration::from_millis(10);
-        let _ = sched.release_decision(before, deadline);
-        assert!(sched.present_at(deadline) >= origin);
+        let late = deadline + Duration::from_millis(20);
+        assert_eq!(sched.present_decision(late, deadline), PresentAction::Drop);
     }
 
     #[test]

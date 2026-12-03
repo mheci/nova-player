@@ -15,5 +15,5 @@ pub mod state;
 pub use clock::{samples_to_media, FrameAction, PlaybackClock};
 pub use codec::{AudioDecoder, CodecError, Decoder, Demuxer, MediaFrame, MediaPacket};
 pub use frame_queue::{FrameMeta, FrameQueue, PushOutcome};
-pub use presentation::{PresentationScheduler, ReleaseAction};
+pub use presentation::{PresentAction, PresentationScheduler, ReleaseAction};
 pub use state::{Command, Event, PlaybackState, Transport};
