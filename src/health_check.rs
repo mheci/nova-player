@@ -255,24 +255,30 @@ fn tool_check(
 }
 
 fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
-    let mut problems = Vec::new();
+    let mut missing = Vec::new();
+    let mut broken = Vec::new();
     for (name, result) in [("FFmpeg", ffmpeg), ("ffprobe", ffprobe)] {
         match result {
             Ok(Some(_)) => {}
-            Ok(None) => problems.push(format!("{name} was not found")),
-            Err(error) => problems.push(format!("{name} failed its version check: {error}")),
+            Ok(None) => missing.push(format!("{name} was not found")),
+            Err(error) => broken.push(format!("{name} failed its version check: {error}")),
         }
     }
-    if problems.is_empty() {
+    if !broken.is_empty() {
+        // Installed but unusable also breaks remote URLs. Local Rust playback
+        // still works, so this is an error the user can fix, not a skip.
         check(
             "ffmpeg",
             "FFmpeg / ffprobe",
-            Status::Pass,
+            Status::Fail,
             Severity::Error,
-            "FFmpeg and ffprobe responded to their version checks.",
+            format!(
+                "{} Local files still use the built-in Rust engine; repair FFmpeg (including ffprobe) for remote URLs and unsupported features.",
+                broken.join("; ")
+            ),
             "Settings > Playback",
         )
-    } else {
+    } else if !missing.is_empty() {
         check(
             "ffmpeg",
             "FFmpeg / ffprobe",
@@ -280,8 +286,17 @@ fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
             Severity::Info,
             format!(
                 "{} Local files use the built-in Rust engine; install FFmpeg (including ffprobe) for remote URLs and unsupported features.",
-                problems.join("; ")
+                missing.join("; ")
             ),
+            "Settings > Playback",
+        )
+    } else {
+        check(
+            "ffmpeg",
+            "FFmpeg / ffprobe",
+            Status::Pass,
+            Severity::Error,
+            "FFmpeg and ffprobe responded to their version checks.",
             "Settings > Playback",
         )
     }
@@ -942,7 +957,8 @@ mod tests {
         let neither = check_ffmpeg(&Ok(None), &Ok(None));
         assert_eq!(neither.status, Status::Skip);
         let broken = check_ffmpeg(&Err("ffmpeg timed out".into()), &ready("ffprobe 7"));
-        assert_eq!(broken.status, Status::Skip);
+        assert_eq!(broken.status, Status::Fail);
+        assert_eq!(broken.severity, Severity::Error);
         assert!(formatter(&broken).contains("timed out"));
     }
 

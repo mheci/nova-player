@@ -71,11 +71,11 @@ fn default_local_playback_uses_rust_without_ffmpeg() {
     let path = fixture("h264_aac_720p_10s.mp4");
     assert!(path.is_file(), "missing fixture {}", path.display());
     assert!(
-        playback::probe_duration(&path) > 9.0,
+        playback::probe_duration(&path, &Settings::default()) > 9.0,
         "Rust demuxer did not report the resume duration"
     );
     assert!(
-        !playback::resume_allowed(&path, 9.5),
+        !playback::resume_allowed(&path, 9.5, &Settings::default()),
         "a near-EOF resume position must be rejected"
     );
 
@@ -261,6 +261,68 @@ fn rust_engine_forwards_video_disabled_config() {
 }
 
 #[test]
+fn chaptered_local_file_reports_and_seeks_chapters_on_rust() {
+    let _serial = serial();
+    default_env();
+    let path = fixture("h264_aac_720p_3s_chapters.mp4");
+    let mut playback = Playback::open(&path, &Settings::default(), None, None)
+        .expect("open chaptered Rust playback");
+    assert_eq!(playback.backend(), "Rust");
+    let chapters = playback
+        .native()
+        .expect("native engine")
+        .chapters()
+        .to_vec();
+    assert_eq!(chapters.len(), 2, "chapters were silently dropped");
+    assert_eq!(chapters[0].start, 0.0);
+    assert!((chapters[1].start - 1.5).abs() < 0.01);
+    assert_eq!(chapters[0].title.as_deref(), Some("One"));
+    assert_eq!(chapters[1].title.as_deref(), Some("Two"));
+
+    playback.seek(chapters[1].start);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let position = playback.position();
+        if (position - 1.5).abs() <= 0.15 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        (playback.position() - 1.5).abs() <= 0.15,
+        "chapter seek did not land at 1.5 s: {}",
+        playback.position()
+    );
+    assert_eq!(playback.native().unwrap().chapter_state().current, Some(1));
+}
+
+#[test]
+fn two_x_chaptered_session_uses_the_effective_ffmpeg_backend() {
+    let _serial = serial();
+    default_env();
+    if !playback::native_available() {
+        eprintln!("skipping 2x chaptered check: FFmpeg/ffprobe unavailable");
+        return;
+    }
+    let path = fixture("h264_aac_720p_3s_chapters.mp4");
+    let settings = Settings {
+        speed: 2.0,
+        ..Settings::default()
+    };
+    assert!(
+        playback::probe_duration(&path, &settings) > 2.5,
+        "effective-backend duration probe failed for a 2x chaptered session"
+    );
+    let playback =
+        Playback::open(&path, &settings, None, None).expect("open 2x chaptered playback on FFmpeg");
+    assert_eq!(
+        playback.backend(),
+        "FFmpeg",
+        "a 2x chaptered session must use the effective FFmpeg backend"
+    );
+}
+
+#[test]
 fn ffmpeg_serves_forced_speed_gap_and_audio_disabled_sessions() {
     let _serial = serial();
     default_env();
@@ -327,9 +389,10 @@ fn local_rust_open_failure_returns_the_rust_error_unless_auto() {
     let error = Playback::open(&missing, &Settings::default(), None, None)
         .err()
         .expect("a missing local file still fails after the fallback");
+    let lower = error.to_ascii_lowercase();
     assert!(
-        !error.contains("Rust engine could not open"),
-        "NOVA_ENGINE=auto must fall through to FFmpeg, got: {error}"
+        lower.contains("ffprobe") || lower.contains("ffmpeg"),
+        "NOVA_ENGINE=auto must return an FFmpeg-path error, got: {error}"
     );
     default_env();
 }
@@ -340,9 +403,9 @@ fn rust_resume_guard_uses_the_container_duration() {
     default_env();
     let path = fixture("h264_aac_720p_10s.mp4");
     assert!(
-        playback::probe_duration(&path) > 9.0,
+        playback::probe_duration(&path, &Settings::default()) > 9.0,
         "probe_duration returned 0 for a Rust-selected file"
     );
-    assert!(!playback::resume_allowed(&path, 9.5));
-    assert!(!playback::resume_allowed(&path, 4.0));
+    assert!(!playback::resume_allowed(&path, 9.5, &Settings::default()));
+    assert!(!playback::resume_allowed(&path, 4.0, &Settings::default()));
 }

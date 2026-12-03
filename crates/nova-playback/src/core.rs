@@ -107,6 +107,20 @@ impl PlaybackCore {
         Self::with_output(source, output, refresh_period, video_limits)
     }
 
+    /// Device path with explicit video queue caps, falling back to the
+    /// wall-paced headless clock when no audio device can be opened. A missing
+    /// or busy device must not block local video playback.
+    pub fn new_with_video_limits_or_headless(
+        source: Box<dyn AudioSource>,
+        refresh_period: Duration,
+        video_limits: VideoQueueLimits,
+    ) -> Result<Self, AudioError> {
+        match AudioOutput::open() {
+            Ok(output) => Self::with_output(source, output, refresh_period, video_limits),
+            Err(_) => Self::headless_with_video_limits(source, refresh_period, video_limits),
+        }
+    }
+
     /// Explicit headless construction; never touches an audio device.
     pub fn headless(
         source: Box<dyn AudioSource>,

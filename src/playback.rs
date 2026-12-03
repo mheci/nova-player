@@ -286,10 +286,10 @@ pub fn local_subtitles_supported(path: &Path) -> bool {
 }
 
 /// Duration used by the UI to decide whether a saved watch position is still
-/// usable. `0` means unknown. The Rust path reads the duration with its own
-/// demuxer instead of spawning ffprobe.
-pub fn probe_duration(path: &Path) -> f64 {
-    if engine::rust_backend_selected(path) {
+/// usable. `0` means unknown. The effective backend decides whether the Rust
+/// demuxer or ffprobe supplies it.
+pub fn probe_duration(path: &Path, settings: &Settings) -> f64 {
+    if engine::rust_backend_selected_for(path, settings.speed, !settings.audio_disabled()) {
         return nova_app_engine::probe_duration(path)
             .ok()
             .flatten()
@@ -321,12 +321,12 @@ pub fn apply_speed(
 
 /// Resume guard shared by both GPUI hosts. The Rust path requires a known
 /// duration so a stale position cannot seek past EOF.
-pub fn resume_allowed(path: &Path, position: f64) -> bool {
+pub fn resume_allowed(path: &Path, position: f64, settings: &Settings) -> bool {
     if position <= 5.0 {
         return false;
     }
-    let duration = probe_duration(path);
-    if engine::rust_backend_selected(path) {
+    let duration = probe_duration(path, settings);
+    if engine::rust_backend_selected_for(path, settings.speed, !settings.audio_disabled()) {
         duration > 0.0 && position < duration - 5.0
     } else {
         duration <= 0.0 || position < duration - 5.0

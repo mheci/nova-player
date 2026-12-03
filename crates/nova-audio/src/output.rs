@@ -100,6 +100,12 @@ impl AudioOutput {
 
     pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
         policy.validate()?;
+        // Integration tests use this to prove the caller's no-device fallback
+        // without unplugging hardware. Debug builds only.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("NOVA_TEST_NO_AUDIO_DEVICE").is_some() {
+            return Err(AudioError::NoDevice);
+        }
         if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
             return Ok(Self::open_headless_with_policy(policy));
         }

@@ -196,6 +196,8 @@ struct NetworkOpenResult {
     generation: u64,
     path: PathBuf,
     title: String,
+    requested_speed: f32,
+    start_at: Option<f64>,
     result: Result<Playback, String>,
 }
 
@@ -216,6 +218,10 @@ fn repeat_policy(action: MediaAction, is_repeat: bool) -> bool {
         MediaAction::Hotkey(_) | MediaAction::VolumeUp | MediaAction::VolumeDown => false,
         _ => is_repeat,
     }
+}
+
+fn speed_changed_while_opening(current_speed: f32, requested_speed: f32) -> bool {
+    (current_speed - requested_speed).abs() > 1e-6
 }
 
 /// Return the drop paths when they represent a fresh drop. Both the GPUI drop
@@ -4164,7 +4170,7 @@ impl GpuiPlayer {
             // duration guard once the metadata is available.
             saved_pos.filter(|pos| *pos > 5.0)
         } else {
-            saved_pos.filter(|pos| playback::resume_allowed(path, *pos))
+            saved_pos.filter(|pos| playback::resume_allowed(path, *pos, &self.settings))
         };
         // Manual opens pause at the first frame and ask. A session accepted
         // from the startup prompt carries its own start position.
@@ -4173,32 +4179,46 @@ impl GpuiPlayer {
         } else {
             start_at
         };
+        self.spawn_network_open(path.to_owned(), title, self.settings.clone(), start_at);
+    }
+
+    /// Spawn the blocking open/probe worker. The caller owns resume/pending
+    /// state; a speed-race reopen reuses this without touching it.
+    fn spawn_network_open(
+        &mut self,
+        source: PathBuf,
+        title: String,
+        settings: Settings,
+        start_at: Option<f64>,
+    ) {
         let generation = self.open_generation;
-        let settings = self.settings.clone();
+        let requested_speed = settings.speed;
         // HWND is not Send; carry the handle value across the thread boundary.
         let display_raw = self.hwnd.map(|handle| handle.0 as isize);
-        let source = path.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.network_rx = Some(rx);
         self.network_status = Some("Opening media...".into());
         std::thread::spawn(move || {
             // One probe supplies the resume guard without probing the URL twice.
-            // The Rust demuxer supplies the duration without an ffprobe child.
-            let info = if crate::engine::rust_backend_selected(&source) {
+            // The effective backend decides whether Rust or ffprobe reads it.
+            let rust = crate::engine::rust_backend_selected_for(
+                &source,
+                settings.speed,
+                !settings.audio_disabled(),
+            );
+            let info = if rust {
                 crate::probe::MediaInfo {
-                    duration: playback::probe_duration(&source),
+                    duration: playback::probe_duration(&source, &settings),
                     ..Default::default()
                 }
             } else {
                 crate::probe::probe(&source)
             };
             let at = start_at.filter(|pos| info.duration <= 0.0 || *pos < info.duration - 5.0);
-            let mut worker_settings = settings;
-            worker_settings.speed = speed;
             let display = display_raw.map(|value| HWND(value as *mut core::ffi::c_void));
             let result = Playback::open_with_headers_and_args(
                 &source,
-                &worker_settings,
+                &settings,
                 display,
                 at,
                 Vec::new(),
@@ -4209,6 +4229,8 @@ impl GpuiPlayer {
                 generation,
                 path: source,
                 title,
+                requested_speed,
+                start_at: at,
                 result,
             });
         });
@@ -4246,15 +4268,23 @@ impl GpuiPlayer {
             Some(Ok(result)) => {
                 self.network_rx = None;
                 self.network_status = None;
-                if result.generation != self.open_generation {
+                let NetworkOpenResult {
+                    generation,
+                    path,
+                    title,
+                    requested_speed,
+                    start_at,
+                    result,
+                } = result;
+                if generation != self.open_generation {
                     return;
                 }
-                match result.result {
+                match result {
                     Ok(playback) => {
                         // Only the queue entry this worker was started for may
                         // be replaced by the finished playback.
-                        if self.playlist.get(self.playlist_index) == Some(&result.path) {
-                            self.finish_open(playback, &result.path, result.title);
+                        if self.playlist.get(self.playlist_index) == Some(&path) {
+                            self.finish_open(playback, &path, title, requested_speed, start_at);
                             self.remember_current();
                         }
                     }
@@ -4272,9 +4302,23 @@ impl GpuiPlayer {
         }
     }
 
-    fn finish_open(&mut self, playback: Playback, path: &Path, title: String) {
+    fn finish_open(
+        &mut self,
+        playback: Playback,
+        path: &Path,
+        title: String,
+        requested_speed: f32,
+        start_at: Option<f64>,
+    ) {
         let mut playback = playback;
         if playback.backend() == "Rust" {
+            if speed_changed_while_opening(self.settings.speed, requested_speed) {
+                // The user changed speed while the worker was opening. Keep
+                // that newer request and re-open on the backend it selects.
+                crate::diag::info("speed changed while opening; re-opening with current settings");
+                self.spawn_network_open(path.to_owned(), title, self.settings.clone(), start_at);
+                return;
+            }
             let mut changed = false;
             if (self.settings.speed - playback.speed()).abs() > 1e-6 {
                 self.settings.speed = playback.speed();
@@ -4289,6 +4333,8 @@ impl GpuiPlayer {
             if changed {
                 self.settings_writer.submit(self.settings.clone());
             }
+        } else if speed_changed_while_opening(self.settings.speed, playback.speed()) {
+            playback.set_speed(self.settings.speed);
         }
         let resume = self.pending_resume.take();
         if resume.is_some() {
@@ -7866,6 +7912,19 @@ pub fn run() {
         cx.activate(true);
     });
     drop(guard);
+}
+
+#[cfg(test)]
+mod speed_race_tests {
+    use super::speed_changed_while_opening;
+
+    #[test]
+    fn a_newer_speed_request_is_not_treated_as_the_open_request() {
+        assert!(speed_changed_while_opening(2.0, 1.0));
+        assert!(speed_changed_while_opening(0.5, 1.0));
+        assert!(!speed_changed_while_opening(1.0, 1.0));
+        assert!(!speed_changed_while_opening(1.0 + 1e-7, 1.0));
+    }
 }
 
 #[cfg(test)]

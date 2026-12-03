@@ -83,6 +83,7 @@ fn main() {
                 Event::Position(seconds, _) => positions.push(seconds),
                 Event::Duration(seconds) => duration_event = Some(seconds),
                 Event::Tracks(tracks) => track_count = tracks.len(),
+                Event::Chapters(_) => {}
                 Event::State(_) => {}
             }
         }

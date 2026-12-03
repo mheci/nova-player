@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 use nova_app_engine::{
-    Command as RustCommand, Config as RustConfig, Event as RustEvent, RustPlayer,
-    TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
+    ChapterInfo as RustChapterInfo, Command as RustCommand, Config as RustConfig,
+    Event as RustEvent, RustPlayer, TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
 };
 
 use crate::clock::{
@@ -138,12 +138,13 @@ fn ffmpeg_fallback_allowed(engine: Option<&str>) -> bool {
     engine_preference(engine) == EnginePreference::RustWithFallback
 }
 
-pub(crate) fn rust_backend_selected(path: &Path) -> bool {
+/// Effective decision for a session, including the speed and audio gaps.
+pub(crate) fn rust_backend_selected_for(path: &Path, speed: f32, audio: bool) -> bool {
     select_backend(
         std::env::var("NOVA_ENGINE").ok().as_deref(),
         path,
-        1.0,
-        true,
+        speed,
+        audio,
     )
     .is_rust()
 }
@@ -154,6 +155,12 @@ pub(crate) fn local_backend_label(engine: Option<&str>) -> &'static str {
     } else {
         "native (Rust for local files; FFmpeg for remote and unsupported)"
     }
+}
+
+/// True when the effective local choice is the built-in Rust engine. An
+/// explicit `NOVA_ENGINE=ffmpeg` opt-out makes the native choice unavailable.
+pub(crate) fn rust_local_available(engine: Option<&str>) -> bool {
+    engine_preference(engine) != EnginePreference::Ffmpeg
 }
 
 /// Host-facing notices for features the Rust backend does not implement yet.
@@ -914,6 +921,7 @@ impl RustBackend {
         };
         let mut duration = 0.0;
         let mut tracks = Vec::new();
+        let mut chapters = Vec::new();
         while let Ok(event) = backend.player.events().try_recv() {
             match event {
                 RustEvent::Duration(seconds) => {
@@ -922,6 +930,7 @@ impl RustBackend {
                     }
                 }
                 RustEvent::Tracks(list) => tracks = list,
+                RustEvent::Chapters(list) => chapters = list,
                 RustEvent::Position(seconds, generation) => {
                     if generation == 0 {
                         backend.store_position(seconds);
@@ -936,7 +945,10 @@ impl RustBackend {
                 RustEvent::State(_) => {}
             }
         }
-        Ok((backend, rust_media_info(source, duration, &tracks)))
+        Ok((
+            backend,
+            rust_media_info(source, duration, &tracks, &chapters),
+        ))
     }
 
     fn refresh(&self) {
@@ -955,6 +967,7 @@ impl RustBackend {
                 RustEvent::State(_)
                 | RustEvent::Duration(_)
                 | RustEvent::Tracks(_)
+                | RustEvent::Chapters(_)
                 | RustEvent::Position(_, _)
                 | RustEvent::Ended(_) => {}
             }
@@ -1043,6 +1056,7 @@ fn rust_media_info(
     source: &NormalizedSource,
     duration: f64,
     tracks: &[RustTrackInfo],
+    chapters: &[RustChapterInfo],
 ) -> MediaInfo {
     let mut info = MediaInfo {
         duration,
@@ -1073,6 +1087,16 @@ fn rust_media_info(
             RustTrackKind::Other => {}
         }
     }
+    info.chapters = chapters
+        .iter()
+        .enumerate()
+        .map(|(index, chapter)| ChapterInfo {
+            id: Some(index as i64),
+            start: chapter.start,
+            end: chapter.end,
+            title: chapter.title.clone(),
+        })
+        .collect();
     info
 }
 
@@ -1449,7 +1473,13 @@ impl Engine {
             ));
         };
         // Chapter starts are absolute positions; the index is never used as a time.
-        self.restart_at(chapter.start, "chapter seek")?;
+        let start = chapter.start;
+        if self.rust.is_some() {
+            self.seek(start);
+            self.chapter = Some(index);
+            return Ok(());
+        }
+        self.restart_at(start, "chapter seek")?;
         self.chapter = Some(index);
         Ok(())
     }
@@ -4027,7 +4057,19 @@ mod tests {
                 channels: None,
             },
         ];
-        let info = rust_media_info(&source, 12.5, &tracks);
+        let chapters = [
+            nova_app_engine::ChapterInfo {
+                start: 0.0,
+                end: 5.0,
+                title: Some("One".into()),
+            },
+            nova_app_engine::ChapterInfo {
+                start: 5.0,
+                end: 12.5,
+                title: Some("Two".into()),
+            },
+        ];
+        let info = rust_media_info(&source, 12.5, &tracks, &chapters);
         assert_eq!(info.duration, 12.5);
         assert_eq!(info.title.as_deref(), Some("movie"));
         assert!(info.has_video && info.has_audio);
@@ -4038,6 +4080,9 @@ mod tests {
         assert_eq!(info.audio_tracks[0].index, 1);
         assert_eq!(info.audio_tracks[0].codec, "aac");
         assert_eq!(info.subtitle_tracks.len(), 1);
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[1].start, 5.0);
+        assert_eq!(info.chapters[1].title.as_deref(), Some("Two"));
     }
 
     /// Engine with probe metadata but no decoder/audio devices: enough to
