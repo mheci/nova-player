@@ -1,9 +1,8 @@
 # nova-app-engine
 
 App-facing Rust playback engine. One worker owns `MediaSource` (demux/decode),
-`PlaybackCore` (transport + audio-master clock) and a surface-free
-`OffscreenRenderer` (YUV420p -> BGRA). No FFmpeg/mpv binary, no window, no
-display and no `src/**` changes.
+`PlaybackCore` (transport + audio-master clock) and converts YUV420p to BGRA in
+Rust. No FFmpeg/mpv binary, no window, no display and no second wgpu device.
 
 ## API
 
@@ -28,6 +27,11 @@ display and no `src/**` changes.
   the texture upload so the worker reuses the same allocation. `pool_stats()`
   reports allocations and recycles. A full frame channel drops the frame and
   recycles its buffer; it never grows.
+- `yuv420p_to_bgra(frame, out)` and `convert_yuv420p_bgra(...)` convert YUV420p
+  planes to tight top-down BGRA in safe Rust (BT.709 limited range, 1/32 fixed
+  point in 16-lane SIMD via `wide`, bilinear chroma matching the old shader,
+  odd dimensions and padded strides). Frames above 16 M pixels are rejected
+  before allocation. No wgpu device or readback is created by the player.
 - `probe_duration(path)` reads the container duration without starting the
   worker, audio device or renderer, for the host resume guard.
 - `stats()` / `timing()` expose sent/dropped/error counters, end media time,
@@ -43,7 +47,6 @@ display and no `src/**` changes.
   full command queue cannot keep the worker alive.
 
 Small supporting APIs in existing crates:
-`OffscreenRenderer::render_yuv_into` (the old `render_yuv` delegates to it),
 `MediaSource::tracks`, `AudioSource: Send`, and `PlaybackCore::set_late_drop`
 (a 50 ms window keeps 24 fps frames alive across coarse audio chunks).
 `PlaybackCore::run_for` now wall-paces headless runs, caps headless pulls to the

@@ -101,3 +101,9 @@ opt-level = 3
 
 [profile.test.package.nova-media-playback]
 opt-level = 3
+
+# The SIMD conversion loop is unusably slow at opt-level 0 (the debug
+# benchmark measured 439 ms per 1080p frame). Keep the crate optimized in
+# tests so the real-file timing checks measure the pipeline, not debug code.
+[profile.test.package.nova-app-engine]
+opt-level = 3

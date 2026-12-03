@@ -4,9 +4,9 @@
 //! `RustPlayer::open` opens a local media file, creates a headless/device audio
 //! master clock and moves everything to one decode worker. The worker pulls
 //! decoded audio to pace time, selects the frame due at that time, converts
-//! YUV420p to BGRA through `nova-render`'s surface-free offscreen path and
-//! offers the result on a bounded channel. A slow consumer causes frames to be
-//! dropped, never an unbounded queue.
+//! YUV420p to BGRA in Rust and offers the result on a bounded channel. A slow
+//! consumer causes frames to be dropped, never an unbounded queue. There is no
+//! second wgpu instance, device or readback in the player path.
 //!
 //! No FFmpeg, mpv, window, surface or display handle is involved. `NOVA_MUTE=1`
 //! selects `nova-audio`'s headless output; otherwise the device path is used.
@@ -22,14 +22,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use wide::{i16x16, u16x16, u8x16};
+
 use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
 use nova_media_playback::{MediaSource, MediaVideoSource};
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
     PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
 };
-use nova_render::gpu::RenderError;
-use nova_render::offscreen::{ColorSpace, OffscreenRenderer};
 
 const COMMAND_CAPACITY: usize = 16;
 const EVENT_CAPACITY: usize = 256;
@@ -37,6 +37,9 @@ const EVENT_POSITION_INTERVAL: Duration = Duration::from_millis(100);
 const VIDEO_LEAD: f64 = 0.05;
 const POOL_EXTRA: usize = 4;
 const MAX_LATENCY_SAMPLES: usize = 4096;
+/// Same 16 M luma sample cap as the removed offscreen path: a 4K frame fits,
+/// while a malformed frame cannot drive an unbounded BGRA allocation.
+const MAX_PIXELS: usize = 16 * 1024 * 1024;
 
 /// Errors surfaced by construction, commands and the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,12 +75,6 @@ impl From<AudioError> for Error {
     }
 }
 
-impl From<RenderError> for Error {
-    fn from(error: RenderError) -> Self {
-        Self::new(error.to_string())
-    }
-}
-
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::new(error.to_string())
@@ -90,6 +87,275 @@ impl From<TrySendError<Command>> for Error {
             TrySendError::Full(command) => Self::new(format!("command queue full: {command:?}")),
             TrySendError::Disconnected(_) => Self::new("playback worker is gone"),
         }
+    }
+}
+
+/// Convert one YUV420p frame into tightly packed, top-down BGRA8 (four bytes
+/// per pixel, alpha 255). Chroma is bilinearly sampled at pixel centers with
+/// clamp-to-edge, matching the removed shader's linear sampler. BT.709 limited
+/// coefficients are fixed-point (1/32) in 16-lane SIMD. `out` is resized to exactly
+/// `width * height * 4` so a pooled allocation can be reused.
+pub fn yuv420p_to_bgra(frame: &VideoFrameYuv, out: &mut Vec<u8>) -> Result<(), Error> {
+    convert_yuv420p_bgra(
+        frame.width,
+        frame.height,
+        frame.stride,
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        out,
+    )
+}
+
+/// Lower-level form of [`yuv420p_to_bgra`], for callers that already hold the
+/// planes. `stride` is the luma row pitch; chroma is tightly packed at
+/// `width.div_ceil(2)` bytes per row. Frames above [`MAX_PIXELS`] are rejected
+/// before any output allocation.
+pub fn convert_yuv420p_bgra(
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if width == 0 || height == 0 {
+        return Err(Error::new("frame dimensions must be non-zero"));
+    }
+    if stride < width {
+        return Err(Error::new("stride is smaller than the frame width"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::new("frame size overflows usize"))?;
+    if pixels > MAX_PIXELS {
+        return Err(Error::new("frame exceeds the 16M pixel limit"));
+    }
+    let needed = pixels
+        .checked_mul(4)
+        .ok_or_else(|| Error::new("BGRA size overflows usize"))?;
+    let luma = stride
+        .checked_mul(height)
+        .ok_or_else(|| Error::new("luma plane size overflows usize"))?;
+    if y.len() < luma {
+        return Err(Error::new("luma plane is too small"));
+    }
+    let uv_width = width.div_ceil(2);
+    let uv_height = height.div_ceil(2);
+    let chroma = uv_width
+        .checked_mul(uv_height)
+        .ok_or_else(|| Error::new("chroma size overflows usize"))?;
+    if u.len() < chroma || v.len() < chroma {
+        return Err(Error::new("chroma plane is too small"));
+    }
+
+    let (left, right, h_weight) = sample_axis(width, uv_width);
+    let (top, bottom, v_weight) = sample_axis(height, uv_height);
+    let mut h_u = vec![0u16; width];
+    let mut h_v = vec![0u16; width];
+    let mut next_u = vec![0u16; width];
+    let mut next_v = vec![0u16; width];
+    let mut cached_top = usize::MAX;
+    let mut cached_bottom = usize::MAX;
+
+    // Every byte is overwritten below, so a pooled buffer of the same size
+    // is reused without a second zero-filled pass.
+    out.try_reserve_exact(needed)
+        .map_err(|error| Error::new(error.to_string()))?;
+    out.resize(needed, 0);
+
+    let zero: i16x16 = 0.into();
+    let opaque: i16x16 = 255.into();
+    for row in 0..height {
+        let top_row = top[row];
+        let bottom_row = bottom[row];
+        let weight = u32::from(v_weight[row]);
+        if top_row != cached_top {
+            if top_row == cached_bottom {
+                std::mem::swap(&mut h_u, &mut next_u);
+                std::mem::swap(&mut h_v, &mut next_v);
+            } else {
+                blend_chroma_row(u, top_row, uv_width, &left, &right, &h_weight, &mut h_u);
+                blend_chroma_row(v, top_row, uv_width, &left, &right, &h_weight, &mut h_v);
+            }
+            cached_top = top_row;
+        }
+        if bottom_row != cached_bottom {
+            blend_chroma_row(
+                u,
+                bottom_row,
+                uv_width,
+                &left,
+                &right,
+                &h_weight,
+                &mut next_u,
+            );
+            blend_chroma_row(
+                v,
+                bottom_row,
+                uv_width,
+                &left,
+                &right,
+                &h_weight,
+                &mut next_v,
+            );
+            cached_bottom = bottom_row;
+        }
+        let y_row = row * stride;
+        let out_row = row * width;
+        // Vertical bilinear blend weights are quantized to 1/16, so the
+        // horizontal blends are in 1/16-byte units and this yields bytes.
+        let inv_weight: u16x16 = (16 - weight as u16).into();
+        let blend_weight: u16x16 = (weight as u16).into();
+        let rounding: u16x16 = 128u16.into();
+        let mut col = 0;
+        // 16 pixels per vector. Coefficients fold the 255/219 luma and
+        // 255/224 chroma normalization into a 1/32 fixed-point scale, small
+        // enough for i16 lanes without overflow at the limited-range limits.
+        while col + 16 <= width {
+            let luma: i16x16 = u8x16::from(&y[y_row + col..y_row + col + 16]).into();
+            let u_hi: u16x16 = (&h_u[col..col + 16] as &[u16]).into();
+            let u_lo: u16x16 = (&next_u[col..col + 16] as &[u16]).into();
+            let v_hi: u16x16 = (&h_v[col..col + 16] as &[u16]).into();
+            let v_lo: u16x16 = (&next_v[col..col + 16] as &[u16]).into();
+            let u_bytes = ((u_hi * inv_weight + u_lo * blend_weight + rounding) >> 8i32)
+                .to_array()
+                .map(|value| value as u8);
+            let v_bytes = ((v_hi * inv_weight + v_lo * blend_weight + rounding) >> 8i32)
+                .to_array()
+                .map(|value| value as u8);
+            let uu: i16x16 = u8x16::new(u_bytes).into();
+            let vv: i16x16 = u8x16::new(v_bytes).into();
+            let base: i16x16 = (luma - 16i16) * 37i16;
+            let cb: i16x16 = uu - 128i16;
+            let cr: i16x16 = vv - 128i16;
+            let blue = ((base + cb * 68i16 + 16i16) >> 5i32)
+                .min(opaque)
+                .max(zero)
+                .to_array();
+            let green = ((base - cb * 7i16 - cr * 17i16 + 16i16) >> 5i32)
+                .min(opaque)
+                .max(zero)
+                .to_array();
+            let red = ((base + cr * 57i16 + 16i16) >> 5i32)
+                .min(opaque)
+                .max(zero)
+                .to_array();
+            for lane in 0..16 {
+                let index = (out_row + col + lane) * 4;
+                let packed = (blue[lane] as u32)
+                    | ((green[lane] as u32) << 8)
+                    | ((red[lane] as u32) << 16)
+                    | 0xFF00_0000;
+                out[index..index + 4].copy_from_slice(&packed.to_le_bytes());
+            }
+            col += 16;
+        }
+        while col < width {
+            let base = (i32::from(y[y_row + col]) - 16) * 37;
+            let blended_u =
+                ((16 - weight) * u32::from(h_u[col]) + 128 + weight * u32::from(next_u[col])) >> 8;
+            let blended_v =
+                ((16 - weight) * u32::from(h_v[col]) + 128 + weight * u32::from(next_v[col])) >> 8;
+            let cb = blended_u as i32 - 128;
+            let cr = blended_v as i32 - 128;
+            let index = (out_row + col) * 4;
+            let packed = (((base + cb * 68 + 16) >> 5).clamp(0, 255) as u32)
+                | ((((base - cb * 7 - cr * 17 + 16) >> 5).clamp(0, 255) as u32) << 8)
+                | (((base + cr * 57 + 16) >> 5).clamp(0, 255) as u32) << 16
+                | 0xFF00_0000;
+            out[index..index + 4].copy_from_slice(&packed.to_le_bytes());
+            col += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Nearest-neighbour sample points of one 1-D axis, quantized to 1/16. The
+/// shader's clamp-to-edge linear filter samples at `(i + 0.5) * texels / size
+/// - 0.5`, so odd sizes also get a correct (non 3:1) weight.
+fn sample_axis(size: usize, texels: usize) -> (Vec<usize>, Vec<usize>, Vec<u16>) {
+    let mut left = vec![0usize; size];
+    let mut right = vec![0usize; size];
+    let mut weight = vec![0u16; size];
+    for i in 0..size {
+        let position =
+            ((i as f64 + 0.5) * texels as f64 / size as f64 - 0.5).clamp(0.0, (texels - 1) as f64);
+        let lower = position.floor() as usize;
+        left[i] = lower;
+        right[i] = (lower + 1).min(texels - 1);
+        weight[i] = ((position - lower as f64) * 16.0).round() as u16;
+    }
+    (left, right, weight)
+}
+
+/// Horizontal linear blend of one chroma row into 1/16-byte units.
+#[allow(clippy::too_many_arguments)]
+fn blend_chroma_row(
+    plane: &[u8],
+    row: usize,
+    uv_width: usize,
+    left: &[usize],
+    right: &[usize],
+    weight: &[u16],
+    out: &mut [u16],
+) {
+    if out.len().is_multiple_of(2) {
+        blend_chroma_row_even(plane, row, uv_width, out);
+        return;
+    }
+    let base = row * uv_width;
+    for col in 0..out.len() {
+        let w = u32::from(weight[col]);
+        out[col] = ((16 - w) * u32::from(plane[base + left[col]])
+            + w * u32::from(plane[base + right[col]])) as u16;
+    }
+}
+
+/// Fast path for even widths, where the sample weights are exactly 1:3 or
+/// 3:1 per pixel pair. A 16-byte window is swizzled into the two neighbour
+/// vectors instead of gathering each neighbour with a scalar load.
+fn blend_chroma_row_even(plane: &[u8], row: usize, uv_width: usize, out: &mut [u16]) {
+    const LEFT: u8x16 = u8x16::new([0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8]);
+    const RIGHT: u8x16 = u8x16::new([1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9]);
+    const LEFT_W: u16x16 = u16x16::new([4, 12, 4, 12, 4, 12, 4, 12, 4, 12, 4, 12, 4, 12, 4, 12]);
+    const RIGHT_W: u16x16 = u16x16::new([12, 4, 12, 4, 12, 4, 12, 4, 12, 4, 12, 4, 12, 4, 12, 4]);
+    let base = row * uv_width;
+    let last = uv_width - 1;
+    let mut col = 0;
+    while col + 16 <= out.len() {
+        let chroma = col / 2;
+        let mut window = [0u8; 16];
+        if chroma > 0 && chroma + 10 <= uv_width {
+            // window[k] is chroma[chroma - 1 + k]; only the first chunk of a
+            // row needs saturating/clamped indices.
+            let first = chroma - 1;
+            window[..10].copy_from_slice(&plane[base + first..base + first + 10]);
+        } else {
+            for (offset, slot) in window.iter_mut().enumerate().take(10) {
+                *slot = plane[base + (chroma + offset).saturating_sub(1).min(last)];
+            }
+        }
+        let samples = u8x16::new(window);
+        let left: u16x16 = samples.swizzle_relaxed(LEFT).into();
+        let right: u16x16 = samples.swizzle_relaxed(RIGHT).into();
+        out[col..col + 16].copy_from_slice(&(left * LEFT_W + right * RIGHT_W).to_array());
+        col += 16;
+    }
+    while col < out.len() {
+        let chroma = col / 2;
+        let even = col.is_multiple_of(2);
+        let w = if even { 12u32 } else { 4 };
+        let left = if even {
+            chroma.saturating_sub(1)
+        } else {
+            chroma
+        };
+        let right = if even { chroma } else { (chroma + 1).min(last) };
+        out[col] =
+            ((16 - w) * u32::from(plane[base + left]) + w * u32::from(plane[base + right])) as u16;
+        col += 1;
     }
 }
 
@@ -456,12 +722,6 @@ impl RustPlayer {
             .into_iter()
             .map(ChapterInfo::from)
             .collect();
-        let renderer = if config.video {
-            Some(OffscreenRenderer::new()?)
-        } else {
-            None
-        };
-
         let audio = Box::new(media.audio()) as Box<dyn AudioSource>;
         let video = media.video();
         let mut core = PlaybackCore::new_with_video_limits_or_headless(
@@ -505,7 +765,6 @@ impl RustPlayer {
             requests: request_rx,
             events: event_tx,
             frames: frame_tx,
-            renderer,
             video_enabled: config.video,
             generation: 0,
             pool: pool.clone(),
@@ -611,7 +870,6 @@ struct Worker {
     requests: Receiver<Command>,
     events: SyncSender<Event>,
     frames: SyncSender<VideoFrame>,
-    renderer: Option<OffscreenRenderer>,
     video_enabled: bool,
     /// Bumped on every accepted seek; tags positions and frames so the host
     /// can drop anything queued before the seek.
@@ -818,9 +1076,6 @@ impl Worker {
     }
 
     fn render_and_send(&mut self, frame: VideoFrameYuv) -> SendOutcome {
-        let Some(renderer) = self.renderer.as_ref() else {
-            return SendOutcome::Dropped;
-        };
         let width = match u32::try_from(frame.width) {
             Ok(width) => width,
             Err(_) => return SendOutcome::Dropped,
@@ -829,25 +1084,12 @@ impl Worker {
             Ok(height) => height,
             Err(_) => return SendOutcome::Dropped,
         };
-        let uv_stride = frame.width / 2;
         let mut bgra = self.pool.take();
-        let rendered = renderer.render_yuv_into(
-            width,
-            height,
-            &frame.y,
-            &frame.u,
-            &frame.v,
-            frame.stride,
-            uv_stride,
-            ColorSpace::Bt709Limited,
-            &mut bgra,
-        );
-        if let Err(error) = rendered {
+        if let Err(error) = yuv420p_to_bgra(&frame, &mut bgra) {
             self.error(error.to_string());
             self.pool.give(bgra);
             return SendOutcome::Dropped;
         }
-        rgba_to_bgra(&mut bgra);
         let frame = VideoFrame {
             bgra,
             width,
@@ -873,14 +1115,6 @@ enum SendOutcome {
     Sent,
     Dropped,
     Stopped,
-}
-
-/// The offscreen shader emits RGBA; GPUI's frame shape is BGRA. Swap in place
-/// so no second frame-sized allocation is needed.
-fn rgba_to_bgra(pixels: &mut [u8]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
 }
 
 fn emit_playback_events(events: &SyncSender<Event>, playback: Vec<PlaybackEvent>, generation: u64) {
@@ -919,11 +1153,225 @@ pub fn probe_duration(path: impl AsRef<Path>) -> Result<Option<f64>, Error> {
 mod tests {
     use super::*;
 
+    /// Limited-range BT.709 luma/chroma for the five check colors.
+    fn solid(yuv: [u8; 3], width: usize, height: usize) -> VideoFrameYuv {
+        let chroma = width.div_ceil(2) * height.div_ceil(2);
+        VideoFrameYuv {
+            y: vec![yuv[0]; width * height],
+            u: vec![yuv[1]; chroma],
+            v: vec![yuv[2]; chroma],
+            width,
+            height,
+            stride: width,
+            pts: 0.0,
+        }
+    }
+
+    fn assert_pixel(out: &[u8], pixel: usize, expected: [u8; 3]) {
+        let base = pixel * 4;
+        for (channel, want) in expected.iter().enumerate() {
+            assert!(
+                out[base + channel].abs_diff(*want) <= 3,
+                "pixel {pixel} channel {channel}: expected {want}, got {}",
+                out[base + channel]
+            );
+        }
+        assert_eq!(out[base + 3], 255, "alpha must be opaque");
+    }
+
     #[test]
-    fn rgba_to_bgra_swaps_only_red_and_blue() {
-        let mut pixels = vec![1, 2, 3, 255, 4, 5, 6, 255];
-        rgba_to_bgra(&mut pixels);
-        assert_eq!(pixels, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+    fn known_bt709_colors_convert_to_bgra() {
+        let mut out = Vec::new();
+        for (yuv, bgra) in [
+            ([16, 128, 128], [0, 0, 0]),
+            ([235, 128, 128], [255, 255, 255]),
+            ([63, 102, 240], [0, 0, 255]),
+            ([173, 42, 26], [0, 255, 0]),
+            ([32, 240, 118], [255, 0, 0]),
+        ] {
+            let frame = solid(yuv, 2, 2);
+            yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+            assert_eq!(out.len(), 16);
+            assert_pixel(&out, 0, bgra);
+            assert_pixel(&out, 3, bgra);
+        }
+    }
+
+    #[test]
+    fn odd_dimensions_reuse_the_output_buffer_and_keep_exact_length() {
+        let frame = solid([32, 240, 118], 5, 3);
+        let mut out = vec![7u8; 1024];
+        yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+        assert_eq!(out.len(), 5 * 3 * 4);
+        for pixel in 0..15 {
+            assert_pixel(&out, pixel, [255, 0, 0]);
+        }
+        // A second frame fully overwrites the reused allocation.
+        yuv420p_to_bgra(&solid([235, 128, 128], 5, 3), &mut out).expect("conversion");
+        assert_eq!(out.len(), 60);
+        for pixel in 0..15 {
+            assert_pixel(&out, pixel, [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn padded_luma_stride_and_chroma_subsampling_are_correct() {
+        let (width, height, stride) = (4usize, 4usize, 8usize);
+        let mut y = vec![16u8; stride * height];
+        for row in 0..height {
+            y[row * stride..row * stride + width].fill(235);
+        }
+        let frame = VideoFrameYuv {
+            y,
+            u: vec![128; 2 * 2],
+            v: vec![128; 2 * 2],
+            width,
+            height,
+            stride,
+            pts: 0.0,
+        };
+        let mut out = Vec::new();
+        yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+        assert_eq!(out.len(), width * height * 4);
+        for pixel in 0..width * height {
+            assert_pixel(&out, pixel, [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn invalid_planes_return_errors_without_panicking() {
+        let frame = solid([16, 128, 128], 2, 2);
+        let mut out = Vec::new();
+        assert!(convert_yuv420p_bgra(0, 2, 0, &frame.y, &frame.u, &frame.v, &mut out).is_err());
+        assert!(convert_yuv420p_bgra(2, 0, 2, &frame.y, &frame.u, &frame.v, &mut out).is_err());
+        assert!(convert_yuv420p_bgra(2, 2, 1, &frame.y, &frame.u, &frame.v, &mut out).is_err());
+        assert!(
+            convert_yuv420p_bgra(2, 2, 2, &frame.y[..3], &frame.u, &frame.v, &mut out).is_err()
+        );
+        assert!(
+            convert_yuv420p_bgra(2, 2, 2, &frame.y, &frame.u[..0], &frame.v, &mut out).is_err()
+        );
+        assert!(
+            convert_yuv420p_bgra(2, 2, 2, &frame.y, &frame.u, &frame.v[..0], &mut out).is_err()
+        );
+        assert!(convert_yuv420p_bgra(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            &mut out,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pixel_cap_rejects_oversized_frames_before_allocating() {
+        let y = [16u8; 4];
+        let uv = [128u8; 1];
+        let mut out = Vec::new();
+        // 4096 * 4098 exceeds 16M; the planes are tiny so only the cap can reject it.
+        let error = convert_yuv420p_bgra(4096, 4098, 4096, &y, &uv, &uv, &mut out).unwrap_err();
+        assert!(error.to_string().contains("16M"), "{error}");
+        assert!(out.is_empty(), "output was allocated before the pixel cap");
+        // Exactly 16M is not over the cap: the short planes are the error.
+        let error = convert_yuv420p_bgra(4096, 4096, 4096, &y, &uv, &uv, &mut out).unwrap_err();
+        assert!(!error.to_string().contains("16M"), "{error}");
+    }
+
+    #[test]
+    fn bilinear_chroma_blends_across_block_boundaries() {
+        let blue = |width, height, u: Vec<u8>, v: Vec<u8>| -> Vec<u8> {
+            let y = vec![128u8; width * height];
+            let mut out = Vec::new();
+            yuv420p_to_bgra(
+                &VideoFrameYuv {
+                    y,
+                    u,
+                    v,
+                    width,
+                    height,
+                    stride: width,
+                    pts: 0.0,
+                },
+                &mut out,
+            )
+            .expect("conversion");
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| pixel[0])
+                .collect()
+        };
+
+        // Horizontal: a chroma step is spread over four luma pixels. Nearest
+        // chroma would make pixels 0 and 1 identical.
+        let row = blue(4, 2, vec![128, 240], vec![128; 2]);
+        assert!(
+            row[0] < row[1] && row[1] < row[2] && row[2] <= row[3],
+            "horizontal chroma edge was not interpolated: {row:?}"
+        );
+        assert!(row[1] > row[0] + 20, "chroma looks nearest: {row:?}");
+
+        // Vertical: the two chroma rows blend into the middle luma rows.
+        let column = blue(2, 4, vec![128, 240, 240, 128], vec![128; 4]);
+        let left = [column[0], column[2], column[4], column[6]];
+        assert!(
+            left[0] < left[1] && left[1] < left[2] && left[2] <= left[3],
+            "vertical chroma edge was not interpolated: {left:?}"
+        );
+
+        // A frame wide enough for the SIMD path: the left edge must clamp to
+        // chroma texel 0, and the next two pixels interpolate the step.
+        let mut wide_u = vec![128u8; 16];
+        wide_u[1..].fill(240);
+        let wide = blue(32, 2, wide_u, vec![128; 16]);
+        assert!(
+            (125..=133).contains(&wide[0]),
+            "leftmost pixel did not clamp: {}",
+            wide[0]
+        );
+        assert!(
+            wide[0] < wide[1] && wide[1] < wide[2] && wide[2] <= wide[3],
+            "SIMD chroma edge was not interpolated: {:?}",
+            &wide[..4]
+        );
+        assert_eq!(wide[31], wide[3]);
+    }
+
+    fn benchmark_conversion(label: &str, width: usize, height: usize) {
+        let frame = solid([235, 128, 128], width, height);
+        let mut out = Vec::with_capacity(width * height * 4);
+        for _ in 0..3 {
+            yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+        }
+        let mut micros = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let started = Instant::now();
+            yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+            micros.push(started.elapsed().as_micros() as u64);
+        }
+        let total: u64 = micros.iter().sum();
+        micros.sort_unstable();
+        let p50 = micros[micros.len() / 2];
+        let p99 = micros[micros.len() * 99 / 100];
+        let bytes = (width * height * 4) as f64;
+        let throughput = (30.0 * bytes) / (total as f64 / 1_000_000.0) / 1e6;
+        // Report only: timing depends on the machine and current load.
+        eprintln!("yuv420p->bgra {label}: p50 {p50}us p99 {p99}us throughput {throughput:.1} MB/s");
+    }
+
+    #[test]
+    #[ignore = "manual conversion benchmark"]
+    fn benchmark_1080p_conversion() {
+        benchmark_conversion("1920x1080", 1920, 1080);
+    }
+
+    #[test]
+    #[ignore = "manual conversion benchmark"]
+    fn benchmark_4k_conversion() {
+        benchmark_conversion("3840x2160", 3840, 2160);
     }
 
     #[test]
