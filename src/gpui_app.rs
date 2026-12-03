@@ -7867,6 +7867,12 @@ impl Render for GpuiPlayer {
         } else {
             self.frame_pump.detach();
         }
+        // A local/remote open or queue replacement is in flight. Keep polling
+        // its receiver after the previous playback closed; EOF auto-advance
+        // closes playback inside this render and cannot rely on the video pump.
+        if self.network_rx.is_some() || self.queue_rx.is_some() {
+            window.request_animation_frame();
+        }
         if self.library_scans_pending == 0 {
             if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {
                 let state = TaskbarState::from_playback(
