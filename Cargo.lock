@@ -4338,6 +4338,19 @@ name = "nova-engine"
 version = "0.1.0"
 
 [[package]]
+name = "nova-gpu-player"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nova-media",
+ "nova-media-playback",
+ "nova-playback",
+ "pollster 1.0.3",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "nova-media"
 version = "0.1.0"
 dependencies = [
