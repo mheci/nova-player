@@ -28,7 +28,7 @@ use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as Med
 use nova_media_playback::{MediaSource, MediaVideoSource};
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
-    PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
+    PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits, VideoSource,
 };
 
 const COMMAND_CAPACITY: usize = 16;
@@ -1147,6 +1147,36 @@ pub fn probe_duration(path: impl AsRef<Path>) -> Result<Option<f64>, Error> {
     Ok(media
         .duration_seconds()
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0))
+}
+
+/// Decode one BGRA frame from a local file at `timestamp`, without an audio
+/// device, renderer or subprocess. Thumbnail callers use this instead of an
+/// FFmpeg extraction command.
+pub fn extract_frame(path: impl AsRef<Path>, timestamp: f64) -> Result<VideoFrame, Error> {
+    let path = path.as_ref();
+    let source = path
+        .to_str()
+        .ok_or_else(|| Error::new("media path is not valid UTF-8"))?;
+    let media = MediaSource::open(source)?;
+    media.seek(timestamp);
+    let mut video = media.video();
+    let frame = video
+        .next_frame()
+        .map_err(|error| Error::new(error.to_string()))?
+        .ok_or_else(|| Error::new("no decodable video frame at the requested timestamp"))?;
+    let width = u32::try_from(frame.width)
+        .map_err(|_| Error::new("video frame width is too large for a thumbnail"))?;
+    let height = u32::try_from(frame.height)
+        .map_err(|_| Error::new("video frame height is too large for a thumbnail"))?;
+    let mut bgra = Vec::new();
+    yuv420p_to_bgra(&frame, &mut bgra)?;
+    Ok(VideoFrame {
+        bgra,
+        width,
+        height,
+        pts: timestamp,
+        generation: 0,
+    })
 }
 
 #[cfg(test)]

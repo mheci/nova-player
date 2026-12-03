@@ -350,7 +350,8 @@ pub fn backend_label() -> &'static str {
     engine::local_backend_label(std::env::var("NOVA_ENGINE").ok().as_deref())
 }
 
-/// Verify the ffmpeg-based native engine is usable.
+/// FFmpeg backend availability (remote URLs, named gaps and forced-FFmpeg
+/// sessions). Local Rust playback does not depend on this.
 pub fn native_available() -> bool {
     engine::ffmpeg_available()
 }

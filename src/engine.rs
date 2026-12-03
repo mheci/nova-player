@@ -38,7 +38,7 @@ use crate::clock::{
 use crate::display::{self, SmoothMotion};
 use crate::probe::{
     check_ffmpeg, classify_source, ffmpeg_available as ffmpeg_tools_available, normalize_source,
-    probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
+    probe_checked_ffprobe, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
     NormalizedSource, ProbeError, ProbeErrorKind, SourceProtocol, TrackInfo,
 };
 
@@ -1191,7 +1191,7 @@ impl Engine {
         } else {
             Vec::new().into_boxed_slice()
         };
-        let info = probe_checked_source(&source, &http_headers)?;
+        let info = probe_checked_ffprobe(&source, &http_headers)?;
         let video = cfg.video && info.has_video;
         let audio = cfg.audio && info.has_audio;
         if !video && !audio {

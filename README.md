@@ -39,9 +39,10 @@ Stable builds ship as:
 <https://github.com/mheci/nova-player/releases>
 
 The binaries are unsigned, so Windows SmartScreen may warn about an unknown
-publisher. The portable EXE needs FFmpeg and ffprobe on `PATH`; the Setup can
-bundle FFmpeg, yt-dlp and rqbit under `tools\`. The Linux packages need
-FFmpeg/ffprobe on `PATH`; see `packaging/linux/README-linux.txt`.
+publisher. Local playback, thumbnails, metadata and startup health work without
+FFmpeg. FFmpeg/ffprobe are optional additions for remote URLs, unsupported
+features and forced-FFmpeg sessions; the Setup can bundle them with yt-dlp and
+rqbit under `tools\`. See `packaging/linux/README-linux.txt`.
 
 ## Build from source
 
@@ -150,7 +151,9 @@ NOVA_MUTE=1 cargo test --locked --lib
 ```
 
 Headless runs must set `NOVA_MUTE=1`. Tests that need FFmpeg, yt-dlp or rqbit
-skip when those tools are unavailable.
+skip when those tools are unavailable. `local_without_ffmpeg.rs` runs the local
+open/probe/metadata/thumbnail path with `PATH` stripped; the health check treats
+FFmpeg as optional for local files.
 
 All file and folder selectors use the system picker: the native Windows common
 item dialog on Windows and the XDG desktop portal on Wayland/X11. The views only

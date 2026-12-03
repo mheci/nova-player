@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use symphonia::core::codecs::CodecParameters;
@@ -15,6 +16,70 @@ use crate::error::MediaError;
 use crate::frame::{MediaDecoders, MediaOutput};
 use crate::packet::Packet;
 use crate::track::{Track, TrackKind};
+
+/// A `tkhd` display matrix lives near the box header; scanning this prefix
+/// avoids reading megabytes of media just to find rotation.
+const ROTATION_SCAN_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Read the display rotation from an MP4/MOV `tkhd` transformation matrix.
+/// Symphonia does not expose it, and playback has to swap dimensions for
+/// quarter turns. Non-MP4 containers and malformed matrices report 0.
+fn mp4_rotation(path: &Path) -> i32 {
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .by_ref()
+        .take(ROTATION_SCAN_LIMIT)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return 0;
+    }
+    for (tag, _) in bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| &w[..] == b"tkhd")
+    {
+        if tag < 4 {
+            continue;
+        }
+        let box_size =
+            u32::from_be_bytes(bytes[tag - 4..tag].try_into().unwrap_or_default()) as usize;
+        // A version-0 `tkhd` with a full matrix is 92 bytes.
+        if box_size < 84 || tag + box_size > bytes.len() {
+            continue;
+        }
+        let version = bytes[tag + 4];
+        let matrix = tag + 4 + if version == 1 { 52 } else { 40 };
+        if matrix + 36 > tag + box_size {
+            continue;
+        }
+        let word = |offset: usize| {
+            u32::from_be_bytes(
+                bytes[matrix + offset..matrix + offset + 4]
+                    .try_into()
+                    .unwrap_or_default(),
+            )
+        };
+        let (a, b, c, d, w) = (word(0), word(4), word(8), word(12), word(32));
+        if w != 0x4000_0000
+            || !matches!(a, 0 | 0x0001_0000 | 0xffff_0000)
+            || !matches!(b, 0 | 0x0001_0000 | 0xffff_0000)
+            || !matches!(c, 0 | 0x0001_0000 | 0xffff_0000)
+            || !matches!(d, 0 | 0x0001_0000 | 0xffff_0000)
+        {
+            continue;
+        }
+        let signed = |value: u32| (value as i32) as f64 / 65_536.0;
+        let degrees = signed(b).atan2(signed(a)).to_degrees().round() as i32;
+        if degrees != 0 {
+            return degrees;
+        }
+    }
+    0
+}
 
 /// GOP preroll window for finding a keyframe before the target.
 const SEEK_PREROLL_SECONDS: f64 = 16.0;
@@ -49,6 +114,8 @@ pub struct MediaFile {
     tracks: Vec<Track>,
     chapters: Vec<MediaChapter>,
     duration_seconds: Option<f64>,
+    rotation: i32,
+    tags: Vec<(String, String)>,
     decoders: MediaDecoders,
     pending_output: VecDeque<MediaOutput>,
     seek_target: Option<f64>,
@@ -63,7 +130,7 @@ impl MediaFile {
         if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let format = symphonia::default::get_probe()
+        let mut format = symphonia::default::get_probe()
             .probe(
                 &hint,
                 mss,
@@ -72,6 +139,21 @@ impl MediaFile {
             )
             .map_err(|e| MediaError::Container(e.to_string()))?;
         let duration_seconds = media_duration(&*format);
+        let tags = {
+            let mut metadata = format.metadata();
+            let _ = metadata.skip_to_latest();
+            let revision = metadata.current();
+            revision
+                .map(|revision| {
+                    revision
+                        .media
+                        .tags
+                        .iter()
+                        .map(|tag| (tag.raw.key.clone(), tag.raw.value.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let mut chapters = format
             .chapters()
             .map(chapter::from_group)
@@ -91,6 +173,8 @@ impl MediaFile {
             tracks,
             chapters,
             duration_seconds,
+            rotation: mp4_rotation(Path::new(path)),
+            tags,
             decoders,
             pending_output: VecDeque::new(),
             seek_target: None,
@@ -109,6 +193,16 @@ impl MediaFile {
     /// Duration in seconds when the container declares one.
     pub fn duration_seconds(&self) -> Option<f64> {
         self.duration_seconds
+    }
+
+    /// Media-level tag key/value pairs, in container order. No process is run.
+    pub fn tags(&self) -> &[(String, String)] {
+        &self.tags
+    }
+
+    /// Display rotation declared by the container, in degrees.
+    pub fn rotation(&self) -> i32 {
+        self.rotation
     }
 
     /// Raw packets, unchanged from the original sequential API. After a seek
@@ -629,5 +723,56 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
         time_base,
         extra_data,
         bitstream_format,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mp4_rotation, MediaFile};
+    use std::fs;
+
+    #[test]
+    fn mp4_tkhd_matrix_reports_quarter_turn_rotation() {
+        let path = std::env::temp_dir().join(format!(
+            "nova-tkhd-rotation-{}-{}.mp4",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut bytes = vec![0u8; 96];
+        bytes[0..4].copy_from_slice(&92u32.to_be_bytes());
+        bytes[4..8].copy_from_slice(b"tkhd");
+        let matrix = 48; // tag offset 4 + 40-byte version-0 prefix
+        bytes[matrix..matrix + 4].copy_from_slice(&0u32.to_be_bytes()); // a
+        bytes[matrix + 4..matrix + 8].copy_from_slice(&0xffff_0000u32.to_be_bytes()); // b
+        bytes[matrix + 8..matrix + 12].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // c
+        bytes[matrix + 12..matrix + 16].copy_from_slice(&0u32.to_be_bytes()); // d
+        bytes[matrix + 32..matrix + 36].copy_from_slice(&0x4000_0000u32.to_be_bytes()); // w
+        fs::write(&path, &bytes).expect("write synthetic tkhd");
+        assert_eq!(mp4_rotation(&path), -90);
+        bytes[matrix + 4..matrix + 8].copy_from_slice(&0u32.to_be_bytes());
+        bytes[matrix..matrix + 4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        fs::write(&path, &bytes).expect("rewrite identity tkhd");
+        assert_eq!(mp4_rotation(&path), 0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn container_tags_are_read_without_a_tool_process() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../nova-media-playback/tests/data/nova_71.mp4"
+        );
+        let media = MediaFile::open(path).expect("tagged fixture");
+        assert!(
+            media
+                .tags()
+                .iter()
+                .any(|(key, value)| key == "©too" && value.contains("Lavf")),
+            "container tags were not read: {:?}",
+            media.tags()
+        );
     }
 }

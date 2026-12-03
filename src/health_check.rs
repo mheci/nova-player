@@ -265,15 +265,15 @@ fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
         }
     }
     if !broken.is_empty() {
-        // Installed but unusable also breaks remote URLs. Local Rust playback
-        // still works, so this is an error the user can fix, not a skip.
+        // Installed but unusable still breaks remote URLs. Local files, their
+        // thumbnails and metadata use the Rust path, so this is only a warning.
         check(
             "ffmpeg",
-            "FFmpeg / ffprobe",
+            "FFmpeg / ffprobe (optional)",
             Status::Fail,
-            Severity::Error,
+            Severity::Warning,
             format!(
-                "{} Local files still use the built-in Rust engine; repair FFmpeg (including ffprobe) for remote URLs and unsupported features.",
+                "{} Local files, thumbnails and metadata use the built-in Rust engine; repair FFmpeg for remote URLs, unsupported features and forced-FFmpeg sessions.",
                 broken.join("; ")
             ),
             "Settings > Playback",
@@ -281,11 +281,11 @@ fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
     } else if !missing.is_empty() {
         check(
             "ffmpeg",
-            "FFmpeg / ffprobe",
+            "FFmpeg / ffprobe (optional)",
             Status::Skip,
             Severity::Info,
             format!(
-                "{} Local files use the built-in Rust engine; install FFmpeg (including ffprobe) for remote URLs and unsupported features.",
+                "{} Local files, thumbnails and metadata use the built-in Rust engine; install FFmpeg for remote URLs, unsupported features and forced-FFmpeg sessions.",
                 missing.join("; ")
             ),
             "Settings > Playback",
@@ -293,10 +293,10 @@ fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
     } else {
         check(
             "ffmpeg",
-            "FFmpeg / ffprobe",
+            "FFmpeg / ffprobe (optional)",
             Status::Pass,
-            Severity::Error,
-            "FFmpeg and ffprobe responded to their version checks.",
+            Severity::Info,
+            "FFmpeg and ffprobe responded to their version checks; they are optional for local playback.",
             "Settings > Playback",
         )
     }
@@ -954,12 +954,39 @@ mod tests {
         assert_eq!(missing.severity, Severity::Info);
         assert!(formatter(&missing).contains("ffprobe"));
         assert!(formatter(&missing).contains("Rust engine"));
+        assert!(formatter(&missing).contains("remote URLs"));
         let neither = check_ffmpeg(&Ok(None), &Ok(None));
         assert_eq!(neither.status, Status::Skip);
+        assert_eq!(neither.severity, Severity::Info);
         let broken = check_ffmpeg(&Err("ffmpeg timed out".into()), &ready("ffprobe 7"));
         assert_eq!(broken.status, Status::Fail);
-        assert_eq!(broken.severity, Severity::Error);
+        assert_eq!(broken.severity, Severity::Warning);
         assert!(formatter(&broken).contains("timed out"));
+        assert!(formatter(&broken).contains("remote URLs"));
+    }
+
+    #[test]
+    fn missing_ffmpeg_keeps_local_health_healthy_and_reports_the_remote_gap() {
+        let mut probe = FakeProbe::new();
+        probe.tools.insert(Tool::Ffmpeg, Ok(None));
+        probe.tools.insert(Tool::Ffprobe, Ok(None));
+        probe.decoders = Err("ffmpeg was not found".into());
+        let report = run_checks(&probe, &probe.config);
+        assert_eq!(report.summary.errors, 0);
+        assert_eq!(report.suggested_exit_code(), 0);
+        let ffmpeg = report
+            .checks
+            .iter()
+            .find(|check| check.id == "ffmpeg")
+            .expect("ffmpeg check");
+        assert_eq!(ffmpeg.status, Status::Skip);
+        assert!(formatter(ffmpeg).contains("remote URLs"));
+        let codecs = report
+            .checks
+            .iter()
+            .find(|check| check.id == "optional_codecs")
+            .expect("codec check");
+        assert_eq!(codecs.status, Status::Skip);
     }
 
     #[test]

@@ -38,9 +38,10 @@ Transitive dependencies are pinned in `Cargo.lock`; use
 The portable EXE does not bundle runtime tools. The Windows Setup can
 install these separate programs under `tools\`:
 
-- **FFmpeg + ffprobe** from Gyan Doshi's release-full build. Required for the
-  native backend and the headless smoke tests. This static full build is
-  GPL-3.0-or-later and includes additional GPL components.
+- **FFmpeg + ffprobe** from Gyan Doshi's release-full build. Optional for local
+  files, thumbnails and metadata; required for remote URLs, unsupported formats
+  and the FFmpeg-only smoke tests. This static full build is GPL-3.0-or-later
+  and includes additional GPL components.
 - **yt-dlp**. Resolves supported URLs. yt-dlp is Unlicense; the official Windows
   executable is PyInstaller-based and includes additional licensed components.
 - **rqbit**. Streams magnet links over a loopback HTTP interface. rqbit is

@@ -2,8 +2,10 @@
 //!
 //! Requests are deduplicated by a deterministic key (path, mtime, timestamp,
 //! size/format bucket), queued through a bounded worker pool, and published by
-//! atomic rename. FFmpeg is resolved with the app's usual rules (`NOVA_FFMPEG`,
-//! sidecar/vendor tools, then `PATH`) and is always run without a shell.
+//! atomic rename. Local files are decoded in-process through `nova-media` and
+//! encoded with `image`; FFmpeg remains only as the remote/unsupported fallback,
+//! resolved with `NOVA_FFMPEG`, sidecar/vendor tools, then `PATH`, and never run
+//! through a shell.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -19,7 +21,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::artwork::ArtworkCache;
-use crate::probe::is_http_url;
+use crate::probe::{classify_source, is_http_url, SourceProtocol};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
+use nova_app_engine::VideoFrame as DecodedFrame;
 
 const DEFAULT_MAX_DIMENSION: u32 = 320;
 const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -58,7 +63,7 @@ impl ThumbnailFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbnailOptions {
     pub format: ThumbnailFormat,
-    /// Both sides of the scale box; aspect ratio is preserved by ffmpeg.
+    /// Both sides of the scale box; aspect ratio is preserved.
     pub max_dimension: u32,
     pub max_bytes: u64,
     pub timeout: Duration,
@@ -157,7 +162,7 @@ impl ThumbnailError {
     fn dependency() -> Self {
         Self::new(
             ThumbnailErrorKind::Dependency,
-            "ffmpeg was not found; install FFmpeg, set NOVA_FFMPEG, or place ffmpeg.exe beside Nova",
+            "FFmpeg was not found; install it, set NOVA_FFMPEG, or place ffmpeg.exe beside Nova for remote media",
         )
     }
 
@@ -238,14 +243,18 @@ impl ThumbnailRequest {
     }
 }
 
-/// One ffmpeg invocation. Paths are passed as OS strings and arguments are
-/// separate, so no shell interpolation is possible.
+/// One extraction. A local job carries an in-process frame and needs no
+/// process; a remote job carries the ffmpeg command. Paths are passed as OS
+/// strings and arguments are separate, so no shell interpolation is possible.
 #[derive(Debug, Clone)]
 pub struct ExtractionCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub output: PathBuf,
     pub timeout: Duration,
+    pub frame: Option<DecodedFrame>,
+    pub format: ThumbnailFormat,
+    pub max_dimension: u32,
 }
 
 /// Injectable process boundary. Test runners can write a fixture image to
@@ -254,7 +263,24 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, command: &ExtractionCommand) -> Result<(), ThumbnailError>;
 }
 
-/// Locate ffmpeg using `NOVA_FFMPEG`, a sidecar/vendor copy, then `PATH`.
+/// Injectable in-process frame source for local files. Tests can supply a
+/// synthetic frame instead of a real video file.
+pub trait FrameExtractor: Send + Sync {
+    fn extract(&self, path: &Path, timestamp: f64) -> Result<DecodedFrame, ThumbnailError>;
+}
+
+/// Decode a local frame through `nova-app-engine`; no tool process is used.
+pub struct SystemFrameExtractor;
+
+impl FrameExtractor for SystemFrameExtractor {
+    fn extract(&self, path: &Path, timestamp: f64) -> Result<DecodedFrame, ThumbnailError> {
+        nova_app_engine::extract_frame(path, timestamp)
+            .map_err(|_| ThumbnailError::decode("could not decode a local thumbnail frame"))
+    }
+}
+
+/// Locate the FFmpeg fallback for non-local sources using `NOVA_FFMPEG`, a
+/// sidecar/vendor copy, then `PATH`.
 pub fn resolve_ffmpeg() -> Result<PathBuf, ThumbnailError> {
     let name = if cfg!(windows) {
         "ffmpeg.exe"
@@ -325,6 +351,14 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, command: &ExtractionCommand) -> Result<(), ThumbnailError> {
+        if let Some(frame) = &command.frame {
+            return write_frame(
+                frame,
+                command.format,
+                command.max_dimension,
+                &command.output,
+            );
+        }
         let mut process = Command::new(&command.program);
         process
             .args(&command.args)
@@ -389,6 +423,35 @@ fn read_diagnostics(stderr: Option<std::process::ChildStderr>) -> Vec<u8> {
         }
     }
     output
+}
+
+/// Encode one locally decoded BGRA frame into the cached thumbnail file.
+fn write_frame(
+    frame: &DecodedFrame,
+    format: ThumbnailFormat,
+    max_dimension: u32,
+    output: &Path,
+) -> Result<(), ThumbnailError> {
+    let buffer =
+        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(frame.width, frame.height, frame.bgra.clone())
+            .ok_or_else(|| ThumbnailError::decode("decoded frame has an unexpected size"))?;
+    let mut image = DynamicImage::ImageRgba8(buffer);
+    if max_dimension > 0 && (image.width() > max_dimension || image.height() > max_dimension) {
+        let scale = max_dimension as f32 / image.width().max(image.height()) as f32;
+        let width = (image.width() as f32 * scale).round().max(1.0) as u32;
+        let height = (image.height() as f32 * scale).round().max(1.0) as u32;
+        image = image.resize(width, height, FilterType::Triangle);
+    }
+    let format = match format {
+        ThumbnailFormat::Png => ImageFormat::Png,
+        ThumbnailFormat::Jpeg => ImageFormat::Jpeg,
+    };
+    let mut file =
+        File::create(output).map_err(|_| ThumbnailError::io("could not write the thumbnail"))?;
+    image
+        .write_to(&mut file, format)
+        .map_err(|_| ThumbnailError::decode("could not encode the thumbnail frame"))?;
+    Ok(())
 }
 
 fn terminate(mut child: Child) {
@@ -520,6 +583,7 @@ struct Job {
 
 struct Shared {
     root: PathBuf,
+    extractor: Arc<dyn FrameExtractor>,
     runner: Arc<dyn CommandRunner>,
     receiver: Mutex<Receiver<Job>>,
     inflight: Mutex<HashMap<ThumbnailKey, Arc<JobState>>>,
@@ -562,16 +626,27 @@ fn wait_for_workers(live: &AtomicUsize, timeout: Duration) -> bool {
 
 impl ThumbnailService {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_workers(root, Arc::new(SystemCommandRunner), DEFAULT_WORKERS)
+        Self::with_workers(
+            root,
+            Arc::new(SystemFrameExtractor),
+            Arc::new(SystemCommandRunner),
+            DEFAULT_WORKERS,
+        )
     }
 
     pub fn with_runner(root: impl Into<PathBuf>, runner: Arc<dyn CommandRunner>) -> Self {
-        Self::with_workers(root, runner, DEFAULT_WORKERS)
+        Self::with_workers(
+            root,
+            Arc::new(SystemFrameExtractor),
+            runner,
+            DEFAULT_WORKERS,
+        )
     }
 
     /// Worker count is clamped to at least one so queued jobs always drain.
     pub fn with_workers(
         root: impl Into<PathBuf>,
+        extractor: Arc<dyn FrameExtractor>,
         runner: Arc<dyn CommandRunner>,
         workers: usize,
     ) -> Self {
@@ -579,6 +654,7 @@ impl ThumbnailService {
         let (sender, receiver) = sync_channel(DEFAULT_QUEUE_CAPACITY);
         let shared = Arc::new(Shared {
             root: root.clone(),
+            extractor,
             runner,
             receiver: Mutex::new(receiver),
             inflight: Mutex::new(HashMap::new()),
@@ -733,7 +809,7 @@ impl Default for ThumbnailService {
 
 impl Drop for ThumbnailService {
     fn drop(&mut self) {
-        // Bounded so a stalled ffmpeg run cannot stall the UI thread; workers
+        // Bounded so a stalled extraction cannot stall the UI thread; workers
         // still running are detached and exit after their current extraction.
         self.shutdown_timeout(DROP_SHUTDOWN_TIMEOUT);
     }
@@ -796,7 +872,12 @@ fn extract(shared: &Shared, job: &Job) -> Result<PathBuf, ThumbnailError> {
     if target.is_file() {
         return Ok(target);
     }
-    let program = resolve_ffmpeg()?;
+    let (program, frame) = if classify_source(&job.source) == SourceProtocol::Local {
+        let frame = shared.extractor.extract(&job.source, job.timestamp)?;
+        (PathBuf::new(), Some(frame))
+    } else {
+        (resolve_ffmpeg()?, None)
+    };
     let temp = reserve_temp(&shared.root, &job.state.key, job.options.format)?;
     let result = (|| -> Result<PathBuf, ThumbnailError> {
         let args = ffmpeg_args(&job.source, job.timestamp, &job.options, &temp);
@@ -805,6 +886,9 @@ fn extract(shared: &Shared, job: &Job) -> Result<PathBuf, ThumbnailError> {
             args,
             output: temp.clone(),
             timeout: job.options.timeout,
+            frame,
+            format: job.options.format,
+            max_dimension: job.options.max_dimension,
         })?;
         if shared.shutdown.load(Ordering::Acquire) {
             return Err(ThumbnailError::cancelled());
@@ -890,10 +974,10 @@ fn validate_output(
     max_bytes: u64,
 ) -> Result<(), ThumbnailError> {
     let metadata = fs::metadata(path)
-        .map_err(|_| ThumbnailError::decode("ffmpeg did not write a thumbnail file"))?;
+        .map_err(|_| ThumbnailError::decode("extraction did not write a thumbnail file"))?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(ThumbnailError::decode(
-            "ffmpeg did not write a thumbnail file",
+            "extraction did not write a thumbnail file",
         ));
     }
     if metadata.len() > max_bytes {
@@ -902,14 +986,14 @@ fn validate_output(
         ));
     }
     let mut file = File::open(path)
-        .map_err(|_| ThumbnailError::decode("ffmpeg did not write a readable thumbnail"))?;
+        .map_err(|_| ThumbnailError::decode("extraction did not write a readable thumbnail"))?;
     let expected = format.magic();
     let mut magic = vec![0u8; expected.len()];
     file.read_exact(&mut magic)
-        .map_err(|_| ThumbnailError::decode("ffmpeg wrote an unrecognized thumbnail format"))?;
+        .map_err(|_| ThumbnailError::decode("extraction wrote an unrecognized thumbnail format"))?;
     if magic != expected {
         return Err(ThumbnailError::decode(
-            "ffmpeg wrote an unrecognized thumbnail format",
+            "extraction wrote an unrecognized thumbnail format",
         ));
     }
     Ok(())
@@ -1038,6 +1122,24 @@ mod tests {
         )
     }
 
+    struct FakeExtractor;
+
+    impl FrameExtractor for FakeExtractor {
+        fn extract(&self, _path: &Path, timestamp: f64) -> Result<DecodedFrame, ThumbnailError> {
+            Ok(DecodedFrame {
+                width: 64,
+                height: 48,
+                bgra: vec![90; 64 * 48 * 4],
+                pts: timestamp,
+                generation: 0,
+            })
+        }
+    }
+
+    fn service(root: &Path, runner: Arc<dyn CommandRunner>) -> ThumbnailService {
+        ThumbnailService::with_workers(root, Arc::new(FakeExtractor), runner, DEFAULT_WORKERS)
+    }
+
     fn media_file(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, b"stub media").unwrap();
@@ -1055,7 +1157,7 @@ mod tests {
                 format,
                 ..ThumbnailOptions::default()
             };
-            let service = ThumbnailService::with_runner(&cache.0, runner).with_options(options);
+            let service = service(&cache.0, runner).with_options(options);
 
             let path = service
                 .request(ThumbnailRequest::at(&source, 1.25))
@@ -1095,7 +1197,7 @@ mod tests {
             let media = TempDir::new("media");
             let source = media_file(&media.0, "clip.mp4");
             let (runner, _) = fake(mode);
-            let service = ThumbnailService::with_runner(&cache.0, runner);
+            let service = service(&cache.0, runner);
             let error = service
                 .request(ThumbnailRequest::at(&source, 1.0))
                 .unwrap()
@@ -1131,7 +1233,7 @@ mod tests {
             calls: calls.clone(),
             gate: Some(Arc::new(gate)),
         });
-        let service = ThumbnailService::with_runner(&cache.0, runner);
+        let service = service(&cache.0, runner);
 
         let first = service.request(ThumbnailRequest::at(&source, 2.0)).unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1156,7 +1258,7 @@ mod tests {
             calls: calls.clone(),
             gate: Some(Arc::new(gate)),
         });
-        let service = ThumbnailService::with_workers(&cache.0, runner, 1);
+        let service = ThumbnailService::with_workers(&cache.0, Arc::new(FakeExtractor), runner, 1);
 
         let first_ticket = service.request(ThumbnailRequest::at(&first, 1.0)).unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1264,7 +1366,7 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             gate: Some(Arc::new(gate)),
         });
-        let service = ThumbnailService::with_workers(&cache.0, runner, 1);
+        let service = ThumbnailService::with_workers(&cache.0, Arc::new(FakeExtractor), runner, 1);
         let ticket = service.request(ThumbnailRequest::at(&source, 1.0)).unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         BlockedService {
@@ -1342,8 +1444,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires ffmpeg and NOVA_THUMBNAIL_FIXTURE pointing at a local video"]
-    fn live_ffmpeg_extracts_one_frame() {
+    #[ignore = "requires NOVA_THUMBNAIL_FIXTURE pointing at a local video"]
+    fn live_local_frame_extracts_one_frame() {
         let Some(fixture) = std::env::var_os("NOVA_THUMBNAIL_FIXTURE") else {
             return;
         };
@@ -1353,7 +1455,7 @@ mod tests {
             .request(ThumbnailRequest::at(PathBuf::from(fixture), 1.0))
             .unwrap()
             .wait()
-            .expect("live ffmpeg extraction");
+            .expect("live local extraction");
         let bytes = fs::read(path).unwrap();
         assert!(bytes.starts_with(ThumbnailFormat::Png.magic()));
     }
