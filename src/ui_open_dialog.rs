@@ -1277,7 +1277,7 @@ fn edit_key(keystroke: &Keystroke) -> String {
 mod tests {
     use super::*;
     use crate::network_auth::{AuthMethod, AuthScheme};
-    use crate::settings::BackendKind;
+
     use crate::ytdlp;
     use serde_json::{json, Value};
 
@@ -1310,7 +1310,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        FormatChoice::from_metadata(&info, BackendKind::Mpv).unwrap()
+        FormatChoice::from_metadata(&info).unwrap()
     }
 
     fn device(ip: &str, usn: &str) -> DiscoveredDevice {

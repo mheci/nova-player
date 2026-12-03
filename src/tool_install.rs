@@ -7,7 +7,7 @@
 //! redirect.
 //!
 //! Only tools with a single self-contained asset are installed: yt-dlp, rqbit
-//! and FFmpeg (essentials ZIP). mpv ships as a 7z archive with DLLs, so Nova
+//! and FFmpeg (essentials ZIP).
 //! links to its release page instead of unpacking it here.
 
 use std::fmt;
@@ -51,7 +51,7 @@ pub struct ToolDownload {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolInstallError {
-    /// The tool has no single-asset installer (mpv).
+    /// The tool has no single-asset installer.
     Unsupported,
     /// The release does not publish a verified asset for this tool.
     NoVerifiedAsset,
@@ -130,7 +130,7 @@ pub fn plan_github(tool: Tool, body: &[u8]) -> Result<ToolDownload, ToolInstallE
     let file_name = match tool {
         Tool::YtDlp => "yt-dlp.exe",
         Tool::Rqbit => "rqbit.exe",
-        Tool::Mpv => return Err(ToolInstallError::Unsupported),
+
         Tool::Ffmpeg | Tool::Ffprobe => return Err(ToolInstallError::Unsupported),
     };
     let release: Release =
@@ -218,7 +218,7 @@ pub fn update_tool(http: &dyn HttpGet, tool: Tool, dir: &Path) -> Result<String,
             let sha = String::from_utf8_lossy(&http.get(FFMPEG_SHA_URL, 4096)?).into_owned();
             plan_ffmpeg(&version, &sha)?
         }
-        Tool::Mpv | Tool::Ffprobe => return Err(ToolInstallError::Unsupported),
+        Tool::Ffprobe => return Err(ToolInstallError::Unsupported),
     };
     let bytes = http.get(&download.url, MAX_ASSET_BYTES)?;
     install(&download, &bytes, dir)?;
@@ -227,7 +227,6 @@ pub fn update_tool(http: &dyn HttpGet, tool: Tool, dir: &Path) -> Result<String,
 
 pub fn tool_label(tool: Tool) -> &'static str {
     match tool {
-        Tool::Mpv => "mpv",
         Tool::Ffmpeg => "FFmpeg",
         Tool::Ffprobe => "ffprobe",
         Tool::YtDlp => "yt-dlp",
@@ -375,10 +374,6 @@ mod tests {
 
     #[test]
     fn unsupported_tools_and_foreign_urls_are_rejected() {
-        assert_eq!(
-            plan_github(Tool::Mpv, b"{}"),
-            Err(ToolInstallError::Unsupported)
-        );
         let digest = "b".repeat(64);
         let body = format!(
             r#"{{"tag_name":"v1","assets":[{{"name":"rqbit.exe","size":10,"browser_download_url":"https://evil.example/rqbit.exe","digest":"sha256:{digest}"}}]}}"#

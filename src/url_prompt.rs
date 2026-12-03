@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::settings::BackendKind;
 use crate::ytdlp::{
     self, available_qualities, CancelToken, Quality, QualityChoice, YtFormat, YtInfo,
 };
@@ -194,7 +193,7 @@ fn valid_info_hash(value: &str) -> bool {
 }
 
 /// Display details for one exact yt-dlp choice. `selection` retains the exact
-/// native/mpv format IDs and headers needed by the playback caller.
+/// native/native format IDs and headers needed by the playback caller.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormatChoice {
     pub quality: Quality,
@@ -209,8 +208,8 @@ pub struct FormatChoice {
 }
 
 impl FormatChoice {
-    pub fn from_metadata(info: &YtInfo, backend: BackendKind) -> Result<Vec<FormatChoice>, String> {
-        Ok(available_qualities(info, backend)?
+    pub fn from_metadata(info: &YtInfo) -> Result<Vec<FormatChoice>, String> {
+        Ok(available_qualities(info)?
             .into_iter()
             .map(|selection| Self::from_selection(selection, info))
             .collect())
@@ -218,12 +217,12 @@ impl FormatChoice {
 
     fn from_selection(selection: QualityChoice, info: &YtInfo) -> Self {
         let video = selection
-            .mpv_video_format_id
+            .video_format_id
             .as_deref()
             .filter(|_| !selection.is_audio_only())
             .and_then(|id| find_format(info, id));
         let audio = selection
-            .mpv_audio_format_id
+            .audio_format_id
             .as_deref()
             .and_then(|id| find_format(info, id))
             .or_else(|| video.filter(|format| format.has_audio));
@@ -663,7 +662,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        FormatChoice::from_metadata(&info, BackendKind::Mpv).unwrap()
+        FormatChoice::from_metadata(&info).unwrap()
     }
 
     fn resolving_model(default_height: Option<u32>) -> (UrlPromptModel, ResolveRequest) {
@@ -743,15 +742,10 @@ mod tests {
             &json!({
                 "formats": [
                     {
-                        "format_id": "video1080", "height": 1080, "width": 1920,
-                        "vcodec": "av01.0", "acodec": "none", "ext": "webm",
-                        "protocol": "http_dash_segments", "filesize_approx": 1200,
+                        "format_id": "prog1080", "height": 1080, "width": 1920,
+                        "vcodec": "av01.0", "acodec": "opus", "ext": "webm",
+                        "protocol": "https", "filesize_approx": 1328,
                         "fps": 59.94, "url": "https://media.example.com/video"
-                    },
-                    {
-                        "format_id": "audio", "vcodec": "none", "acodec": "opus",
-                        "ext": "webm", "protocol": "http_dash_segments", "filesize": 128,
-                        "url": "https://media.example.com/audio"
                     },
                     {
                         "format_id": "prog720", "height": 720, "width": 1280,
@@ -764,7 +758,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let choices = FormatChoice::from_metadata(&info, BackendKind::Mpv).unwrap();
+        let choices = FormatChoice::from_metadata(&info).unwrap();
         let video = choices
             .iter()
             .find(|choice| choice.quality == Quality::P1080)
@@ -776,8 +770,8 @@ mod tests {
         assert_eq!(video.size, Some(1328));
         assert!(video.size_is_estimate);
         assert_eq!(
-            video.quality_choice().mpv_selector().unwrap(),
-            "video1080+audio"
+            video.quality_choice().native_selector().unwrap(),
+            "prog1080"
         );
 
         let progressive = choices

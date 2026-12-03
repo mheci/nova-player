@@ -1,14 +1,15 @@
 //! UI-free audio processing / normalization model.
 //!
-//! One validated configuration drives both backends: it maps to mpv audio
+//! One validated configuration drives both backends: it maps to native audio
 //! properties and to plain values the native engine can consume. The caller
 //! decides how to deliver them (IPC `set_property`, launch options or engine
 //! fields); this module never touches GPUI, settings files, devices or playback.
 //!
-//! mpv owns ReplayGain tag reading, so the native side gets one precomputed
+//! native owns ReplayGain tag reading, so the native side gets one precomputed
 //! gain (preamp plus the fallback gain when tags are absent, plus the user
 //! boost) because the native engine has no tag reader.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -69,7 +70,7 @@ impl fmt::Display for AudioProcessingError {
 
 impl std::error::Error for AudioProcessingError {}
 
-/// `no` / `track` / `album` as mpv's `replaygain` expects.
+/// `no` / `track` / `album` as native's `replaygain` expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReplayGainMode {
@@ -80,7 +81,7 @@ pub enum ReplayGainMode {
 }
 
 impl ReplayGainMode {
-    pub fn as_mpv(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "no",
             Self::Track => "track",
@@ -135,7 +136,7 @@ pub enum ChannelPolicy {
 }
 
 impl ChannelPolicy {
-    pub fn as_mpv(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Stereo => "stereo",
             Self::Mono => "mono",
@@ -184,7 +185,7 @@ impl fmt::Display for ChannelPolicy {
     }
 }
 
-/// `0` is mpv's "keep source/device rate"; a fixed rate is bounded.
+/// `0` is native's "keep source/device rate"; a fixed rate is bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SampleRatePolicy {
@@ -207,14 +208,14 @@ impl SampleRatePolicy {
         }
     }
 
-    pub fn as_mpv(self) -> String {
+    pub fn as_str(self) -> String {
         match self {
             Self::Auto => "0".into(),
             Self::Fixed(hz) => hz.to_string(),
         }
     }
 
-    /// Native rate: 0 means "keep the engine default", as with mpv's `0`.
+    /// Native rate: 0 means "keep the engine default", as with native's `0`.
     pub fn native_rate(self) -> u32 {
         match self {
             Self::Auto => 0,
@@ -307,7 +308,7 @@ pub struct AudioProcessing {
     pub replay_gain: ReplayGainMode,
     /// dB added to the computed ReplayGain value (or its fallback).
     pub preamp_db: f32,
-    /// mpv's clipping prevention: soft-limit peaks instead of hard clipping.
+    /// native's clipping prevention: soft-limit peaks instead of hard clipping.
     #[serde(default = "default_clipping")]
     pub clipping_prevention: bool,
     /// Gain used when ReplayGain is on but the file has no tags.
@@ -433,30 +434,38 @@ impl AudioProcessing {
         self.sample_rate.validate()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// All audio properties, ordered by option name with no duplicates.
-    pub fn mpv_options(&self) -> Vec<(&'static str, String)> {
+    pub fn options(&self) -> Vec<(&'static str, String)> {
         self.mapped_options().into_iter().collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Insert these properties into an existing option table. Existing keys are
     /// overwritten once, so the result stays deduped.
-    pub fn apply_to_mpv(&self, options: &mut BTreeMap<String, String>) {
+    pub fn apply_to_options(&self, options: &mut BTreeMap<String, String>) {
         for (name, value) in self.mapped_options() {
             options.insert(name.to_owned(), value);
         }
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Ready-to-pass `--name=value` arguments in the same stable order.
-    pub fn mpv_args(&self) -> Vec<String> {
+    pub fn args(&self) -> Vec<String> {
         self.mapped_options()
             .into_iter()
             .map(|(name, value)| format!("--{name}={value}"))
             .collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     fn mapped_options(&self) -> BTreeMap<&'static str, String> {
         let crossfade = normalize(self.crossfade_secs, 0.0, MAX_CROSSFADE_SECS);
-        // mpv has no crossfade length; `weak` keeps transitions smooth when
+        // native has no crossfade length; `weak` keeps transitions smooth when
         // stream formats differ, and precise overlap stays native-side.
         let gapless = if !self.gapless {
             "no"
@@ -466,10 +475,10 @@ impl AudioProcessing {
             "yes"
         };
         let mut options = BTreeMap::new();
-        options.insert("audio-channels", self.channels.as_mpv().to_owned());
-        options.insert("audio-samplerate", self.sample_rate.as_mpv());
+        options.insert("audio-channels", self.channels.as_str().to_owned());
+        options.insert("audio-samplerate", self.sample_rate.as_str());
         options.insert("gapless-audio", gapless.to_owned());
-        options.insert("replaygain", self.replay_gain.as_mpv().to_owned());
+        options.insert("replaygain", self.replay_gain.as_str().to_owned());
         options.insert(
             "replaygain-clip",
             yes_no(self.clipping_prevention).to_owned(),
@@ -490,7 +499,8 @@ impl AudioProcessing {
         options
     }
 
-    /// mpv's `volume-max` is a percentage ceiling (100..1000).
+    /// native's `volume-max` is a percentage ceiling (100..1000).
+    #[cfg(test)]
     fn volume_max_percent(&self) -> f32 {
         let boost = normalize(self.boost_db, 0.0, BOOST_MAX_DB);
         (100.0 * 10.0_f32.powf(boost / 20.0)).clamp(100.0, 1000.0)
@@ -595,6 +605,7 @@ fn sanitize_label(raw: &str) -> String {
     sanitize_name(raw).chars().take(MAX_LABEL_CHARS).collect()
 }
 
+#[cfg(test)]
 fn yes_no(on: bool) -> &'static str {
     if on {
         "yes"
@@ -638,6 +649,7 @@ fn normalize(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 fn fmt_db(value: f32) -> String {
     format!("{value:.1}")
 }
@@ -667,7 +679,7 @@ mod tests {
     use super::*;
 
     fn options(audio: &AudioProcessing) -> Vec<(&'static str, String)> {
-        audio.mpv_options()
+        audio.options()
     }
 
     fn option<'a>(opts: &'a [(&'static str, String)], key: &str) -> &'a str {
@@ -689,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn every_mpv_property_maps_once_in_stable_order() {
+    fn every_native_property_maps_once_in_stable_order() {
         let opts = options(&AudioProcessing::default());
         assert_eq!(
             opts,
@@ -707,12 +719,12 @@ mod tests {
         let keys: Vec<_> = opts.iter().map(|(name, _)| *name).collect();
         let unique: std::collections::BTreeSet<_> = keys.iter().copied().collect();
         assert_eq!(keys.len(), unique.len());
-        assert_eq!(AudioProcessing::default().mpv_args().len(), opts.len());
+        assert_eq!(AudioProcessing::default().args().len(), opts.len());
     }
 
     #[test]
-    fn replay_gain_modes_map_to_mpv() {
-        for (mode, mpv, label) in [
+    fn replay_gain_modes_map_to_native() {
+        for (mode, native, label) in [
             (ReplayGainMode::Off, "no", "Off"),
             (ReplayGainMode::Track, "track", "Track"),
             (ReplayGainMode::Album, "album", "Album"),
@@ -720,9 +732,9 @@ mod tests {
             let audio = AudioProcessing::default()
                 .apply(AudioCommand::SetReplayGain(mode))
                 .unwrap();
-            assert_eq!(option(&options(&audio), "replaygain"), mpv);
+            assert_eq!(option(&options(&audio), "replaygain"), native);
             assert_eq!(mode.label(), label);
-            assert_eq!(ReplayGainMode::parse(mpv).unwrap(), mode);
+            assert_eq!(ReplayGainMode::parse(native).unwrap(), mode);
         }
         assert_eq!(ReplayGainMode::parse("off").unwrap(), ReplayGainMode::Off);
         assert_eq!(
@@ -783,7 +795,7 @@ mod tests {
 
     #[test]
     fn channel_policies_and_passthrough_rules() {
-        for (policy, mpv, native, passthrough) in [
+        for (policy, expected, native_channels, passthrough) in [
             (ChannelPolicy::Stereo, "stereo", 2, false),
             (ChannelPolicy::Mono, "mono", 1, false),
             (ChannelPolicy::Passthrough, "auto", 0, true),
@@ -791,9 +803,9 @@ mod tests {
             let audio = AudioProcessing::default()
                 .apply(AudioCommand::SetChannels(policy))
                 .unwrap();
-            assert_eq!(option(&options(&audio), "audio-channels"), mpv);
+            assert_eq!(option(&options(&audio), "audio-channels"), expected);
             let native_settings = audio.to_native(1.0, false, true);
-            assert_eq!(native_settings.channels, native);
+            assert_eq!(native_settings.channels, native_channels);
             assert_eq!(policy.is_passthrough(), passthrough);
         }
         // Passthrough plus Auto rate forces no downmix and no resample.
@@ -876,7 +888,7 @@ mod tests {
         table.insert("volume".to_owned(), "50".to_owned());
         table.insert("replaygain".to_owned(), "stale".to_owned());
         table.insert("audio-channels".to_owned(), "stale".to_owned());
-        audio.apply_to_mpv(&mut table);
+        audio.apply_to_options(&mut table);
 
         assert_eq!(table["volume"], "50");
         assert_eq!(table["replaygain"], "album");
@@ -886,7 +898,7 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted, "BTreeMap order is stable");
-        let args = audio.mpv_args();
+        let args = audio.args();
         assert_eq!(args[0], "--audio-channels=stereo");
         assert_eq!(args[7], "--volume-max=398.1");
         assert_eq!(args.len(), options(&audio).len());
@@ -900,7 +912,7 @@ mod tests {
         let off = AudioProcessing::preset(Preset::Off);
         for preset in [normal.clone(), night.clone(), boost.clone(), off.clone()] {
             preset.validate().unwrap();
-            assert_eq!(preset.mpv_options().len(), 8);
+            assert_eq!(preset.options().len(), 8);
         }
         assert_eq!(off.replay_gain, ReplayGainMode::Off);
         assert!(!off.clipping_prevention);

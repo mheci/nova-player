@@ -1,4 +1,4 @@
-//! Native playback engine: Rust player logic on top of FFmpeg (as mpv itself does).
+//! Native playback engine: Rust player logic on top of FFmpeg.
 //! Video frames are decoded to BGRA and streamed over a channel; audio is decoded
 //! to f32 PCM and fed to a rodio sink. Playlist, seeking, speed, pause, volume,
 //! loop and option mapping are reimplemented here in Rust.
@@ -43,7 +43,7 @@ pub const AUDIO_CHANNELS: u16 = 2;
 /// immune to scheduling hitches.
 const AUDIO_QUEUE_LIMIT: usize = 8;
 /// The native path copies every decoded frame through a BGRA pipe and a UI
-/// texture upload. Capping the height keeps 4K sources real-time; the mpv
+/// texture upload. Capping the height keeps 4K sources real-time; the native
 /// backend is the full-resolution path.
 const NATIVE_MAX_HEIGHT: u32 = 1080;
 const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
@@ -649,7 +649,7 @@ pub struct Engine {
     pub paused: bool,
     pub video_enabled: bool,
     pub audio_enabled: bool,
-    // knobs mapped from mpv options where supported
+    // playback knobs applied from settings
     pub hwdec: bool,
     pub audio_track: Option<u32>, // absolute stream index; u32::MAX disables audio
     pub subtitle_track: Option<u32>, // absolute stream index; u32::MAX disables embedded subtitles
@@ -937,7 +937,7 @@ impl Engine {
         }
     }
 
-    fn select_audio_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
+    pub fn select_audio_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
         let target = match selection {
             TrackSelection::Auto => None,
             TrackSelection::Disabled => Some(u32::MAX),
@@ -3099,9 +3099,8 @@ fn wait_child_bounded(
 }
 
 /// Native audio always opens rodio's default sink. A persisted
-/// `Settings::audio_device_id` is resolved and mapped to mpv's `audio-device`
-/// option for the mpv backend, but this engine cannot open a device-specific
-/// sink; playback behaviour is intentionally unchanged here.
+/// `Settings::audio_device_id` has no device-specific mapping here; playback
+/// behaviour is intentionally unchanged.
 fn spawn_audio_output() -> Result<Box<AudioOut>, String> {
     let stream = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| {
         format!("no audio output device is available ({e}); check Windows audio output or disable audio")
@@ -3119,7 +3118,7 @@ fn ffmpeg_spawn_error(role: &str, path: &Path, error: io::Error) -> EngineError 
     let (kind, hint) = if error.kind() == io::ErrorKind::NotFound {
         (
             EngineErrorKind::Dependency,
-            "FFmpeg was not found; install FFmpeg (including ffprobe) or use the mpv backend",
+            "FFmpeg was not found; install FFmpeg (including ffprobe)",
         )
     } else if error.raw_os_error() == Some(193)
         || lower.contains("permission denied")

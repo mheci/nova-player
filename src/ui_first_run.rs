@@ -551,26 +551,24 @@ impl FirstRunView {
                 let mut body = div().flex().flex_col().gap(px(8.0)).child(copy(
                     "Choose the engine used for playback. You can change it later in Settings.",
                 ));
-                for choice in [EngineChoice::Mpv, EngineChoice::Native] {
-                    let available = health.supports(choice);
-                    let detail = match choice {
-                        EngineChoice::Mpv if available => "Found on this device",
-                        EngineChoice::Mpv => "mpv not found — install it to select this engine",
-                        EngineChoice::Native if available => "FFmpeg engine available",
-                        EngineChoice::Native => "FFmpeg engine not available",
-                    };
-                    body = body.child(option(
-                        format!("first-run-engine-{}", choice.label()),
-                        choice.label(),
-                        detail,
-                        answers.engine == choice,
-                        available,
-                        cx,
-                        move |this| {
-                            this.state.choose_engine(choice);
-                        },
-                    ));
-                }
+                let choice = EngineChoice::Native;
+                let available = health.supports(choice);
+                let detail = if available {
+                    "FFmpeg engine available"
+                } else {
+                    "FFmpeg engine not available"
+                };
+                body = body.child(option(
+                    format!("first-run-engine-{}", choice.label()),
+                    choice.label(),
+                    detail,
+                    answers.engine == choice,
+                    available,
+                    cx,
+                    move |this| {
+                        this.state.choose_engine(choice);
+                    },
+                ));
                 body.into_any_element()
             }
             Step::LibraryFolders => {
@@ -1023,7 +1021,6 @@ mod tests {
 
     fn health() -> Health {
         Health {
-            mpv_available: true,
             native_available: true,
         }
     }
@@ -1096,21 +1093,21 @@ mod tests {
         state.set_privacy_acknowledged(true);
         assert!(state.validation_message().is_none());
 
-        let mpv_only = Health {
-            mpv_available: true,
+        let native_unavailable = Health {
             native_available: false,
         };
-        state.set_health(mpv_only);
+        state.set_health(native_unavailable);
         walk_to(&mut state, Step::Engine);
         assert!(!state.choose_engine(EngineChoice::Native));
-        assert_eq!(state.answers().engine, EngineChoice::Mpv);
+        assert_eq!(state.answers().engine, EngineChoice::Native);
         assert!(state
             .validation_message()
             .is_some_and(|message| message.contains("not available")));
         state.flow_mut().answers_mut().engine = EngineChoice::Native;
         assert!(!state.next());
         assert_eq!(state.step(), Step::Engine);
-        assert!(state.choose_engine(EngineChoice::Mpv));
+        state.set_health(health());
+        assert!(state.choose_engine(EngineChoice::Native));
         assert!(state.next());
 
         let folder = absolute_folder("nova-ui-first-run-media");
@@ -1139,7 +1136,7 @@ mod tests {
         let state = state();
         let answers = state.answers();
         assert!(!answers.privacy_acknowledged);
-        assert_eq!(answers.engine, EngineChoice::Mpv);
+        assert_eq!(answers.engine, EngineChoice::Native);
         assert!(answers.library_folders.is_empty());
         assert!(!answers.file_associations);
         assert_eq!(answers.metadata, MetadataChoice::Skip);
@@ -1201,7 +1198,7 @@ mod tests {
             panic!("expected the completion payload");
         };
         assert!(answers.privacy_acknowledged);
-        assert_eq!(answers.engine, EngineChoice::Mpv);
+        assert_eq!(answers.engine, EngineChoice::Native);
         assert_eq!(answers.library_folders, vec![folder]);
         assert!(answers.file_associations);
         assert_eq!(answers.metadata, MetadataChoice::Skip);

@@ -151,19 +151,8 @@ pub struct SelectionPreferences {
 }
 
 impl SelectionPreferences {
-    /// Read the persisted preferences: `preferred_subtitle_language` (or mpv
-    /// `slang`), plus optional `sub-forced-only`, `sub-prefer-sdh` and the first
-    /// usable `sub-auto-exts` entry from the saved mpv table.
     pub fn from(settings: &Settings) -> Self {
-        let raw = if settings.preferred_subtitle_language.trim().is_empty() {
-            settings
-                .mpv
-                .get("slang")
-                .map(String::as_str)
-                .unwrap_or_default()
-        } else {
-            settings.preferred_subtitle_language.as_str()
-        };
+        let raw = settings.preferred_subtitle_language.as_str();
         let mut languages: Vec<String> = raw
             .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
             .filter_map(|token| subtitle_search::parse_name(token).language)
@@ -171,18 +160,9 @@ impl SelectionPreferences {
         languages.dedup();
         Self {
             languages,
-            prefer_forced: mpv_bool(settings, "sub-forced-only").unwrap_or(false),
-            prefer_sdh: mpv_bool(settings, "sub-prefer-sdh").unwrap_or(false),
-            format: settings.mpv.get("sub-auto-exts").and_then(|value| {
-                value
-                    .split(',')
-                    .find_map(|ext| match ext.trim().to_ascii_lowercase().as_str() {
-                        "srt" => Some(SubtitleFormat::Srt),
-                        "ass" | "ssa" => Some(SubtitleFormat::Ass),
-                        "vtt" => Some(SubtitleFormat::Vtt),
-                        _ => None,
-                    })
-            }),
+            prefer_forced: false,
+            prefer_sdh: false,
+            format: None,
         }
     }
 
@@ -199,28 +179,10 @@ impl SelectionPreferences {
     }
 }
 
-fn mpv_bool(settings: &Settings, key: &str) -> Option<bool> {
-    settings
-        .mpv
-        .get(key)
-        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
-            "yes" | "true" | "1" | "on" => Some(true),
-            "no" | "false" | "0" | "off" => Some(false),
-            _ => None,
-        })
-}
-
 /// Discover sidecars for a just-opened media file. No global state, no I/O
 /// beyond metadata and the bounded encoding prefix used by `subtitle_search`.
 pub fn plan(media: &Path, settings: &Settings) -> Vec<Candidate> {
-    if !settings.subtitles
-        || mpv_bool(settings, "sid") == Some(false)
-        || mpv_bool(settings, "sub-visibility") == Some(false)
-        || settings
-            .mpv
-            .get("sub-auto")
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("no"))
-    {
+    if !settings.subtitles {
         return Vec::new();
     }
     subtitle_search::discover(media)
@@ -393,7 +355,7 @@ fn clamp(seconds: f64) -> f64 {
     }
 }
 
-/// Plain-data style for both backends: ASS descriptor plus the mpv override mode.
+/// Plain-data style for the native engine: ASS descriptor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleDescriptor {
     pub ass: AssStyle,
@@ -429,11 +391,7 @@ impl SubtitleService {
             style.font_size =
                 (style.font_size * settings.subtitle_scale).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         }
-        let ass_override = settings
-            .mpv
-            .get("sub-ass-override")
-            .and_then(|value| AssOverride::parse(value))
-            .unwrap_or(style.ass_override);
+        let ass_override = style.ass_override;
         Self {
             settings: settings.clone(),
             prefs: SelectionPreferences::from(settings),
@@ -756,23 +714,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_respects_saved_disable_switches() {
-        let temp = TempDir::new("disabled");
-        write(&temp.join("movie.srt"), SRT.as_bytes());
-        let mut settings = Settings {
-            subtitles: false,
-            ..Settings::default()
-        };
-        assert!(plan(&media(&temp), &settings).is_empty());
-        settings.subtitles = true;
-        settings.mpv.insert("sub-auto".into(), "no".into());
-        assert!(plan(&media(&temp), &settings).is_empty());
-        settings.mpv.remove("sub-auto");
-        settings.mpv.insert("sid".into(), "no".into());
-        assert!(plan(&media(&temp), &settings).is_empty());
-    }
-
-    #[test]
     fn load_parses_srt_and_vtt_and_rejects_ass() {
         let temp = TempDir::new("load");
         write(&temp.join("movie.srt"), SRT.as_bytes());
@@ -922,23 +863,21 @@ mod tests {
 
     #[test]
     fn preferences_are_read_from_saved_settings() {
-        let mut settings = Settings {
+        let settings = Settings {
             preferred_subtitle_language: "pt-BR, en".into(),
             ..Settings::default()
         };
-        settings.mpv.insert("sub-forced-only".into(), "yes".into());
-        settings.mpv.insert("sub-prefer-sdh".into(), "true".into());
-        settings
-            .mpv
-            .insert("sub-auto-exts".into(), "srt,vtt".into());
         let prefs = SelectionPreferences::from(&settings);
         assert_eq!(prefs.languages, ["por", "eng"]);
-        assert!(prefs.prefer_forced && prefs.prefer_sdh);
-        assert_eq!(prefs.format, Some(SubtitleFormat::Srt));
 
-        settings.preferred_subtitle_language.clear();
-        settings.mpv.insert("slang".into(), "ger".into());
-        assert_eq!(SelectionPreferences::from(&settings).languages, ["deu"]);
+        let settings = Settings {
+            preferred_subtitle_language: String::new(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            SelectionPreferences::from(&settings).languages,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -1031,20 +970,16 @@ mod tests {
     }
 
     #[test]
-    fn style_descriptor_maps_ass_and_sub_ass_override() {
-        let mut settings = Settings {
+    fn style_descriptor_maps_ass() {
+        let settings = Settings {
             subtitle_scale: 1.5,
             ..Settings::default()
         };
-        settings
-            .mpv
-            .insert("sub-ass-override".into(), "force".into());
         let service = SubtitleService::new(&settings);
         let descriptor = service.style_descriptor();
         assert_eq!(descriptor.ass.name, "Nova");
         assert_eq!(descriptor.ass.font_size, 57.0);
-        assert_eq!(descriptor.ass_override, AssOverride::Force);
-        assert_eq!(descriptor.ass_override_str(), "force");
+        assert_eq!(descriptor.ass_override, AssOverride::Scale);
 
         let default = SubtitleService::new(&Settings::default()).style_descriptor();
         assert_eq!(default.ass_override, AssOverride::Scale);

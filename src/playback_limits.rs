@@ -2,7 +2,7 @@
 //!
 //! This module only decides which advertised format belongs to a stream and
 //! which launch options express that decision. It never opens a socket, spawns
-//! yt-dlp/mpv, or reads a file: callers supply already-parsed `YtFormat`s and
+//! yt-dlp/native, or reads a file: callers supply already-parsed `YtFormat`s and
 //! an HLS [`MasterPlaylist`], then apply the returned arguments. Local sources
 //! get no bandwidth limits because their bytes never cross a network.
 
@@ -24,8 +24,11 @@ const METERED_HEIGHT: u32 = 480;
 const METERED_BPS: u64 = 800_000;
 const CELLULAR_HEIGHT: u32 = 360;
 const CELLULAR_BPS: u64 = 400_000;
+#[cfg(test)]
 const MIN_CACHE_BYTES: u64 = 1024 * 1024;
+#[cfg(test)]
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(test)]
 const UNKNOWN_STREAM_BPS: u64 = 5_000_000;
 
 /// How the target quality is chosen. A fixed height is a preference, not a
@@ -453,9 +456,11 @@ impl PlaybackLimits {
         })
     }
 
-    /// mpv launch options as `(name, value)` pairs, without the leading `--`.
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
+    /// native launch options as `(name, value)` pairs, without the leading `--`.
     /// Cache sizing follows the effective bitrate/speed cap and buffer target.
-    pub fn mpv_options(&self, source: &Path) -> Vec<(String, String)> {
+    pub fn options(&self, source: &Path) -> Vec<(String, String)> {
         let effective = self.effective(source);
         if effective.local {
             return Vec::new();
@@ -1007,12 +1012,12 @@ low.m3u8
         // A local file crosses no network: no caps, no args, no cache options.
         assert_eq!(pick_format(&limits, Path::new(LOCAL), &formats), "high");
         assert!(limits.ytdlp_args(Path::new(LOCAL)).is_empty());
-        assert!(limits.mpv_options(Path::new(LOCAL)).is_empty());
+        assert!(limits.options(Path::new(LOCAL)).is_empty());
         assert!(limits.ytdlp_format_selector(Path::new(LOCAL)).is_none());
     }
 
     #[test]
-    fn maps_to_safe_ytdlp_args_and_mpv_options() {
+    fn maps_to_safe_ytdlp_args_and_options() {
         let mut limits = PlaybackLimits::preset(Preset::Balanced);
         limits.quality_mode = QualityMode::FixedHeight(720);
         limits.max_bitrate_bps = Some(2_000_000);
@@ -1027,7 +1032,7 @@ low.m3u8
         assert_eq!(selector, "best[height=720][tbr<=800][vcodec^=av01]");
         assert!(!selector.contains(' '));
 
-        let options = limits.mpv_options(Path::new(URL));
+        let options = limits.options(Path::new(URL));
         assert!(options.contains(&("cache".to_owned(), "yes".to_owned())));
         assert!(options.contains(&("cache-secs".to_owned(), "10".to_owned())));
         assert!(options.contains(&("alang".to_owned(), "fr".to_owned())));

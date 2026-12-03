@@ -1,5 +1,5 @@
 //! Nova Player library - native Windows 11 and Wayland player; Rust rewrite of
-//! the mpv player core with a GPUI front end.
+//! the native player core with a GPUI front end.
 
 pub mod app_dirs;
 pub mod artwork;
@@ -89,13 +89,6 @@ pub mod metadata;
 pub mod metadata_edit;
 pub mod mini_player;
 pub mod mouse_controls;
-pub mod mpv;
-pub mod mpv_events;
-pub mod mpv_log;
-pub mod mpv_options;
-pub mod mpv_options_validate;
-pub mod mpv_profiles;
-pub mod mpv_scripts;
 pub mod native_subtitle_bridge;
 pub mod net_rtsp;
 pub mod net_smb;
@@ -133,7 +126,6 @@ pub mod screenshot_gallery;
 pub mod screenshot_service;
 pub mod settings;
 pub mod settings_backup;
-pub mod settings_editor;
 pub mod settings_migration;
 pub mod settings_ui;
 pub mod settings_writer;

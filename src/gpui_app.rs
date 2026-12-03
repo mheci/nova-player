@@ -39,18 +39,17 @@ use crate::magnet_ui::{MagnetConfig, MagnetId, MagnetSession, TorrentMetadata};
 use crate::media_info_panel::MediaDetails;
 use crate::media_keys::MediaCommand;
 use crate::mini_player::{MiniAction, MiniMode, MiniPlayer, RestoreSnapshot, TrayMenuItem};
-use crate::mpv::{MpvChapter, MpvTrack};
 use crate::native_subtitle_bridge::NativeSubtitleBridge;
 use crate::nfo_writer::{self, nfo_path_for_media};
 use crate::osd::{self, OsdKind};
-use crate::playback::{self, Playback, Resolved};
+use crate::playback::{self, Playback};
 use crate::playback_errors::{self, RecoveryAction};
 use crate::playback_session::{QueueItem, RepeatMode};
 use crate::player;
 use crate::playlist_io::{self, M3uEntry};
 use crate::provider_config::{self, KeyPresence, Provider, ProviderConfig, TestErrorKind};
 use crate::screenshot_gallery::{self, ScanLimits};
-use crate::settings::{BackendKind, Settings};
+use crate::settings::Settings;
 use crate::settings_ui::PathKind;
 use crate::settings_writer::{SettingsWriter, WriteKind, WriterEvent};
 use crate::single_instance::{self, Instance};
@@ -100,7 +99,7 @@ use crate::update_check::{self, ReleasePreference, UpdatePlan, Version};
 use crate::update_install::Environment;
 use crate::update_notification::UpdateState as NotificationUpdateState;
 use crate::updater_service::{self, Transition, UpdateService, UpdaterPolicy};
-use crate::video_adjust::MpvAdjustments;
+use crate::video_adjust::VideoAdjustments;
 use crate::watch_state_ui::WatchEntry;
 use crate::win32_message::{MediaAction, MessageBridge, WindowMessage};
 use crate::win32_tray::{self, TrayEvent, TrayIcon};
@@ -136,7 +135,7 @@ const ICON_BLANK: &str = "";
 
 const HUD_MAX_W: f32 = 820.0;
 const HUD_MARGIN: f32 = 24.0;
-/// Solid HUD panel plus its bottom margin: the mpv overlay stops here so it
+/// Solid HUD panel plus its bottom margin: the subtitle overlay stops here so it
 /// can never cover the transport controls.
 const VIDEO_BOTTOM_RESERVE: f32 = 112.0;
 
@@ -153,19 +152,6 @@ enum SubmenuId {
     Audio,
     Subtitle,
     Chapters,
-}
-
-#[derive(Clone)]
-struct FallbackRequest {
-    path: PathBuf,
-    title: String,
-    start_at: f64,
-    reason: String,
-}
-
-struct PendingOpen {
-    path: PathBuf,
-    title: String,
 }
 
 struct ResumePrompt {
@@ -426,7 +412,6 @@ pub struct GpuiPlayer {
     playback: Option<Playback>,
     /// The decoded source (resolved stream URL for magnets), not the queue key.
     playing_source: Option<PathBuf>,
-    overlay: Option<HWND>,
     settings: Settings,
     settings_writer: SettingsWriter,
     image: Option<Arc<RenderImage>>,
@@ -529,10 +514,6 @@ pub struct GpuiPlayer {
     volume_drag: bool,
     open_submenu: Option<SubmenuId>,
     show_media_info: bool,
-    fallback_prompt: Option<FallbackRequest>,
-    fallback_asked: bool,
-    pending_open: Option<PendingOpen>,
-    last_mpv_sync: Instant,
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
     message_bridge: Option<MessageBridge>,
@@ -682,7 +663,6 @@ impl GpuiPlayer {
         let mut this = Self {
             playback: None,
             playing_source: None,
-            overlay: None,
             settings,
             settings_writer: SettingsWriter::new(),
             image: None,
@@ -780,10 +760,6 @@ impl GpuiPlayer {
             volume_drag: false,
             open_submenu: None,
             show_media_info: false,
-            fallback_prompt: None,
-            fallback_asked: false,
-            pending_open: None,
-            last_mpv_sync: Instant::now(),
             ab_loop_a: None,
             ab_loop_b: None,
             message_bridge: None,
@@ -833,7 +809,7 @@ impl GpuiPlayer {
             tool_check_manual: false,
         };
         // The platform window already exists when the root view is built, so
-        // the overlay owner is available before the first media open.
+        // display refresh detection is available before the first media open.
         this.hwnd = crate::win32::find_main_window();
         if let Some(hwnd) = this.hwnd {
             this.ensure_message_bridge(hwnd);
@@ -892,7 +868,7 @@ impl GpuiPlayer {
                 self.error_dialog.update(cx, |view, _| {
                     view.set_issue(playback_errors::classify(&text));
                 });
-                self.show_error_dialog = self.fallback_prompt.is_none();
+                self.show_error_dialog = true;
             } else {
                 self.error_dialog.update(cx, |view, _| view.dismiss());
                 self.show_error_dialog = false;
@@ -923,59 +899,19 @@ impl GpuiPlayer {
     // ---- track / subtitle popup ---------------------------------------------
 
     fn current_subtitle_choice(&self) -> SubtitleChoice {
-        if self
-            .playback
-            .as_ref()
-            .is_some_and(|playback| !playback.is_mpv())
-        {
-            return self
-                .native_subtitles
-                .selected()
-                .cloned()
-                .unwrap_or(SubtitleChoice::Off);
-        }
-        let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
-            return SubtitleChoice::Off;
-        };
-        let Some(id) = mpv.subtitle_track() else {
-            return SubtitleChoice::Off;
-        };
-        let external = mpv
-            .tracks()
-            .into_iter()
-            .find(|track| track.id == id && track.kind == "sub" && track.external);
-        if let Some(track) = external {
-            let source = self
-                .playing_source
-                .as_deref()
-                .or_else(|| self.playlist.get(self.playlist_index).map(PathBuf::as_path));
-            if let Some(candidate) = source.filter(|path| path.is_file()).and_then(|path| {
-                subtitle_service::plan(path, &self.settings)
-                    .into_iter()
-                    .find(|candidate| candidate.path.to_string_lossy() == track.title.as_str())
-            }) {
-                return SubtitleChoice::External(candidate.id);
-            }
-        }
-        SubtitleChoice::Embedded(id as u32)
+        self.native_subtitles
+            .selected()
+            .cloned()
+            .unwrap_or(SubtitleChoice::Off)
     }
 
     fn feed_track_menu(&mut self, cx: &mut Context<Self>) {
-        let mut media = self
+        let media = self
             .playback
             .as_ref()
             .map(Playback::info)
             .cloned()
             .unwrap_or_default();
-        if media.title.is_none() {
-            media.title = self
-                .playback
-                .as_ref()
-                .and_then(Playback::mpv)
-                .map(|mpv| mpv.media_info())
-                .filter(|info| !info.title.is_empty())
-                .map(|info| info.title);
-        }
         let source = self
             .playing_source
             .clone()
@@ -990,16 +926,13 @@ impl GpuiPlayer {
             .filter(|candidate| candidate.is_stale())
             .map(|candidate| candidate.id.clone())
             .collect();
-        let mpv = self.playback.as_ref().and_then(Playback::mpv);
-        let audio = match mpv.and_then(|mpv| mpv.audio_track()) {
-            Some(id) => TrackSelection::Stream(id as u32),
-            None => TrackSelection::Auto,
-        };
+        let native = self.playback.as_ref().and_then(Playback::native);
+        let audio = native
+            .map(|engine| engine.selected_audio_track())
+            .unwrap_or(TrackSelection::Auto);
         let subtitle = self.current_subtitle_choice();
-        let chapter = mpv
-            .and_then(|mpv| mpv.chapter())
-            .map(|index| index as usize);
-        let delay = mpv.map(|mpv| mpv.sub_delay()).unwrap_or(0.0);
+        let chapter = native.and_then(|engine| engine.chapter_state().current);
+        let delay = 0.0;
         self.track_menu.update(cx, |view, cx| {
             view.set_media(&media, externals);
             view.set_missing_externals(missing);
@@ -1017,59 +950,45 @@ impl GpuiPlayer {
     }
 
     fn apply_subtitle_choice(&mut self, choice: SubtitleChoice, cx: &mut Context<Self>) {
-        let native = self
-            .playback
-            .as_ref()
-            .is_some_and(|playback| !playback.is_mpv());
         match choice {
             SubtitleChoice::Off => {
-                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                    mpv.select_subtitle_track(None);
+                if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                    let _ = engine.select_subtitle_track(TrackSelection::Disabled);
                 }
-                if native {
-                    let generation = self.native_subtitles.generation();
-                    let _ = self.native_subtitles.clear(generation);
-                }
+                let generation = self.native_subtitles.generation();
+                let _ = self.native_subtitles.clear(generation);
                 self.subtitles = None;
                 self.queue_ass(None);
             }
             SubtitleChoice::Embedded(index) => {
-                if native {
-                    let generation = self.native_subtitles.generation();
-                    let style = self.settings.subtitle_style.clone();
-                    let position = self.settings.subtitle_position.clone();
-                    let target = self.subtitle_target();
-                    let mut asset = None;
-                    let mut failure = None;
-                    if let Some(Playback::Native(engine)) = self.playback.as_mut() {
-                        match engine.select_subtitle_track(TrackSelection::Stream(index)) {
-                            Ok(()) => asset = engine.subtitle_asset_path().map(Path::to_path_buf),
-                            Err(error) => failure = Some(error.message.to_string()),
-                        }
+                let generation = self.native_subtitles.generation();
+                let style = self.settings.subtitle_style.clone();
+                let position = self.settings.subtitle_position.clone();
+                let target = self.subtitle_target();
+                let mut asset = None;
+                let mut failure = None;
+                if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                    match engine.select_subtitle_track(TrackSelection::Stream(index)) {
+                        Ok(()) => asset = engine.subtitle_asset_path().map(Path::to_path_buf),
+                        Err(error) => failure = Some(error.message.to_string()),
                     }
-                    if let Some(message) = failure {
-                        let _ = self.native_subtitles.clear(generation);
-                        self.notice = Some(message.into());
-                    } else if let Err(error) = self.native_subtitles.select_track(
-                        generation,
-                        &SubtitleChoice::Embedded(index),
-                        asset.as_deref(),
-                        &style,
-                        &position,
-                        target,
-                    ) {
-                        let _ = self.native_subtitles.clear(generation);
-                        self.notice = Some(error.to_string().into());
-                    }
-                    self.subtitles = None;
-                    self.queue_ass(None);
-                } else {
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.select_subtitle_track(Some(index as i64));
-                    }
-                    self.subtitles = None;
-                    self.queue_ass(None);
                 }
+                if let Some(message) = failure {
+                    let _ = self.native_subtitles.clear(generation);
+                    self.notice = Some(message.into());
+                } else if let Err(error) = self.native_subtitles.select_track(
+                    generation,
+                    &SubtitleChoice::Embedded(index),
+                    asset.as_deref(),
+                    &style,
+                    &position,
+                    target,
+                ) {
+                    let _ = self.native_subtitles.clear(generation);
+                    self.notice = Some(error.to_string().into());
+                }
+                self.subtitles = None;
+                self.queue_ass(None);
             }
             SubtitleChoice::External(id) => {
                 let source = self
@@ -1086,44 +1005,25 @@ impl GpuiPlayer {
                     });
                 match candidate {
                     Some(candidate) => {
-                        if native {
-                            let generation = self.native_subtitles.generation();
-                            let style = self.settings.subtitle_style.clone();
-                            let position = self.settings.subtitle_position.clone();
-                            let target = self.subtitle_target();
-                            match self.native_subtitles.select_track(
-                                generation,
-                                &SubtitleChoice::External(id),
-                                Some(&candidate.path),
-                                &style,
-                                &position,
-                                target,
-                            ) {
-                                Ok(()) => {
-                                    self.subtitles = subs::load(&candidate.path).ok();
-                                    self.queue_ass(None);
-                                }
-                                Err(error) => {
-                                    let _ = self.native_subtitles.clear(generation);
-                                    self.notice = Some(error.to_string().into());
-                                }
+                        let generation = self.native_subtitles.generation();
+                        let style = self.settings.subtitle_style.clone();
+                        let position = self.settings.subtitle_position.clone();
+                        let target = self.subtitle_target();
+                        match self.native_subtitles.select_track(
+                            generation,
+                            &SubtitleChoice::External(id),
+                            Some(&candidate.path),
+                            &style,
+                            &position,
+                            target,
+                        ) {
+                            Ok(()) => {
+                                self.subtitles = subs::load(&candidate.path).ok();
+                                self.queue_ass(None);
                             }
-                        } else {
-                            let loaded = subs::load(&candidate.path).ok();
-                            match loaded {
-                                Some(subtitles) => {
-                                    self.subtitles = Some(subtitles);
-                                    self.queue_ass(ui_ass::document_from_path(&candidate.path));
-                                    if let Some(mpv) =
-                                        self.playback.as_mut().and_then(Playback::mpv_mut)
-                                    {
-                                        mpv.select_subtitle_track(None);
-                                    }
-                                }
-                                None => {
-                                    self.notice =
-                                        Some("External subtitle is no longer available.".into())
-                                }
+                            Err(error) => {
+                                let _ = self.native_subtitles.clear(generation);
+                                self.notice = Some(error.to_string().into());
                             }
                         }
                     }
@@ -1178,13 +1078,9 @@ impl GpuiPlayer {
                     let time = self
                         .playback
                         .as_ref()
-                        .and_then(Playback::mpv)
-                        .and_then(|mpv| {
-                            mpv.chapters()
-                                .into_iter()
-                                .find(|chapter| chapter.index as usize == index)
-                        })
-                        .map(|chapter| chapter.time);
+                        .and_then(Playback::native)
+                        .and_then(|engine| engine.chapters().get(index))
+                        .map(|chapter| chapter.start);
                     match time {
                         Some(time) => self.goto_chapter(time, cx),
                         None => self.notice = Some("Chapter is no longer available.".into()),
@@ -1486,13 +1382,13 @@ impl GpuiPlayer {
         let chapters = self
             .playback
             .as_ref()
-            .and_then(Playback::mpv)
+            .and_then(Playback::native)
             .map(|m| {
                 m.chapters()
                     .iter()
                     .map(|c| crate::bookmarks::Chapter {
-                        title: c.title.clone(),
-                        start_seconds: c.time.max(0.0),
+                        title: c.title.clone().unwrap_or_default(),
+                        start_seconds: c.start.max(0.0),
                     })
                     .collect::<Vec<_>>()
             })
@@ -1950,20 +1846,12 @@ impl GpuiPlayer {
             .map(Playback::info)
             .cloned()
             .unwrap_or_default();
-        let mpv_info = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| mpv.media_info());
         let source = self
             .playing_source
             .clone()
             .or_else(|| self.playlist.get(self.playlist_index).cloned());
         let details = MediaDetails {
-            container: mpv_info
-                .as_ref()
-                .map(|mpv| mpv.container.clone())
-                .filter(|container| !container.is_empty()),
+            container: None,
             selected_subtitle: self.current_subtitle_choice(),
             ..MediaDetails::default()
         };
@@ -1971,21 +1859,16 @@ impl GpuiPlayer {
             .video_size
             .map(|(width, height)| (width as u32, height as u32))
             .unwrap_or((info.width, info.height));
-        // MpvAdjustments rejects sizes below 2; audio-only streams report 0x0.
+        // VideoAdjustments rejects sizes below 2; audio-only streams report 0x0.
         let (width, height) = (width.max(2), height.max(2));
-        let delay = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| mpv.sub_delay())
-            .unwrap_or(0.0);
+        let delay = 0.0;
         let root = self.screenshot_root();
         // pathological / very large galleries are bounded by the view's limits.
         let screenshots =
             screenshot_gallery::scan(&root, ScanLimits::default()).unwrap_or_default();
         self.media_tools.update(cx, |view, cx| {
             view.set_media_info(&info, source.as_deref(), &details);
-            view.set_adjustments(Some(MpvAdjustments::new(width, height)));
+            view.set_adjustments(Some(VideoAdjustments::new(width, height)));
             view.set_subtitle_delay(delay);
             view.set_gallery_root(&root);
             view.set_screenshots(screenshots);
@@ -1997,27 +1880,21 @@ impl GpuiPlayer {
         let events = self.media_tools.update(cx, |view, _| view.events());
         for event in events {
             match event {
-                MediaToolsEvent::ApplyAdjustments(options) => {
-                    for (name, value) in options {
-                        self.settings.mpv.insert(name, value);
-                    }
-                    self.settings_writer.submit(self.settings.clone());
-                    self.notice = Some("Video adjustments will apply on the next open.".into());
+                MediaToolsEvent::ApplyAdjustments(_) => {
+                    self.notice =
+                        Some("Video adjustments are not supported by native playback.".into());
                 }
-                MediaToolsEvent::ApplySubtitleStyle(style) => {
-                    style.apply_to_mpv(&mut self.settings.mpv);
-                    self.settings_writer.submit(self.settings.clone());
-                    self.notice = Some("Subtitle style will apply on the next open.".into());
+                MediaToolsEvent::ApplySubtitleStyle(_) => {
+                    self.notice =
+                        Some("Subtitle style is not supported by native playback.".into());
                 }
-                MediaToolsEvent::SetSubtitleDelay(delay) => {
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.set_sub_delay(delay);
-                    }
+                MediaToolsEvent::SetSubtitleDelay(_) => {
+                    self.notice =
+                        Some("Subtitle delay is not applied by the native engine.".into());
                 }
-                MediaToolsEvent::ApplyAudio(audio) => {
-                    audio.apply_to_mpv(&mut self.settings.mpv);
-                    self.settings_writer.submit(self.settings.clone());
-                    self.notice = Some("Audio processing will apply on the next open.".into());
+                MediaToolsEvent::ApplyAudio(_) => {
+                    self.notice =
+                        Some("Audio processing is not supported by native playback.".into());
                 }
                 MediaToolsEvent::ScreenshotAction(plan) => match plan {
                     ScreenshotPlan::Open(plan) => {
@@ -2057,28 +1934,11 @@ impl GpuiPlayer {
         cx.notify();
     }
 
-    fn switch_engine(&mut self, cx: &mut Context<Self>) {
-        self.show_error_dialog = false;
-        self.error = None;
-        self.settings.backend = if self.settings.backend == BackendKind::Native {
-            BackendKind::Auto
-        } else {
-            BackendKind::Native
-        };
-        self.settings_writer.submit(self.settings.clone());
-        self.fallback_asked = true;
-        if !self.playlist.is_empty() {
-            self.open_playlist_item(self.playlist_index);
-        }
-        cx.notify();
-    }
-
     fn drain_error_dialog_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events = self.error_dialog.update(cx, |view, _| view.events());
         for event in events {
             match event {
                 ErrorDialogEvent::Retry => self.retry_failed_open(cx),
-                ErrorDialogEvent::SwitchEngine => self.switch_engine(cx),
                 ErrorDialogEvent::OpenSettings => {
                     self.show_error_dialog = false;
                     self.error = None;
@@ -2114,7 +1974,6 @@ impl GpuiPlayer {
                         self.show_settings = true;
                     }
                     RecoveryAction::Retry => self.retry_failed_open(cx),
-                    RecoveryAction::SwitchEngine => self.switch_engine(cx),
                     RecoveryAction::CopyDiagnostics => {}
                 },
             }
@@ -2440,7 +2299,7 @@ impl GpuiPlayer {
                     let version = self.about.read(cx).state().info().version.clone();
                     let text = format!(
                         "Nova Player {version} | {} | {}",
-                        playback::backend_label(&self.settings),
+                        "native (FFmpeg)".to_owned(),
                         self.about.read(cx).state().status()
                     );
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2536,58 +2395,51 @@ impl GpuiPlayer {
     }
 
     fn cycle_track(&mut self, audio: bool, forward: bool, cx: &mut Context<Self>) {
-        let (ids, current) = {
-            let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
-                return;
-            };
-            let kind = if audio { "audio" } else { "sub" };
-            let ids: Vec<i64> = mpv
-                .tracks()
-                .into_iter()
-                .filter(|track| track.kind == kind)
-                .map(|track| track.id)
-                .collect();
-            let current = if audio {
-                mpv.audio_track()
-            } else {
-                mpv.subtitle_track()
-            };
-            (ids, current)
+        let Some(engine) = self.playback.as_ref().and_then(Playback::native) else {
+            return;
         };
-        if ids.is_empty() {
+        let tracks = if audio {
+            engine.audio_tracks()
+        } else {
+            engine.subtitle_tracks()
+        };
+        if tracks.is_empty() {
             return;
         }
-        let at = current
-            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
-            .unwrap_or(0);
-        let step = if forward { 1isize } else { -1 };
-        let next = ids[(at as isize + step).rem_euclid(ids.len() as isize) as usize];
-        if audio {
-            self.select_audio_track(Some(next), cx);
+        let selection = if audio {
+            engine.selected_audio_track()
         } else {
-            self.select_subtitle_track(Some(next), cx);
+            engine.selected_subtitle_track()
+        };
+        let current = match selection {
+            TrackSelection::Stream(index) => tracks
+                .iter()
+                .position(|track| track.index == index)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let step = if forward { 1isize } else { -1 };
+        let next = (current as isize + step).rem_euclid(tracks.len() as isize) as usize;
+        let id = tracks[next].index as i64;
+        if audio {
+            self.select_audio_track(Some(id), cx);
+        } else {
+            self.select_subtitle_track(Some(id), cx);
         }
     }
 
     fn cycle_chapter(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let chapters = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| mpv.chapters())
-            .unwrap_or_default();
+        let Some(engine) = self.playback.as_ref().and_then(Playback::native) else {
+            return;
+        };
+        let chapters = engine.chapters();
         if chapters.is_empty() {
             return;
         }
-        let current = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .and_then(|mpv| mpv.chapter())
-            .unwrap_or(0) as usize;
+        let current = engine.chapter_state().current.unwrap_or(0);
         let step = if forward { 1isize } else { -1 };
         let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
-        self.goto_chapter(chapters[next].time, cx);
+        self.goto_chapter(chapters[next].start, cx);
     }
 
     fn dispatch_action(
@@ -4244,7 +4096,6 @@ impl GpuiPlayer {
         self.queue_rx = None;
         self.torrent_rx = None;
         self.torrent_status = None;
-        self.pending_open = None;
         self.magnet_fetch = None;
         self.magnet_torrent = None;
         self.magnet_session.cancel();
@@ -4320,120 +4171,29 @@ impl GpuiPlayer {
         } else {
             start_at
         };
-        if playback::is_http_url(path) {
-            self.start_network_open(path, title, auto_resume, speed);
-            return;
-        }
-
-        let resolved = playback::resolve_backend(&self.settings);
-        if self.settings.backend == BackendKind::Auto
-            && !self.fallback_asked
-            && matches!(resolved, Ok(Resolved::Native))
-        {
-            self.ask_fallback(
-                path,
-                title,
-                auto_resume.unwrap_or(0.0),
-                "mpv.exe was not found",
-            );
-            return;
-        }
-        let overlay = match &resolved {
-            Ok(Resolved::Mpv(_)) => match self.ensure_overlay() {
-                Ok(hwnd) => Some(hwnd),
-                Err(_) => {
-                    // The window is not ready yet (first render). Keep the
-                    // request and open it as soon as the HWND exists.
-                    self.pending_open = Some(PendingOpen {
-                        path: path.to_owned(),
-                        title,
-                    });
-                    return;
-                }
-            },
-            // Native playback ignores the embed handle; pass the main window so
-            // display detection reads the monitor the player is actually on.
-            _ => self.hwnd,
-        };
         let generation = self.open_generation;
         let settings = self.settings.clone();
-        let overlay_raw = overlay.map(|handle| handle.0 as isize);
+        // HWND is not Send; carry the handle value across the thread boundary.
+        let display_raw = self.hwnd.map(|handle| handle.0 as isize);
         let source = path.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.network_rx = Some(rx);
         self.network_status = Some("Opening media...".into());
         std::thread::spawn(move || {
-            let overlay = overlay_raw.map(|value| HWND(value as *mut core::ffi::c_void));
-            let result = Playback::open(&source, &settings, overlay, auto_resume);
-            let _ = tx.send(NetworkOpenResult {
-                generation,
-                path: source,
-                title,
-                result,
-            });
-        });
-    }
-
-    /// Probe and start a remote source off the UI thread. The HWND for the
-    /// mpv overlay is created here on the UI thread and only borrowed by the
-    /// worker as a raw handle value.
-    fn start_network_open(
-        &mut self,
-        path: &Path,
-        title: String,
-        start_at: Option<f64>,
-        speed: f32,
-    ) {
-        let resolved = playback::resolve_backend(&self.settings);
-        if self.settings.backend == BackendKind::Auto
-            && !self.fallback_asked
-            && matches!(resolved, Ok(Resolved::Native))
-        {
-            self.ask_fallback(
-                path,
-                title,
-                start_at.unwrap_or(0.0),
-                "mpv.exe was not found",
-            );
-            return;
-        }
-        let overlay = match &resolved {
-            Ok(Resolved::Mpv(_)) => match self.ensure_overlay() {
-                Ok(hwnd) => Some(hwnd),
-                Err(_) => {
-                    self.pending_open = Some(PendingOpen {
-                        path: path.to_owned(),
-                        title,
-                    });
-                    return;
-                }
-            },
-            _ => None,
-        };
-        let generation = self.open_generation;
-        let settings = self.settings.clone();
-        // HWND is not Send; carry the handle value across the thread boundary.
-        let overlay_raw = overlay.map(|handle| handle.0 as isize);
-        let source = path.to_owned();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.network_rx = Some(rx);
-        self.network_status = Some("Opening remote stream...".into());
-        std::thread::spawn(move || {
-            // One probe supplies both the resume guard and mpv's metadata
-            // override, so the worker never probes the URL twice.
+            // One probe supplies the resume guard without probing the URL twice.
             let info = crate::probe::probe(&source);
             let at = start_at.filter(|pos| info.duration <= 0.0 || *pos < info.duration - 5.0);
             let mut worker_settings = settings;
             worker_settings.speed = speed;
-            let overlay = overlay_raw.map(|value| HWND(value as *mut core::ffi::c_void));
+            let display = display_raw.map(|value| HWND(value as *mut core::ffi::c_void));
             let result = Playback::open_with_headers_and_args(
                 &source,
                 &worker_settings,
-                overlay,
+                display,
                 at,
                 Vec::new(),
                 Vec::new(),
-                Some(info),
+                None,
             );
             let _ = tx.send(NetworkOpenResult {
                 generation,
@@ -4502,15 +4262,6 @@ impl GpuiPlayer {
         }
     }
 
-    /// Native reopen used by the one-time fallback and by no-mpv launches.
-    fn open_native_at(&mut self, path: &Path, title: String, start_at: f64) {
-        self.close_playback();
-        match Playback::open_native_at(path, &self.settings, self.hwnd, Some(start_at)) {
-            Ok(playback) => self.finish_open(playback, path, title),
-            Err(err) => self.error = Some(err.into()),
-        }
-    }
-
     fn finish_open(&mut self, playback: Playback, path: &Path, title: String) {
         let mut playback = playback;
         let resume = self.pending_resume.take();
@@ -4544,12 +4295,8 @@ impl GpuiPlayer {
             ));
         }
         self.error = None;
-        self.last_mpv_sync = Instant::now();
         self.playing_source = Some(path.to_owned());
         self.playback = Some(playback);
-        if let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) {
-            mpv.sync_state();
-        }
     }
 
     fn close_playback(&mut self) {
@@ -4566,63 +4313,6 @@ impl GpuiPlayer {
         self.seek_preview = None;
         self.ab_loop_a = None;
         self.ab_loop_b = None;
-        if let Some(overlay) = self.overlay {
-            crate::win32::hide_video_overlay(overlay);
-        }
-    }
-
-    fn ensure_overlay(&mut self) -> Result<HWND, String> {
-        if let Some(hwnd) = self.overlay {
-            return Ok(hwnd);
-        }
-        let owner = self
-            .hwnd
-            .or_else(crate::win32::find_main_window)
-            .ok_or("player window is not ready for the video overlay")?;
-        self.hwnd = Some(owner);
-        let overlay = crate::win32::create_video_overlay(owner)
-            .ok_or("could not create the video overlay window")?;
-        // CreateWindowExW starts it visible at 0,0; the render loop places it.
-        crate::win32::hide_video_overlay(overlay);
-        self.overlay = Some(overlay);
-        Ok(overlay)
-    }
-
-    fn ask_fallback(&mut self, path: &Path, title: String, start_at: f64, reason: &str) {
-        if self.fallback_asked {
-            self.error = Some(reason.to_owned().into());
-            return;
-        }
-        self.close_playback();
-        self.fallback_asked = true;
-        self.fallback_prompt = Some(FallbackRequest {
-            path: path.to_owned(),
-            title,
-            start_at,
-            reason: reason.to_owned(),
-        });
-    }
-
-    fn resolve_fallback(&mut self, accept: bool) {
-        let Some(request) = self.fallback_prompt.take() else {
-            return;
-        };
-        if !accept {
-            self.error = Some(format!("{}; native playback was not used", request.reason).into());
-            return;
-        }
-        // Persist the choice: the prompt is deliberately asked only once.
-        self.settings.backend = BackendKind::Native;
-        self.settings_writer.submit(self.settings.clone());
-        self.open_native_at(&request.path, request.title, request.start_at);
-        self.notice = Some(
-            format!(
-                "mpv unavailable ({}); reopened at {} with the native engine",
-                request.reason,
-                fmt_time(request.start_at)
-            )
-            .into(),
-        );
     }
 
     fn open_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5314,15 +5004,6 @@ impl GpuiPlayer {
             self.drain_magnet_events(cx);
             return true;
         }
-        if self.fallback_prompt.is_some() {
-            let k = key.key.as_str();
-            if k.eq_ignore_ascii_case("enter") {
-                self.resolve_fallback(true);
-            } else if k.eq_ignore_ascii_case("escape") {
-                self.resolve_fallback(false);
-            }
-            return true;
-        }
         if self.show_help || self.show_media_info {
             let k = key.key.as_str();
             if k.eq_ignore_ascii_case("escape") {
@@ -5622,9 +5303,6 @@ impl GpuiPlayer {
                 self.palette.update(cx, |view, _| view.close());
                 self.open_menu = None;
                 self.open_submenu = None;
-                if self.fallback_prompt.is_some() {
-                    self.resolve_fallback(false);
-                }
             }
             _ => {}
         }
@@ -5940,22 +5618,20 @@ impl GpuiPlayer {
                         }),
                     ));
 
-                let mpv = self.playback.as_ref().and_then(Playback::mpv);
-                let (audio_items, subtitle_items, chapter_items) = match mpv {
-                    Some(mpv) => (
-                        self.track_items(mpv.tracks(), true, cx),
-                        self.track_items(mpv.tracks(), false, cx),
-                        self.chapter_items(mpv.chapters(), cx),
+                let native = self.playback.as_ref().and_then(Playback::native);
+                let (audio_items, subtitle_items, chapter_items) = match native {
+                    Some(engine) => (
+                        self.track_items(engine.audio_tracks().to_vec(), true, cx),
+                        self.track_items(engine.subtitle_tracks().to_vec(), false, cx),
+                        self.chapter_items(engine.chapters().to_vec(), cx),
                     ),
                     None => (
-                        self.mpv_required_items(cx),
-                        self.mpv_required_items(cx),
-                        self.mpv_required_items(cx),
+                        self.native_required_items(cx),
+                        self.native_required_items(cx),
+                        self.native_required_items(cx),
                     ),
                 };
-                let (sub_delay, audio_delay) = mpv
-                    .map(|m| (m.sub_delay(), m.audio_delay()))
-                    .unwrap_or((0.0, 0.0));
+                let (sub_delay, audio_delay) = (0.0, 0.0);
                 let loop_label = match (self.ab_loop_a, self.ab_loop_b) {
                     (None, _) => "A-B loop: off".to_owned(),
                     (Some(_), None) => "A-B loop: A set".to_owned(),
@@ -6419,12 +6095,12 @@ impl GpuiPlayer {
             })
     }
 
-    fn mpv_required_items(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    fn native_required_items(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         vec![self
             .menu_item(
-                "track-mpv-only",
+                "track-unavailable",
                 ICON_BLANK,
-                "Requires the mpv backend",
+                "No media open",
                 "",
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.close_menus();
@@ -6436,19 +6112,23 @@ impl GpuiPlayer {
 
     fn track_items(
         &self,
-        tracks: Vec<MpvTrack>,
+        tracks: Vec<crate::probe::TrackInfo>,
         audio: bool,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let current = self
             .playback
             .as_ref()
-            .and_then(Playback::mpv)
-            .and_then(|mpv| {
-                if audio {
-                    mpv.audio_track()
+            .and_then(Playback::native)
+            .and_then(|engine| {
+                let selection = if audio {
+                    engine.selected_audio_track()
                 } else {
-                    mpv.subtitle_track()
+                    engine.selected_subtitle_track()
+                };
+                match selection {
+                    TrackSelection::Stream(index) => Some(index as i64),
+                    _ => None,
                 }
             });
         let mut items = Vec::new();
@@ -6478,24 +6158,16 @@ impl GpuiPlayer {
             )
             .into_any_element(),
         );
-        let wanted = if audio { "audio" } else { "sub" };
-        for (index, track) in tracks.into_iter().filter(|t| t.kind == wanted).enumerate() {
-            let id = track.id;
-            let label = if !track.title.is_empty() {
-                track.title.clone()
-            } else if !track.language.is_empty() {
-                format!(
-                    "{} ({}){}",
-                    track.language,
-                    track.id,
-                    if track.external { " · sidecar" } else { "" }
-                )
+        for (index, track) in tracks.into_iter().enumerate() {
+            let id = track.index as i64;
+            let title = track.title.clone().unwrap_or_default();
+            let language = track.language.clone().unwrap_or_default();
+            let label = if !title.is_empty() {
+                title
+            } else if !language.is_empty() {
+                format!("{} ({})", language, track.index)
             } else {
-                format!(
-                    "Track {}{}",
-                    track.id,
-                    if track.external { " · sidecar" } else { "" }
-                )
+                format!("Track {}", track.index)
             };
             let item_id: gpui::ElementId = gpui::ElementId::named_usize(
                 if audio { "track-audio" } else { "track-sub" },
@@ -6528,14 +6200,14 @@ impl GpuiPlayer {
 
     fn chapter_items(
         &self,
-        chapters: Vec<MpvChapter>,
+        chapters: Vec<crate::probe::ChapterInfo>,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let current = self
             .playback
             .as_ref()
-            .and_then(Playback::mpv)
-            .and_then(|mpv| mpv.chapter());
+            .and_then(Playback::native)
+            .and_then(|engine| engine.chapter_state().current);
         if chapters.is_empty() {
             return vec![self
                 .menu_item(
@@ -6549,18 +6221,19 @@ impl GpuiPlayer {
         }
         chapters
             .into_iter()
-            .map(|chapter| {
-                let label = if chapter.title.is_empty() {
-                    format!("{} — {}", chapter.index + 1, fmt_time(chapter.time))
+            .enumerate()
+            .map(|(index, chapter)| {
+                let title = chapter.title.clone().unwrap_or_default();
+                let label = if title.is_empty() {
+                    fmt_time(chapter.start).to_string()
                 } else {
-                    format!("{} — {}", chapter.title, fmt_time(chapter.time))
+                    format!("{} — {}", title, fmt_time(chapter.start))
                 };
-                let id: gpui::ElementId =
-                    gpui::ElementId::named_usize("chapter", chapter.index as usize);
-                let time = chapter.time;
+                let id: gpui::ElementId = gpui::ElementId::named_usize("chapter", index);
+                let time = chapter.start;
                 self.menu_item(
                     id,
-                    if current == Some(chapter.index) {
+                    if current == Some(index) {
                         ICON_CHECK
                     } else {
                         ICON_BLANK
@@ -6975,29 +6648,13 @@ impl GpuiPlayer {
 
     fn media_info_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let probe = self.playback.as_ref().map(Playback::info);
-        let mpv_info = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|m| m.media_info());
         // Own the strings: GPUI keeps these elements past this borrow.
-        let title = mpv_info
-            .as_ref()
-            .and_then(|m| (!m.title.is_empty()).then(|| m.title.clone()))
-            .or_else(|| probe.and_then(|p| p.title.clone()))
+        let title = probe
+            .and_then(|p| p.title.clone().filter(|t| !t.is_empty()))
             .unwrap_or_else(|| self.title.to_string());
-        let container = mpv_info
-            .as_ref()
-            .map(|m| m.container.clone())
-            .unwrap_or_default();
-        let video_codec = mpv_info
-            .as_ref()
-            .map(|m| m.video_codec.clone())
-            .unwrap_or_default();
-        let audio_codec = mpv_info
-            .as_ref()
-            .map(|m| m.audio_codec.clone())
-            .unwrap_or_default();
+        let video_codec = probe.map(|p| p.video_codec.clone()).unwrap_or_default();
+        let audio_codec = probe.map(|p| p.audio_codec.clone()).unwrap_or_default();
+        let container = String::new();
         let card = div()
             .occlude()
             .w(px(460.0))
@@ -7042,127 +6699,26 @@ impl GpuiPlayer {
                     .px(px(18.0))
                     .py(px(8.0))
                     .child(info_row("Title", title))
-                    .child(info_row("Backend", playback::backend_label(&self.settings)))
+                    .child(info_row("Backend", "native (FFmpeg)"))
                     .child(info_row("Container", container))
                     .child(info_row("Video", video_codec))
                     .child(info_row("Audio", audio_codec))
                     .child(info_row(
                         "Resolution",
-                        match mpv_info.as_ref().map(|m| (m.width, m.height)) {
-                            Some((w, h)) if w > 0 && h > 0 => format!("{w}x{h}"),
-                            _ => probe
-                                .map(|p| format!("{}x{}", p.width, p.height))
-                                .unwrap_or_default(),
-                        },
+                        probe
+                            .map(|p| format!("{}x{}", p.width, p.height))
+                            .unwrap_or_default(),
                     ))
                     .child(info_row(
                         "Frame rate",
-                        mpv_info
-                            .as_ref()
-                            .filter(|m| m.fps > 0.0)
-                            .map(|m| format!("{:.3} fps", m.fps))
+                        probe
+                            .filter(|p| p.fps > 0.0)
+                            .map(|p| format!("{:.3} fps", p.fps))
                             .unwrap_or_default(),
                     ))
                     .child(info_row("Duration", fmt_time(self.playback_duration()))),
             );
         self.modal_backdrop("media-info-backdrop", card, cx)
-    }
-
-    fn fallback_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(request) = &self.fallback_prompt else {
-            return div().into_any_element();
-        };
-        let card = div()
-            .occlude()
-            .w(px(440.0))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .rounded_lg()
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(18.0))
-                    .pt(px(16.0))
-                    .text_size(px(16.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("mpv is unavailable"),
-            )
-            .child(
-                div()
-                    .px(px(18.0))
-                    .py(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(0xd4d4d4))
-                    .child(format!(
-                        "{}. Reopen “{}” at {} with the native FFmpeg engine?",
-                        request.reason,
-                        request.title,
-                        fmt_time(request.start_at)
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .px(px(18.0))
-                    .pb(px(16.0))
-                    .child(
-                        div()
-                            .id("fallback-cancel")
-                            .h(px(30.0))
-                            .px(px(12.0))
-                            .rounded_md()
-                            .bg(rgb(0x333333))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.0))
-                            .cursor_pointer()
-                            .child("Cancel")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.resolve_fallback(false);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("fallback-accept")
-                            .h(px(30.0))
-                            .px(px(12.0))
-                            .rounded_md()
-                            .bg(rgb(ACCENT))
-                            .text_color(rgb(0x181818))
-                            .border_2()
-                            .border_color(rgb(TEXT))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.0))
-                            .cursor_pointer()
-                            .child("Use native engine")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.resolve_fallback(true);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        div()
-            .id("fallback-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x000000b4))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                // A click outside the card means "no", not a silent switch.
-                this.resolve_fallback(false);
-                cx.notify();
-            }))
-            .child(card)
-            .into_any_element()
     }
 
     fn modal_backdrop(
@@ -7333,18 +6889,12 @@ impl GpuiPlayer {
     }
 
     fn frame_step(&mut self, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.frame_step();
-            self.paused = true;
-        }
+        self.notice = Some("Frame stepping is not available in the native engine.".into());
         cx.notify();
     }
 
     fn screenshot(&mut self, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.screenshot();
-            self.notice = Some("Screenshot saved (mpv screenshot directory)".into());
-        }
+        self.notice = Some("Use Media tools to take a screenshot.".into());
         cx.notify();
     }
 
@@ -7359,26 +6909,38 @@ impl GpuiPlayer {
             (Some(_), None) => (self.ab_loop_a, Some(at)),
             _ => (None, None),
         };
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.set_ab_loop(a, b);
-        }
         self.ab_loop_a = a;
         self.ab_loop_b = b;
+        self.notice = Some("A-B loop is not available in the native engine.".into());
         cx.notify();
     }
 
     fn select_audio_track(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.select_audio_track(id);
+        let selection = match id {
+            None => TrackSelection::Auto,
+            Some(id) => TrackSelection::Stream(id as u32),
+        };
+        if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+            if let Err(error) = engine.select_audio_track(selection) {
+                self.error = Some(error.message.to_string().into());
+            }
         }
         self.close_menus();
         cx.notify();
     }
 
     fn select_subtitle_track(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.select_subtitle_track(id);
-        }
+        let selection = match id {
+            None => TrackSelection::Auto,
+            Some(id) => TrackSelection::Stream(id as u32),
+        };
+        self.apply_subtitle_choice(
+            match selection {
+                TrackSelection::Stream(index) => SubtitleChoice::Embedded(index),
+                _ => SubtitleChoice::Off,
+            },
+            cx,
+        );
         self.close_menus();
         cx.notify();
     }
@@ -7389,25 +6951,13 @@ impl GpuiPlayer {
         cx.notify();
     }
 
-    fn adjust_delay(&mut self, subtitle: bool, delta: f64, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            if subtitle {
-                mpv.add_sub_delay(delta);
-            } else {
-                mpv.add_audio_delay(delta);
-            }
-        }
+    fn adjust_delay(&mut self, _subtitle: bool, _delta: f64, cx: &mut Context<Self>) {
+        self.notice = Some("Playback delay is not available in the native engine.".into());
         cx.notify();
     }
 
-    fn reset_delay(&mut self, subtitle: bool, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            if subtitle {
-                mpv.set_sub_delay(0.0);
-            } else {
-                mpv.set_audio_delay(0.0);
-            }
-        }
+    fn reset_delay(&mut self, _subtitle: bool, cx: &mut Context<Self>) {
+        self.notice = Some("Playback delay is not available in the native engine.".into());
         cx.notify();
     }
 
@@ -7445,9 +6995,6 @@ impl Drop for GpuiPlayer {
         self.settings_writer
             .submit_window_state(self.window_state.clone());
         self.settings_writer.shutdown();
-        if let Some(overlay) = self.overlay.take() {
-            crate::win32::destroy_video_overlay(overlay);
-        }
     }
 }
 
@@ -7630,8 +7177,7 @@ fn fmt_speed(speed: f32) -> String {
 }
 
 /// Aspect-fit rectangle inside the reserved video area, in logical pixels,
-/// relative to that area's top-left. The same geometry drives the native image
-/// and the mpv overlay, so switching engines never shifts the picture.
+/// relative to that area's top-left.
 fn video_rect(
     available_w: f32,
     available_h: f32,
@@ -7794,13 +7340,6 @@ impl Render for GpuiPlayer {
         {
             window.request_animation_frame();
         }
-        // A first-render command-line open may have waited for the HWND.
-        if self.hwnd.is_some() {
-            if let Some(pending) = self.pending_open.take() {
-                self.open_media_titled(&pending.path, pending.title);
-            }
-        }
-
         let window_title = if self.playback.is_none() {
             "Nova Player".to_string()
         } else {
@@ -7820,34 +7359,6 @@ impl Render for GpuiPlayer {
             .unwrap_or(false);
         if finished && !self.settings.loop_file {
             self.advance_next(cx);
-        }
-
-        let mut mpv_exited = false;
-        if let Some(playback) = &mut self.playback {
-            if playback.is_mpv() {
-                if self.last_mpv_sync.elapsed() >= Duration::from_millis(500) {
-                    if let Some(mpv) = playback.mpv() {
-                        mpv.sync_state();
-                    }
-                    self.last_mpv_sync = Instant::now();
-                }
-                mpv_exited = !playback.is_alive();
-            }
-        }
-        if mpv_exited {
-            let at = self
-                .playback
-                .as_ref()
-                .map(Playback::position)
-                .unwrap_or(0.0);
-            let path = self
-                .playing_source
-                .clone()
-                .or_else(|| self.playlist.get(self.playlist_index).cloned())
-                .unwrap_or_default();
-            let title = self.title.to_string();
-            self.close_playback();
-            self.ask_fallback(&path, title, at, "mpv exited unexpectedly");
         }
 
         // Read the counter before draining: a frame that lands during the
@@ -7873,7 +7384,7 @@ impl Render for GpuiPlayer {
                 self.frame_pump.observe(sent);
                 self.frame_pump.ensure_armed(window, counter);
             } else {
-                // No frame counter to follow (mpv or audio-only): keep the
+                // No frame counter to follow (audio-only): keep the
                 // transport clock and HUD moving every compositor tick.
                 self.frame_pump.detach();
                 window.request_animation_frame();
@@ -7918,35 +7429,24 @@ impl Render for GpuiPlayer {
         let video = self
             .playback
             .as_ref()
-            .and_then(Playback::mpv)
-            .and_then(|m| m.video_size())
-            .or_else(|| {
-                self.playback
-                    .as_ref()
-                    .map(|p| (p.info().width, p.info().height))
-                    .filter(|(w, h)| *w > 0 && *h > 0)
-            });
+            .map(|p| (p.info().width, p.info().height))
+            .filter(|(w, h)| *w > 0 && *h > 0);
         let (video_x, video_y, video_w, video_h) = video_rect(video_area.0, video_area.1, video);
         let time = self
             .playback
             .as_ref()
             .map(Playback::position)
             .unwrap_or(0.0);
-        let is_native = self
-            .playback
-            .as_ref()
-            .is_some_and(|playback| !playback.is_mpv());
-        let native_frame =
-            if self.settings.subtitles && is_native && self.native_subtitles.is_loaded() {
-                let target = RenderTarget {
-                    width: f64::from(video_w.max(1.0)),
-                    height: f64::from(video_h.max(1.0)),
-                };
-                let generation = self.native_subtitles.generation();
-                Some(self.native_subtitles.frame(generation, time, target))
-            } else {
-                None
+        let native_frame = if self.settings.subtitles && self.native_subtitles.is_loaded() {
+            let target = RenderTarget {
+                width: f64::from(video_w.max(1.0)),
+                height: f64::from(video_h.max(1.0)),
             };
+            let generation = self.native_subtitles.generation();
+            Some(self.native_subtitles.frame(generation, time, target))
+        } else {
+            None
+        };
         let cue = if self.settings.subtitles {
             native_frame
                 .as_ref()
@@ -7967,54 +7467,6 @@ impl Render for GpuiPlayer {
             ass.update(cx, |view, cx| view.set_plan(Some(frame.plan), rect, cx));
         } else {
             ass.update(cx, |view, cx| view.set_frame(rect, cx));
-        }
-        let overlay_blocked = self.torrent_status.is_some()
-            || self.network_status.is_some()
-            || self.show_queue
-            || self.show_library
-            || self.show_sources
-            || self.show_metadata
-            || self.show_providers
-            || self.show_collections
-            || self.show_smart_rules
-            || self.show_bookmarks
-            || self.show_subtitle_sync
-            || self.show_subtitle_search
-            || self.show_open_dialog
-            || self.show_magnet
-            || self.resume_prompt.is_some()
-            || self.show_smb_browser
-            || self.show_upnp_browser
-            || self.show_playlist_save
-            || self.show_health
-            || self.show_keybindings
-            || self.show_auth
-            || self.show_mini
-            || self.show_update_banner
-            || self.show_first_run
-            || self.show_settings
-            || self.show_help
-            || self.show_media_info
-            || self.open_menu.is_some()
-            || self.open_submenu.is_some()
-            || self.fallback_prompt.is_some();
-        if let (Some(overlay), Some(hwnd)) = (self.overlay, self.hwnd) {
-            if self.playback.as_ref().is_some_and(Playback::is_mpv) && !overlay_blocked {
-                let scale = window.scale_factor();
-                let px = |value: f32| (value * scale).round() as i32;
-                crate::win32::place_video_overlay(
-                    overlay,
-                    hwnd,
-                    px(video_x),
-                    px(menu_height + video_y),
-                    px(video_w),
-                    px(video_h),
-                    true,
-                );
-                crate::win32::harden_overlay_children(overlay);
-            } else {
-                crate::win32::hide_video_overlay(overlay);
-            }
         }
         let ui_scale = self.settings.ui_text_scale.clamp(0.9, 1.3);
         div()
@@ -8050,10 +7502,7 @@ impl Render for GpuiPlayer {
                                 this.close_menus();
                                 cx.notify();
                             }
-                            // Keep the fallback notice visible while its card is up.
-                            if this.fallback_prompt.is_none() {
-                                this.dismiss_toast(cx);
-                            }
+                            this.dismiss_toast(cx);
                         }),
                     )
                     .child(
@@ -8288,9 +7737,6 @@ impl Render for GpuiPlayer {
                                         .child(self.about.clone()),
                                 ),
                         )
-                    })
-                    .when_some(self.fallback_prompt.clone(), |this, _| {
-                        this.child(self.fallback_modal(cx))
                     })
                     .child(self.osd.clone()),
             )

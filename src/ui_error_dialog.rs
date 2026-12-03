@@ -3,9 +3,8 @@
 //! The view renders a classified [`PlaybackIssue`] or a non-error notice and
 //! reports user intent as [`ErrorDialogEvent`]s. It never calls an engine,
 //! touches the network, writes the clipboard or changes settings: the host
-//! applies each event. Input state (focus, detail disclosure, the ask-once
-//! fallback option) lives in [`ErrorDialogState`] so it is testable without a
-//! GPU context.
+//! applies each event. Input state (focus, detail disclosure) lives in
+//! [`ErrorDialogState`] so it is testable without a GPU context.
 
 use gpui::prelude::*;
 use gpui::{
@@ -39,8 +38,6 @@ pub enum ErrorDialogEvent {
     /// Host applies an action without a dedicated event (install, check network,
     /// choose another file).
     Action(RecoveryAction),
-    /// Host switches to the other engine.
-    SwitchEngine,
     /// Host retries the current item.
     Retry,
     /// Host opens the settings view.
@@ -81,7 +78,6 @@ enum Content {
 enum Control {
     Action(RecoveryAction),
     Detail,
-    Fallback,
     Close,
 }
 
@@ -90,8 +86,6 @@ enum Control {
 pub struct ErrorDialogState {
     content: Content,
     detail_expanded: bool,
-    fallback_checked: bool,
-    fallback_asked: bool,
     focus: usize,
     dismissed: bool,
     events: Vec<ErrorDialogEvent>,
@@ -120,8 +114,6 @@ impl ErrorDialogState {
                 body: bounded(body, MAX_BODY_LEN),
             },
             detail_expanded: false,
-            fallback_checked: false,
-            fallback_asked: false,
             focus: 0,
             dismissed: false,
             events: Vec::new(),
@@ -145,7 +137,6 @@ impl ErrorDialogState {
 
     fn reset_focus(&mut self) {
         self.detail_expanded = false;
-        self.fallback_checked = false;
         self.focus = 0;
         self.dismissed = false;
     }
@@ -226,34 +217,6 @@ impl ErrorDialogState {
         self.actions().into_iter().next()
     }
 
-    /// The fallback checkbox only appears for engine-related issues and only
-    /// until the host records that the one-time prompt has been used.
-    pub fn fallback_option_visible(&self) -> bool {
-        self.issue().is_some_and(PlaybackIssue::ask_once_fallback) && !self.fallback_asked
-    }
-
-    pub fn fallback_checked(&self) -> bool {
-        self.fallback_checked
-    }
-
-    pub fn set_fallback_checked(&mut self, checked: bool) {
-        if self.fallback_option_visible() {
-            self.fallback_checked = checked;
-        }
-    }
-
-    fn toggle_fallback(&mut self) {
-        self.set_fallback_checked(!self.fallback_checked);
-    }
-
-    /// Host calls this after it has shown the one-time fallback prompt.
-    /// `fallback_checked` is kept so the host can still read the request when
-    /// it drains the SwitchEngine event.
-    pub fn mark_fallback_asked(&mut self) {
-        self.fallback_asked = true;
-        self.focus = self.focus.min(self.controls().len() - 1);
-    }
-
     pub fn focus_index(&self) -> usize {
         self.focus
     }
@@ -262,9 +225,6 @@ impl ErrorDialogState {
         let mut controls: Vec<Control> = self.actions().into_iter().map(Control::Action).collect();
         if self.detail().is_some() {
             controls.push(Control::Detail);
-        }
-        if self.fallback_option_visible() {
-            controls.push(Control::Fallback);
         }
         controls.push(Control::Close);
         controls
@@ -281,9 +241,6 @@ impl ErrorDialogState {
     pub fn activate(&mut self, action: RecoveryAction) {
         if !self.visible() || !self.actions().contains(&action) {
             return;
-        }
-        if action == RecoveryAction::SwitchEngine && self.fallback_checked {
-            self.mark_fallback_asked();
         }
         self.events.push(event_for(&action));
         self.dismissed = true;
@@ -319,7 +276,6 @@ impl ErrorDialogState {
                 match control {
                     Control::Action(action) => self.activate(action),
                     Control::Detail => self.toggle_detail(),
-                    Control::Fallback => self.toggle_fallback(),
                     Control::Close => self.dismiss(),
                 }
                 true
@@ -352,7 +308,6 @@ impl ErrorDialogState {
 /// Map a recovery step to the host effect it requests.
 pub fn event_for(action: &RecoveryAction) -> ErrorDialogEvent {
     match action {
-        RecoveryAction::SwitchEngine => ErrorDialogEvent::SwitchEngine,
         RecoveryAction::Retry => ErrorDialogEvent::Retry,
         RecoveryAction::OpenSettings => ErrorDialogEvent::OpenSettings,
         RecoveryAction::CopyDiagnostics => ErrorDialogEvent::CopyDiagnostics,
@@ -363,7 +318,6 @@ pub fn event_for(action: &RecoveryAction) -> ErrorDialogEvent {
 /// Stable button label for a recovery step.
 pub fn action_label(action: &RecoveryAction) -> String {
     match action {
-        RecoveryAction::SwitchEngine => "Switch engine".to_owned(),
         RecoveryAction::ChooseAnotherFile => "Choose another file".to_owned(),
         RecoveryAction::OpenSettings => "Settings".to_owned(),
         RecoveryAction::InstallDependency(dependency) => {
@@ -539,10 +493,6 @@ impl Render for ErrorDialogView {
                     )
                 });
         }
-        if self.state.fallback_option_visible() {
-            card = card.child(self.fallback_toggle(cx));
-        }
-
         let mut row = div()
             .flex()
             .flex_wrap()
@@ -635,36 +585,6 @@ impl ErrorDialogView {
         )
     }
 
-    fn fallback_toggle(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let checked = self.state.fallback_checked();
-        let focused = self.state.focus_index() == self.state.focus_of(Control::Fallback);
-        div()
-            .id("error-dialog-fallback")
-            .mx(px(18.0))
-            .mb(px(10.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .text_size(px(11.5))
-            .text_color(rgb(0xd4d4d4))
-            .cursor_pointer()
-            .child(
-                div()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
-                    .bg(if checked { rgb(ACCENT) } else { rgb(0x2a2a2a) }),
-            )
-            .child("Ask once before switching engine")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.state.toggle_fallback();
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
     fn close_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let focused = self.state.focus_index() == self.state.focus_of(Control::Close);
         self.button(
@@ -693,12 +613,11 @@ mod tests {
     #[test]
     fn action_labels_cover_every_recovery_step() {
         let cases: &[(RecoveryAction, &str)] = &[
-            (RecoveryAction::SwitchEngine, "Switch engine"),
             (RecoveryAction::ChooseAnotherFile, "Choose another file"),
             (RecoveryAction::OpenSettings, "Settings"),
             (
-                RecoveryAction::InstallDependency(Dependency::Mpv),
-                "Install mpv",
+                RecoveryAction::InstallDependency(Dependency::Ffmpeg),
+                "Install FFmpeg",
             ),
             (RecoveryAction::Retry, "Retry"),
             (RecoveryAction::CheckNetwork, "Check network"),
@@ -712,7 +631,6 @@ mod tests {
     #[test]
     fn each_recovery_step_emits_its_host_event() {
         let steps = [
-            RecoveryAction::SwitchEngine,
             RecoveryAction::ChooseAnotherFile,
             RecoveryAction::OpenSettings,
             RecoveryAction::InstallDependency(Dependency::Ffmpeg),
@@ -721,7 +639,6 @@ mod tests {
             RecoveryAction::CopyDiagnostics,
         ];
         let expected = [
-            ErrorDialogEvent::SwitchEngine,
             ErrorDialogEvent::Action(RecoveryAction::ChooseAnotherFile),
             ErrorDialogEvent::OpenSettings,
             ErrorDialogEvent::Action(RecoveryAction::InstallDependency(Dependency::Ffmpeg)),
@@ -737,16 +654,6 @@ mod tests {
     #[test]
     fn buttons_and_mapping_match_the_issue_kind() {
         let cases: &[(&str, PlaybackIssueKind, &[RecoveryAction])] = &[
-            (
-                "mpv.exe was not found (install mpv)",
-                PlaybackIssueKind::MpvMissing,
-                &[
-                    RecoveryAction::InstallDependency(Dependency::Mpv),
-                    RecoveryAction::OpenSettings,
-                    RecoveryAction::SwitchEngine,
-                    RecoveryAction::CopyDiagnostics,
-                ],
-            ),
             (
                 "connection timed out",
                 PlaybackIssueKind::NetworkTimeout,
@@ -775,51 +682,14 @@ mod tests {
             ),
         ];
         for (message, kind, expected) in cases {
-            let mut dialog = issue(message);
+            let dialog = issue(message);
             assert_eq!(dialog.issue().unwrap().kind(), *kind, "{message}");
             assert_eq!(dialog.actions(), *expected, "{message}");
             assert_eq!(dialog.primary_action(), Some(expected[0].clone()));
-            dialog.activate(RecoveryAction::SwitchEngine);
-            assert_eq!(
-                dialog.events(),
-                if expected.contains(&RecoveryAction::SwitchEngine) {
-                    vec![ErrorDialogEvent::SwitchEngine]
-                } else {
-                    Vec::new()
-                },
-                "{message}"
-            );
         }
         let notice = ErrorDialogState::new_notice(NoticeKind::Info, "Saved", "Done");
         assert!(notice.actions().is_empty());
         assert!(notice.issue().is_none());
-    }
-
-    #[test]
-    fn fallback_option_is_gated_and_asked_once() {
-        let mut dialog = issue("mpv exited unexpectedly");
-        assert!(dialog.fallback_option_visible());
-        assert!(!dialog.fallback_checked());
-        dialog.set_fallback_checked(true);
-        assert!(dialog.fallback_checked());
-
-        dialog.activate(RecoveryAction::SwitchEngine);
-        assert_eq!(dialog.events(), vec![ErrorDialogEvent::SwitchEngine]);
-        dialog.set_issue(classify("unsupported codec hevc"));
-        assert!(!dialog.fallback_option_visible());
-        assert!(!dialog.fallback_checked());
-        dialog.set_fallback_checked(true);
-        assert!(!dialog.fallback_checked());
-
-        let mut network = issue("connection timed out");
-        assert!(!network.fallback_option_visible());
-        network.set_fallback_checked(true);
-        assert!(!network.fallback_checked());
-        network.activate(RecoveryAction::SwitchEngine);
-        assert!(
-            network.events().is_empty(),
-            "unoffered action must be ignored"
-        );
     }
 
     #[test]
@@ -889,7 +759,6 @@ mod tests {
         assert!(dialog.visible());
         assert_eq!(dialog.severity(), None);
         assert!(dialog.detail().is_none());
-        assert!(!dialog.fallback_option_visible());
         assert!(dialog.title().chars().count() <= MAX_NOTICE_TITLE_CHARS);
         assert!(dialog.body().chars().count() <= MAX_BODY_LEN);
         assert!(dialog.body().chars().all(|ch| !ch.is_control()));

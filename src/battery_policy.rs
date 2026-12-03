@@ -29,7 +29,7 @@ pub struct PowerState {
 /// Playback settings the host would use with no power policy applied.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaybackBaseline {
-    /// Hardware decoding on/off (`Engine::hwdec` / mpv `hwdec`).
+    /// Hardware decoding on/off (`Engine::hwdec` / native `hwdec`).
     pub hwdec: bool,
     /// Demux/cache seconds; `0` means the backend default.
     pub cache_secs: u32,

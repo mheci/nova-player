@@ -54,7 +54,7 @@ pub fn frame_for_video(video: (f32, f32, f32, f32), top: f32, time: f64) -> AssF
 }
 
 /// Load a sidecar ASS/SSA document. Non-ASS files and read/parse failures are
-/// ignored: mpv remains responsible for embedded and externally selected
+/// ignored: native remains responsible for embedded and externally selected
 /// subtitle tracks that this lightweight renderer cannot represent.
 pub fn document_for_media(media: &Path) -> Option<AssDocument> {
     ["ass", "ssa"]

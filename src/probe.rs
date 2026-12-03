@@ -1,4 +1,4 @@
-//! Media inspection via ffprobe (ships with FFmpeg; mpv uses libavformat for the same job).
+//! Media inspection via ffprobe (ships with FFmpeg; native uses libavformat for the same job).
 //! Probe calls are synchronous; UI callers should offload them to a worker.
 
 use std::borrow::Cow;
@@ -1124,7 +1124,7 @@ fn check_ffmpeg_uncached() -> Result<(), ProbeError> {
             return Err(ProbeError::new(
                 ProbeErrorKind::Dependency,
                 format!(
-                    "{label} executable '{}' failed its -version check (exit status {}); reinstall FFmpeg or use the mpv backend",
+                    "{label} executable '{}' failed its -version check (exit status {}); reinstall FFmpeg",
                     source_display(&path), out.status
                 ),
             ));
@@ -1277,7 +1277,7 @@ fn spawn_error(description: &str, error: io::Error) -> ProbeError {
         ProbeErrorKind::Spawn
     };
     let hint = if error.kind() == io::ErrorKind::NotFound {
-        "install FFmpeg (including ffprobe) or use the mpv backend"
+        "install FFmpeg (including ffprobe)"
     } else if not_executable {
         "check that the file is a valid executable and that Nova has permission to run it"
     } else {

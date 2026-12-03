@@ -1,14 +1,14 @@
 //! UI-, GPUI- and playback-free subtitle position/scale model.
 //!
 //! One small state object drives vertical placement, font scaling, an optional
-//! margin override and a vertical alignment preset. It maps to mpv `sub-*`
+//! margin override and a vertical alignment preset. It maps to native `sub-*`
 //! options and can be layered on top of [`crate::subtitle_style::SubtitleStyle`]
 //! without fighting it: the position model wins for the options it owns, and
 //! leaves every other style option untouched.
 //!
 //! Font scaling is emitted as a `sub-font-size` adjustment derived from the
-//! style's base size. mpv's `sub-scale` is valid in this build, but using it
-//! here would double-apply the scale (mpv multiplies it into the already
+//! style's base size. native's `sub-scale` is valid in this build, but using it
+//! here would double-apply the scale (native multiplies it into the already
 //! styled font size), so the single authoritative value goes to
 //! `sub-font-size`. Callers own delivery: IPC `set_property` or launch args.
 
@@ -18,9 +18,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::bookmarks::{media_key, MediaKey};
-use crate::subtitle_style::{SubtitleStyle, MAX_MARGIN_PERCENT, MPV_SCALED_HEIGHT};
+#[cfg(test)]
+use crate::subtitle_style::SubtitleStyle;
+use crate::subtitle_style::{MAX_MARGIN_PERCENT, SCALED_HEIGHT};
 
-/// mpv's `sub-pos` is a percent of screen height: 0 = top, 100 = bottom.
+/// native's `sub-pos` is a percent of screen height: 0 = top, 100 = bottom.
 pub const POSITION_MIN: f32 = 0.0;
 pub const POSITION_MAX: f32 = 100.0;
 /// Subtitles stay this far from the top/bottom edge (percent of height).
@@ -38,8 +40,8 @@ pub const DEFAULT_FONT_SCALE: f32 = 1.0;
 pub const POSITION_STEP: f32 = 5.0;
 pub const SCALE_STEP: f32 = 0.1;
 
-/// `sub-margin-y` is in mpv scaled pixels at a 720-high window.
-pub const MAX_MARGIN_PIXELS: f32 = MAX_MARGIN_PERCENT * MPV_SCALED_HEIGHT / 100.0;
+/// `sub-margin-y` is in native scaled pixels at a 720-high window.
+pub const MAX_MARGIN_PIXELS: f32 = MAX_MARGIN_PERCENT * SCALED_HEIGHT / 100.0;
 
 /// Vertical alignment preset; the horizontal anchor stays centered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ impl SubtitlePosition {
         Ok(())
     }
 
-    /// mpv `sub-pos` value, safe-area clamped.
+    /// native `sub-pos` value, safe-area clamped.
     pub fn sub_pos(&self) -> f32 {
         if self.position.is_finite() {
             self.position.clamp(SAFE_POSITION_MIN, SAFE_POSITION_MAX)
@@ -132,7 +134,7 @@ impl SubtitlePosition {
         }
     }
 
-    /// mpv `sub-font-size` for a given style base size, scaled and clamped.
+    /// native `sub-font-size` for a given style base size, scaled and clamped.
     pub fn font_size(&self, base_font_size: f32) -> f32 {
         let scale = if self.font_scale.is_finite() {
             self.font_scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX)
@@ -147,7 +149,7 @@ impl SubtitlePosition {
         round2(base * scale)
     }
 
-    /// mpv `sub-margin-y` override in scaled pixels, clamped. `None` means the
+    /// native `sub-margin-y` override in scaled pixels, clamped. `None` means the
     /// style's margin is kept.
     pub fn margin_pixels(&self) -> Option<f32> {
         self.margin_override
@@ -155,22 +157,28 @@ impl SubtitlePosition {
             .map(|value| round2(value.clamp(0.0, MAX_MARGIN_PIXELS)))
     }
 
-    /// Every mpv option this model owns, ordered by option name with no
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
+    /// Every option key this model owns, ordered by key with no
     /// duplicates. `base_font_size` comes from the style being layered on.
-    pub fn to_mpv_options(&self, base_font_size: f32) -> Vec<(&'static str, String)> {
+    pub fn to_options(&self, base_font_size: f32) -> Vec<(&'static str, String)> {
         self.mapped_options(base_font_size).into_iter().collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Overlay the position onto a style's option table. Position wins for
     /// `sub-pos`, `sub-font-size`, `sub-margin-y` (only when overridden),
     /// `sub-align-x` and `sub-align-y`; all other style options are preserved.
-    pub fn apply_to_mpv(&self, options: &mut BTreeMap<String, String>, style: &SubtitleStyle) {
-        style.apply_to_mpv(options);
+    pub fn apply_to_options(&self, options: &mut BTreeMap<String, String>, style: &SubtitleStyle) {
+        style.apply_to_options(options);
         for (name, value) in self.mapped_options(style.font_size) {
             options.insert(name.to_owned(), value);
         }
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     fn mapped_options(&self, base_font_size: f32) -> BTreeMap<&'static str, String> {
         let mut options = BTreeMap::new();
         options.insert("sub-align-x", "center".to_owned());
@@ -362,7 +370,7 @@ mod tests {
     use crate::subtitle_style::{Alignment, Rgba};
 
     fn opts(position: &SubtitlePosition, base: f32) -> BTreeMap<&'static str, String> {
-        position.to_mpv_options(base).into_iter().collect()
+        position.to_options(base).into_iter().collect()
     }
 
     fn custom_style() -> SubtitleStyle {
@@ -376,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_map_to_mpv_sub_conventions() {
+    fn defaults_map_to_native_sub_conventions() {
         let position = SubtitlePosition::default();
         let options = opts(&position, 38.0);
         assert_eq!(options.len(), 4);
@@ -508,9 +516,9 @@ mod tests {
     fn position_overrides_style_and_preserves_other_options() {
         let style = custom_style();
         let mut options = BTreeMap::new();
-        style.apply_to_mpv(&mut options);
+        style.apply_to_options(&mut options);
         // Baseline: no margin override, so the style's margin survives.
-        SubtitlePosition::default().apply_to_mpv(&mut options, &style);
+        SubtitlePosition::default().apply_to_options(&mut options, &style);
         assert_eq!(options["sub-color"], "#FF0A141E");
         assert_eq!(options["sub-font"], "sans-serif");
         assert_eq!(options["sub-pos"], "95");
@@ -524,7 +532,7 @@ mod tests {
             .apply(PositionIntent::SetMargin(Some(36.0)))
             .apply(PositionIntent::SetFontScale(1.5))
             .apply(PositionIntent::SetPosition(50.0));
-        position.apply_to_mpv(&mut options, &style);
+        position.apply_to_options(&mut options, &style);
         assert_eq!(options["sub-margin-y"], "36");
         assert_eq!(options["sub-font-size"], "72");
         assert_eq!(options["sub-pos"], "50");
@@ -535,7 +543,7 @@ mod tests {
     #[test]
     fn options_are_stable_ordered_and_unique() {
         let position = SubtitlePosition::default().apply(PositionIntent::SetMargin(Some(20.0)));
-        let options = position.to_mpv_options(38.0);
+        let options = position.to_options(38.0);
         let keys: Vec<_> = options.iter().map(|(key, _)| *key).collect();
         assert_eq!(
             keys,

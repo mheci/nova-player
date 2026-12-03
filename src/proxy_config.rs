@@ -410,9 +410,8 @@ impl ProxyConfig {
                     .or_else(|| https.clone())
                     .or_else(|| socks.clone());
 
-                // mpv has only `--http-proxy` (curl handles SOCKS URLs there too).
+                // native has only `--http-proxy` (curl handles SOCKS URLs there too).
                 if let Some(url) = &primary {
-                    launch.mpv.push(("http-proxy".to_owned(), url.to_url()));
                     launch.ytdlp_proxy = Some(url.to_url());
                 }
                 if let Some(url) = http.as_ref().or(primary.as_ref()) {
@@ -540,8 +539,6 @@ pub fn bypass_matches(host: &str, bypass: &[String]) -> bool {
 /// redacted so logging the mapping cannot disclose proxy credentials.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyLaunch {
-    /// `("--http-proxy", "<url>")` pairs, formatted as `--name=value` by the caller.
-    pub mpv: Vec<(String, String)>,
     /// Environment pairs to apply to engine/probe subprocesses.
     pub env: Vec<(&'static str, String)>,
     /// URL to pass after yt-dlp's `--proxy` flag.
@@ -558,11 +555,6 @@ impl ProxyLaunch {
 
     pub fn redacted(&self) -> Self {
         Self {
-            mpv: self
-                .mpv
-                .iter()
-                .map(|(name, value)| (name.clone(), safe_url_display(value)))
-                .collect(),
             env: self
                 .env
                 .iter()
@@ -577,7 +569,6 @@ impl fmt::Debug for ProxyLaunch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted = self.redacted();
         f.debug_struct("ProxyLaunch")
-            .field("mpv", &redacted.mpv)
             .field("env", &redacted.env)
             .field("ytdlp_args", &redacted.ytdlp_args())
             .finish()
@@ -712,12 +703,11 @@ mod tests {
     }
 
     #[test]
-    fn manual_mode_maps_to_mpv_env_and_yt_dlp() {
+    fn manual_mode_maps_to_native_env_and_yt_dlp() {
         let config = manual();
         config.validate().unwrap();
         let launch = config.launch();
 
-        assert_eq!(launch.mpv, vec![("http-proxy".to_owned(), HTTP.to_owned())]);
         assert_eq!(launch.ytdlp_args(), ["--proxy", HTTP]);
         assert_eq!(launch.env[0], ("HTTP_PROXY", HTTP.to_owned()));
         assert_eq!(launch.env[1], ("HTTPS_PROXY", HTTPS.to_owned()));
@@ -739,8 +729,6 @@ mod tests {
         };
         config.validate().unwrap();
         let launch = config.launch();
-        assert_eq!(launch.mpv.len(), 1);
-        assert_eq!(launch.mpv[0].1, SOCKS);
         assert_eq!(launch.ytdlp_args(), ["--proxy", SOCKS]);
         assert_eq!(
             launch.env,
@@ -757,7 +745,6 @@ mod tests {
     fn off_and_system_modes_never_set_a_proxy_url() {
         let off = ProxyConfig::default();
         let launch = off.launch();
-        assert!(launch.mpv.is_empty());
         assert!(launch.ytdlp_args().is_empty());
         assert_eq!(launch.env, vec![("NO_PROXY", "*".to_owned())]);
 
@@ -769,7 +756,6 @@ mod tests {
         };
         system.validate().unwrap();
         let launch = system.launch();
-        assert!(launch.mpv.is_empty());
         assert!(launch.ytdlp_args().is_empty());
         assert_eq!(
             launch.env,
@@ -929,7 +915,6 @@ mod tests {
         let redacted = launch.redacted();
         for surface in [
             format!("{redacted:?}"),
-            format!("{:?}", redacted.mpv),
             format!("{:?}", redacted.env),
             format!("{:?}", redacted.ytdlp_args()),
         ] {
@@ -937,7 +922,6 @@ mod tests {
         }
         // Full values stay intact for the process-launch boundary.
         assert!(format!("{launch:?}").contains("<credentials>"));
-        assert!(launch.mpv[0].1.contains(SECRET));
         assert!(launch.ytdlp_args()[1].contains(SECRET));
         assert!(launch.env[0].1.contains(SECRET));
 

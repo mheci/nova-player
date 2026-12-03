@@ -1245,19 +1245,19 @@ mod tests {
             Some(SettingsEvent::ClearCredential(id)) if id == "credential.tmdb"
         ));
 
-        view.state.focus_row("general.mpv_path");
+        view.state.focus_row("general.ytdlp_path");
         assert!(view.handle_key(&key("enter")));
         assert!(matches!(
             view.events().pop(),
             Some(SettingsEvent::OpenPath {
                 id,
                 kind: PathKind::File
-            }) if id == "general.mpv_path"
+            }) if id == "general.ytdlp_path"
         ));
-        view.set_row_path(&"general.mpv_path".to_owned(), "C:/mpv/mpv.exe");
+        view.set_row_path(&"general.ytdlp_path".to_owned(), "C:/tools/yt-dlp.exe");
         assert_eq!(
-            view.state().value("general.mpv_path"),
-            Some(RowValue::Path("C:/mpv/mpv.exe".into()))
+            view.state().value("general.ytdlp_path"),
+            Some(RowValue::Path("C:/tools/yt-dlp.exe".into()))
         );
         view.state.focus_row("video.screenshot_dir");
         assert!(view.handle_key(&key("enter")));
@@ -1278,17 +1278,17 @@ mod tests {
         let mut view = make_view();
         assert_eq!(
             view.state().focused_row().as_deref(),
-            Some("general.backend")
+            Some("general.ytdlp_path")
         );
         assert!(view.handle_key(&key("down")));
         assert_eq!(
             view.state().focused_row().as_deref(),
-            Some("general.mpv_path")
+            Some("general.cookies")
         );
         assert!(view.handle_key(&key("up")));
         assert_eq!(
             view.state().focused_row().as_deref(),
-            Some("general.backend")
+            Some("general.ytdlp_path")
         );
         assert!(view.handle_key(&key("tab")));
         assert_eq!(view.state().navigation().page, PageId::Playback);
@@ -1306,7 +1306,7 @@ mod tests {
         assert_eq!(view.state().focused_row().as_deref(), Some("general.mica"));
         assert!(view.handle_key(&key("escape")));
         assert_eq!(view.search_text(), "");
-        assert_eq!(view.state().visible_rows().len(), 9);
+        assert_eq!(view.state().visible_rows().len(), 6);
     }
 
     #[test]
@@ -1334,31 +1334,14 @@ mod tests {
     #[test]
     fn disabled_and_reserved_rows_cannot_stage_edits() {
         let mut view = make_view();
-        view.state.focus_row("general.backend");
-        assert!(view.handle_key(&key("right"))); // native disables mpv_path
-        assert_eq!(
-            view.state().value("general.backend"),
-            Some(RowValue::Choice("native".into()))
-        );
-        view.state.focus_row("general.mpv_path");
-        assert!(view.handle_key(&key("m")));
-        assert!(view.handle_key(&key("enter")));
+        view.state.focus_row("credential.tmdb");
+        let _ = view.handle_key(&key("m"));
+        let _ = view.handle_key(&key("enter"));
         assert!(!view
             .state()
             .dirty_rows()
-            .contains(&"general.mpv_path".to_owned()));
-        assert!(view.state().validation_error("general.mpv_path").is_some());
-
-        let mut reserved = make_view();
-        reserved.state.focus_row("mpv.osc");
-        assert!(reserved.handle_key(&key("right")));
-        assert!(reserved.state().validation_error("mpv.osc").is_some());
-        assert!(!reserved
-            .state()
-            .dirty_rows()
-            .contains(&"mpv.osc".to_owned()));
-        assert!(!reserved.apply());
-        assert!(reserved.events().is_empty());
+            .contains(&"credential.tmdb".to_owned()));
+        assert!(view.state().disabled_reason("credential.tmdb").is_some());
     }
 
     #[test]
