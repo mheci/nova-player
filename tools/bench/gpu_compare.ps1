@@ -302,12 +302,44 @@ function Get-MpvStats {
     @{k='VoDelayedFrameCount'; n='vo-delayed-frame-count'}
   )
   $stats = @{}
-  foreach ($p in $props) { $stats[$p.k] = $null; $stats[$p.k + 'Error'] = $null }
-  foreach ($p in $props) {
-    $r = Send-MpvCommand -PipeName $PipeName -Command @{ command = @('get_property', $p.n) }
-    if ($r -and $r.error -eq 'success') { $stats[$p.k] = $r.data }
-    elseif ($r) { $stats[$p.k + 'Error'] = [string]$r.error }
-    else { $stats[$p.k + 'Error'] = 'no-ipc-response' }
+  foreach ($p in $props) { $stats[$p.k] = $null; $stats[$p.k + 'Error'] = 'no-ipc-response' }
+  try {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    $pipe.Connect(1000)
+    $writer = New-Object System.IO.StreamWriter($pipe)
+    $reader = New-Object System.IO.StreamReader($pipe)
+    $writer.AutoFlush = $true
+    $reqIds = @{}
+    foreach ($p in $props) {
+      $script:MpvReqId++
+      $rid = $script:MpvReqId
+      $reqIds[[string]$rid] = $p.k
+      $cmd = @{ command = @('get_property', $p.n); request_id = $rid } | ConvertTo-Json -Compress -Depth 5
+      $writer.WriteLine($cmd)
+    }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+    $pending = $reqIds.Count
+    while ([DateTime]::UtcNow -lt $deadline -and $pending -gt 0) {
+      while ($pipe.DataAvailable) {
+        $line = $reader.ReadLine()
+        if (-not $line) { continue }
+        try {
+          $obj = $line | ConvertFrom-Json -ErrorAction Stop
+          $ridKey = [string]$obj.request_id
+          if ($reqIds.ContainsKey($ridKey)) {
+            $k = $reqIds[$ridKey]
+            if ($obj.error -eq 'success') { $stats[$k] = $obj.data; $stats[$k + 'Error'] = $null }
+            else { $stats[$k + 'Error'] = [string]$obj.error }
+            $reqIds.Remove($ridKey)
+            $pending--
+          }
+        } catch {}
+      }
+      if ($pending -gt 0) { Start-Sleep -Milliseconds 20 }
+    }
+    $pipe.Dispose()
+  } catch {
+    foreach ($p in $props) { if ($null -eq $stats[$p.k]) { $stats[$p.k + 'Error'] = 'ipc-connect-failed' } }
   }
   return $stats
 }
@@ -371,6 +403,19 @@ function New-ResultRow {
   }
 }
 
+
+function Get-NvidiaSmiSample {
+  try {
+    $out = & nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) {
+      $parts = ([string]$out).Split(',') | ForEach-Object { $_.Trim() }
+      if ($parts.Count -ge 3) {
+        return @{ util_pct = [double]$parts[0]; mem_used_mb = [double]$parts[1]; mem_total_mb = [double]$parts[2]; ok = $true }
+      }
+    }
+  } catch {}
+  return @{ util_pct = $null; mem_used_mb = $null; mem_total_mb = $null; ok = $false }
+}
 function Invoke-BenchRun {
   param(
     [string]$Player,
@@ -425,27 +470,33 @@ function Invoke-BenchRun {
       $now = $sw.Elapsed.TotalSeconds
       if ($now -gt $sampleDeadline + 0.5) { break }
       $procAlive = -not $p.HasExited
-      $m = Sample-ProcessMetrics -RootPid $rootPid
+      $m = $null
+      if ($procAlive) { $m = Sample-ProcessMetrics -RootPid $rootPid }
       $cpuPct = $null
-      if ($null -ne $prevCpu -and $null -ne $prevT) {
+      if ($procAlive -and $m -and $null -ne $prevCpu -and $null -ne $prevT) {
         $dt = $now - $prevT
-        if ($dt -gt 0) { $cpuPct = (($m.CpuSeconds - $prevCpu) / $dt / $logical) * 100.0 }
+        if ($dt -gt 0) {
+          $rawCpu = (($m.CpuSeconds - $prevCpu) / $dt / $logical) * 100.0
+          if ($rawCpu -ge 0) { $cpuPct = [double]$rawCpu } else { $cpuPct = $null } # never negative/garbage
+        }
       }
-      $prevCpu = $m.CpuSeconds
-      $prevT = $now
+      if ($procAlive -and $m) { $prevCpu = $m.CpuSeconds; $prevT = $now } else { $prevCpu = $null; $prevT = $now }
       if ($MpvPipeName -and $procAlive) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
+      $nv = Get-NvidiaSmiSample
       $samples.Add([pscustomobject]@{
         t = [math]::Round(($now - $sampleStart),3)
-        cpu_pct = $cpuPct
-        ws_mb = $m.WorkingSetBytes / 1MB
-        priv_mb = $m.PrivateBytes / 1MB
-        gpu_ded_mb = $m.GpuDedicatedBytes / 1MB
-        gpu_com_mb = $m.GpuCommittedBytes / 1MB
-        gpu3d_pct = $m.GpuEngine3DPct
-        gpu_total_pct = $m.GpuEngineTotalPct
-        gpu_avail = $m.GpuCountersAvailable
-        pids = ($m.Pids -join ',')
         alive = $procAlive
+        cpu_pct = $cpuPct
+        ws_mb = if ($procAlive -and $m) { $m.WorkingSetBytes / 1MB } else { $null }
+        priv_mb = if ($procAlive -and $m) { $m.PrivateBytes / 1MB } else { $null }
+        gpu_ded_mb = if ($procAlive -and $m) { $m.GpuDedicatedBytes / 1MB } else { $null }
+        gpu_com_mb = if ($procAlive -and $m) { $m.GpuCommittedBytes / 1MB } else { $null }
+        gpu3d_pct = if ($procAlive -and $m) { $m.GpuEngine3DPct } else { $null }
+        gpu_total_pct = if ($procAlive -and $m) { $m.GpuEngineTotalPct } else { $null }
+        gpu_avail = if ($procAlive -and $m) { [bool]$m.GpuCountersAvailable } else { $false }
+        nv_util_pct = $nv.util_pct
+        nv_mem_used_mb = $nv.mem_used_mb
+        pids = if ($procAlive -and $m) { ($m.Pids -join ',') } else { '' }
       }) | Out-Null
       $nextTick += ([double]$SampleIntervalMs / 1000.0)
       if ($samples.Count -ge [int]([math]::Ceiling($deadlineSec * 1000.0 / $SampleIntervalMs))) { break }
@@ -461,12 +512,13 @@ function Invoke-BenchRun {
       try { $p.WaitForExit(1000) | Out-Null } catch {}
     }
     $wall = $sw.Elapsed.TotalSeconds
-    $validCpu = @($samples | Where-Object { $null -ne $_.cpu_pct } | ForEach-Object { [double]$_.cpu_pct })
-    $wsVals = @($samples | ForEach-Object { [double]$_.ws_mb })
-    $privVals = @($samples | ForEach-Object { [double]$_.priv_mb })
-    $gDed = @($samples | ForEach-Object { [double]$_.gpu_ded_mb })
-    $gCom = @($samples | ForEach-Object { [double]$_.gpu_com_mb })
-    $g3d = @($samples | ForEach-Object { [double]$_.gpu3d_pct })
+    $aliveSamples = @($samples | Where-Object { $_.alive })
+    $validCpu = @($samples | Where-Object { $_.alive -and $null -ne $_.cpu_pct } | ForEach-Object { [double]$_.cpu_pct })
+    $wsVals = @($samples | Where-Object { $_.alive -and $null -ne $_.ws_mb } | ForEach-Object { [double]$_.ws_mb })
+    $privVals = @($samples | Where-Object { $_.alive -and $null -ne $_.priv_mb } | ForEach-Object { [double]$_.priv_mb })
+    $gDed = @($samples | Where-Object { $_.alive -and $_.gpu_avail -and $null -ne $_.gpu_ded_mb } | ForEach-Object { [double]$_.gpu_ded_mb })
+    $gCom = @($samples | Where-Object { $_.alive -and $_.gpu_avail -and $null -ne $_.gpu_com_mb } | ForEach-Object { [double]$_.gpu_com_mb })
+    $g3d = @($samples | Where-Object { $_.alive -and $_.gpu_avail -and $null -ne $_.gpu3d_pct } | ForEach-Object { [double]$_.gpu3d_pct })
 
     $presentedFps = $null; $dropped = $null; $late = $null
     $mpvMetricNote = ''
@@ -506,20 +558,26 @@ function Invoke-BenchRun {
     }
 
     $status = if ($samples.Count -gt 0) { 'ok' } else { 'no-samples' }
-    $gpuAvail = @($samples | Where-Object { $_.gpu_avail }).Count -gt 0
+    $gpuAvail = @($samples | Where-Object { $_.alive -and $_.gpu_avail }).Count -gt 0
     $cpuAvg = if($validCpu.Count){[double]($validCpu|Measure-Object -Average).Average}else{$null}
     $cpuMax = if($validCpu.Count){[double]($validCpu|Measure-Object -Maximum).Maximum}else{$null}
     $wsAvg = if($wsVals.Count){[double]($wsVals|Measure-Object -Average).Average}else{$null}
     $wsMax = if($wsVals.Count){[double]($wsVals|Measure-Object -Maximum).Maximum}else{$null}
     $privAvg = if($privVals.Count){[double]($privVals|Measure-Object -Average).Average}else{$null}
     $privMax = if($privVals.Count){[double]($privVals|Measure-Object -Maximum).Maximum}else{$null}
-    $gDedAvg = if($gpuAvail -and $gDed.Count){[double]($gDed|Measure-Object -Average).Average}else{$null}
-    $gDedMax = if($gpuAvail -and $gDed.Count){[double]($gDed|Measure-Object -Maximum).Maximum}else{$null}
-    $gComAvg = if($gpuAvail -and $gCom.Count){[double]($gCom|Measure-Object -Average).Average}else{$null}
-    $gComMax = if($gpuAvail -and $gCom.Count){[double]($gCom|Measure-Object -Maximum).Maximum}else{$null}
-    $g3dAvg = if($gpuAvail -and $g3d.Count){[double]($g3d|Measure-Object -Average).Average}else{$null}
-    $g3dMax = if($gpuAvail -and $g3d.Count){[double]($g3d|Measure-Object -Maximum).Maximum}else{$null}
-    if (-not $gpuAvail) { $note += '; GPU perf counters unavailable or no matching PID samples' } else { $note += '; GPU counters queried once and reused across samples for 1Hz cadence' }
+    $gDedAvg = if($gDed.Count){[double]($gDed|Measure-Object -Average).Average}else{$null}
+    $gDedMax = if($gDed.Count){[double]($gDed|Measure-Object -Maximum).Maximum}else{$null}
+    $gComAvg = if($gCom.Count){[double]($gCom|Measure-Object -Average).Average}else{$null}
+    $gComMax = if($gCom.Count){[double]($gCom|Measure-Object -Maximum).Maximum}else{$null}
+    $g3dAvg = if($g3d.Count){[double]($g3d|Measure-Object -Average).Average}else{$null}
+    $g3dMax = if($g3d.Count){[double]($g3d|Measure-Object -Maximum).Maximum}else{$null}
+    if (-not $gpuAvail) { $note += '; GPU perf counters unavailable or no matching PID samples' } else { $snapAt = if ($script:GpuCounterCacheAt -ne [DateTime]::MinValue) { $script:GpuCounterCacheAt.ToString('o') } else { 'unknown' }; $note += "; GPU perf counters snapshot@$snapAt reused across samples (per-tick Get-Counter too slow); nvidia-smi overall util/mem sampled per tick in raw samples" }
+    $note += "; alive_samples=$($aliveSamples.Count)/$($samples.Count)"
+    foreach ($samp in $samples) {
+      $obj = [ordered]@{ player = $Player }
+      foreach ($prop in $samp.PSObject.Properties) { $obj[$prop.Name] = $prop.Value }
+      $script:RawSamples.Add([pscustomobject]$obj) | Out-Null
+    }
     return New-ResultRow -Player $Player -Binary $Exe -Status $status -Note $note -WallSeconds $wall -Samples $samples.Count `
       -CpuAvgPct $cpuAvg -CpuMaxPct $cpuMax `
       -WsAvgMb $wsAvg -WsMaxMb $wsMax `
@@ -542,6 +600,7 @@ $nova = Find-Nova
 
 $rows = New-Object System.Collections.Generic.List[object]
 $notes = New-Object System.Collections.Generic.List[string]
+$script:RawSamples = New-Object System.Collections.Generic.List[object]
 if ($nova.Note) { $notes.Add($nova.Note) }
 
 $screenInfo = Get-TargetScreen
@@ -667,6 +726,13 @@ $columns = @(
   'metrics_source','status','note'
 )
 
+
+# Raw per-sample export (process-alive semantics)
+$rawPath = Join-Path $OutDir "gpu-compare-$timestamp-raw-samples.csv"
+if ($script:RawSamples -and $script:RawSamples.Count -gt 0) {
+  $script:RawSamples | Export-Csv -Path $rawPath -NoTypeInformation -Encoding UTF8
+  $notes.Add("raw samples: $rawPath")
+}
 # Assert schema integrity: no duplicate columns, header/row field count equal
 $colCount = $columns.Count
 $uniqueCols = @($columns | Select-Object -Unique)
