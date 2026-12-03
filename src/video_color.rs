@@ -2,24 +2,26 @@
 //! gamma and hue.
 //!
 //! Like [`crate::video_adjust`], this module only produces stable, duplicate-free
-//! mpv property/value pairs and ready-to-pass launch arguments. The caller
+//! native property/value pairs and ready-to-pass launch arguments. The caller
 //! decides how to deliver them (IPC `set_property` or process launch args); no
 //! GPUI, settings files or playback are involved.
 //!
-//! All five mpv equalizer properties share the range -100..=100. In particular
-//! mpv's `hue` is **not** measured in degrees: a UI exposing -180..=180 degrees
+//! All five native equalizer properties share the range -100..=100. In particular
+//! native's `hue` is **not** measured in degrees: a UI exposing -180..=180 degrees
 //! must convert with `degrees * 100 / 180` before calling a setter. Values are
 //! emitted as plain, bounded numbers, so launch args need no extra quoting.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::audio_device::sanitize_name;
-use crate::video_adjust::MpvAdjustments;
+#[cfg(test)]
+use crate::video_adjust::VideoAdjustments;
 
-/// Shared mpv equalizer bounds for brightness, contrast, saturation, gamma and hue.
+/// Shared native equalizer bounds for brightness, contrast, saturation, gamma and hue.
 pub const COLOR_MIN: f32 = -100.0;
 pub const COLOR_MAX: f32 = 100.0;
 const MAX_LABEL_CHARS: usize = 64;
@@ -169,21 +171,27 @@ impl VideoColor {
         Ok(())
     }
 
-    /// mpv properties in a stable order, one entry per name.
-    pub fn mpv_options(&self) -> Vec<(&'static str, String)> {
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
+    /// native properties in a stable order, one entry per name.
+    pub fn options(&self) -> Vec<(&'static str, String)> {
         self.mapped_options().into_iter().collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Merge these properties into an existing table without dropping other
     /// options. Existing color keys are replaced once, so no duplicates remain.
-    pub fn apply_to_mpv(&self, options: &mut BTreeMap<String, String>) {
+    pub fn apply_to_options(&self, options: &mut BTreeMap<String, String>) {
         for (name, value) in self.mapped_options() {
             options.insert(name.to_owned(), value);
         }
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Ready-to-pass `--name=value` arguments in the same stable order.
-    pub fn mpv_args(&self) -> Vec<String> {
+    pub fn args(&self) -> Vec<String> {
         self.mapped_options()
             .into_iter()
             .map(|(name, value)| format!("--{name}={value}"))
@@ -234,6 +242,8 @@ impl VideoColor {
         Ok(next)
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     fn mapped_options(&self) -> BTreeMap<&'static str, String> {
         let mut options = BTreeMap::new();
         options.insert("brightness", fmt_level(self.brightness));
@@ -245,18 +255,17 @@ impl VideoColor {
     }
 }
 
+// shortcut: option-string mapping is test-only; native playback never consumes it.
+#[cfg(test)]
 /// Combine geometry/playback adjustments with color properties. Adjustment
 /// keys are inserted last so color options can never silently replace them.
-pub fn merge_mpv_options(
-    adjustments: &MpvAdjustments,
-    color: &VideoColor,
-) -> Vec<(String, String)> {
+pub fn merge_options(adjustments: &VideoAdjustments, color: &VideoColor) -> Vec<(String, String)> {
     let mut merged: BTreeMap<String, String> = color
-        .mpv_options()
+        .options()
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .collect();
-    let adjusted = adjustments.to_mpv_options();
+    let adjusted = adjustments.to_options();
     debug_assert!(adjusted.iter().all(|(name, _)| !merged.contains_key(name)));
     for (name, value) in adjusted {
         merged.insert(name, value);
@@ -306,6 +315,7 @@ fn normalize(value: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 fn fmt_level(value: f32) -> String {
     format!("{:.1}", normalize(value))
 }
@@ -339,7 +349,7 @@ mod tests {
         );
         color.validate().unwrap();
         assert_eq!(
-            color.mpv_options(),
+            color.options(),
             vec![
                 ("brightness", "0.0".into()),
                 ("contrast", "0.0".into()),
@@ -349,7 +359,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            color.mpv_args(),
+            color.args(),
             vec![
                 "--brightness=0.0",
                 "--contrast=0.0",
@@ -361,8 +371,8 @@ mod tests {
     }
 
     #[test]
-    fn mpv_ranges_are_shared_and_bounded() {
-        // mpv's equalizer properties, including hue, are -100..100 native units.
+    fn native_ranges_are_shared_and_bounded() {
+        // native's equalizer properties, including hue, are -100..100 native units.
         assert_eq!(COLOR_MIN, -100.0);
         assert_eq!(COLOR_MAX, 100.0);
         for value in [
@@ -398,22 +408,22 @@ mod tests {
         assert_eq!(high.preset, ColorPreset::Custom);
         assert_eq!(base, VideoColor::new(), "apply must not mutate self");
         high.validate().unwrap();
-        assert_eq!(option(&high.mpv_options(), "gamma"), "-100.0");
-        assert_eq!(option(&high.mpv_options(), "hue"), "100.0");
+        assert_eq!(option(&high.options(), "gamma"), "-100.0");
+        assert_eq!(option(&high.options(), "hue"), "100.0");
     }
 
     #[test]
-    fn fractional_values_map_to_mpv_and_labels_are_safe() {
+    fn fractional_values_map_to_native_and_labels_are_safe() {
         let color = VideoColor::new()
             .apply(ColorCommand::SetBrightness(12.34))
             .unwrap()
             .apply(ColorCommand::SetHue(-7.25))
             .unwrap();
-        let options = color.mpv_options();
+        let options = color.options();
         assert_eq!(option(&options, "brightness"), "12.3");
         assert_eq!(option(&options, "hue"), "-7.2");
         assert_eq!(
-            color.mpv_args(),
+            color.args(),
             options
                 .iter()
                 .map(|(name, value)| format!("--{name}={value}"))
@@ -462,7 +472,7 @@ mod tests {
             .unwrap()
             .apply(ColorCommand::SetGamma(5.0))
             .unwrap();
-        assert_eq!(tuned.mpv_options(), vivid.mpv_options());
+        assert_eq!(tuned.options(), vivid.options());
         assert_eq!(
             tuned.preset,
             ColorPreset::Custom,
@@ -505,7 +515,7 @@ mod tests {
     #[test]
     fn options_are_deduped_and_merge_keeps_video_adjust_options() {
         let color = VideoColor::preset(ColorPreset::Vivid);
-        let options = color.mpv_options();
+        let options = color.options();
         let mut keys: Vec<_> = options.iter().map(|(key, _)| *key).collect();
         keys.sort_unstable();
         let unique: std::collections::BTreeSet<_> = keys.iter().copied().collect();
@@ -514,16 +524,16 @@ mod tests {
 
         let mut table = BTreeMap::new();
         table.insert("volume".to_owned(), "80".to_owned());
-        color.apply_to_mpv(&mut table);
+        color.apply_to_options(&mut table);
         assert_eq!(table["volume"], "80");
         assert_eq!(table["hue"], "0.0");
         assert_eq!(table.len(), 6);
 
-        let adjustments = crate::video_adjust::MpvAdjustments::new(1920, 1080)
+        let adjustments = crate::video_adjust::VideoAdjustments::new(1920, 1080)
             .apply(crate::video_adjust::AdjustCommand::SetZoom(1.5))
             .unwrap();
-        let merged = merge_mpv_options(&adjustments, &color);
-        let adjust_options = adjustments.to_mpv_options();
+        let merged = merge_options(&adjustments, &color);
+        let adjust_options = adjustments.to_options();
         assert_eq!(merged.len(), adjust_options.len() + options.len());
         for (key, value) in adjust_options {
             assert_eq!(
@@ -535,7 +545,7 @@ mod tests {
         for (key, value) in options {
             assert_eq!(option_from(&merged, key), value);
         }
-        assert_eq!(merged, merge_mpv_options(&adjustments, &color));
+        assert_eq!(merged, merge_options(&adjustments, &color));
     }
 
     #[test]
@@ -555,8 +565,8 @@ mod tests {
         assert!(raw.validate().is_err());
         raw.brightness = f32::NAN;
         assert!(raw.validate().is_err());
-        // Direct mutation cannot leak invalid numbers into mpv output.
-        let options = raw.mpv_options();
+        // Direct mutation cannot leak invalid numbers into native output.
+        let options = raw.options();
         assert_eq!(option(&options, "brightness"), "0.0");
         let label = raw.display_label();
         assert!(!label.contains("NaN"));

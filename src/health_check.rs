@@ -1,7 +1,7 @@
 //! UI-free startup/runtime health checks.
 //!
 //! Every probe goes through [`HealthProbe`] so callers can run the same checks
-//! in tests without starting mpv, FFmpeg, yt-dlp or rqbit. Output is a plain
+//! in tests without starting FFmpeg, yt-dlp or rqbit. Output is a plain
 //! report: the UI layer decides how (or whether) to display it. Diagnostics
 //! are scrubbed of URLs and credentials before they enter a message.
 
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::{artwork, library_maintenance, mpv, portable_mode, probe, settings, torrent, ytdlp};
+use crate::{artwork, library_maintenance, portable_mode, probe, settings, torrent, ytdlp};
 
 /// Default freshness of a cached report. Callers may override it.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
@@ -40,7 +40,6 @@ pub enum Status {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tool {
-    Mpv,
     Ffmpeg,
     Ffprobe,
     YtDlp,
@@ -255,27 +254,6 @@ fn tool_check(
     }
 }
 
-fn check_mpv(result: Option<&ToolResult>) -> CheckResult {
-    match result {
-        Some(result) => tool_check(
-            "mpv",
-            "mpv player",
-            result,
-            true,
-            "mpv is not installed; playback uses the native FFmpeg engine.",
-            "Settings > Playback",
-        ),
-        None => check(
-            "mpv",
-            "mpv player",
-            Status::Skip,
-            Severity::Info,
-            "The mpv backend is disabled; this check does not apply.",
-            "Settings > Playback",
-        ),
-    }
-}
-
 fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
     let mut problems = Vec::new();
     for (name, result) in [("FFmpeg", ffmpeg), ("ffprobe", ffprobe)] {
@@ -301,7 +279,7 @@ fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
             Status::Fail,
             Severity::Error,
             format!(
-                "{} Install FFmpeg (including ffprobe) or select the mpv backend.",
+                "{} Install FFmpeg (including ffprobe).",
                 problems.join("; ")
             ),
             "Settings > Playback",
@@ -561,15 +539,6 @@ fn check_codecs(decoders: &Result<Vec<String>, String>) -> CheckResult {
 pub fn run_checks(probe: &dyn HealthProbe, config: &HealthConfig) -> HealthReport {
     let started = probe.now();
     let settings_text = probe.settings_text(&config.data.settings);
-    let backend = settings_text
-        .as_ref()
-        .ok()
-        .and_then(|text| text.as_deref())
-        .and_then(|text| serde_json::from_str::<settings::Settings>(text).ok())
-        .map_or(settings::BackendKind::Auto, |parsed| parsed.backend);
-
-    let mpv =
-        (backend != settings::BackendKind::Native).then(|| probe.tool(Tool::Mpv, TOOL_TIMEOUT));
     let ffmpeg = probe.tool(Tool::Ffmpeg, TOOL_TIMEOUT);
     let ffprobe = probe.tool(Tool::Ffprobe, TOOL_TIMEOUT);
     let yt_dlp = probe.tool(Tool::YtDlp, TOOL_TIMEOUT);
@@ -579,7 +548,6 @@ pub fn run_checks(probe: &dyn HealthProbe, config: &HealthConfig) -> HealthRepor
     let artwork = probe.artwork(&config.artwork_root, TOOL_TIMEOUT);
 
     let checks = vec![
-        check_mpv(mpv.as_ref()),
         check_ffmpeg(&ffmpeg, &ffprobe),
         check_ytdlp(&yt_dlp),
         check_rqbit(&rqbit),
@@ -683,7 +651,6 @@ pub struct SystemProbe;
 impl HealthProbe for SystemProbe {
     fn tool(&self, tool: Tool, timeout: Duration) -> ToolResult {
         let (path, label, arg) = match tool {
-            Tool::Mpv => (mpv::find_mpv(), "mpv", "--version"),
             Tool::Ffmpeg => (Some(probe::ffmpeg_path()), "FFmpeg", "-version"),
             Tool::Ffprobe => (Some(probe::ffprobe_path()), "ffprobe", "-version"),
             Tool::YtDlp => (ytdlp::find_ytdlp(), "yt-dlp", "--version"),
@@ -964,21 +931,6 @@ mod tests {
     }
 
     #[test]
-    fn mpv_check_covers_pass_fail_and_skip() {
-        let pass = check_mpv(Some(&ready("mpv 0.40")));
-        assert_eq!(pass.status, Status::Pass);
-        assert!(!pass.settings_link.is_empty());
-        let fail = check_mpv(Some(&Err("mpv exited with failure".into())));
-        assert_eq!(fail.status, Status::Fail);
-        assert_eq!(fail.severity, Severity::Warning);
-        let skip = check_mpv(Some(&Ok(None)));
-        assert_eq!(skip.status, Status::Skip);
-        let disabled = check_mpv(None);
-        assert_eq!(disabled.status, Status::Skip);
-        assert!(formatter(&disabled).contains("disabled"));
-    }
-
-    #[test]
     fn ffmpeg_check_passes_with_both_tools_and_fails_when_either_is_broken() {
         let pass = check_ffmpeg(&ready("ffmpeg 7"), &ready("ffprobe 7"));
         assert_eq!(pass.status, Status::Pass);
@@ -1119,7 +1071,7 @@ mod tests {
             limit: 800,
         });
         let report = run_checks(&probe, &probe.config);
-        assert_eq!(report.checks.len(), 10);
+        assert_eq!(report.checks.len(), 9);
         assert_eq!(report.summary.failed, 2);
         assert_eq!(report.summary.errors, 1);
         assert_eq!(report.summary.warnings, 1);
@@ -1140,22 +1092,6 @@ mod tests {
         };
         let degraded = run_checks(&degraded_probe, &degraded_probe.config);
         assert_eq!(degraded.suggested_exit_code(), 1);
-    }
-
-    #[test]
-    fn native_backend_skips_the_mpv_probe() {
-        let probe = FakeProbe {
-            settings: Ok(Some(r#"{"backend":"Native"}"#.into())),
-            ..FakeProbe::new()
-        };
-        let report = run_checks(&probe, &probe.config);
-        let mpv = report
-            .checks
-            .iter()
-            .find(|check| check.id == "mpv")
-            .unwrap();
-        assert_eq!(mpv.status, Status::Skip);
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -1186,7 +1122,7 @@ mod tests {
         assert!(probe.calls.load(Ordering::SeqCst) > calls);
         let after_expiry = probe.calls.load(Ordering::SeqCst);
         checker.refresh();
-        assert_eq!(probe.calls.load(Ordering::SeqCst), after_expiry + 5);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), after_expiry + 4);
     }
 
     #[test]
@@ -1194,7 +1130,6 @@ mod tests {
         let secret = "https://user:token@example.test/watch?key=secret";
         let probe = FakeProbe {
             tools: BTreeMap::from([
-                (Tool::Mpv, Err(format!("failed at {secret}"))),
                 (Tool::Ffmpeg, ready("ffmpeg 7")),
                 (Tool::Ffprobe, ready("ffprobe 7")),
                 (Tool::YtDlp, Err(format!("magnet:?xt=urn:btih:{secret}"))),

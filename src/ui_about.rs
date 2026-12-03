@@ -70,7 +70,7 @@ impl AboutInfo {
             .to_owned(),
             engines: EngineVersions::default(),
             license: "MIT".to_owned(),
-            credits: "Built on mpv, FFmpeg and yt-dlp. Thanks to every contributor.".to_owned(),
+            credits: "Built on FFmpeg and yt-dlp. Thanks to every contributor.".to_owned(),
             links: AboutLinks::default(),
         }
     }
@@ -206,7 +206,7 @@ impl AboutState {
             .unwrap_or_else(|| engine_version(installed))
     }
 
-    /// Tools Nova can replace itself; mpv is offered as a release-page link.
+    /// Tools Nova can replace itself.
     pub fn installable_tool_updates(&self) -> usize {
         self.tool_updates
             .iter()
@@ -458,11 +458,6 @@ impl Render for AboutView {
             .child(row("Name", self.state.info().app_name.clone()))
             .child(row("Version", self.state.current_version()))
             .child(row("Build", self.state.info().build.clone()))
-            .child(row(
-                "mpv",
-                self.state
-                    .tool_value("mpv", self.state.info().engines.mpv.as_deref()),
-            ))
             .child(row(
                 "FFmpeg",
                 self.state
@@ -785,13 +780,8 @@ mod tests {
     #[test]
     fn engine_versions_are_rendered_as_supplied_or_placeholder() {
         let mut info = info();
-        info.engines.mpv = Some("0.39.0".to_owned());
         info.engines.yt_dlp = Some("2026.01.01".to_owned());
         let state = AboutState::new(info);
-        assert_eq!(
-            engine_version(state.info().engines.mpv.as_deref()),
-            "0.39.0"
-        );
         assert_eq!(
             engine_version(state.info().engines.ffmpeg.as_deref()),
             "not supplied"
@@ -810,22 +800,13 @@ mod tests {
 
         let mut state = AboutState::new(info());
         assert!(!state.controls().contains(&Control::UpdateTools));
-        state.set_tool_updates(vec![
-            ToolUpdate {
-                tool: Tool::YtDlp,
-                label: "yt-dlp",
-                installed: Some("2026.11.23".into()),
-                latest: Some("2026.12.01".into()),
-                status: ToolUpdateStatus::UpdateAvailable,
-            },
-            ToolUpdate {
-                tool: Tool::Mpv,
-                label: "mpv",
-                installed: Some("0.42".into()),
-                latest: Some("20261201".into()),
-                status: ToolUpdateStatus::UpdateAvailable,
-            },
-        ]);
+        state.set_tool_updates(vec![ToolUpdate {
+            tool: Tool::YtDlp,
+            label: "yt-dlp",
+            installed: Some("2026.11.23".into()),
+            latest: Some("2026.12.01".into()),
+            status: ToolUpdateStatus::UpdateAvailable,
+        }]);
         assert_eq!(state.installable_tool_updates(), 1);
         assert!(state.controls().contains(&Control::UpdateTools));
         assert_eq!(

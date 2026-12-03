@@ -25,14 +25,14 @@ use crate::ass_layout::{self, RenderPlan, RenderTarget, SystemTextShaping, TextS
 use crate::subs::{self, Subtitles};
 use crate::subtitle_position::{AlignmentPreset, SubtitlePosition};
 use crate::subtitle_search;
-use crate::subtitle_style::{AssOverride, SubtitleStyle, MPV_SCALED_HEIGHT};
+use crate::subtitle_style::{AssOverride, SubtitleStyle, SCALED_HEIGHT};
 
 const DOCUMENT_CACHE_CAPACITY: usize = 8;
 const PLAN_CACHE_CAPACITY: usize = 64;
 /// Plans are reused inside one frame bucket; the active cue set is verified
 /// separately so a boundary inside the bucket still produces a fresh plan.
 const TIME_BUCKET_SECS: f64 = 1.0 / 30.0;
-/// Fixed script resolution for plain SRT/VTT cues: one mpv scaled-pixel
+/// Fixed script resolution for plain SRT/VTT cues: one native scaled-pixel
 /// reference height, so style sizes and margins need no target-dependent cache.
 const PLAIN_PLAY_RES_X: f64 = 1280.0;
 const PLAIN_PLAY_RES_Y: f64 = 720.0;
@@ -451,7 +451,7 @@ fn apply_overrides(document: &mut AssDocument, style: &SubtitleStyle, position: 
     }
     let script_y = document.script_info.play_res_y;
     let script_scale = if script_y.is_finite() && script_y > 0.0 {
-        script_y / f64::from(MPV_SCALED_HEIGHT)
+        script_y / f64::from(SCALED_HEIGHT)
     } else {
         1.0
     };
@@ -472,7 +472,7 @@ fn apply_overrides(document: &mut AssDocument, style: &SubtitleStyle, position: 
     effective.margin_right *= script_scale;
     effective.margin_vertical *= script_scale;
 
-    // mpv sizes are scaled pixels at 720 high; convert the stylesheet base to
+    // native sizes are scaled pixels at 720 high; convert the stylesheet base to
     // script units before taking the ratio so inline \fs values keep their
     // relative emphasis.
     let base_size = f64::from(style.font_size) * script_scale;

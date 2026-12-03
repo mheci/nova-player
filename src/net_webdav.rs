@@ -151,7 +151,7 @@ impl NetUrl {
         &self.path
     }
 
-    /// The URL to hand to FFmpeg/mpv, with WebDAV aliases rewritten to HTTP(S).
+    /// The URL to hand to FFmpeg/native, with WebDAV aliases rewritten to HTTP(S).
     pub fn to_ffmpeg_url(&self) -> Result<String, String> {
         let scheme = self.scheme.ffmpeg_scheme().ok_or_else(|| {
             "FFmpeg has no ftps protocol; use sftp:// or https:// rather than downgrading to plain ftp".to_owned()

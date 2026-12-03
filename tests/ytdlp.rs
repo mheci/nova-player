@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nova_player::settings::BackendKind;
 use nova_player::ytdlp::{
-    available_qualities, fetch_metadata, find_ytdlp, is_supported_url, mpv_args, mpv_playback_args,
-    normalize_url, parse_metadata, parse_resolved_stream, prepare_url_prompt, sanitize_title,
-    CancelToken, Quality, QualityChoice, QualityPrompt, YtdlpConfig,
+    available_qualities, fetch_metadata, find_ytdlp, is_supported_url, normalize_url,
+    parse_metadata, parse_resolved_stream, prepare_url_prompt, sanitize_title, CancelToken,
+    Quality, QualityChoice, QualityPrompt, YtdlpConfig,
 };
 use serde_json::{json, Value};
 
@@ -220,7 +219,7 @@ fn metadata_tolerates_missing_and_bad_optional_scalars() {
     let empty = parse_metadata("{}").unwrap();
     assert_eq!(empty, Default::default());
     assert_eq!(empty.display_title(), "Untitled video");
-    assert!(available_qualities(&empty, BackendKind::Native).is_err());
+    assert!(available_qualities(&empty).is_err());
 
     let info = parse_metadata(
         &json!({
@@ -377,58 +376,9 @@ fn mixed_formats_are_filtered_and_requested_formats_are_deduplicated() {
 }
 
 #[test]
-fn mpv_choices_include_only_actual_distinct_heights_and_exact_ids() {
-    let info = parse_metadata(&mixed_metadata().to_string()).unwrap();
-    let choices = available_qualities(&info, BackendKind::Mpv).unwrap();
-    assert_eq!(
-        choices
-            .iter()
-            .map(|choice| choice.height)
-            .collect::<Vec<_>>(),
-        [
-            Some(2160),
-            Some(2160),
-            Some(1080),
-            Some(720),
-            Some(480),
-            None
-        ]
-    );
-    assert_eq!(choices[0].label, "Best available");
-    assert_eq!(choices[0].mpv_selector().unwrap(), "dash2160+aac");
-    assert_eq!(
-        choice(&choices, Quality::P2160).label,
-        "2160p (3840x2160, mp4)"
-    );
-    assert_eq!(
-        choice(&choices, Quality::P2160).mpv_selector().unwrap(),
-        "dash2160+aac"
-    );
-    assert_eq!(
-        choice(&choices, Quality::P1080).mpv_selector().unwrap(),
-        "p1080"
-    );
-    assert_eq!(
-        choice(&choices, Quality::P720).mpv_selector().unwrap(),
-        "p720"
-    );
-    assert_eq!(
-        choice(&choices, Quality::P480).mpv_selector().unwrap(),
-        "req480"
-    );
-    assert_eq!(
-        choice(&choices, Quality::AudioOnly).mpv_selector().unwrap(),
-        "aac"
-    );
-    assert!(choices
-        .iter()
-        .all(|choice| choice.quality != Quality::P1440));
-}
-
-#[test]
 fn native_choices_exclude_dash_video_only_and_never_concatenate() {
     let info = parse_metadata(&mixed_metadata().to_string()).unwrap();
-    let choices = available_qualities(&info, BackendKind::Native).unwrap();
+    let choices = available_qualities(&info).unwrap();
     assert_eq!(
         choices
             .iter()
@@ -467,7 +417,7 @@ fn native_choices_exclude_dash_video_only_and_never_concatenate() {
 }
 
 #[test]
-fn hls_dash_and_fragmented_formats_are_usable_only_on_the_right_backend() {
+fn hls_and_fragmented_formats_are_filtered_for_native() {
     let mut progressive = format("prog720", Some(720), true, true, "https");
     progressive["fragmented"] = json!(true);
     progressive["filesize"] = Value::Null;
@@ -475,8 +425,6 @@ fn hls_dash_and_fragmented_formats_are_usable_only_on_the_right_backend() {
     hls.as_object_mut().unwrap().remove("filesize");
     let mut hls_audio = format("hls-audio", None, false, true, "m3u8_native");
     hls_audio["ext"] = json!("m4a");
-    let mut dash_audio = format("dash-audio", None, false, true, "http_dash_segments");
-    dash_audio["tbr"] = json!(192.0);
     let info = parse_metadata(
         &json!({
             "is_live": true,
@@ -485,21 +433,14 @@ fn hls_dash_and_fragmented_formats_are_usable_only_on_the_right_backend() {
                 hls,
                 hls_audio,
                 format("dash2160", Some(2160), true, false, "http_dash_segments"),
-                format("dash-combined", Some(1440), true, true, "http_dash_segments"),
-                dash_audio
+                format("dash-combined", Some(1440), true, true, "http_dash_segments")
             ]
         })
         .to_string(),
     )
     .unwrap();
     assert!(info.direct_formats_available);
-    assert!(info
-        .formats
-        .iter()
-        .filter(|format| matches!(format.format_id.as_str(), "prog720" | "hls1080"))
-        .all(|format| format.filesize.is_none()));
-
-    let native = available_qualities(&info, BackendKind::Native).unwrap();
+    let native = available_qualities(&info).unwrap();
     assert_eq!(native[0].native_selector().unwrap(), "hls1080");
     assert_eq!(
         choice(&native, Quality::P720).native_selector().unwrap(),
@@ -514,19 +455,6 @@ fn hls_dash_and_fragmented_formats_are_usable_only_on_the_right_backend() {
     assert!(native
         .iter()
         .all(|choice| !matches!(choice.quality, Quality::P1440 | Quality::P2160)));
-
-    let mpv = available_qualities(&info, BackendKind::Mpv).unwrap();
-    assert_eq!(mpv[0].mpv_selector().unwrap(), "dash2160+dash-audio");
-    assert_eq!(
-        choice(&mpv, Quality::P1440).mpv_selector().unwrap(),
-        "dash-combined"
-    );
-    assert!(choice(&mpv, Quality::P1440).native_selector().is_err());
-    assert_eq!(
-        choice(&mpv, Quality::AudioOnly).mpv_selector().unwrap(),
-        "dash-audio"
-    );
-    assert!(choice(&mpv, Quality::AudioOnly).native_selector().is_err());
 }
 
 #[test]
@@ -536,36 +464,11 @@ fn same_height_choices_select_the_best_actual_format() {
     low["tbr"] = json!(1500);
     high["tbr"] = json!(6000);
     let info = parse_metadata(&json!({"formats": [low, high]}).to_string()).unwrap();
-    for backend in [BackendKind::Native, BackendKind::Mpv] {
-        let choices = available_qualities(&info, backend).unwrap();
-        assert_eq!(
-            choice(&choices, Quality::P1080).native_selector().unwrap(),
-            "high1080"
-        );
-        assert_eq!(
-            choice(&choices, Quality::P1080).mpv_selector().unwrap(),
-            "high1080"
-        );
-    }
-}
-
-#[test]
-fn mpv_extra_args_cannot_override_the_selected_format() {
-    let temp = TempDir::new("reserved-format");
-    let executable = temp.join("yt-dlp.exe");
-    std::fs::write(&executable, b"not executed").unwrap();
-    let config = YtdlpConfig {
-        extra_args: vec!["--format=best".into()],
-        ..config_with_path(executable)
-    };
-    let info = parse_metadata(
-        &json!({"formats": [format("prog", Some(720), true, true, "https")]}).to_string(),
-    )
-    .unwrap();
-    let choices = available_qualities(&info, BackendKind::Mpv).unwrap();
-    assert!(mpv_args(&config, choice(&choices, Quality::Best))
-        .unwrap_err()
-        .contains("exact format"));
+    let choices = available_qualities(&info).unwrap();
+    assert_eq!(
+        choice(&choices, Quality::P1080).native_selector().unwrap(),
+        "high1080"
+    );
 }
 
 #[test]
@@ -591,13 +494,11 @@ fn invalid_or_missing_heights_do_not_invent_resolutions() {
         .iter()
         .filter(|format| format.has_video)
         .all(|format| format.height.is_none()));
-    for backend in [BackendKind::Native, BackendKind::Mpv] {
-        let choices = available_qualities(&info, backend).unwrap();
-        assert_eq!(choices.len(), 2);
-        assert_eq!(choices[0].label, "Best available");
-        assert_eq!(choices[1].label, "Audio only");
-        assert!(choices.iter().all(|choice| choice.height.is_none()));
-    }
+    let choices = available_qualities(&info).unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].label, "Best available");
+    assert_eq!(choices[1].label, "Audio only");
+    assert!(choices.iter().all(|choice| choice.height.is_none()));
 }
 
 #[test]
@@ -618,30 +519,27 @@ fn odd_heights_and_unknown_filesizes_keep_stable_exact_choices() {
         .iter()
         .filter(|format| format.has_video)
         .all(|format| format.filesize.is_none()));
-    for backend in [BackendKind::Native, BackendKind::Mpv] {
-        let choices = available_qualities(&info, backend).unwrap();
-        assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.height)
-                .collect::<Vec<_>>(),
-            [Some(1081), Some(1081), Some(1079), None]
-        );
-        let selected = choice(&choices, Quality::Height(1081));
-        assert_eq!(selected.native_selector().unwrap(), "odd1081");
-        assert_eq!(selected.mpv_selector().unwrap(), "odd1081");
-        assert_eq!(selected.label, "1081p (1921x1081, mp4)");
-        assert_eq!(
-            choice(&choices, Quality::Height(1079)).label,
-            "1079p (1918x1079, mp4)"
-        );
-    }
+    let choices = available_qualities(&info).unwrap();
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.height)
+            .collect::<Vec<_>>(),
+        [Some(1081), Some(1081), Some(1079), None]
+    );
+    let selected = choice(&choices, Quality::Height(1081));
+    assert_eq!(selected.native_selector().unwrap(), "odd1081");
+    assert_eq!(selected.label, "1081p (1921x1081, mp4)");
+    assert_eq!(
+        choice(&choices, Quality::Height(1079)).label,
+        "1079p (1918x1079, mp4)"
+    );
 }
 
 #[test]
 fn no_usable_formats_return_retryable_errors_not_empty_prompts() {
     let empty = parse_metadata("{}").unwrap();
-    assert!(available_qualities(&empty, BackendKind::Mpv)
+    assert!(available_qualities(&empty)
         .unwrap_err()
         .contains("refresh/retry"));
 
@@ -650,16 +548,9 @@ fn no_usable_formats_return_retryable_errors_not_empty_prompts() {
             .to_string(),
     )
     .unwrap();
-    assert!(available_qualities(&dash_only, BackendKind::Native)
+    assert!(available_qualities(&dash_only)
         .unwrap_err()
         .contains("native playback"));
-    let mpv = available_qualities(&dash_only, BackendKind::Mpv).unwrap();
-    assert_eq!(mpv.len(), 2);
-    assert_eq!(mpv[0].label, "Best available");
-    assert_eq!(mpv[1].label, "2160p (3840x2160, mp4)");
-    assert!(mpv
-        .iter()
-        .all(|choice| choice.quality != Quality::AudioOnly));
 }
 
 #[test]
@@ -668,22 +559,15 @@ fn audio_only_is_offered_only_when_audio_exists() {
         &json!({"formats": [format("video", Some(720), true, false, "https")]}).to_string(),
     )
     .unwrap();
-    let mpv = available_qualities(&video_only, BackendKind::Mpv).unwrap();
-    assert!(mpv
-        .iter()
-        .all(|choice| choice.quality != Quality::AudioOnly));
-    assert!(available_qualities(&video_only, BackendKind::Native).is_err());
+    assert!(available_qualities(&video_only).is_err());
 
     let combined = parse_metadata(
         &json!({"formats": [format("combined", Some(720), true, true, "https")]}).to_string(),
     )
     .unwrap();
-    for backend in [BackendKind::Native, BackendKind::Mpv] {
-        let choices = available_qualities(&combined, backend).unwrap();
-        let audio = choice(&choices, Quality::AudioOnly);
-        assert_eq!(audio.native_selector().unwrap(), "combined");
-        assert_eq!(audio.mpv_selector().unwrap(), "combined");
-    }
+    let choices = available_qualities(&combined).unwrap();
+    let audio = choice(&choices, Quality::AudioOnly);
+    assert_eq!(audio.native_selector().unwrap(), "combined");
 }
 
 #[test]
@@ -706,23 +590,18 @@ fn audio_only_only_links_have_real_audio_choices_and_disable_video() {
     )
     .unwrap();
     assert!(!info.direct_formats_available);
-    for backend in [BackendKind::Native, BackendKind::Mpv] {
-        let choices = available_qualities(&info, backend).unwrap();
-        assert_eq!(choices.len(), 2);
-        assert!(choices.iter().all(QualityChoice::is_audio_only));
-        let best = choice(&choices, Quality::Best);
-        assert_eq!(best.native_selector().unwrap(), "mpeg");
-        assert_eq!(best.mpv_selector().unwrap(), "mpeg");
-        assert_eq!(mpv_playback_args(best), ["--ytdl-format=mpeg", "--vid=no"]);
-        assert_eq!(
-            choice(&choices, Quality::AudioOnly)
-                .native_selector()
-                .unwrap(),
-            "mpeg"
-        );
-    }
-    let native = available_qualities(&info, BackendKind::Native).unwrap();
-    let stream = parse_resolved_stream("https://media.example.com/audio.mp3", &native[0]).unwrap();
+    let choices = available_qualities(&info).unwrap();
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().all(QualityChoice::is_audio_only));
+    let best = choice(&choices, Quality::Best);
+    assert_eq!(best.native_selector().unwrap(), "mpeg");
+    assert_eq!(
+        choice(&choices, Quality::AudioOnly)
+            .native_selector()
+            .unwrap(),
+        "mpeg"
+    );
+    let stream = parse_resolved_stream("https://media.example.com/audio.mp3", best).unwrap();
     assert!(stream.audio_only);
     assert_eq!(stream.resolution, "Audio only");
 
@@ -733,14 +612,7 @@ fn audio_only_only_links_have_real_audio_choices_and_disable_video() {
         .to_string(),
     )
     .unwrap();
-    assert!(available_qualities(&dash_audio, BackendKind::Native).is_err());
-    let mpv = available_qualities(&dash_audio, BackendKind::Mpv).unwrap();
-    assert_eq!(mpv.len(), 2);
-    assert!(mpv.iter().all(QualityChoice::is_audio_only));
-    assert!(mpv.iter().all(|choice| choice.native_selector().is_err()));
-    assert!(mpv
-        .iter()
-        .all(|choice| choice.mpv_selector().unwrap() == "dash-audio"));
+    assert!(available_qualities(&dash_audio).is_err());
 }
 
 #[test]
@@ -749,63 +621,16 @@ fn compatibility_quality_selectors_are_documented_and_bounded() {
         Quality::Best.native_selector(),
         "best[acodec!=none][vcodec!=none]/best"
     );
-    assert_eq!(Quality::Best.mpv_selector(), "bv*+ba/b");
     assert_eq!(
         Quality::P1080.native_selector(),
         "best[height<=1080][acodec!=none][vcodec!=none]"
     );
-    assert_eq!(
-        Quality::P1080.mpv_selector(),
-        "bv*[height<=1080]+ba/b[height<=1080]"
-    );
     assert_eq!(Quality::AudioOnly.native_selector(), "bestaudio");
-    assert_eq!(Quality::AudioOnly.mpv_selector(), "ba");
     assert_eq!(Quality::for_height(1440), Quality::P1440);
     assert_eq!(Quality::for_height(900), Quality::Height(900));
     assert!(Quality::Height(900)
         .native_selector()
         .contains("height<=900"));
-}
-
-#[test]
-fn mpv_args_use_exact_audio_choice_and_disable_video() {
-    let temp = TempDir::new("mpv-args");
-    let executable = temp.join("yt-dlp.exe");
-    std::fs::write(&executable, b"not executed").unwrap();
-    let config = YtdlpConfig {
-        cookies_from_browser: Some("firefox".into()),
-        extra_args: vec![
-            "--socket-timeout=10".into(),
-            "--force-ipv4".into(),
-            "--format-sort=res".into(),
-        ],
-        ..config_with_path(executable)
-    };
-    let info = parse_metadata(&mixed_metadata().to_string()).unwrap();
-    let choices = available_qualities(&info, BackendKind::Mpv).unwrap();
-    let args = mpv_args(&config, choice(&choices, Quality::AudioOnly)).unwrap();
-    assert!(args.contains(&"--ytdl=yes".to_owned()));
-    assert!(args.contains(&"--ytdl-format=aac".to_owned()));
-    assert!(args.contains(&"--vid=no".to_owned()));
-    assert!(args.contains(&"--ytdl-raw-options-append=cookies-from-browser=firefox".to_owned()));
-    assert!(args.contains(&"--ytdl-raw-options-append=socket-timeout=10".to_owned()));
-    assert!(args.contains(&"--ytdl-raw-options-append=format-sort=res".to_owned()));
-    assert!(args.contains(&"--ytdl-raw-options-append=no-playlist=".to_owned()));
-    assert!(args.iter().any(|arg| arg.contains("ytdl_hook-ytdl_path=")));
-}
-
-#[test]
-fn mpv_playback_args_are_exact_and_contain_no_url_or_path() {
-    let info = parse_metadata(&mixed_metadata().to_string()).unwrap();
-    let choices = available_qualities(&info, BackendKind::Mpv).unwrap();
-    assert_eq!(
-        mpv_playback_args(choice(&choices, Quality::P2160)),
-        ["--ytdl-format=dash2160+aac"]
-    );
-    let audio = choice(&choices, Quality::AudioOnly);
-    assert!(audio.is_audio_only());
-    assert_eq!(mpv_playback_args(audio), ["--ytdl-format=aac", "--vid=no"]);
-    assert!(!choice(&choices, Quality::P1080).is_audio_only());
 }
 
 #[test]
@@ -833,7 +658,7 @@ fn selected_format_headers_are_merged_sanitized_and_not_debug_logged() {
     )
     .unwrap();
     assert_eq!(info.http_headers.as_ref().unwrap().len(), 3);
-    let choices = available_qualities(&info, BackendKind::Native).unwrap();
+    let choices = available_qualities(&info).unwrap();
     let selected = choice(&choices, Quality::P720);
     let headers = selected.http_headers.as_ref().unwrap();
     assert_eq!(headers.len(), 5);
@@ -883,7 +708,7 @@ fn debug_output_redacts_signed_urls_header_values_and_extra_arg_values() {
         .to_string(),
     )
     .unwrap();
-    let choices = available_qualities(&info, BackendKind::Native).unwrap();
+    let choices = available_qualities(&info).unwrap();
     let selected = choices[0].clone();
     let stream = parse_resolved_stream(
         "https://media.example.com/resolved?token=resolved-secret",
@@ -999,7 +824,7 @@ fn stream_parser_accepts_one_url_and_rejects_multiple_or_local_urls() {
         .to_string(),
     )
     .unwrap();
-    let choices = available_qualities(&info, BackendKind::Native).unwrap();
+    let choices = available_qualities(&info).unwrap();
     let selected = choice(&choices, Quality::P720);
     let stream = parse_resolved_stream(
         " \r\nhttps://media.example.com/video.mp4?token=a&b=c \r\n",
@@ -1024,7 +849,6 @@ fn stream_parser_accepts_one_url_and_rejects_multiple_or_local_urls() {
     )
     .unwrap_err();
     assert!(error.contains("multiple URLs"));
-    assert!(error.contains("mpv"));
     assert!(error.contains("never concatenated"));
     assert!(parse_resolved_stream(" \n", selected)
         .unwrap_err()
@@ -1100,36 +924,6 @@ fn extra_args_and_cookies_are_sanitized() {
 }
 
 #[test]
-fn mpv_rejects_list_delimiters_in_paths_and_extra_args() {
-    let temp = TempDir::new("mpv-args-delimiters");
-    let executable = temp.join("yt-dlp.exe");
-    std::fs::write(&executable, b"not executed").unwrap();
-    let info = parse_metadata(
-        &json!({"formats": [format("prog", Some(720), true, true, "https")]}).to_string(),
-    )
-    .unwrap();
-    let choices = available_qualities(&info, BackendKind::Mpv).unwrap();
-    for value in ["a,b", "a;b", "a[b", "a]b", "a|b"] {
-        let config = YtdlpConfig {
-            extra_args: vec![format!("--add-header=X-Test: {value}")],
-            ..config_with_path(executable.clone())
-        };
-        config.validate().unwrap();
-        let error = mpv_args(&config, &choices[0]).unwrap_err();
-        assert!(error.contains("mpv list delimiters"), "{error}");
-    }
-
-    let comma_path = TempDir::new("mpv,path");
-    let executable = comma_path.join("yt-dlp.exe");
-    std::fs::write(&executable, b"not executed").unwrap();
-    let error = mpv_args(&config_with_path(executable), &choices[0]).unwrap_err();
-    assert!(
-        error.contains("path contains mpv list delimiters"),
-        "{error}"
-    );
-}
-
-#[test]
 fn missing_binary_and_disabled_errors_are_actionable_without_network() {
     let temp = TempDir::new("missing");
     let config = config_with_path(temp.join("does-not-exist.exe"));
@@ -1163,21 +957,11 @@ fn shell_script_override_is_rejected() {
 }
 
 #[test]
-fn cancellation_and_auto_backend_fail_before_starting_a_process() {
+fn cancellation_stops_before_starting_a_process() {
     let cancel = CancelToken::new();
     let clone = cancel.clone();
     clone.cancel();
     assert!(cancel.is_cancelled());
-    let error =
-        prepare_url_prompt(URL, &YtdlpConfig::default(), BackendKind::Native, &cancel).unwrap_err();
+    let error = prepare_url_prompt(URL, &YtdlpConfig::default(), &cancel).unwrap_err();
     assert_eq!(error, "yt-dlp operation cancelled");
-
-    let error = prepare_url_prompt(
-        URL,
-        &YtdlpConfig::default(),
-        BackendKind::Auto,
-        &CancelToken::new(),
-    )
-    .unwrap_err();
-    assert!(error.contains("resolve the Auto backend"));
 }

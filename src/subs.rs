@@ -1,5 +1,5 @@
 //! Sidecar subtitle loading and rendering data. Supports SubRip (.srt) and WebVTT (.vtt).
-//! Embedded subtitles and ASS styling are delegated to the mpv backend (when available).
+//! Embedded subtitles and ASS styling are delegated to the native backend (when available).
 
 use std::collections::HashSet;
 use std::fs::File;

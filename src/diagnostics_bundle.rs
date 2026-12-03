@@ -22,7 +22,6 @@ const TRUNCATED_MARKER: &str = "\n[truncated]\n";
 /// Engine versions supplied by the caller; no tool is launched to discover them.
 #[derive(Debug, Clone, Default)]
 pub struct EngineVersions {
-    pub mpv: Option<String>,
     pub ffmpeg: Option<String>,
     pub yt_dlp: Option<String>,
     pub rqbit: Option<String>,
@@ -299,13 +298,8 @@ fn environment_section(input: &BundleInput) -> String {
         .clone()
         .unwrap_or_else(crate::settings::Settings::path);
     let settings_json = read_json(&settings_path);
-    let configured_mpv = json_string_at(&settings_json, "mpv_path");
     let configured_ytdlp = json_string_at(&settings_json, "ytdlp_path");
 
-    let mpv_path = configured_mpv
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(crate::mpv::find_mpv);
     let ytdlp_path = configured_ytdlp
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -313,7 +307,6 @@ fn environment_section(input: &BundleInput) -> String {
     let ffmpeg = crate::probe::ffmpeg_path();
     let ffprobe = crate::probe::ffprobe_path();
     for (label, path, version) in [
-        ("mpv", mpv_path, input.versions.mpv.as_deref()),
         ("ffmpeg", Some(ffmpeg), input.versions.ffmpeg.as_deref()),
         ("ffprobe", Some(ffprobe), None),
         ("yt-dlp", ytdlp_path, input.versions.yt_dlp.as_deref()),
@@ -351,7 +344,6 @@ fn settings_section(input: &BundleInput) -> String {
     let raw = read_json(&path);
     let mut summary = Map::new();
     const SCALARS: &[&str] = &[
-        "backend",
         "volume",
         "muted",
         "speed",
@@ -368,7 +360,6 @@ fn settings_section(input: &BundleInput) -> String {
         "remember_position",
         "last_stream_height",
         "ytdlp_cookies_from_browser",
-        "forward_unmatched_keys",
     ];
     if let Some(object) = raw.as_object() {
         for key in SCALARS {
@@ -376,7 +367,7 @@ fn settings_section(input: &BundleInput) -> String {
                 summary.insert((*key).to_owned(), value.clone());
             }
         }
-        for key in ["mpv_path", "ytdlp_path", "screenshot_dir"] {
+        for key in ["ytdlp_path", "screenshot_dir"] {
             if let Some(value) = object
                 .get(key)
                 .and_then(Value::as_str)
@@ -393,18 +384,6 @@ fn settings_section(input: &BundleInput) -> String {
             "last_playlist_count".to_owned(),
             json_count(object.get("last_playlist")),
         );
-        if let Some(options) = object.get("mpv").and_then(Value::as_object) {
-            // Option names help triage; values can carry tokens and are never copied.
-            let names: Vec<&str> = options
-                .keys()
-                .map(String::as_str)
-                .filter(|name| !is_sensitive_key(name))
-                .collect();
-            summary.insert(
-                "mpv_option_names".to_owned(),
-                serde_json::to_value(names).unwrap_or_default(),
-            );
-        }
     } else {
         summary.insert(
             "status".to_owned(),
@@ -440,7 +419,6 @@ const DEFAULT_MODULES: &[&str] = &[
     "engine",
     "library",
     "media_keys",
-    "mpv",
     "net_rtsp",
     "net_smb",
     "net_webdav",
@@ -703,16 +681,13 @@ mod tests {
         let settings = dir.join("settings.json");
         fs::write(
             &settings,
-            r#"{"backend":"Auto","volume":0.8,"password":"hunter2","mpv":{"password":"hunter2","vo":"gpu"},"screenshot_dir":"C:\\Users\\Alice\\Pictures"}"#,
+            r#"{"volume":0.8,"password":"hunter2","screenshot_dir":"C:\\Users\\Alice\\Pictures"}"#,
         )
         .unwrap();
         BundleInput {
             log_path: Some(log),
             settings_path: Some(settings),
-            versions: EngineVersions {
-                mpv: Some("0.39.0".to_owned()),
-                ..EngineVersions::default()
-            },
+            versions: EngineVersions::default(),
             created_at: Some(1_700_000_000),
             ..BundleInput::default()
         }

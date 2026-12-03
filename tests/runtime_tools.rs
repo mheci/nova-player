@@ -61,15 +61,13 @@ fn bundled_tools_are_discovered_with_dummy_files_and_path() {
     let external = temp.0.join("external");
     std::fs::create_dir(&tools).unwrap();
     std::fs::create_dir(&external).unwrap();
-    for name in ["ffmpeg.exe", "ffprobe.exe", "mpv.exe", "yt-dlp.exe"] {
+    for name in ["ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"] {
         std::fs::write(tools.join(name), b"dummy").unwrap();
     }
-    std::fs::write(external.join("mpv.exe"), b"dummy").unwrap();
     std::fs::write(external.join("yt-dlp.exe"), b"dummy").unwrap();
 
     let keys = [
         "PATH",
-        "NOVA_MPV",
         "NOVA_YTDLP",
         "ProgramFiles",
         "ProgramFiles(x86)",
@@ -79,7 +77,6 @@ fn bundled_tools_are_discovered_with_dummy_files_and_path() {
     ];
     let guard = EnvGuard::new(&keys);
     guard.set("PATH", &external);
-    guard.set("NOVA_MPV", &temp.0.join("missing-mpv.exe"));
     guard.set("NOVA_YTDLP", &temp.0.join("missing-yt-dlp.exe"));
     for key in [
         "ProgramFiles",
@@ -100,10 +97,9 @@ fn bundled_tools_are_discovered_with_dummy_files_and_path() {
 
     let exe = temp.0.join("nova-player.exe");
     assert_eq!(
-        nova_player::runtime::bundled_tool(&exe, "mpv.exe"),
-        Some(tools.join("mpv.exe"))
+        nova_player::runtime::bundled_tool(&exe, "yt-dlp.exe"),
+        Some(tools.join("yt-dlp.exe"))
     );
-    assert_eq!(nova_player::mpv::find_mpv(), Some(tools.join("mpv.exe")));
     assert_eq!(
         nova_player::ytdlp::find_ytdlp(),
         Some(tools.join("yt-dlp.exe"))
@@ -117,9 +113,7 @@ fn bundled_tools_are_discovered_with_dummy_files_and_path() {
         .find(|path| path.is_file());
     assert_eq!(resolved_ffmpeg, Some(tools.join("ffmpeg.exe")));
 
-    std::fs::remove_file(tools.join("mpv.exe")).unwrap();
     std::fs::remove_file(tools.join("yt-dlp.exe")).unwrap();
-    assert_eq!(nova_player::mpv::find_mpv(), Some(external.join("mpv.exe")));
     assert_eq!(
         nova_player::ytdlp::find_ytdlp(),
         Some(external.join("yt-dlp.exe"))

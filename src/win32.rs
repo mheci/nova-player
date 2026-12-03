@@ -111,7 +111,7 @@ pub fn ensure_resizable(hwnd: HWND) {
 
 /// Overlay hit-testing: HTTRANSPARENT is what actually makes mouse input pass
 /// through to Nova (WS_EX_TRANSPARENT alone only affects paint order). All mouse
-/// and right-click input therefore reaches the player UI, never mpv's VO window.
+/// and right-click input therefore reaches the player UI, never native's VO window.
 unsafe extern "system" fn overlay_proc(
     hwnd: HWND,
     msg: u32,
@@ -124,8 +124,8 @@ unsafe extern "system" fn overlay_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Create the owned overlay HWND mpv renders into. A layered/transparent GPUI
-/// window hides child HWNDs, so mpv gets its own top-level window owned by Nova;
+/// Create the owned overlay HWND native renders into. A layered/transparent GPUI
+/// window hides child HWNDs, so native gets its own top-level window owned by Nova;
 /// WS_EX_TRANSPARENT + WS_EX_NOACTIVATE keep it click-through and unfocusable.
 pub fn create_video_overlay(owner: HWND) -> Option<HWND> {
     unsafe {
@@ -172,7 +172,7 @@ pub fn place_video_overlay(
         let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
         let _ = ClientToScreen(parent, &mut origin);
         let (x, y) = (origin.x + x, origin.y + y);
-        // Re-applying an unchanged rect every frame makes mpv's VO flicker;
+        // Re-applying an unchanged rect every frame makes native's VO flicker;
         // this also tracks parent moves because ClientToScreen is re-read.
         let mut current = RECT::default();
         if IsWindowVisible(hwnd).as_bool()
@@ -197,8 +197,8 @@ pub fn place_video_overlay(
     }
 }
 
-/// mpv embeds its VO as a child of the overlay. Make those children click-
-/// through too, so Nova (never mpv) receives every mouse event.
+/// native embeds its VO as a child of the overlay. Make those children click-
+/// through too, so Nova (never native) receives every mouse event.
 pub fn harden_overlay_children(hwnd: HWND) {
     // A fixed subclass id makes this idempotent: calling it every frame
     // replaces our own ref data instead of stacking handlers, and Windows

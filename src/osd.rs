@@ -368,7 +368,7 @@ pub fn format_volume(volume: f64, muted: bool) -> (String, Option<String>) {
     ("Volume".into(), Some(format!("{percent}%")))
 }
 
-/// mpv-style speed chip text (same rounding as the HUD).
+/// native-style speed chip text (same rounding as the HUD).
 pub fn format_speed(speed: f64) -> String {
     if !speed.is_finite() {
         return "--x".into();

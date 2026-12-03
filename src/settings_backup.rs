@@ -758,7 +758,8 @@ mod tests {
     fn restore_applies_an_older_backup_and_reports_migration_diff() {
         let dir = TempDir::new("restore-old");
         dir.write_settings(&rich_settings());
-        let legacy = r#"{"volume":0.7,"resume_positions":{"a.mkv":"12.5"},"mpv":{"--vo":"gpu"}}"#;
+        let legacy =
+            r#"{"volume":0.7,"resume_positions":{"a.mkv":"12.5"},"native":{"--vo":"gpu"}}"#;
         let chosen = dir.backup_at("20230101-000000", legacy);
         dir.backup_at("20230102-000000", r#"{"schema_version":99}"#);
         dir.backup_at("20230103-000000", "{ not json");

@@ -132,7 +132,7 @@ pub(crate) fn path_key(path: &Path) -> String {
 
 /// Parse a local `.m3u`/`.m3u8` playlist into media locations.
 /// Relative entries resolve against the playlist directory; network URLs and UNC paths stay verbatim.
-/// HLS media manifests are rejected so the caller can hand them to FFmpeg/mpv.
+/// HLS media manifests are rejected so the caller can hand them to FFmpeg/native.
 pub fn parse_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read playlist: {e}"))?;
     // M3U has no declared encoding; old lists are often Windows-1252. UTF-8 is
@@ -200,7 +200,7 @@ pub fn is_media(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// `h:mm:ss` / `m:ss`, mpv-style.
+/// `h:mm:ss` / `m:ss`, native-style.
 pub fn format_time(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "--:--".into();

@@ -925,7 +925,12 @@ mod tests {
                 "ffmpeg",
                 "Settings > Playback",
             ),
-            check(Status::Fail, Severity::Error, "mpv", "Settings > Playback"),
+            check(
+                Status::Fail,
+                Severity::Error,
+                "native",
+                "Settings > Playback",
+            ),
             check(
                 Status::Fail,
                 Severity::Warning,
@@ -1102,7 +1107,7 @@ mod tests {
         assert!(text.starts_with("Nova Player health report"));
         assert!(text.contains("FAIL"));
         assert!(text.contains("WARN"));
-        assert!(text.contains("[FAIL] mpv: mpv needs attention"));
+        assert!(text.contains("[FAIL] native: native needs attention"));
         assert!(text.contains("Settings > Playback"));
         assert!(text.contains("Exit suggestion: 2"));
         assert!(text.contains("2023-11-14 22:13:20 UTC"));

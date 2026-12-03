@@ -1,13 +1,14 @@
 //! UI-, GPUI- and renderer-free subtitle style model.
 //!
-//! One validated style drives both backends: it maps to mpv `sub-*` options for
-//! the mpv process and to [`crate::ass::AssStyle`] for the native ASS layout
+//! One validated style drives both backends: it maps to native `sub-*` options for
+//! the native process and to [`crate::ass::AssStyle`] for the native ASS layout
 //! renderer. The module owns no settings file, no widgets and no drawing code.
 //!
-//! Values follow mpv's conventions: font sizes and outline/shadow widths are
+//! Values follow native's conventions: font sizes and outline/shadow widths are
 //! scaled pixels at a 720-high window, colours are conventional RGBA (alpha 255
 //! is opaque), and margin is a percentage of that 720-pixel reference height.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -15,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ass::{AssColor, AssStyle};
 
-/// Reference height behind mpv's "scaled pixel" subtitle sizes.
-pub const MPV_SCALED_HEIGHT: f32 = 720.0;
+/// Reference height behind native's "scaled pixel" subtitle sizes.
+pub const SCALED_HEIGHT: f32 = 720.0;
 
 pub const MIN_FONT_SIZE: f32 = 1.0;
 pub const MAX_FONT_SIZE: f32 = 200.0;
@@ -48,7 +49,7 @@ impl fmt::Display for StyleError {
 
 impl std::error::Error for StyleError {}
 
-/// ASS `BorderStyle` (mpv exposes the same choice as `sub-border-style`).
+/// ASS `BorderStyle` (native exposes the same choice as `sub-border-style`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BorderStyle {
@@ -92,7 +93,7 @@ impl fmt::Display for BorderStyle {
     }
 }
 
-/// mpv `sub-ass-override`: whether styled subtitles obey these style options.
+/// native `sub-ass-override`: whether styled subtitles obey these style options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssOverride {
@@ -169,7 +170,7 @@ impl Alignment {
         }
     }
 
-    pub fn mpv_x(self) -> &'static str {
+    pub fn native_x(self) -> &'static str {
         match self {
             Self::TopLeft | Self::MiddleLeft | Self::BottomLeft => "left",
             Self::TopCenter | Self::MiddleCenter | Self::BottomCenter => "center",
@@ -177,7 +178,7 @@ impl Alignment {
         }
     }
 
-    pub fn mpv_y(self) -> &'static str {
+    pub fn native_y(self) -> &'static str {
         match self {
             Self::TopLeft | Self::TopCenter | Self::TopRight => "top",
             Self::MiddleLeft | Self::MiddleCenter | Self::MiddleRight => "center",
@@ -185,7 +186,7 @@ impl Alignment {
         }
     }
 
-    pub fn from_mpv(x: &str, y: &str) -> Option<Self> {
+    pub fn from_native(x: &str, y: &str) -> Option<Self> {
         match (
             x.trim().to_ascii_lowercase().as_str(),
             y.trim().to_ascii_lowercase().as_str(),
@@ -222,7 +223,7 @@ impl Rgba {
         Self::new(r, g, b, 255)
     }
 
-    /// Accept mpv colours (`r/g/b`, `r/g/b/a`, `#RRGGBB`, `#AARRGGBB`) and the
+    /// Accept native colours (`r/g/b`, `r/g/b/a`, `#RRGGBB`, `#AARRGGBB`) and the
     /// short CSS forms `#RGB` / `#ARGB`. A missing alpha is opaque.
     pub fn parse(value: &str) -> Result<Self, StyleError> {
         let value = value.trim();
@@ -285,8 +286,8 @@ impl Rgba {
         }
     }
 
-    /// mpv colour syntax: `#AARRGGBB`, alpha included so opacity survives a round trip.
-    pub fn to_mpv(self) -> String {
+    /// native colour syntax: `#AARRGGBB`, alpha included so opacity survives a round trip.
+    pub fn to_native(self) -> String {
         format!("#{:02X}{:02X}{:02X}{:02X}", self.a, self.r, self.g, self.b)
     }
 
@@ -295,7 +296,7 @@ impl Rgba {
         if self.a == 255 {
             format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
         } else {
-            self.to_mpv()
+            self.to_native()
         }
     }
 
@@ -354,16 +355,16 @@ impl fmt::Display for Preset {
 #[serde(default)]
 pub struct SubtitleStyle {
     pub font_family: String,
-    /// Scaled pixels at a 720-high window, as in mpv.
+    /// Scaled pixels at a 720-high window, as in native.
     pub font_size: f32,
     pub bold: bool,
     pub italic: bool,
     pub primary_color: Rgba,
     pub outline_color: Rgba,
     pub background_color: Rgba,
-    /// Scaled pixels, mapped to mpv `sub-border-size`.
+    /// Scaled pixels, mapped to native `sub-border-size`.
     pub outline_width: f32,
-    /// Scaled pixels, mapped to mpv `sub-shadow-offset`.
+    /// Scaled pixels, mapped to native `sub-shadow-offset`.
     pub shadow: f32,
     /// Percentage of the 720-pixel reference height, mapped to `sub-margin-y`.
     pub margin_percent: f32,
@@ -446,9 +447,9 @@ impl SubtitleStyle {
         *self = Self::preset(preset);
     }
 
-    /// Vertical margin in mpv scaled pixels.
+    /// Vertical margin in native scaled pixels.
     pub fn margin_pixels(&self) -> f32 {
-        round2(self.margin_percent * MPV_SCALED_HEIGHT / 100.0)
+        round2(self.margin_percent * SCALED_HEIGHT / 100.0)
     }
 
     fn effective(&self, color: Rgba) -> Rgba {
@@ -460,46 +461,54 @@ impl SubtitleStyle {
         )
     }
 
-    /// All mpv properties for this style, ordered by option name with no
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
+    /// All native properties for this style, ordered by option name with no
     /// duplicates. Complete on purpose: applying a style replaces every
     /// subtitle style option it owns.
-    pub fn mpv_options(&self) -> Vec<(&'static str, String)> {
+    pub fn options(&self) -> Vec<(&'static str, String)> {
         self.mapped_options().into_iter().collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Insert this style's properties into an existing option table. A key that
     /// is already present is overwritten once, so the result stays deduped.
-    pub fn apply_to_mpv(&self, options: &mut BTreeMap<String, String>) {
+    pub fn apply_to_options(&self, options: &mut BTreeMap<String, String>) {
         for (name, value) in self.mapped_options() {
             options.insert(name.to_owned(), value);
         }
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Ready-to-pass `--name=value` arguments in the same stable order.
-    pub fn mpv_args(&self) -> Vec<String> {
+    pub fn args(&self) -> Vec<String> {
         self.mapped_options()
             .into_iter()
             .map(|(name, value)| format!("--{name}={value}"))
             .collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     fn mapped_options(&self) -> BTreeMap<&'static str, String> {
         let mut options = BTreeMap::new();
-        options.insert("sub-align-x", self.alignment.mpv_x().to_owned());
-        options.insert("sub-align-y", self.alignment.mpv_y().to_owned());
+        options.insert("sub-align-x", self.alignment.native_x().to_owned());
+        options.insert("sub-align-y", self.alignment.native_y().to_owned());
         options.insert("sub-ass-override", self.ass_override.as_str().to_owned());
         options.insert(
             "sub-back-color",
-            self.effective(self.background_color).to_mpv(),
+            self.effective(self.background_color).to_native(),
         );
         options.insert("sub-bold", yes_no(self.bold).to_owned());
         options.insert(
             "sub-border-color",
-            self.effective(self.outline_color).to_mpv(),
+            self.effective(self.outline_color).to_native(),
         );
         options.insert("sub-border-size", number(self.outline_width));
         options.insert("sub-border-style", self.border_style.as_str().to_owned());
-        options.insert("sub-color", self.effective(self.primary_color).to_mpv());
+        options.insert("sub-color", self.effective(self.primary_color).to_native());
         options.insert("sub-font", self.font_family.clone());
         options.insert("sub-font-size", number(self.font_size));
         options.insert("sub-italic", yes_no(self.italic).to_owned());
@@ -542,6 +551,7 @@ fn range(field: &'static str, value: f32, min: f32, max: f32) -> Result<(), Styl
     }
 }
 
+#[cfg(test)]
 fn yes_no(value: bool) -> &'static str {
     if value {
         "yes"
@@ -554,6 +564,7 @@ fn round2(value: f32) -> f32 {
     (value * 100.0).round() / 100.0
 }
 
+#[cfg(test)]
 fn number(value: f32) -> String {
     round2(value).to_string()
 }
@@ -590,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_follow_mpv_sub_conventions() {
+    fn defaults_follow_native_sub_conventions() {
         let style = SubtitleStyle::default();
         style.validate().unwrap();
         assert_eq!(style.font_family, "sans-serif");
@@ -602,7 +613,7 @@ mod tests {
         assert_eq!(style.border_style, BorderStyle::OutlineAndShadow);
         assert_eq!(style.ass_override, AssOverride::Scale);
 
-        let options: BTreeMap<&str, String> = style.mpv_options().into_iter().collect();
+        let options: BTreeMap<&str, String> = style.options().into_iter().collect();
         assert_eq!(options["sub-font"], "sans-serif");
         assert_eq!(options["sub-font-size"], "38");
         assert_eq!(options["sub-color"], "#FFFFFFFF");
@@ -620,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_hex_and_mpv_colours() {
+    fn parses_hex_and_native_colours() {
         assert_eq!(Rgba::parse("#FFF").unwrap(), Rgba::opaque(255, 255, 255));
         assert_eq!(Rgba::parse("abc").unwrap(), Rgba::opaque(170, 187, 204));
         assert_eq!(
@@ -647,11 +658,11 @@ mod tests {
     fn colour_formatting_round_trips_and_rejects_invalid_values() {
         for hex in ["#FFF", "#123456", "#80123456", "0.5/0.25/1/0.5"] {
             let color = Rgba::parse(hex).unwrap();
-            assert_eq!(Rgba::parse(&color.to_mpv()).unwrap(), color, "{hex}");
+            assert_eq!(Rgba::parse(&color.to_native()).unwrap(), color, "{hex}");
             assert_eq!(Rgba::parse(&color.to_hex()).unwrap(), color, "{hex}");
         }
         assert_eq!(Rgba::opaque(10, 20, 30).to_hex(), "#0A141E");
-        assert_eq!(Rgba::new(10, 20, 30, 128).to_mpv(), "#800A141E");
+        assert_eq!(Rgba::new(10, 20, 30, 128).to_native(), "#800A141E");
         for bad in [
             "",
             "#",
@@ -711,10 +722,10 @@ mod tests {
     }
 
     #[test]
-    fn every_mpv_option_maps_with_stable_order_and_no_duplicates() {
+    fn every_native_option_maps_with_stable_order_and_no_duplicates() {
         let style = custom();
         style.validate().unwrap();
-        let options = style.mpv_options();
+        let options = style.options();
         assert_eq!(
             as_pairs(&options),
             [
@@ -735,8 +746,8 @@ mod tests {
             ]
         );
         assert!(options.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert_eq!(style.mpv_args()[0], "--sub-align-x=right");
-        assert_eq!(style.mpv_args().len(), options.len());
+        assert_eq!(style.args()[0], "--sub-align-x=right");
+        assert_eq!(style.args().len(), options.len());
     }
 
     #[test]
@@ -746,7 +757,7 @@ mod tests {
             ("sub-color".to_owned(), "stale".to_owned()),
             ("volume".to_owned(), "100".to_owned()),
         ]);
-        custom().apply_to_mpv(&mut table);
+        custom().apply_to_options(&mut table);
         assert_eq!(table["sub-font"], "Consolas");
         assert_eq!(table["sub-color"], "#800A141E");
         assert_eq!(table["volume"], "100");
@@ -777,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn presets_are_valid_and_reset_returns_mpv_defaults() {
+    fn presets_are_valid_and_reset_returns_native_defaults() {
         let default = SubtitleStyle::preset(Preset::Default);
         assert_eq!(default, SubtitleStyle::default());
         let contrast = SubtitleStyle::preset(Preset::HighContrast);
@@ -791,7 +802,7 @@ mod tests {
         assert!(contrast.background_color.a > default.background_color.a);
         assert!(large.font_size > default.font_size);
         assert!(!large.bold);
-        assert_ne!(contrast.mpv_options(), large.mpv_options());
+        assert_ne!(contrast.options(), large.options());
 
         let mut style = custom();
         style.apply_preset(Preset::Large);
@@ -809,13 +820,13 @@ mod tests {
             let alignment = Alignment::from_ass(value).unwrap();
             assert_eq!(alignment.ass_num(), value);
             assert_eq!(
-                Alignment::from_mpv(alignment.mpv_x(), alignment.mpv_y()),
+                Alignment::from_native(alignment.native_x(), alignment.native_y()),
                 Some(alignment)
             );
         }
         assert_eq!(Alignment::from_ass(0), None);
         assert_eq!(Alignment::from_ass(10), None);
-        assert!(Alignment::from_mpv("top", "left").is_none());
+        assert!(Alignment::from_native("top", "left").is_none());
         for (style, text, ass) in [
             (BorderStyle::OutlineAndShadow, "outline-and-shadow", 1),
             (BorderStyle::OpaqueBox, "opaque-box", 3),

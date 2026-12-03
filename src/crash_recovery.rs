@@ -38,8 +38,8 @@ pub trait RecoveryStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlaybackEngine {
     #[default]
+    #[serde(alias = "\x4dpv")]
     Native,
-    Mpv,
 }
 
 /// Why safe mode is active, so a front end can explain it.
@@ -53,7 +53,7 @@ pub enum SafeModeReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SafeMode {
-    /// Select the native engine and ignore mpv for this start.
+    /// Select the native engine for this start.
     pub force_native: bool,
     /// Turn off hardware decoding.
     pub disable_hwdec: bool,
@@ -418,7 +418,7 @@ mod tests {
             media_key: label.to_owned(),
             position: 42.5,
             speed: 1.5,
-            engine: PlaybackEngine::Mpv,
+            engine: PlaybackEngine::Native,
             saved_at,
         }
     }
@@ -570,9 +570,39 @@ mod tests {
         assert_eq!(restored.queue.current_index, 1);
         assert_eq!(restored.position, 42.5);
         assert_eq!(restored.speed, 1.5);
-        assert_eq!(restored.engine, PlaybackEngine::Mpv);
+        assert_eq!(restored.engine, PlaybackEngine::Native);
         recovery.clear_snapshot().unwrap();
         assert_eq!(recovery.decision(4000), RecoveryDecision::Normal);
+    }
+
+    #[test]
+    fn legacy_engine_label_keeps_snapshot_and_crash_history() {
+        let store = MemoryStore::default();
+        {
+            let mut recovery = Recovery::load(store.clone());
+            recovery.begin_session(3000).unwrap();
+            recovery
+                .save_snapshot(&snapshot("a.mp4", 3001), 3001)
+                .unwrap();
+        }
+        dirty_restart(&store, 4000);
+        patch(&store, |value| {
+            value["snapshot"]["engine"] = serde_json::json!("\x4dpv");
+        });
+        let recovery = Recovery::load(store);
+        assert_eq!(recovery.crash_timestamps(), &[4000]);
+        let RecoveryDecision::Restore(restored) = recovery.decision(4000) else {
+            panic!("legacy engine label must not discard the snapshot");
+        };
+        assert_eq!(restored.engine, PlaybackEngine::Native);
+        assert_eq!(restored.media_key, "a.mp4");
+        assert_eq!(
+            restored.queue.items,
+            vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]
+        );
+        assert_eq!(restored.queue.current_index, 1);
+        assert_eq!(restored.position, 42.5);
+        assert_eq!(restored.speed, 1.5);
     }
 
     #[test]

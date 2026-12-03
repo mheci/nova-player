@@ -30,7 +30,7 @@ pub const SETTINGS_KEY: &str = "first_run";
 pub enum Step {
     /// Local-only privacy notice; the user must acknowledge it.
     Welcome,
-    /// Explicit mpv or native engine choice.
+    /// Explicit playback engine choice.
     Engine,
     /// Optional local library roots.
     LibraryFolders,
@@ -92,23 +92,18 @@ impl Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineChoice {
-    Mpv,
     Native,
 }
 
 impl EngineChoice {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Mpv => "mpv",
-            Self::Native => "native",
-        }
+        "native"
     }
 }
 
 /// Injected capability snapshot. No probing happens inside the state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Health {
-    pub mpv_available: bool,
     pub native_available: bool,
 }
 
@@ -117,26 +112,16 @@ impl Health {
     /// the resulting plain data.
     pub fn detect() -> Self {
         Self {
-            mpv_available: crate::mpv::find_mpv().is_some(),
             native_available: crate::engine::ffmpeg_available(),
         }
     }
 
-    pub fn supports(self, choice: EngineChoice) -> bool {
-        match choice {
-            EngineChoice::Mpv => self.mpv_available,
-            EngineChoice::Native => self.native_available,
-        }
+    pub fn supports(self, _choice: EngineChoice) -> bool {
+        self.native_available
     }
 
-    /// Prefer mpv when present, matching the existing `BackendKind::Auto`
-    /// behaviour; otherwise fall back to the FFmpeg engine.
     pub fn recommended_engine(self) -> EngineChoice {
-        if self.mpv_available {
-            EngineChoice::Mpv
-        } else {
-            EngineChoice::Native
-        }
+        EngineChoice::Native
     }
 }
 
@@ -517,7 +502,6 @@ mod tests {
 
     fn health() -> Health {
         Health {
-            mpv_available: true,
             native_available: true,
         }
     }
@@ -575,9 +559,9 @@ mod tests {
         acknowledge(&mut flow);
         assert_eq!(flow.next().unwrap(), Step::Engine);
 
-        let mut mpv_only = health();
-        mpv_only.native_available = false;
-        let mut flow = FirstRun::new(FLOW_VERSION, mpv_only);
+        let mut unavailable = health();
+        unavailable.native_available = false;
+        let mut flow = FirstRun::new(FLOW_VERSION, unavailable);
         acknowledge(&mut flow);
         assert_eq!(flow.next().unwrap(), Step::Engine);
         flow.answers_mut().engine = EngineChoice::Native;
@@ -588,8 +572,11 @@ mod tests {
             )))
         );
         assert_eq!(flow.step(), Step::Engine);
-        flow.answers_mut().engine = EngineChoice::Mpv;
-        assert_eq!(flow.next().unwrap(), Step::LibraryFolders);
+        let mut available = FirstRun::new(FLOW_VERSION, health());
+        acknowledge(&mut available);
+        assert_eq!(available.next().unwrap(), Step::Engine);
+        available.answers_mut().engine = EngineChoice::Native;
+        assert_eq!(available.next().unwrap(), Step::LibraryFolders);
     }
 
     #[test]
@@ -658,21 +645,12 @@ mod tests {
         assert_eq!(flow.back().unwrap(), Step::LibraryFolders);
         assert_eq!(flow.answers().library_folders, vec![media_dir()]);
         assert_eq!(flow.back().unwrap(), Step::Engine);
-        assert_eq!(flow.answers().engine, EngineChoice::Mpv);
+        assert_eq!(flow.answers().engine, EngineChoice::Native);
     }
 
     #[test]
     fn defaults_follow_health_and_stay_local_only() {
-        let mpv_only = Health {
-            mpv_available: true,
-            native_available: false,
-        };
-        assert_eq!(
-            FirstRun::new(FLOW_VERSION, mpv_only).answers().engine,
-            EngineChoice::Mpv
-        );
         let native_only = Health {
-            mpv_available: false,
             native_available: true,
         };
         assert_eq!(

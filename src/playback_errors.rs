@@ -20,9 +20,6 @@ pub const MAX_TRACKED_ISSUES: usize = 64;
 /// The failure category, independent of any UI widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackIssueKind {
-    MpvMissing,
-    MpvFailed,
-    MpvExit,
     FfmpegMissing,
     UnsupportedCodec,
     UnsupportedContainer,
@@ -63,7 +60,6 @@ impl IssueSeverity {
 /// A dependency a user can install, with a fixed, trusted documentation link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dependency {
-    Mpv,
     Ffmpeg,
     Ytdlp,
     Rqbit,
@@ -72,7 +68,6 @@ pub enum Dependency {
 impl Dependency {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Mpv => "mpv",
             Self::Ffmpeg => "FFmpeg",
             Self::Ytdlp => "yt-dlp",
             Self::Rqbit => "rqbit",
@@ -81,7 +76,6 @@ impl Dependency {
 
     pub fn install_url(self) -> &'static str {
         match self {
-            Self::Mpv => "https://mpv.io/installation/",
             Self::Ffmpeg => "https://ffmpeg.org/download.html",
             Self::Ytdlp => "https://github.com/yt-dlp/yt-dlp#installation",
             Self::Rqbit => "https://github.com/ikatson/rqbit",
@@ -92,7 +86,6 @@ impl Dependency {
 /// One recovery step. The front end decides how each is presented.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryAction {
-    SwitchEngine,
     ChooseAnotherFile,
     OpenSettings,
     InstallDependency(Dependency),
@@ -110,7 +103,6 @@ pub struct PlaybackIssue {
     title: String,
     body: String,
     actions: Vec<RecoveryAction>,
-    ask_once_fallback: bool,
 }
 
 impl PlaybackIssue {
@@ -118,15 +110,6 @@ impl PlaybackIssue {
         let title = title_for(kind).to_owned();
         let body = sanitize(&format!("{}: {}", hint_for(kind), detail), MAX_BODY_LEN);
         let actions = actions_for(kind);
-        let ask_once_fallback = matches!(
-            kind,
-            PlaybackIssueKind::MpvMissing
-                | PlaybackIssueKind::MpvFailed
-                | PlaybackIssueKind::MpvExit
-                | PlaybackIssueKind::FfmpegMissing
-                | PlaybackIssueKind::UnsupportedCodec
-                | PlaybackIssueKind::UnsupportedContainer
-        );
         Self {
             kind,
             severity,
@@ -134,7 +117,6 @@ impl PlaybackIssue {
             title,
             body,
             actions,
-            ask_once_fallback,
         }
     }
 
@@ -164,10 +146,6 @@ impl PlaybackIssue {
     }
 
     /// Whether a one-time "try the other engine?" prompt makes sense here.
-    pub fn ask_once_fallback(&self) -> bool {
-        self.ask_once_fallback
-    }
-
     /// A bounded, copyable line for diagnostics.
     pub fn diagnostics(&self) -> String {
         format!(
@@ -275,33 +253,7 @@ fn has_any(text: &str, needles: &[&str]) -> bool {
 
 /// Ordered heuristics: specific tools and sources before generic network/media wording.
 fn classify_text(lower: &str) -> PlaybackIssueKind {
-    if has_any(
-        lower,
-        &[
-            "mpv.exe not found",
-            "mpv.exe was not found",
-            "mpv was not found",
-            "install mpv",
-        ],
-    ) {
-        PlaybackIssueKind::MpvMissing
-    } else if lower.contains("mpv exited")
-        || (lower.contains("mpv") && lower.contains("ipc pipe appeared"))
-    {
-        PlaybackIssueKind::MpvExit
-    } else if lower.contains("mpv")
-        && has_any(
-            lower,
-            &[
-                "could not start",
-                "ipc clone failed",
-                "lua script configuration",
-                "needs a valid video window",
-            ],
-        )
-    {
-        PlaybackIssueKind::MpvFailed
-    } else if lower.contains("yt-dlp")
+    if lower.contains("yt-dlp")
         && has_any(lower, &["not found", "winget install", "set nova_ytdlp"])
     {
         PlaybackIssueKind::YtdlpMissing
@@ -481,9 +433,6 @@ fn classify_text(lower: &str) -> PlaybackIssueKind {
 
 fn title_for(kind: PlaybackIssueKind) -> &'static str {
     match kind {
-        PlaybackIssueKind::MpvMissing => "mpv is not installed",
-        PlaybackIssueKind::MpvFailed => "mpv could not start",
-        PlaybackIssueKind::MpvExit => "mpv stopped unexpectedly",
         PlaybackIssueKind::FfmpegMissing => "FFmpeg is not available",
         PlaybackIssueKind::UnsupportedCodec => "Codec is not supported",
         PlaybackIssueKind::UnsupportedContainer => "File format is not supported",
@@ -509,12 +458,9 @@ fn title_for(kind: PlaybackIssueKind) -> &'static str {
 
 fn hint_for(kind: PlaybackIssueKind) -> &'static str {
     match kind {
-        PlaybackIssueKind::MpvMissing => "Install mpv or use the native engine",
-        PlaybackIssueKind::MpvFailed => "Check mpv settings or use the native engine",
-        PlaybackIssueKind::MpvExit => "Retry or use the native engine",
-        PlaybackIssueKind::FfmpegMissing => "Install FFmpeg and ffprobe or use mpv",
-        PlaybackIssueKind::UnsupportedCodec => "Try another engine or a different file",
-        PlaybackIssueKind::UnsupportedContainer => "Try another engine or a different file",
+        PlaybackIssueKind::FfmpegMissing => "Install FFmpeg and ffprobe and retry",
+        PlaybackIssueKind::UnsupportedCodec => "Try a different file",
+        PlaybackIssueKind::UnsupportedContainer => "Try a different file",
         PlaybackIssueKind::CorruptFile => "Try another file or re-download this one",
         PlaybackIssueKind::NetworkAuth => "Refresh the source or its credentials",
         PlaybackIssueKind::NetworkForbidden => "Refresh the source or its credentials",
@@ -538,30 +484,14 @@ fn hint_for(kind: PlaybackIssueKind) -> &'static str {
 fn actions_for(kind: PlaybackIssueKind) -> Vec<RecoveryAction> {
     use RecoveryAction as A;
     match kind {
-        PlaybackIssueKind::MpvMissing => vec![
-            A::InstallDependency(Dependency::Mpv),
-            A::OpenSettings,
-            A::SwitchEngine,
-            A::CopyDiagnostics,
-        ],
-        PlaybackIssueKind::MpvFailed | PlaybackIssueKind::MpvExit => vec![
-            A::Retry,
-            A::SwitchEngine,
-            A::OpenSettings,
-            A::CopyDiagnostics,
-        ],
         PlaybackIssueKind::FfmpegMissing => vec![
             A::InstallDependency(Dependency::Ffmpeg),
-            A::SwitchEngine,
             A::OpenSettings,
             A::CopyDiagnostics,
         ],
-        PlaybackIssueKind::UnsupportedCodec | PlaybackIssueKind::UnsupportedContainer => vec![
-            A::ChooseAnotherFile,
-            A::SwitchEngine,
-            A::OpenSettings,
-            A::CopyDiagnostics,
-        ],
+        PlaybackIssueKind::UnsupportedCodec | PlaybackIssueKind::UnsupportedContainer => {
+            vec![A::ChooseAnotherFile, A::OpenSettings, A::CopyDiagnostics]
+        }
         PlaybackIssueKind::CorruptFile => {
             vec![A::ChooseAnotherFile, A::Retry, A::CopyDiagnostics]
         }
@@ -750,19 +680,7 @@ mod tests {
     fn classifies_each_text_surface() {
         let cases: &[(&str, PlaybackIssueKind)] = &[
             (
-                "mpv backend selected but mpv.exe was not found (install mpv or set its path in Settings)",
-                PlaybackIssueKind::MpvMissing,
-            ),
-            (
-                "could not start C:\\mpv.exe: access denied",
-                PlaybackIssueKind::MpvFailed,
-            ),
-            (
-                "mpv exited unexpectedly",
-                PlaybackIssueKind::MpvExit,
-            ),
-            (
-                "ffmpeg was not found; install FFmpeg or use the mpv backend",
+                "ffmpeg was not found; install FFmpeg and ffprobe",
                 PlaybackIssueKind::FfmpegMissing,
             ),
             (
@@ -988,83 +906,20 @@ mod tests {
                 RecoveryAction::CopyDiagnostics,
             ]
         );
-        assert!(!issue.ask_once_fallback());
         assert_eq!(classify("").kind(), PlaybackIssueKind::Unknown);
     }
 
     #[test]
-    fn action_lists_and_fallback_eligibility_cover_every_kind() {
+    fn action_lists_cover_every_kind() {
         use PlaybackIssueKind as K;
         use RecoveryAction as A;
-        let cases: &[(K, bool, &[A])] = &[
-            (
-                K::MpvMissing,
-                true,
-                &[
-                    A::InstallDependency(Dependency::Mpv),
-                    A::OpenSettings,
-                    A::SwitchEngine,
-                    A::CopyDiagnostics,
-                ],
-            ),
-            (
-                K::MpvFailed,
-                true,
-                &[
-                    A::Retry,
-                    A::SwitchEngine,
-                    A::OpenSettings,
-                    A::CopyDiagnostics,
-                ],
-            ),
-            (
-                K::MpvExit,
-                true,
-                &[
-                    A::Retry,
-                    A::SwitchEngine,
-                    A::OpenSettings,
-                    A::CopyDiagnostics,
-                ],
-            ),
-            (
-                K::FfmpegMissing,
-                true,
-                &[
-                    A::InstallDependency(Dependency::Ffmpeg),
-                    A::SwitchEngine,
-                    A::OpenSettings,
-                    A::CopyDiagnostics,
-                ],
-            ),
-            (
-                K::UnsupportedCodec,
-                true,
-                &[
-                    A::ChooseAnotherFile,
-                    A::SwitchEngine,
-                    A::OpenSettings,
-                    A::CopyDiagnostics,
-                ],
-            ),
-            (
-                K::UnsupportedContainer,
-                true,
-                &[
-                    A::ChooseAnotherFile,
-                    A::SwitchEngine,
-                    A::OpenSettings,
-                    A::CopyDiagnostics,
-                ],
-            ),
+        let cases: &[(K, &[A])] = &[
             (
                 K::CorruptFile,
-                false,
                 &[A::ChooseAnotherFile, A::Retry, A::CopyDiagnostics],
             ),
             (
                 K::NetworkAuth,
-                false,
                 &[
                     A::Retry,
                     A::CheckNetwork,
@@ -1074,7 +929,6 @@ mod tests {
             ),
             (
                 K::NetworkForbidden,
-                false,
                 &[
                     A::Retry,
                     A::CheckNetwork,
@@ -1084,7 +938,6 @@ mod tests {
             ),
             (
                 K::NetworkNotFound,
-                false,
                 &[
                     A::Retry,
                     A::ChooseAnotherFile,
@@ -1094,32 +947,23 @@ mod tests {
             ),
             (
                 K::NetworkTimeout,
-                false,
                 &[A::Retry, A::CheckNetwork, A::CopyDiagnostics],
             ),
             (
                 K::NetworkDns,
-                false,
                 &[A::CheckNetwork, A::Retry, A::CopyDiagnostics],
             ),
             (
                 K::NetworkTls,
-                false,
                 &[A::CheckNetwork, A::Retry, A::CopyDiagnostics],
             ),
             (
                 K::NetworkFailure,
-                false,
                 &[A::CheckNetwork, A::Retry, A::CopyDiagnostics],
             ),
-            (
-                K::Offline,
-                false,
-                &[A::CheckNetwork, A::Retry, A::CopyDiagnostics],
-            ),
+            (K::Offline, &[A::CheckNetwork, A::Retry, A::CopyDiagnostics]),
             (
                 K::MagnetUnavailable,
-                false,
                 &[
                     A::Retry,
                     A::ChooseAnotherFile,
@@ -1129,7 +973,6 @@ mod tests {
             ),
             (
                 K::TorrentUnavailable,
-                false,
                 &[
                     A::InstallDependency(Dependency::Rqbit),
                     A::Retry,
@@ -1139,7 +982,6 @@ mod tests {
             ),
             (
                 K::YtdlpMissing,
-                false,
                 &[
                     A::InstallDependency(Dependency::Ytdlp),
                     A::OpenSettings,
@@ -1149,7 +991,6 @@ mod tests {
             ),
             (
                 K::YtdlpFailed,
-                false,
                 &[
                     A::Retry,
                     A::CheckNetwork,
@@ -1159,25 +1000,18 @@ mod tests {
             ),
             (
                 K::AudioDeviceFailure,
-                false,
                 &[A::OpenSettings, A::Retry, A::CopyDiagnostics],
             ),
-            (K::Drm, false, &[A::ChooseAnotherFile, A::CopyDiagnostics]),
+            (K::Drm, &[A::ChooseAnotherFile, A::CopyDiagnostics]),
             (
                 K::DiskPermission,
-                false,
                 &[A::OpenSettings, A::ChooseAnotherFile, A::CopyDiagnostics],
             ),
-            (
-                K::Unknown,
-                false,
-                &[A::Retry, A::OpenSettings, A::CopyDiagnostics],
-            ),
+            (K::Unknown, &[A::Retry, A::OpenSettings, A::CopyDiagnostics]),
         ];
-        for (kind, fallback, expected) in cases {
+        for (kind, expected) in cases {
             let issue = PlaybackIssue::new(*kind, IssueSeverity::Error, "detail".to_owned());
             assert_eq!(issue.kind(), *kind);
-            assert_eq!(issue.ask_once_fallback(), *fallback, "{kind:?}");
             assert_eq!(issue.actions(), *expected, "{kind:?}");
             assert!(issue.actions().contains(&A::CopyDiagnostics));
         }
@@ -1187,15 +1021,15 @@ mod tests {
     fn tracker_suppresses_identical_issues_within_the_window() {
         let mut tracker = IssueTracker::new(Duration::from_secs(5));
         let start = Instant::now();
-        let issue = classify("mpv exited unexpectedly");
+        let issue = classify("connection timed out");
         assert!(tracker.should_show(&issue, start));
         assert!(!tracker.should_show(&issue, start + Duration::from_secs(1)));
         assert!(tracker.should_show(&issue, start + Duration::from_secs(5)));
         assert!(!tracker.should_show(&issue, start + Duration::from_secs(5)));
 
-        let changed = classify("mpv exited unexpectedly but with a new path");
+        let changed = classify("the server did not respond and returned a new code");
         assert!(tracker.should_show(&changed, start + Duration::from_secs(5)));
-        let other = classify("connection timed out");
+        let other = classify("could not resolve host media.example");
         assert!(tracker.should_show(&other, start + Duration::from_secs(5)));
         tracker.clear();
         assert!(tracker.should_show(&issue, start + Duration::from_secs(5)));

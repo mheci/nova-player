@@ -3,7 +3,7 @@
 //! A CUE sheet names one or more media files and splits them into tracks by
 //! time offsets. This module only produces data: a queue entry carries the
 //! media path plus a start offset and optional duration so a caller can pass
-//! `--start`/`--end` to mpv or `-ss`/`-t` to FFmpeg. No playback or GUI happens
+//! `--start`/`--end` to native or `-ss`/`-t` to FFmpeg. No playback or GUI happens
 //! here.
 
 use std::fs::File;

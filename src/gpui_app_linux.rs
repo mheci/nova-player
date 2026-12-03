@@ -26,7 +26,7 @@ use crate::bookmarks::BookmarkStore;
 use crate::command_palette::{CommandPayload, CommandRegistry};
 use crate::credentials::CredentialStore;
 use crate::engine::{TrackSelection, VideoFrame};
-use crate::first_run::{EngineChoice as FirstRunEngine, FLOW_VERSION as FIRST_RUN_VERSION};
+use crate::first_run::FLOW_VERSION as FIRST_RUN_VERSION;
 use crate::keymap::Action as KeymapAction;
 use crate::library::{self, LocalMetadata, MediaKind};
 use crate::library_collections::CollectionLibrary;
@@ -46,7 +46,7 @@ use crate::playlist_io::{self, M3uEntry};
 use crate::probe;
 use crate::provider_config::{self, KeyPresence, Provider, ProviderConfig, TestErrorKind};
 use crate::screenshot_gallery::{self, ScanLimits};
-use crate::settings::{BackendKind, Settings};
+use crate::settings::Settings;
 use crate::settings_ui::PathKind;
 use crate::smart_playlists::{self, SmartItem, SmartPlaylist, WatchMetadata};
 use crate::subtitle_service::{self, Candidate};
@@ -79,7 +79,7 @@ use crate::ui_subtitle_search::{SubtitleSearchEvent, SubtitleSearchView};
 use crate::ui_subtitle_sync::{SubtitleSyncEvent, SubtitleSyncView};
 use crate::ui_track_menu::{TrackMenuEvent, TrackMenuView, TrackRowKind};
 use crate::ui_upnp_browser::{UpnpBrowserEvent, UpnpBrowserView};
-use crate::video_adjust::MpvAdjustments;
+use crate::video_adjust::VideoAdjustments;
 use crate::watch_state_ui::{ListOptions, WatchEntry, DEFAULT_LIST_CAP};
 use crate::window_state::{DisplayState, Rect, WindowState};
 
@@ -1766,51 +1766,46 @@ impl LinuxPlayer {
     }
 
     fn cycle_audio_track(&mut self, forward: bool) {
-        let (ids, current) = {
-            let Some(mpv) = self.playback.as_ref().and_then(Playback::mpv) else {
-                return;
-            };
-            let ids: Vec<i64> = mpv
-                .tracks()
-                .into_iter()
-                .filter(|track| track.kind == "audio")
-                .map(|track| track.id)
-                .collect();
-            (ids, mpv.audio_track())
+        let Some(engine) = self.playback.as_ref().and_then(Playback::native) else {
+            return;
         };
-        if ids.is_empty() {
+        let tracks = engine.audio_tracks();
+        if tracks.is_empty() {
             return;
         }
-        let at = current
-            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
-            .unwrap_or(0);
+        let current = match engine.selected_audio_track() {
+            TrackSelection::Stream(index) => tracks
+                .iter()
+                .position(|track| track.index == index)
+                .unwrap_or(0),
+            _ => 0,
+        };
         let step = if forward { 1isize } else { -1 };
-        let next = ids[(at as isize + step).rem_euclid(ids.len() as isize) as usize];
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.select_audio_track(Some(next));
+        let next = (current as isize + step).rem_euclid(tracks.len() as isize) as usize;
+        let selection = TrackSelection::Stream(tracks[next].index);
+        if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+            if let Err(error) = engine.select_audio_track(selection) {
+                self.error = Some(error.message.to_string().into());
+            }
         }
     }
 
     fn cycle_chapter(&mut self, forward: bool) {
-        let chapters = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| mpv.chapters())
-            .unwrap_or_default();
-        if chapters.is_empty() {
-            return;
-        }
-        let current = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .and_then(|mpv| mpv.chapter())
-            .unwrap_or(0) as usize;
-        let step = if forward { 1isize } else { -1 };
-        let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
+        let start = {
+            let Some(engine) = self.playback.as_ref().and_then(Playback::native) else {
+                return;
+            };
+            let chapters = engine.chapters();
+            if chapters.is_empty() {
+                return;
+            }
+            let current = engine.chapter_state().current.unwrap_or(0);
+            let step = if forward { 1isize } else { -1 };
+            let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
+            chapters[next].start
+        };
         if let Some(playback) = &mut self.playback {
-            playback.seek(chapters[next].time);
+            playback.seek(start);
         }
     }
 
@@ -1850,7 +1845,7 @@ impl LinuxPlayer {
                     let version = self.about.read(cx).state().info().version.clone();
                     let text = format!(
                         "Nova Player {version} | {} | {}",
-                        crate::playback::backend_label(&self.settings),
+                        crate::playback::backend_label(),
                         self.about.read(cx).state().status()
                     );
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -2016,10 +2011,7 @@ impl LinuxPlayer {
                         }
                     }
                     self.settings.library_enabled = true;
-                    self.settings.backend = match answers.engine {
-                        FirstRunEngine::Mpv => BackendKind::Mpv,
-                        FirstRunEngine::Native => BackendKind::Native,
-                    };
+                    // Native engine only.
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -2365,12 +2357,7 @@ impl LinuxPlayer {
             .map(Playback::info)
             .cloned()
             .unwrap_or_default();
-        let container = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| mpv.media_info().container.clone())
-            .filter(|container| !container.is_empty());
+        let container = None;
         let source = self
             .playing_source
             .clone()
@@ -2383,12 +2370,7 @@ impl LinuxPlayer {
             .video_size
             .map(|(width, height)| (width as u32, height as u32))
             .unwrap_or((info.width, info.height));
-        let delay = self
-            .playback
-            .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| mpv.sub_delay())
-            .unwrap_or(0.0);
+        let delay = 0.0;
         let root = self.screenshot_root();
         let screenshots =
             screenshot_gallery::scan(&root, ScanLimits::default()).unwrap_or_default();
@@ -2396,7 +2378,7 @@ impl LinuxPlayer {
         let height = height.max(2);
         self.media_tools.update(cx, |view, cx| {
             view.set_media_info(&info, source.as_deref(), &details);
-            view.set_adjustments(Some(MpvAdjustments::new(width, height)));
+            view.set_adjustments(Some(VideoAdjustments::new(width, height)));
             view.set_subtitle_delay(delay);
             view.set_gallery_root(&root);
             view.set_screenshots(screenshots);
@@ -2408,27 +2390,21 @@ impl LinuxPlayer {
         let events = self.media_tools.update(cx, |view, _| view.events());
         for event in events {
             match event {
-                MediaToolsEvent::ApplyAdjustments(options) => {
-                    for (name, value) in options {
-                        self.settings.mpv.insert(name, value);
-                    }
-                    self.settings.save();
-                    self.notice = Some("Video adjustments will apply on the next open.".into());
+                MediaToolsEvent::ApplyAdjustments(_) => {
+                    self.notice =
+                        Some("Video adjustments are not supported by native playback.".into());
                 }
-                MediaToolsEvent::ApplySubtitleStyle(style) => {
-                    style.apply_to_mpv(&mut self.settings.mpv);
-                    self.settings.save();
-                    self.notice = Some("Subtitle style will apply on the next open.".into());
+                MediaToolsEvent::ApplySubtitleStyle(_) => {
+                    self.notice =
+                        Some("Subtitle style is not supported by native playback.".into());
                 }
-                MediaToolsEvent::SetSubtitleDelay(delay) => {
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.set_sub_delay(delay);
-                    }
+                MediaToolsEvent::SetSubtitleDelay(_) => {
+                    self.notice =
+                        Some("Subtitle delay is not applied by the native engine.".into());
                 }
-                MediaToolsEvent::ApplyAudio(audio) => {
-                    audio.apply_to_mpv(&mut self.settings.mpv);
-                    self.settings.save();
-                    self.notice = Some("Audio processing will apply on the next open.".into());
+                MediaToolsEvent::ApplyAudio(_) => {
+                    self.notice =
+                        Some("Audio processing is not supported by native playback.".into());
                 }
                 MediaToolsEvent::ScreenshotAction(plan) => match plan {
                     ScreenshotPlan::Open(plan) => {
@@ -2459,12 +2435,7 @@ impl LinuxPlayer {
     }
 
     fn screenshot(&mut self, cx: &mut Context<Self>) {
-        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-            mpv.screenshot();
-            self.notice = Some("Screenshot saved (mpv screenshot directory)".into());
-        } else {
-            self.notice = Some("Screenshots need the mpv backend".into());
-        }
+        self.notice = Some("Use Media tools to take a screenshot.".into());
         cx.notify();
     }
 
@@ -2605,44 +2576,34 @@ impl LinuxPlayer {
         }
         self.playback
             .as_ref()
-            .and_then(Playback::mpv)
-            .and_then(|mpv| mpv.subtitle_track())
-            .map(|id| SubtitleChoice::Embedded(id as u32))
+            .and_then(Playback::native)
+            .and_then(|engine| match engine.selected_subtitle_track() {
+                TrackSelection::Stream(index) => Some(SubtitleChoice::Embedded(index)),
+                _ => None,
+            })
             .unwrap_or(SubtitleChoice::Off)
     }
 
     fn feed_track_menu(&mut self, cx: &mut Context<Self>) {
-        let mut media = self
+        let media = self
             .playback
             .as_ref()
             .map(Playback::info)
             .cloned()
             .unwrap_or_default();
-        if media.title.is_none() {
-            media.title = self
-                .playback
-                .as_ref()
-                .and_then(Playback::mpv)
-                .map(|mpv| mpv.media_info())
-                .filter(|info| !info.title.is_empty())
-                .map(|info| info.title);
-        }
         let externals = self.subtitle_candidates();
         let missing: Vec<String> = externals
             .iter()
             .filter(|candidate| candidate.is_stale())
             .map(|candidate| candidate.id.clone())
             .collect();
-        let mpv = self.playback.as_ref().and_then(Playback::mpv);
-        let audio = match mpv.and_then(|mpv| mpv.audio_track()) {
-            Some(id) => TrackSelection::Stream(id as u32),
-            None => TrackSelection::Auto,
-        };
+        let native = self.playback.as_ref().and_then(Playback::native);
+        let audio = native
+            .map(|engine| engine.selected_audio_track())
+            .unwrap_or(TrackSelection::Disabled);
         let subtitle = self.current_subtitle_choice();
-        let chapter = mpv
-            .and_then(|mpv| mpv.chapter())
-            .map(|index| index as usize);
-        let delay = mpv.map(|mpv| mpv.sub_delay()).unwrap_or(0.0);
+        let chapter = native.and_then(|engine| engine.chapter_state().current);
+        let delay = 0.0;
         self.track_menu.update(cx, |view, cx| {
             view.set_media(&media, externals);
             view.set_missing_externals(missing);
@@ -2652,57 +2613,46 @@ impl LinuxPlayer {
     }
 
     fn apply_subtitle_choice(&mut self, choice: SubtitleChoice, cx: &mut Context<Self>) {
-        let native = self
-            .playback
-            .as_ref()
-            .is_some_and(|playback| !playback.is_mpv());
         match choice.clone() {
             SubtitleChoice::Off => {
-                if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                    mpv.select_subtitle_track(None);
+                if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                    let _ = engine.select_subtitle_track(TrackSelection::Disabled);
                 }
                 let generation = self.native_subtitles.generation();
                 let _ = self.native_subtitles.clear(generation);
                 self.subtitles = None;
             }
             SubtitleChoice::Embedded(index) => {
-                if native {
-                    let generation = self.native_subtitles.generation();
-                    let style = self.settings.subtitle_style.clone();
-                    let position = self.settings.subtitle_position.clone();
-                    let target = self.subtitle_target();
-                    let mut asset = None;
-                    let mut failure = None;
-                    if let Some(Playback::Native(engine)) = self.playback.as_mut() {
-                        match engine.select_subtitle_track(TrackSelection::Stream(index)) {
-                            Ok(()) => asset = engine.subtitle_asset_path().map(Path::to_path_buf),
-                            Err(error) => failure = Some(error.message.to_string()),
-                        }
+                let generation = self.native_subtitles.generation();
+                let style = self.settings.subtitle_style.clone();
+                let position = self.settings.subtitle_position.clone();
+                let target = self.subtitle_target();
+                let mut asset = None;
+                let mut failure = None;
+                if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                    match engine.select_subtitle_track(TrackSelection::Stream(index)) {
+                        Ok(()) => asset = engine.subtitle_asset_path().map(Path::to_path_buf),
+                        Err(error) => failure = Some(error.message.to_string()),
                     }
-                    if let Some(message) = failure {
-                        let _ = self.native_subtitles.clear(generation);
-                        self.notice = Some(message.into());
-                        return;
-                    }
-                    if let Err(error) = self.native_subtitles.select_track(
-                        generation,
-                        &choice,
-                        asset.as_deref(),
-                        &style,
-                        &position,
-                        target,
-                    ) {
-                        let _ = self.native_subtitles.clear(generation);
-                        self.notice = Some(error.to_string().into());
-                        return;
-                    }
-                    self.subtitles = None;
-                } else {
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.select_subtitle_track(Some(i64::from(index)));
-                    }
-                    self.subtitles = None;
                 }
+                if let Some(message) = failure {
+                    let _ = self.native_subtitles.clear(generation);
+                    self.notice = Some(message.into());
+                    return;
+                }
+                if let Err(error) = self.native_subtitles.select_track(
+                    generation,
+                    &choice,
+                    asset.as_deref(),
+                    &style,
+                    &position,
+                    target,
+                ) {
+                    let _ = self.native_subtitles.clear(generation);
+                    self.notice = Some(error.to_string().into());
+                    return;
+                }
+                self.subtitles = None;
             }
             SubtitleChoice::External(id) => {
                 let Some(candidate) = self
@@ -2713,51 +2663,23 @@ impl LinuxPlayer {
                     self.notice = Some("External subtitle is no longer available.".into());
                     return;
                 };
-                let ass_sidecar = candidate
-                    .path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        extension.eq_ignore_ascii_case("ass")
-                            || extension.eq_ignore_ascii_case("ssa")
-                    });
-                if native || ass_sidecar {
-                    let generation = self.native_subtitles.generation();
-                    let style = self.settings.subtitle_style.clone();
-                    let position = self.settings.subtitle_position.clone();
-                    let target = self.subtitle_target();
-                    if let Err(error) = self.native_subtitles.select_track(
-                        generation,
-                        &choice,
-                        Some(&candidate.path),
-                        &style,
-                        &position,
-                        target,
-                    ) {
-                        let _ = self.native_subtitles.clear(generation);
-                        self.error = Some(error.to_string().into());
-                        return;
-                    }
-                    self.subtitles = None;
-                    // The ASS overlay paints this track; mpv must not draw it too.
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.select_subtitle_track(None);
-                    }
-                } else {
-                    match crate::subs::load(&candidate.path) {
-                        Ok(subtitles) => {
-                            self.subtitles = Some(subtitles);
-                            // The host draws external cues; mpv must not draw them too.
-                            if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                                mpv.select_subtitle_track(None);
-                            }
-                        }
-                        Err(error) => {
-                            self.error = Some(error.into());
-                            return;
-                        }
-                    }
+                let generation = self.native_subtitles.generation();
+                let style = self.settings.subtitle_style.clone();
+                let position = self.settings.subtitle_position.clone();
+                let target = self.subtitle_target();
+                if let Err(error) = self.native_subtitles.select_track(
+                    generation,
+                    &choice,
+                    Some(&candidate.path),
+                    &style,
+                    &position,
+                    target,
+                ) {
+                    let _ = self.native_subtitles.clear(generation);
+                    self.error = Some(error.to_string().into());
+                    return;
                 }
+                self.subtitles = None;
             }
         }
         self.subtitle_choice = choice;
@@ -2794,11 +2716,12 @@ impl LinuxPlayer {
         for event in events {
             match event {
                 TrackMenuEvent::SelectAudio { index } => {
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.select_audio_track(Some(i64::from(index)));
+                    if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+                        let selection = TrackSelection::Stream(index);
+                        if let Err(error) = engine.select_audio_track(selection) {
+                            self.error = Some(error.message.to_string().into());
+                        }
                         self.feed_track_menu(cx);
-                    } else {
-                        self.notice = Some("Audio track switching needs the mpv backend.".into());
                     }
                 }
                 TrackMenuEvent::SelectSubtitle { choice } => self.apply_subtitle_choice(choice, cx),
@@ -2815,23 +2738,18 @@ impl LinuxPlayer {
                     let time = self
                         .playback
                         .as_ref()
-                        .and_then(Playback::mpv)
-                        .and_then(|mpv| {
-                            mpv.chapters()
-                                .into_iter()
-                                .find(|chapter| chapter.index as usize == index)
-                        })
-                        .map(|chapter| chapter.time);
+                        .and_then(Playback::native)
+                        .and_then(|engine| engine.chapters().get(index))
+                        .map(|chapter| chapter.start);
                     match (time, self.playback.as_mut()) {
                         (Some(time), Some(playback)) => playback.seek(time),
                         _ => self.notice = Some("Chapter is no longer available.".into()),
                     }
                 }
                 TrackMenuEvent::CycleDelay { delta } => {
-                    if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                        mpv.add_sub_delay(delta);
-                        self.feed_track_menu(cx);
-                    }
+                    let _ = delta;
+                    self.notice =
+                        Some("Playback delay is not available in the native engine.".into());
                 }
                 TrackMenuEvent::OpenSubtitleSearch => self.open_subtitle_search(cx),
                 TrackMenuEvent::Close => self.show_track_menu = false,
@@ -2861,13 +2779,14 @@ impl LinuxPlayer {
         let chapters = self
             .playback
             .as_ref()
-            .and_then(Playback::mpv)
-            .map(|mpv| {
-                mpv.chapters()
-                    .into_iter()
+            .and_then(Playback::native)
+            .map(|engine| {
+                engine
+                    .chapters()
+                    .iter()
                     .map(|chapter| crate::bookmarks::Chapter {
-                        title: chapter.title.clone(),
-                        start_seconds: chapter.time.max(0.0),
+                        title: chapter.title.clone().unwrap_or_default(),
+                        start_seconds: chapter.start.max(0.0),
                     })
                     .collect::<Vec<_>>()
             })
@@ -3074,8 +2993,9 @@ impl LinuxPlayer {
                     Ok(subtitles) => {
                         self.subtitles = Some(subtitles);
                         self.subtitle_choice = SubtitleChoice::Off;
-                        if let Some(mpv) = self.playback.as_mut().and_then(Playback::mpv_mut) {
-                            mpv.select_subtitle_track(None);
+                        if let Some(native) = self.playback.as_mut().and_then(Playback::native_mut)
+                        {
+                            let _ = native.select_subtitle_track(TrackSelection::Disabled);
                         }
                         self.show_subtitle_search = false;
                         self.notice = Some("Local subtitle loaded".into());
@@ -3691,7 +3611,7 @@ impl LinuxPlayer {
                 self.frame_pump.observe(sent);
                 self.frame_pump.ensure_armed(window, counter);
             } else {
-                // No frame counter to follow (mpv or audio-only): keep the
+                // No frame counter to follow (audio-only): keep the
                 // transport clock and HUD moving every compositor tick.
                 self.frame_pump.detach();
                 window.request_animation_frame();
@@ -4078,12 +3998,7 @@ impl Render for LinuxPlayer {
         };
         let (ass_x, ass_y, ass_w, ass_h) = self.ass_frame_rect(window);
         let ass_time = self.playback.as_ref().map_or(0.0, Playback::position);
-        let native = self
-            .playback
-            .as_ref()
-            .is_some_and(|playback| !playback.is_mpv());
-        let native_frame = if self.settings.subtitles && native && self.native_subtitles.is_loaded()
-        {
+        let native_frame = if self.settings.subtitles && self.native_subtitles.is_loaded() {
             let target = RenderTarget {
                 width: f64::from(ass_w.max(1.0)),
                 height: f64::from(ass_h.max(1.0)),

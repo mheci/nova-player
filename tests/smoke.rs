@@ -17,7 +17,7 @@ use nova_player::engine::{
     TrackSelection,
 };
 use nova_player::playback::Playback;
-use nova_player::settings::{BackendKind, Settings};
+use nova_player::settings::Settings;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 const MISSING_FFMPEG_CHILD_ENV: &str = "NOVA_TEST_MISSING_FFMPEG_CHILD";
@@ -475,7 +475,6 @@ fn http_url_probe_playback_404_and_no_resume() {
     drop(engine);
 
     let settings = Settings {
-        backend: BackendKind::Native,
         hwdec: false,
         ..Settings::default()
     };
@@ -491,7 +490,6 @@ fn http_url_probe_playback_404_and_no_resume() {
             "remote resume position was applied: {}",
             engine.position()
         ),
-        Playback::Mpv(_) => panic!("native backend was not selected"),
     }
 
     let missing = format!("{}/missing.mp4?token=top-secret", server.base_url);
@@ -951,21 +949,16 @@ fn native_settings_and_resume_position_are_honored() {
     let tmp = TempDir::new("settings");
     let path = tmp.join("video.mp4");
     make_video(&path, 2.0);
-    let mut settings = Settings {
-        backend: BackendKind::Native,
-        mpv_path: tmp.join("does-not-exist.exe").display().to_string(),
+    let settings = Settings {
         hwdec: false,
         volume: 0.25,
         muted: true,
         speed: 2.0,
         ..Settings::default()
     };
-    settings.mpv.insert("loop-file".into(), "inf".into());
-
     let playback = Playback::open(&path, &settings, None, Some(0.4))
         .expect("open native playback with settings");
-    assert!(!playback.is_mpv());
-    assert!(playback.loop_file());
+    assert!(!playback.loop_file());
     assert!(
         (playback.position() - 0.4).abs() < 0.25,
         "resume position ignored: {}",
@@ -983,7 +976,6 @@ fn native_settings_and_resume_position_are_honored() {
             assert!(engine.muted);
             assert_eq!(engine.speed, 2.0);
         }
-        Playback::Mpv(_) => panic!("native backend was not selected"),
     }
 }
 
@@ -1064,7 +1056,6 @@ fn native_smoothing_lifts_frame_delivery_to_the_target_rate() {
     let path = temp.join("smooth.mp4");
     make_video(&path, 2.0);
     let settings = Settings {
-        backend: BackendKind::Native,
         smooth_motion: SmoothMotion::Fps60,
         ..Settings::default()
     };

@@ -22,7 +22,7 @@ use crate::probe::MediaInfo;
 use crate::screenshot_gallery::{DeletePlan, OpenPlan, RevealPlan, Screenshot, TrashMove};
 use crate::subtitle_style::{Preset as SubtitlePreset, Rgba, SubtitleStyle, MAX_FONT_SIZE};
 use crate::video_adjust::{
-    AdjustCommand, Aspect, CropPreset, MpvAdjustments, Rotation, ZOOM_MAX, ZOOM_MIN,
+    AdjustCommand, Aspect, CropPreset, Rotation, VideoAdjustments, ZOOM_MAX, ZOOM_MIN,
 };
 
 use crate::palette::*;
@@ -39,7 +39,7 @@ const GRID_COLUMNS: usize = 3;
 
 type Choice = (&'static str, fn(&mut MediaToolsState));
 
-/// mpv's `sub-delay` is unbounded; a bounded UI keeps the steppers predictable.
+/// native's `sub-delay` is unbounded; a bounded UI keeps the steppers predictable.
 pub const SUBTITLE_DELAY_MIN: f64 = -10.0;
 pub const SUBTITLE_DELAY_MAX: f64 = 10.0;
 pub const SUBTITLE_DELAY_STEP: f64 = 0.1;
@@ -111,7 +111,7 @@ pub enum MediaToolsEvent {
 pub struct MediaToolsState {
     tab: MediaToolsTab,
     info: MediaInfoPanel,
-    adjustments: Option<MpvAdjustments>,
+    adjustments: Option<VideoAdjustments>,
     style: SubtitleStyle,
     delay: f64,
     audio: AudioProcessing,
@@ -157,7 +157,7 @@ impl MediaToolsState {
         &self.info
     }
 
-    pub fn adjustments(&self) -> Option<&MpvAdjustments> {
+    pub fn adjustments(&self) -> Option<&VideoAdjustments> {
         self.adjustments.as_ref()
     }
 
@@ -215,7 +215,7 @@ impl MediaToolsState {
         self.info = MediaInfoPanel::build(info, source, details);
     }
 
-    pub fn set_adjustments(&mut self, adjustments: Option<MpvAdjustments>) {
+    pub fn set_adjustments(&mut self, adjustments: Option<VideoAdjustments>) {
         self.adjustments = adjustments;
         self.clamp_row();
     }
@@ -276,7 +276,7 @@ impl MediaToolsState {
         let Ok(next) = current.apply(command) else {
             return false;
         };
-        let options = next.to_mpv_options();
+        let options = next.to_options();
         self.adjustments = Some(next);
         self.events.push(MediaToolsEvent::ApplyAdjustments(options));
         true
@@ -287,7 +287,7 @@ impl MediaToolsState {
             return false;
         };
         self.events
-            .push(MediaToolsEvent::ApplyAdjustments(current.to_mpv_options()));
+            .push(MediaToolsEvent::ApplyAdjustments(current.to_options()));
         true
     }
 
@@ -689,7 +689,7 @@ impl MediaToolsView {
         self.state.set_media_info(info, source, details);
     }
 
-    pub fn set_adjustments(&mut self, adjustments: Option<MpvAdjustments>) {
+    pub fn set_adjustments(&mut self, adjustments: Option<VideoAdjustments>) {
         self.state.set_adjustments(adjustments);
     }
 
@@ -985,7 +985,7 @@ fn rotation_index(rotation: Rotation) -> usize {
     }
 }
 
-fn crop_index(adjustments: &MpvAdjustments) -> usize {
+fn crop_index(adjustments: &VideoAdjustments) -> usize {
     [
         CropPreset::None,
         CropPreset::Half,
@@ -1934,7 +1934,7 @@ mod tests {
             Some(Path::new("C:/media/sample.mkv")),
             &MediaDetails::default(),
         );
-        state.set_adjustments(Some(MpvAdjustments::new(1920, 1080)));
+        state.set_adjustments(Some(VideoAdjustments::new(1920, 1080)));
         state.set_audio(AudioProcessing::default());
         state.set_gallery_root("C:/shots");
         state.set_screenshots(vec![shot("a"), shot("b")]);

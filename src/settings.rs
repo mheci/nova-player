@@ -1,13 +1,4 @@
 //! Settings model.
-//!
-//! Two layers:
-//!  * Nova-native options (applied to the Rust engine directly), and
-//!  * a complete table of every documented mpv backend option (generated from mpv's
-//!    own manual, `mpv_options.rs`): all editable, searchable, persisted.
-//!
-//! The Rust engine applies the subset it implements (see `apply_to_engine`);
-//! every value is stored and round-tripped regardless. `mpv` keys unknown to the
-//! engine are kept verbatim.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -19,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::audio_device::{self, AudioDeviceInfo, OutputDescriptor};
+use crate::audio_device::{self, AudioDeviceInfo};
 use crate::audio_eq::AudioEq;
 use crate::audio_processing::AudioProcessing;
 use crate::command_palette::RECENT_LIMIT;
@@ -27,7 +18,6 @@ use crate::display::SmoothMotion;
 use crate::engine::Engine;
 use crate::keymap::{Action, Binding, Keymap};
 use crate::mouse_controls::MouseConfig;
-use crate::mpv_scripts::ScriptConfig;
 use crate::playback_limits::PlaybackLimits;
 use crate::proxy_config::ProxyConfig;
 use crate::subtitle_position::SubtitlePosition;
@@ -35,43 +25,9 @@ use crate::subtitle_style::SubtitleStyle;
 use crate::video_color::VideoColor;
 use crate::ytdlp::{Quality, YtdlpConfig};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum BackendKind {
-    /// Use mpv when installed, otherwise the native FFmpeg engine.
-    #[default]
-    Auto,
-    Native,
-    Mpv,
-}
-
 /// Schema version written by this build. Files without the field parse as 0
 /// and are upgraded by [`crate::settings_migration`] before the next save.
 pub const SCHEMA_VERSION: u32 = 1;
-
-/// mpv options seeded for new and existing settings files: the high-quality
-/// profile, sharpest practical scalers, motion interpolation, resampling and
-/// debanding. The native FFmpeg backend ignores them; explicit user values win.
-pub const QUALITY_MPV_DEFAULTS: &[(&str, &str)] = &[
-    ("profile", "high-quality"),
-    ("scale", "ewa_lanczossharp"),
-    ("cscale", "ewa_lanczossoft"),
-    ("dscale", "mitchell"),
-    ("tscale", "oversample"),
-    ("interpolation", "yes"),
-    ("video-sync", "display-resample"),
-    ("correct-downscaling", "yes"),
-    ("linear-downscaling", "yes"),
-    ("sigmoid-upscaling", "yes"),
-    ("deband", "yes"),
-    ("dither-depth", "auto"),
-];
-
-fn quality_mpv_options() -> BTreeMap<String, String> {
-    QUALITY_MPV_DEFAULTS
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect()
-}
 
 fn default_ui_text_scale() -> f32 {
     1.0
@@ -87,9 +43,6 @@ pub struct Settings {
     #[serde(flatten)]
     pub extras: BTreeMap<String, Value>,
     // ---- backend
-    pub backend: BackendKind,
-    /// Explicit mpv.exe path; empty = auto-detect.
-    pub mpv_path: String,
     /// Explicit yt-dlp.exe path; empty = auto-detect.
     pub ytdlp_path: String,
     /// Browser identifier for `--cookies-from-browser`; empty = off.
@@ -97,11 +50,11 @@ pub struct Settings {
     /// Preselected height for the next URL prompt; never skips the prompt.
     pub last_stream_height: Option<u32>,
     // ---- Nova-native
-    pub volume: f32, // 0..1 (mpv `volume` is 0..100; we store 0..1 here)
+    pub volume: f32, // 0..1
     pub muted: bool,
     pub speed: f32,
     pub hwdec: bool,
-    /// Native motion smoothing target; mpv uses its own `interpolation` option.
+    /// Native motion smoothing target.
     pub smooth_motion: SmoothMotion,
     pub loop_file: bool,
     pub always_on_top: bool,
@@ -117,7 +70,7 @@ pub struct Settings {
     /// Last local playlist/session, as file or URL strings.
     pub last_playlist: Vec<String>,
     pub last_playlist_index: usize,
-    // ---- UI-free media models; persisted here and mapped to mpv before launch
+    // ---- UI-free media models
     #[serde(default)]
     pub audio_eq: AudioEq,
     #[serde(default)]
@@ -147,13 +100,7 @@ pub struct Settings {
     pub library_enabled: bool,
     /// Configured library roots. Every folder in this list is enabled.
     pub library_folders: Vec<PathBuf>,
-    // ---- complete mpv option surface; key = mpv option name without `--`, value = raw string
-    pub mpv: BTreeMap<String, String>,
-    /// User-selected Lua scripts and script-opts. Loaded by the mpv backend only.
-    pub scripts: ScriptConfig,
-    /// Forward keys Nova did not consume to mpv scripts. Off by default: script
-    /// bindings can collide with Nova's own shortcuts.
-    pub forward_unmatched_keys: bool,
+
     /// Persisted update-notification state (ignored versions, snooze, backoff).
     pub update_notifications: crate::update_notification::PersistedUpdateState,
     /// User keybinding overrides: action name -> chord strings. Only actions
@@ -173,8 +120,6 @@ impl Default for Settings {
         Settings {
             schema_version: SCHEMA_VERSION,
             extras: BTreeMap::new(),
-            backend: BackendKind::Auto,
-            mpv_path: String::new(),
             ytdlp_path: String::new(),
             ytdlp_cookies_from_browser: String::new(),
             last_stream_height: None,
@@ -210,9 +155,6 @@ impl Default for Settings {
             screenshot_dir: None,
             library_enabled: true,
             library_folders: Vec::new(),
-            mpv: quality_mpv_options(),
-            scripts: ScriptConfig::default(),
-            forward_unmatched_keys: false,
             update_notifications: crate::update_notification::PersistedUpdateState::default(),
             keyboard_overrides: BTreeMap::new(),
             recent_commands: Vec::new(),
@@ -334,7 +276,7 @@ impl Settings {
     }
 
     /// Each media model owns its bounds. An invalid saved object is replaced
-    /// wholesale so no half-valid configuration reaches mpv or disk.
+    /// wholesale so no half-valid configuration reaches disk.
     fn sanitize_media_models(&mut self) {
         let result = self.audio_eq.validate();
         reset_if_invalid(&mut self.audio_eq, "audio_eq", result, AudioEq::default());
@@ -454,32 +396,31 @@ impl Settings {
 
     fn load_from(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<Self>(&text) {
-                Ok(mut settings) => {
-                    settings.sanitize();
-                    for (name, value) in QUALITY_MPV_DEFAULTS {
+            Ok(text) => {
+                let text = crate::settings_migration::migrate(&text)
+                    .map(|migrated| migrated.json)
+                    .unwrap_or(text);
+                match serde_json::from_str::<Self>(&text) {
+                    Ok(mut settings) => {
+                        settings.sanitize();
                         settings
-                            .mpv
-                            .entry((*name).to_owned())
-                            .or_insert_with(|| (*value).to_owned());
                     }
-                    settings
-                }
-                Err(e) => {
-                    match backup_corrupt(path) {
-                        Ok(backup) => crate::diag::error(format_args!(
-                            "invalid settings JSON at {} ({e}); preserved as {}",
-                            path.display(),
-                            backup.display()
-                        )),
-                        Err(be) => crate::diag::error(format_args!(
-                            "invalid settings JSON at {} ({e}); could not back it up: {be}",
-                            path.display()
-                        )),
+                    Err(e) => {
+                        match backup_corrupt(path) {
+                            Ok(backup) => crate::diag::error(format_args!(
+                                "invalid settings JSON at {} ({e}); preserved as {}",
+                                path.display(),
+                                backup.display()
+                            )),
+                            Err(be) => crate::diag::error(format_args!(
+                                "invalid settings JSON at {} ({e}); could not back it up: {be}",
+                                path.display()
+                            )),
+                        }
+                        Self::default()
                     }
-                    Self::default()
                 }
-            },
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
                 crate::diag::error(format_args!(
@@ -556,120 +497,24 @@ impl Settings {
         self.audio_device_id.is_some()
     }
 
-    /// Map an engine-facing output choice to mpv's `audio-device` option. mpv
-    /// exposes both the option (`--audio-device=<id>` at launch) and the
-    /// `audio-device` property, so no custom launch argument is needed. A
-    /// system-default choice emits nothing. The native engine ignores this:
-    /// rodio opens only the default sink, and playback there is unchanged.
-    pub fn mpv_audio_device_option(descriptor: &OutputDescriptor) -> Option<(String, String)> {
-        descriptor
-            .device_id
-            .as_ref()
-            .map(|id| ("audio-device".to_owned(), id.clone()))
-    }
-
-    /// Merge persisted media models into `mpv` before launching. A model at its
-    /// default is a no-op, so existing saved options are never overwritten by
-    /// untouched fields. Playback limits need the source, so that caller owns
-    /// `PlaybackLimits::mpv_options`.
-    pub fn apply_media_to_mpv(&mut self) {
-        if self.audio_eq != AudioEq::default() {
-            self.audio_eq.apply_to_mpv(&mut self.mpv);
-        }
-        if self.video_color != VideoColor::default() {
-            self.video_color.apply_to_mpv(&mut self.mpv);
-        }
-        if self.audio_processing != AudioProcessing::default() {
-            self.audio_processing.apply_to_mpv(&mut self.mpv);
-        }
-        if self.subtitle_style != SubtitleStyle::default() {
-            self.subtitle_style.apply_to_mpv(&mut self.mpv);
-        }
-        if self.subtitle_position != SubtitlePosition::default() {
-            self.subtitle_position
-                .apply_to_mpv(&mut self.mpv, &self.subtitle_style);
-        }
-        for (name, value) in self.proxy.launch().mpv {
-            self.mpv.insert(name, value);
-        }
-    }
-
-    /// Apply everything the Rust engine supports. `mpv.*` keys without an engine
-    /// mapping are retained in `self.mpv` untouched.
+    /// Apply everything the Rust engine supports.
     pub fn apply_to_engine(&self, e: &mut Engine) {
-        // Native mappings: hwdec (auto/no), loop-file/loop, aid, vid/audio,
-        // vf/af (FFmpeg filter syntax), and Nova's volume/mute/speed controls.
-        // Not applied: preferred languages, subtitle track/rendering, window/VO/GPU
-        // options, and every other mpv key. Those remain available to the mpv backend.
-        e.hwdec = match self.mpv_get("hwdec") {
-            Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "0"),
-            None => self.hwdec,
-        };
-        e.loop_file = self
-            .mpv_loop("loop-file")
-            .or_else(|| self.mpv_loop("loop"))
-            .unwrap_or(self.loop_file);
+        e.hwdec = self.hwdec;
+        e.loop_file = self.loop_file;
         e.smooth_motion = self.smooth_motion;
-        e.video_enabled = !self.video_disabled();
-        e.audio_enabled = !self.audio_disabled();
-        // audio track selection: `aid` = auto | no | <absolute FFmpeg stream index>
-        e.audio_track = match self.mpv_get("aid") {
-            Some(v) if v.eq_ignore_ascii_case("no") => Some(u32::MAX), // disabled handled by caller
-            Some(v) if v.eq_ignore_ascii_case("auto") => None,
-            Some(v) => v.parse::<u32>().ok(),
-            None => None,
-        };
-        // Preserve FFmpeg's escaping/grouping verbatim instead of splitting on commas.
-        e.video_filters = self
-            .mpv_get("vf")
-            .map(|v| vec![v.to_owned()])
-            .unwrap_or_default();
-        e.audio_filters = self
-            .mpv_get("af")
-            .map(|v| vec![v.to_owned()])
-            .unwrap_or_default();
-        // set_speed also respawns once so hwdec/track/filter changes reach FFmpeg.
+        e.video_enabled = true;
+        e.audio_enabled = true;
         e.set_speed(self.speed);
         e.set_volume(self.volume);
         e.set_muted(self.muted);
     }
 
-    fn mpv_get(&self, name: &str) -> Option<&str> {
-        self.mpv
-            .get(name)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }
-
-    fn mpv_bool(&self, name: &str) -> Option<bool> {
-        self.mpv_get(name)
-            .and_then(|v| match v.to_ascii_lowercase().as_str() {
-                "yes" | "true" | "1" | "on" => Some(true),
-                "no" | "false" | "0" | "off" => Some(false),
-                _ => None,
-            })
-    }
-
-    fn mpv_loop(&self, name: &str) -> Option<bool> {
-        self.mpv_get(name)
-            .and_then(|v| match v.to_ascii_lowercase().as_str() {
-                "inf" | "yes" | "true" | "on" => Some(true),
-                "no" | "false" | "off" => Some(false),
-                _ => v.parse::<i64>().ok().map(|count| count > 0),
-            })
-    }
-
     pub fn audio_disabled(&self) -> bool {
-        self.mpv_get("aid")
-            .is_some_and(|v| v.eq_ignore_ascii_case("no"))
-            || self.mpv_bool("audio") == Some(false)
+        false
     }
 
     pub fn video_disabled(&self) -> bool {
-        self.mpv_get("vid")
-            .is_some_and(|v| v.eq_ignore_ascii_case("no"))
-            || self.mpv_bool("video") == Some(false)
+        false
     }
 }
 
@@ -737,8 +582,8 @@ fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, QUALITY_MPV_DEFAULTS};
-    use crate::audio_device::{self, AudioDeviceInfo, AudioDeviceKind, OutputDescriptor};
+    use super::Settings;
+    use crate::audio_device::{AudioDeviceInfo, AudioDeviceKind};
     use crate::audio_eq::{AudioEq, EqPreset};
     use crate::audio_processing::{AudioProcessing, Preset as AudioPreset};
     use crate::command_palette::RECENT_LIMIT;
@@ -755,6 +600,17 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn device(id: &str, name: &str, is_default: bool, kind: AudioDeviceKind) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+            kind,
+            channels: None,
+            sample_rates: Vec::new(),
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -788,42 +644,6 @@ mod tests {
         changed.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).smooth_motion, SmoothMotion::Off);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn quality_defaults_seed_new_and_loaded_settings_without_overriding_choices() {
-        let defaults = Settings::default();
-        for (name, value) in QUALITY_MPV_DEFAULTS {
-            assert_eq!(defaults.mpv.get(*name).map(String::as_str), Some(*value));
-        }
-        let dir = temp_dir("quality-defaults");
-        let path = dir.join("settings.json");
-        fs::write(&path, r#"{"schema_version":1,"mpv":{"scale":"bilinear"}}"#).unwrap();
-        let loaded = Settings::load_from(&path);
-        assert_eq!(
-            loaded.mpv.get("scale").map(String::as_str),
-            Some("bilinear")
-        );
-        assert_eq!(
-            loaded.mpv.get("interpolation").map(String::as_str),
-            Some("yes")
-        );
-        assert_eq!(
-            loaded.mpv.get("profile").map(String::as_str),
-            Some("high-quality")
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn device(id: &str, name: &str, is_default: bool, kind: AudioDeviceKind) -> AudioDeviceInfo {
-        AudioDeviceInfo {
-            id: id.into(),
-            name: name.into(),
-            is_default,
-            kind,
-            channels: None,
-            sample_rates: Vec::new(),
-        }
     }
 
     #[test]
@@ -890,37 +710,6 @@ mod tests {
         assert!(settings.ytdlp_config().validate().is_err());
         settings.ytdlp_cookies_from_browser.clear();
         assert_eq!(settings.ytdlp_config().cookies_from_browser, None);
-    }
-
-    #[test]
-    fn mpv_boolean_parser_does_not_misread_auto_or_unknown_values() {
-        let mut settings = Settings::default();
-        settings.mpv.insert("audio".into(), "auto".into());
-        settings.mpv.insert("video".into(), "maybe".into());
-        assert_eq!(settings.mpv_bool("audio"), None);
-        assert_eq!(settings.mpv_bool("video"), None);
-        assert!(!settings.audio_disabled());
-        assert!(!settings.video_disabled());
-
-        settings.mpv.insert("audio".into(), " NO ".into());
-        settings.mpv.insert("video".into(), "off".into());
-        assert!(settings.audio_disabled());
-        assert!(settings.video_disabled());
-    }
-
-    #[test]
-    fn mpv_loop_accepts_infinite_and_positive_counts() {
-        let mut settings = Settings::default();
-        for value in ["inf", "yes", "3"] {
-            settings.mpv.insert("loop-file".into(), value.into());
-            assert_eq!(settings.mpv_loop("loop-file"), Some(true));
-        }
-        for value in ["no", "0", "-1"] {
-            settings.mpv.insert("loop-file".into(), value.into());
-            assert_eq!(settings.mpv_loop("loop-file"), Some(false));
-        }
-        settings.mpv.insert("loop-file".into(), "auto".into());
-        assert_eq!(settings.mpv_loop("loop-file"), None);
     }
 
     #[test]
@@ -999,56 +788,6 @@ mod tests {
         for secret in ["alice", "top-secret", "private.mp4", "token=secret"] {
             assert!(!json.contains(secret), "settings leaked {secret}");
         }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn lua_script_settings_round_trip_and_default_to_off() {
-        let defaults = Settings::default();
-        assert!(!defaults.forward_unmatched_keys);
-        assert!(defaults.scripts.files.is_empty());
-
-        let mut settings = Settings {
-            forward_unmatched_keys: true,
-            ..Settings::default()
-        };
-        settings
-            .scripts
-            .files
-            .push(PathBuf::from(r"C:\Scripts\a.lua"));
-        settings
-            .scripts
-            .disabled_scripts
-            .insert(PathBuf::from(r"C:\Scripts\b.lua"));
-        settings
-            .scripts
-            .script_options
-            .push(crate::mpv_scripts::ScriptOption {
-                key: "a-label".into(),
-                value: "x,y".into(),
-            });
-        let dir = temp_dir("lua");
-        let path = dir.join("settings.json");
-        settings.save_to(&path).unwrap();
-        let loaded = Settings::load_from(&path);
-        assert_eq!(
-            loaded.forward_unmatched_keys,
-            settings.forward_unmatched_keys
-        );
-        assert_eq!(loaded.scripts, settings.scripts);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn settings_without_script_fields_load_as_empty_and_off() {
-        let dir = temp_dir("legacy");
-        let path = dir.join("settings.json");
-        fs::write(&path, r#"{"volume":0.5}"#).unwrap();
-        let loaded = Settings::load_from(&path);
-        assert_eq!(loaded.volume, 0.5);
-        assert!(!loaded.forward_unmatched_keys);
-        assert!(loaded.scripts.files.is_empty());
-        assert!(loaded.scripts.script_options.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1394,38 +1133,6 @@ mod tests {
     }
 
     #[test]
-    fn mpv_audio_device_option_maps_descriptor_to_launch_arg() {
-        let descriptor = OutputDescriptor {
-            device_id: Some("usb-headset".into()),
-            name: "USB Headset".into(),
-            sample_rate: Some(48_000),
-            channels: Some(2),
-        };
-        let (name, value) = Settings::mpv_audio_device_option(&descriptor).unwrap();
-        assert_eq!(name, "audio-device");
-        assert_eq!(value, "usb-headset");
-        assert_eq!(format!("--{name}={value}"), "--audio-device=usb-headset");
-
-        let devices = vec![device(
-            "speakers",
-            "Speakers",
-            true,
-            AudioDeviceKind::Speakers,
-        )];
-        let chosen = audio_device::output_descriptor(&devices, Some("speakers"));
-        assert_eq!(
-            Settings::mpv_audio_device_option(&chosen),
-            Some(("audio-device".into(), "speakers".into()))
-        );
-
-        let system_default = OutputDescriptor {
-            device_id: None,
-            ..descriptor
-        };
-        assert_eq!(Settings::mpv_audio_device_option(&system_default), None);
-    }
-
-    #[test]
     fn media_models_default_when_absent_from_old_json() {
         let old: Settings = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
         assert_eq!(old.volume, 0.5);
@@ -1532,41 +1239,6 @@ mod tests {
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).audio_eq, AudioEq::default());
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn media_models_apply_to_mpv_only_when_non_default() {
-        let mut settings = Settings::default();
-        settings.mpv.insert("volume".into(), "50".into());
-        settings.mpv.insert("af".into(), "stale".into());
-        let before = settings.mpv.clone();
-        settings.apply_media_to_mpv();
-        assert_eq!(settings.mpv, before, "defaults leave saved options alone");
-
-        settings.audio_eq = AudioEq::preset(EqPreset::Rock);
-        settings.video_color = VideoColor::preset(ColorPreset::Cinema);
-        settings.audio_processing = AudioProcessing::preset(AudioPreset::Night);
-        settings.subtitle_style.font_family = "Consolas".into();
-        settings.subtitle_style.bold = true;
-        settings.subtitle_position =
-            SubtitlePosition::default().apply(PositionIntent::SetPosition(50.0));
-        settings.proxy = ProxyConfig {
-            mode: ProxyMode::Manual,
-            http: Some("http://proxy.example:8080".into()),
-            ..ProxyConfig::default()
-        };
-        settings.apply_media_to_mpv();
-        assert!(
-            settings.mpv["af"].starts_with("equalizer=f=31:"),
-            "{:?}",
-            settings.mpv["af"]
-        );
-        assert_eq!(settings.mpv["brightness"], "-2.0");
-        assert_eq!(settings.mpv["replaygain"], "track");
-        assert_eq!(settings.mpv["sub-font"], "Consolas");
-        assert_eq!(settings.mpv["sub-pos"], "50");
-        assert_eq!(settings.mpv["http-proxy"], "http://proxy.example:8080");
-        assert_eq!(settings.mpv["volume"], "50", "unrelated options survive");
     }
 
     #[test]

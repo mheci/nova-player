@@ -16,8 +16,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use crate::settings::BackendKind;
-
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -94,16 +92,6 @@ impl Quality {
             None => "best[acodec!=none][vcodec!=none]/best".to_owned(),
         }
     }
-
-    /// Compatibility selector for callers without metadata. mpv may merge the
-    /// separate streams; the URL prompt still supplies exact format IDs.
-    pub fn mpv_selector(self) -> String {
-        match self.height() {
-            Some(height) => format!("bv*[height<={height}]+ba/b[height<={height}]"),
-            None if self.is_audio_only() => "ba".to_owned(),
-            None => "bv*+ba/b".to_owned(),
-        }
-    }
 }
 
 /// One actual choice exposed by the metadata for one backend.
@@ -118,54 +106,41 @@ pub struct QualityChoice {
     pub http_headers: Option<Vec<(String, String)>>,
     /// Single format ID for native playback (progressive A/V or audio-only).
     pub native_format_id: Option<String>,
-    /// Exact mpv video format, when this choice includes video.
-    pub mpv_video_format_id: Option<String>,
-    /// Exact mpv audio format when it must be merged with the video format.
-    pub mpv_audio_format_id: Option<String>,
+    /// Exact native video format, when this choice includes video.
+    pub video_format_id: Option<String>,
+    /// Exact native audio format when it must be merged with the video format.
+    pub audio_format_id: Option<String>,
 }
 
 impl QualityChoice {
     pub fn is_audio_only(&self) -> bool {
         self.quality.is_audio_only()
-            || (self.mpv_video_format_id.is_none() && self.mpv_audio_format_id.is_some())
+            || (self.video_format_id.is_none() && self.audio_format_id.is_some())
     }
 
     pub fn native_selector(&self) -> Result<String, String> {
-        self.native_format_id
-            .as_deref()
-            .ok_or_else(|| {
-                "this quality has no single native/FFmpeg format; choose the mpv backend".to_owned()
-            })
-            .and_then(|id| {
-                valid_format_id(id)
-                    .then(|| id.to_owned())
-                    .ok_or_else(|| "invalid native yt-dlp format ID".to_owned())
-            })
-    }
-
-    pub fn mpv_selector(&self) -> Result<String, String> {
         let video = self
-            .mpv_video_format_id
+            .video_format_id
             .as_deref()
             .map(|id| {
                 valid_format_id(id)
                     .then(|| id.to_owned())
-                    .ok_or_else(|| "invalid mpv video format ID".to_owned())
+                    .ok_or_else(|| "invalid native video format ID".to_owned())
             })
             .transpose()?;
         let audio = self
-            .mpv_audio_format_id
+            .audio_format_id
             .as_deref()
             .map(|id| {
                 valid_format_id(id)
                     .then(|| id.to_owned())
-                    .ok_or_else(|| "invalid mpv audio format ID".to_owned())
+                    .ok_or_else(|| "invalid native audio format ID".to_owned())
             })
             .transpose()?;
         match (video, audio) {
             (Some(video), Some(audio)) if video != audio => Ok(format!("{video}+{audio}")),
             (Some(format), _) | (None, Some(format)) => Ok(format),
-            (None, None) => Err("this quality has no usable mpv format".to_owned()),
+            (None, None) => Err("this quality has no usable native format".to_owned()),
         }
     }
 }
@@ -180,8 +155,8 @@ impl fmt::Debug for QualityChoice {
             .field("duration", &self.duration)
             .field("http_headers", &self.http_headers.as_ref().map(Vec::len))
             .field("native_format_id", &self.native_format_id)
-            .field("mpv_video_format_id", &self.mpv_video_format_id)
-            .field("mpv_audio_format_id", &self.mpv_audio_format_id)
+            .field("video_format_id", &self.video_format_id)
+            .field("audio_format_id", &self.audio_format_id)
             .finish()
     }
 }
@@ -645,39 +620,22 @@ fn is_ytdlp_executable(path: &Path) -> bool {
 }
 
 /// Build the modal choices from actual usable formats. `Auto` must be resolved
-/// to Native or Mpv by the caller first.
-pub fn available_qualities(
-    info: &YtInfo,
-    backend: BackendKind,
-) -> Result<Vec<QualityChoice>, String> {
-    let backend = match backend {
-        BackendKind::Native => BackendKind::Native,
-        BackendKind::Mpv => BackendKind::Mpv,
-        BackendKind::Auto => {
-            return Err("resolve the Auto backend before listing YouTube qualities".into())
-        }
-    };
+/// resolved for the native engine by the caller first.
+pub fn available_qualities(info: &YtInfo) -> Result<Vec<QualityChoice>, String> {
     let usable: Vec<&YtFormat> = info
         .formats
         .iter()
-        .filter(|format| match backend {
-            BackendKind::Native => native_single_usable(format),
-            BackendKind::Mpv => format.has_video || format.has_audio,
-            BackendKind::Auto => false,
-        })
+        .filter(|format| native_single_usable(format))
         .collect();
     if usable.is_empty() {
-        return Err(match backend {
-            BackendKind::Native => {
-                "yt-dlp metadata exposed no usable single-URL audio/video formats for native playback; refresh/retry or use mpv"
-                    .to_owned()
-            }
-            _ => "yt-dlp metadata exposed no usable formats for mpv; refresh/retry".to_owned(),
-        });
+        return Err(
+            "yt-dlp metadata exposed no usable single-URL audio/video formats for native playback; refresh/retry"
+                .to_owned(),
+        );
     }
 
     let mut choices = Vec::new();
-    if backend == BackendKind::Mpv {
+    if false {
         if let Some(video) = best_video(usable.iter().copied()) {
             let audio = if video.has_audio {
                 None
@@ -695,8 +653,8 @@ pub fn available_qualities(
                     .then(|| video.http_headers.clone())
                     .flatten(),
                 native_format_id: native_single_usable(video).then(|| video.format_id.clone()),
-                mpv_video_format_id: Some(video.format_id.clone()),
-                mpv_audio_format_id: audio,
+                video_format_id: Some(video.format_id.clone()),
+                audio_format_id: audio,
             });
         } else if let Some(audio) = best_audio(usable.iter().copied()) {
             choices.push(audio_choice(audio, info, Quality::Best, "Best available"));
@@ -710,8 +668,8 @@ pub fn available_qualities(
             duration: info.duration_secs,
             http_headers: format.http_headers.clone(),
             native_format_id: Some(format.format_id.clone()),
-            mpv_video_format_id: Some(format.format_id.clone()),
-            mpv_audio_format_id: None,
+            video_format_id: Some(format.format_id.clone()),
+            audio_format_id: None,
         });
     } else if let Some(audio) = best_audio(usable.iter().copied()) {
         choices.push(audio_choice(audio, info, Quality::Best, "Best available"));
@@ -734,7 +692,7 @@ pub fn available_qualities(
         let Some(format) = selected else { continue };
         let quality = Quality::for_height(height);
         let label = resolution_label(format, height);
-        if backend == BackendKind::Mpv {
+        if false {
             let audio = if format.has_audio {
                 None
             } else {
@@ -751,8 +709,8 @@ pub fn available_qualities(
                     .then(|| format.http_headers.clone())
                     .flatten(),
                 native_format_id: native_single_usable(format).then(|| format.format_id.clone()),
-                mpv_video_format_id: Some(format.format_id.clone()),
-                mpv_audio_format_id: audio,
+                video_format_id: Some(format.format_id.clone()),
+                audio_format_id: audio,
             });
         } else {
             choices.push(QualityChoice {
@@ -763,8 +721,8 @@ pub fn available_qualities(
                 duration: info.duration_secs,
                 http_headers: format.http_headers.clone(),
                 native_format_id: Some(format.format_id.clone()),
-                mpv_video_format_id: Some(format.format_id.clone()),
-                mpv_audio_format_id: None,
+                video_format_id: Some(format.format_id.clone()),
+                audio_format_id: None,
             });
         }
     }
@@ -783,8 +741,8 @@ fn audio_choice(format: &YtFormat, info: &YtInfo, quality: Quality, label: &str)
         duration: info.duration_secs,
         http_headers: format.http_headers.clone(),
         native_format_id: native_single_usable(format).then(|| format.format_id.clone()),
-        mpv_video_format_id: None,
-        mpv_audio_format_id: Some(format.format_id.clone()),
+        video_format_id: None,
+        audio_format_id: Some(format.format_id.clone()),
     }
 }
 
@@ -855,21 +813,17 @@ fn number_cmp(a: Option<f64>, b: Option<f64>) -> Ordering {
 pub fn prepare_url_prompt(
     url: &str,
     config: &YtdlpConfig,
-    backend: BackendKind,
     cancel: &CancelToken,
 ) -> Result<QualityPrompt, String> {
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
-    }
-    if backend == BackendKind::Auto {
-        return Err("resolve the Auto backend before preparing a YouTube quality prompt".into());
     }
     let url = normalize_url(url)?;
     let info = fetch_metadata_cancellable(&url, config, cancel)?;
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    let choices = available_qualities(&info, backend)?;
+    let choices = available_qualities(&info)?;
     Ok(QualityPrompt {
         url,
         title: (!info.title.is_empty()).then_some(info.title),
@@ -939,12 +893,12 @@ pub fn resolve_stream_cancellable(
     parse_resolved_stream(&String::from_utf8_lossy(&output.stdout.data), choice)
 }
 
-/// Path-free mpv playback arguments for a validated prompt choice. Append these
-/// after user mpv options and before the `--` URL separator; the caller adds
+/// Path-free native playback arguments for a validated prompt choice. Append these
+/// after the resolved format and before the `--` URL separator; the caller adds
 /// `--ytdl=yes`, executable/script options, and the URL separately.
-pub fn mpv_playback_args(choice: &QualityChoice) -> Vec<String> {
+pub fn native_playback_args(choice: &QualityChoice) -> Vec<String> {
     let mut args = Vec::new();
-    if let Ok(selector) = choice.mpv_selector() {
+    if let Ok(selector) = choice.native_selector() {
         args.push(format!("--ytdl-format={selector}"));
     }
     if choice.is_audio_only() {
@@ -953,21 +907,21 @@ pub fn mpv_playback_args(choice: &QualityChoice) -> Vec<String> {
     args
 }
 
-/// Exact mpv arguments for the selected prompt choice. Append these after user
-/// mpv options and before the `--` URL separator.
-pub fn mpv_args(config: &YtdlpConfig, choice: &QualityChoice) -> Result<Vec<String>, String> {
-    choice.mpv_selector()?;
+/// Exact native arguments for the selected prompt choice. Append these after user
+/// the resolved format and before the `--` URL separator.
+pub fn args(config: &YtdlpConfig, choice: &QualityChoice) -> Result<Vec<String>, String> {
+    choice.native_selector()?;
     let executable = config.resolve_executable()?;
     let path = executable.to_string_lossy();
-    // shortcut: mpv list options cannot safely quote every delimiter here; reject instead of guessing.
+    // shortcut: native list options cannot safely quote every delimiter here; reject instead of guessing.
     if path.contains([',', ';', '[', ']', '|']) {
         return Err(
-            "yt-dlp path contains mpv list delimiters; move it to a folder without commas, semicolons, brackets, or pipes"
+            "yt-dlp path contains list delimiters; move it to a folder without commas, semicolons, brackets, or pipes"
                 .into(),
         );
     }
     let mut args = vec!["--ytdl=yes".to_owned()];
-    args.extend(mpv_playback_args(choice));
+    args.extend(native_playback_args(choice));
     args.push(format!("--script-opts=ytdl_hook-ytdl_path={path}"));
     if let Some(browser) = config
         .cookies_from_browser
@@ -982,7 +936,7 @@ pub fn mpv_args(config: &YtdlpConfig, choice: &QualityChoice) -> Result<Vec<Stri
     for arg in &config.extra_args {
         if arg.contains([',', ';', '[', ']', '|']) {
             return Err(
-                "yt-dlp extra argument contains mpv list delimiters; remove commas, semicolons, brackets, or pipes, or use the native backend"
+                "yt-dlp extra argument contains list delimiters; remove commas, semicolons, brackets, or pipes"
                     .into(),
             );
         }
@@ -1366,11 +1320,13 @@ pub fn parse_resolved_stream(
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let Some(first) = urls.next() else {
-        return Err("yt-dlp returned no stream URL; refresh the quality choices or use mpv".into());
+        return Err(
+            "yt-dlp returned no stream URL; refresh the quality choices or use native".into(),
+        );
     };
     if urls.next().is_some() {
         return Err(
-            "yt-dlp returned multiple URLs: single-format unavailable for native playback; refresh the quality choices or use mpv (URLs are never concatenated)"
+            "yt-dlp returned multiple URLs: single-format unavailable for native playback; refresh the quality choices or use native (URLs are never concatenated)"
                 .into(),
         );
     }

@@ -1,8 +1,8 @@
 //! UI-free video adjustment model: rotation, flip, crop, aspect, zoom/pan,
 //! deinterlace and hardware decoding.
 //!
-//! `MpvAdjustments::to_mpv_options` produces a stable, duplicate-free list of
-//! mpv property/value pairs. The caller decides how to deliver them (IPC
+//! `VideoAdjustments::to_options` produces a stable, duplicate-free list of
+//! native property/value pairs. The caller decides how to deliver them (IPC
 //! `set_property` or launch options); this module never spawns a process or
 //! touches GPUI or the settings schema.
 //!
@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-/// mpv's `video-zoom` range is -5..5.
+/// native's `video-zoom` range is -5..5.
 pub const ZOOM_MIN: f32 = -5.0;
 pub const ZOOM_MAX: f32 = 5.0;
 /// `video-pan-x`/`video-pan-y` are fractions of the video rectangle.
@@ -176,8 +176,8 @@ impl Aspect {
         Ok(Self::Custom(w, h))
     }
 
-    /// The value mpv expects for `video-aspect-override`.
-    pub fn as_mpv(self) -> String {
+    /// The value native expects for `video-aspect-override`.
+    pub fn as_str(self) -> String {
         match self {
             Self::Auto => "no".into(),
             Self::Wide => "16:9".into(),
@@ -209,7 +209,7 @@ impl std::str::FromStr for Aspect {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct MpvAdjustments {
+pub struct VideoAdjustments {
     /// Source dimensions; required for crop presets and crop bounds.
     pub width: u32,
     pub height: u32,
@@ -225,7 +225,7 @@ pub struct MpvAdjustments {
     pub hwdec: bool,
 }
 
-impl MpvAdjustments {
+impl VideoAdjustments {
     pub fn new(width: u32, height: u32) -> Self {
         assert!(width >= 2 && height >= 2, "video dimensions must be >= 2");
         Self {
@@ -246,7 +246,7 @@ impl MpvAdjustments {
 
     /// Stable ordering, one entry per option. `vf` is omitted when there is
     /// no crop/flip so a caller can merge these into user options safely.
-    pub fn to_mpv_options(&self) -> Vec<(String, String)> {
+    pub fn to_options(&self) -> Vec<(String, String)> {
         let mut out = vec![
             ("video-rotate".into(), self.rotation.degrees().to_string()),
             (
@@ -261,7 +261,7 @@ impl MpvAdjustments {
                 "video-pan-y".into(),
                 fmt_float(normalize(self.pan_y, PAN_MIN, PAN_MAX)),
             ),
-            ("video-aspect-override".into(), self.aspect.clone().as_mpv()),
+            ("video-aspect-override".into(), self.aspect.clone().as_str()),
             ("deinterlace".into(), yes_no(self.deinterlace)),
             (
                 "hwdec".into(),
@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn defaults_are_neutral_and_vf_is_absent() {
-        let a = MpvAdjustments::new(1920, 1080);
+        let a = VideoAdjustments::new(1920, 1080);
         assert_eq!(
             opts(&a),
             vec![
@@ -426,7 +426,7 @@ mod tests {
             (Rotation::Deg180, "180"),
             (Rotation::Deg270, "270"),
         ] {
-            let a = MpvAdjustments::new(1920, 1080)
+            let a = VideoAdjustments::new(1920, 1080)
                 .apply(AdjustCommand::SetRotation(rotation))
                 .unwrap();
             assert_eq!(option(&a, "video-rotate"), degrees);
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn rotation_cycles_both_directions() {
-        let mut a = MpvAdjustments::new(1920, 1080);
+        let mut a = VideoAdjustments::new(1920, 1080);
         for degrees in ["90", "180", "270", "0"] {
             a = a.apply(AdjustCommand::RotateCW).unwrap();
             assert_eq!(option(&a, "video-rotate"), degrees);
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn flips_map_to_vf_chain() {
-        let base = MpvAdjustments::new(1920, 1080);
+        let base = VideoAdjustments::new(1920, 1080);
         let h = base.apply(AdjustCommand::SetFlipH(true)).unwrap();
         assert_eq!(option(&h, "vf"), "hflip");
         let v = base.apply(AdjustCommand::SetFlipV(true)).unwrap();
@@ -467,7 +467,7 @@ mod tests {
             CropPreset::Center4x3,
             CropPreset::Center21x9,
         ] {
-            let a = MpvAdjustments::new(1920, 1080)
+            let a = VideoAdjustments::new(1920, 1080)
                 .apply(AdjustCommand::SetCropPreset(preset))
                 .unwrap();
             let c = a.crop.unwrap();
@@ -479,7 +479,7 @@ mod tests {
                 format!("crop={}:{}:{}:{}", c.w, c.h, c.x, c.y)
             );
         }
-        let none = MpvAdjustments::new(1920, 1080)
+        let none = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetCropPreset(CropPreset::None))
             .unwrap();
         assert_eq!(none.crop, None);
@@ -494,7 +494,7 @@ mod tests {
             w: 1280,
             h: 720,
         };
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetCrop(crop))
             .unwrap();
         assert_eq!(option(&a, "vf"), "crop=1280:720:100:50");
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn invalid_crops_are_rejected() {
-        let base = MpvAdjustments::new(1920, 1080);
+        let base = VideoAdjustments::new(1920, 1080);
         let invalid = [
             Crop {
                 x: 1,
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn aspect_maps_and_parses() {
-        for (text, mpv) in [
+        for (text, native) in [
             ("auto", "no"),
             ("no", "no"),
             ("16:9", "16:9"),
@@ -581,13 +581,13 @@ mod tests {
             ("256:135", "256:135"),
         ] {
             let aspect: Aspect = text.parse().unwrap();
-            let a = MpvAdjustments::new(1920, 1080)
+            let a = VideoAdjustments::new(1920, 1080)
                 .apply(AdjustCommand::SetAspect(aspect.clone()))
                 .unwrap();
-            assert_eq!(option(&a, "video-aspect-override"), mpv);
+            assert_eq!(option(&a, "video-aspect-override"), native);
             assert_eq!(aspect.to_string(), if text == "no" { "auto" } else { text });
         }
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetAspectText(" 2:1 ".into()))
             .unwrap();
         assert_eq!(option(&a, "video-aspect-override"), "2:1");
@@ -599,7 +599,7 @@ mod tests {
         for text in ["x:y", "16", "16:0", "0:9", "16:9:1", "1.78", "-1:2"] {
             assert!(Aspect::parse(text).is_err(), "{text:?}");
             assert!(
-                MpvAdjustments::new(1920, 1080)
+                VideoAdjustments::new(1920, 1080)
                     .apply(AdjustCommand::SetAspectText(text.into()))
                     .is_err(),
                 "{text:?}"
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn zoom_and_pan_map_and_clamp() {
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetZoom(1.25))
             .unwrap()
             .apply(AdjustCommand::ZoomBy(0.5))
@@ -622,14 +622,14 @@ mod tests {
         assert_eq!(option(&a, "video-pan-x"), "-0.750");
         assert_eq!(option(&a, "video-pan-y"), "1.000");
 
-        let clamped = MpvAdjustments::new(1920, 1080)
+        let clamped = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetZoom(100.0))
             .unwrap()
             .apply(AdjustCommand::SetZoom(-100.0))
             .unwrap();
         assert_eq!(clamped.zoom, ZOOM_MIN);
         assert_eq!(option(&clamped, "video-zoom"), "-5.000");
-        let base = MpvAdjustments::new(1920, 1080);
+        let base = VideoAdjustments::new(1920, 1080);
         assert!(base.apply(AdjustCommand::SetZoom(f32::NAN)).is_err());
         assert!(base.apply(AdjustCommand::ZoomBy(f32::INFINITY)).is_err());
         assert!(base.apply(AdjustCommand::SetPan(0.0, f32::NAN)).is_err());
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn deinterlace_and_hwdec_map_and_toggle() {
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::ToggleDeinterlace)
             .unwrap()
             .apply(AdjustCommand::ToggleHwdec)
@@ -662,7 +662,7 @@ mod tests {
 
     #[test]
     fn reset_restores_defaults_but_keeps_video_size() {
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetRotation(Rotation::Deg270))
             .unwrap()
             .apply(AdjustCommand::SetCropPreset(CropPreset::Half))
@@ -674,13 +674,13 @@ mod tests {
             .apply(AdjustCommand::SetAspectText("21:9".into()))
             .unwrap();
         let reset = a.apply(AdjustCommand::Reset).unwrap();
-        assert_eq!(reset, MpvAdjustments::new(1920, 1080));
+        assert_eq!(reset, VideoAdjustments::new(1920, 1080));
         assert_eq!(a.rotation, Rotation::Deg270, "apply must be pure");
     }
 
     #[test]
     fn video_size_change_drops_crop_that_no_longer_fits() {
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetCropPreset(CropPreset::Half))
             .unwrap();
         let smaller = a
@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn every_option_appears_once() {
-        let a = MpvAdjustments::new(1920, 1080)
+        let a = VideoAdjustments::new(1920, 1080)
             .apply(AdjustCommand::SetRotation(Rotation::Deg90))
             .unwrap()
             .apply(AdjustCommand::SetFlipV(true))
@@ -721,11 +721,11 @@ mod tests {
             .any(|(k, v)| k == "vf" && v.contains("crop=") && v.contains("vflip")));
     }
 
-    fn opts(a: &MpvAdjustments) -> Vec<(String, String)> {
-        a.to_mpv_options()
+    fn opts(a: &VideoAdjustments) -> Vec<(String, String)> {
+        a.to_options()
     }
 
-    fn option(a: &MpvAdjustments, key: &str) -> String {
+    fn option(a: &VideoAdjustments, key: &str) -> String {
         option_from(&opts(a), key)
     }
 

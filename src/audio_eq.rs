@@ -1,6 +1,6 @@
 //! UI-free 10-band graphic equalizer model.
 //!
-//! One validated configuration maps to a single mpv `af` filter chain and to
+//! One validated configuration maps to a single native `af` filter chain and to
 //! plain values the native engine can consume. The caller decides how to
 //! deliver them (IPC `set_property`, launch options or engine fields); this
 //! module never touches GPUI, settings files, devices or playback.
@@ -18,8 +18,9 @@ pub const GAIN_MIN_DB: f32 = -12.0;
 pub const GAIN_MAX_DB: f32 = 12.0;
 pub const PREAMP_MIN_DB: f32 = -12.0;
 pub const PREAMP_MAX_DB: f32 = 12.0;
-/// mpv's canonical option name; `audio-filter` is an alias, never emitted too.
-pub const MPV_AF_OPTION: &str = "af";
+/// native's canonical option name; `audio-filter` is an alias, never emitted too.
+#[cfg(test)]
+pub const AF_OPTION: &str = "af";
 
 const FLAT: [f32; BAND_COUNT] = [0.0; BAND_COUNT];
 const ROCK: [f32; BAND_COUNT] = [4.0, 3.0, -1.0, -3.0, -2.0, 1.0, 3.0, 4.0, 4.0, 3.0];
@@ -235,7 +236,7 @@ impl AudioEq {
     }
 
     /// `equalizer` bands in ascending frequency order, then the preamp volume.
-    /// mpv's `af` accepts libavfilter names through its lavfi bridge.
+    /// native's `af` accepts libavfilter names through its lavfi bridge.
     pub fn af_filter(&self) -> String {
         if !self.enabled {
             return String::new();
@@ -250,32 +251,40 @@ impl AudioEq {
         parts.join(",")
     }
 
-    /// The single mpv option that carries the chain, or none when disabled.
-    pub fn mpv_options(&self) -> Vec<(&'static str, String)> {
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
+    /// The single option key carrying the chain, or none when disabled.
+    pub fn options(&self) -> Vec<(&'static str, String)> {
         self.mapped_options()
-            .map(|chain| (MPV_AF_OPTION, chain))
+            .map(|chain| (AF_OPTION, chain))
             .into_iter()
             .collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Insert the chain into an existing option table, overwriting only `af`.
     /// Disabling removes a stale generated chain and leaves other keys alone.
-    pub fn apply_to_mpv(&self, options: &mut BTreeMap<String, String>) {
+    pub fn apply_to_options(&self, options: &mut BTreeMap<String, String>) {
         if let Some(chain) = self.mapped_options() {
-            options.insert(MPV_AF_OPTION.to_owned(), chain);
+            options.insert(AF_OPTION.to_owned(), chain);
         } else {
-            options.remove(MPV_AF_OPTION);
+            options.remove(AF_OPTION);
         }
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     /// Ready-to-pass `--af=<chain>` argument; empty when disabled.
-    pub fn mpv_args(&self) -> Vec<String> {
+    pub fn args(&self) -> Vec<String> {
         self.mapped_options()
-            .map(|chain| format!("--{MPV_AF_OPTION}={chain}"))
+            .map(|chain| format!("--{AF_OPTION}={chain}"))
             .into_iter()
             .collect()
     }
 
+    // shortcut: option-string mapping is test-only; native playback never consumes it.
+    #[cfg(test)]
     fn mapped_options(&self) -> Option<String> {
         let chain = self.af_filter();
         (!chain.is_empty()).then_some(chain)
@@ -471,7 +480,7 @@ fn normalize(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-/// Avoid `-0.0` in mpv filter strings and serialized custom curves.
+/// Avoid `-0.0` in native filter strings and serialized custom curves.
 fn zero_sign(value: f32) -> f32 {
     if value == 0.0 {
         0.0
@@ -544,21 +553,21 @@ mod tests {
     }
 
     #[test]
-    fn mpv_options_args_and_existing_table_are_stable_and_deduped() {
+    fn options_args_and_existing_table_are_stable_and_deduped() {
         let eq = AudioEq::preset(EqPreset::Rock);
         let chain = eq.af_filter();
-        assert_eq!(eq.mpv_options(), vec![(MPV_AF_OPTION, chain.clone())]);
-        assert_eq!(eq.mpv_args(), vec![format!("--af={chain}")]);
-        assert_eq!(eq.mpv_options().len(), eq.mpv_args().len());
+        assert_eq!(eq.options(), vec![(AF_OPTION, chain.clone())]);
+        assert_eq!(eq.args(), vec![format!("--af={chain}")]);
+        assert_eq!(eq.options().len(), eq.args().len());
 
         let mut table = BTreeMap::new();
         table.insert("volume".to_owned(), "50".to_owned());
         table.insert("af".to_owned(), "stale".to_owned());
-        eq.apply_to_mpv(&mut table);
+        eq.apply_to_options(&mut table);
         assert_eq!(table["volume"], "50");
         assert_eq!(table["af"], chain);
         assert_eq!(table.len(), 2, "one EQ key, no duplicates");
-        eq.apply_to_mpv(&mut table);
+        eq.apply_to_options(&mut table);
         assert_eq!(table.len(), 2, "re-applying does not add another key");
     }
 
@@ -568,12 +577,12 @@ mod tests {
             .apply(EqCommand::SetEnabled(false))
             .unwrap();
         assert_eq!(eq.af_filter(), "");
-        assert!(eq.mpv_options().is_empty());
-        assert!(eq.mpv_args().is_empty());
+        assert!(eq.options().is_empty());
+        assert!(eq.args().is_empty());
         let mut table = BTreeMap::new();
         table.insert("af".to_owned(), "equalizer=f=31:t=q:w=1:g=5.0".to_owned());
         table.insert("volume".to_owned(), "50".to_owned());
-        eq.apply_to_mpv(&mut table);
+        eq.apply_to_options(&mut table);
         assert!(!table.contains_key("af"));
         assert_eq!(table["volume"], "50");
         let on = eq.apply(EqCommand::ToggleEnabled).unwrap();

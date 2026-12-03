@@ -236,7 +236,7 @@ pub fn export_bundle(input: &SnapshotInput) -> Result<SnapshotBundle, String> {
         extras: input.extras.clone(),
     };
     // One redaction pass over the whole document also covers `extras` and the
-    // free-form mpv/script option maps that settings carry.
+    // free-form native/script option maps that settings carry.
     let value = redacted_value(to_value(&bundle)?);
     serde_json::from_value(value).map_err(|error| format!("redacted snapshot bundle: {error}"))
 }
@@ -623,7 +623,7 @@ fn is_secret_key(key: &str) -> bool {
         .chars()
         .filter(|ch| !matches!(ch, '-' | '_' | ' '))
         .collect();
-    // Bare `key` is a mpv script-option name; the other two are credential
+    // Bare `key` is a native script-option name; the other two are credential
     // references, not secrets themselves.
     if matches!(
         normalized.as_str(),

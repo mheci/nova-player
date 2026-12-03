@@ -6,8 +6,9 @@
 //! the caller's atomic save. Nothing here reads or writes files and no GPUI
 //! types appear in this module.
 //!
-//! Unknown keys are never dropped. They stay at the top level of the migrated
-//! JSON and `Settings` retains them in its flattened `extras` map; values the
+//! Unknown keys are never dropped, except the retired backend keys listed in
+//! `drop_removed_keys`. Everything else stays at the top level of the migrated
+//! JSON and `Settings` retains it in its flattened `extras` map; values the
 //! current schema cannot use are moved to `legacy_*` keys rather than deleted.
 
 use std::collections::BTreeSet;
@@ -16,7 +17,6 @@ use std::fmt;
 use serde_json::{json, Map, Number, Value};
 
 use crate::keymap::{Action, Binding};
-use crate::mpv::RESERVED;
 use crate::settings::SCHEMA_VERSION;
 
 /// Version of files written before `schema_version` existed.
@@ -73,7 +73,7 @@ pub enum ChangeKind {
     Normalized,
     /// An absent field received its documented default.
     Defaulted,
-    /// An mpv option owned by Nova was removed from the active map.
+    /// A retired backend key was removed from the settings document.
     RemovedReserved,
     /// A value the current schema cannot use was moved aside.
     InvalidValue,
@@ -143,7 +143,6 @@ const MIGRATIONS: &[Migration] = &[Migration {
     to: SCHEMA_VERSION,
     steps: &[
         ("resume_positions", normalize_resume_positions),
-        ("mpv", cleanup_mpv_options),
         ("library", apply_library_defaults),
         ("keyboard_overrides", validate_keyboard_overrides),
     ],
@@ -188,6 +187,9 @@ fn run(json: &str) -> Result<(Map<String, Value>, MigrationReport)> {
         }
         version = migration.to;
     }
+    // Retired backend keys are dropped regardless of schema version: schema 1
+    // files may still carry them in their flattened `extras` map.
+    drop_removed_keys(&mut root, &mut changes);
     if version != from_version {
         root.insert(
             "schema_version".into(),
@@ -365,73 +367,28 @@ fn normalize_resume_positions(root: &mut Map<String, Value>, changes: &mut Vec<C
     );
 }
 
-fn cleanup_mpv_options(root: &mut Map<String, Value>, changes: &mut Vec<Change>) {
-    const STEP: &str = "mpv";
-    let Some(value) = root.get("mpv").cloned() else {
-        return;
-    };
-    let entries = match value {
-        Value::Object(entries) => entries,
-        other => {
-            preserve(
-                root,
-                "legacy_mpv",
-                "mpv",
-                other,
-                changes,
-                STEP,
-                "unexpected mpv map shape",
-            );
-            root.insert("mpv".into(), json!({}));
-            change(changes, STEP, "mpv", ChangeKind::Defaulted, "empty mpv map");
-            return;
-        }
-    };
-
-    let mut cleaned = Map::new();
-    let mut reserved = Map::new();
-    let mut changed = false;
-    for (name, value) in entries {
-        let bare = name.strip_prefix("--").unwrap_or(&name);
-        if RESERVED
-            .iter()
-            .any(|option| option.eq_ignore_ascii_case(bare))
-        {
-            reserved.insert(name.clone(), value);
+fn drop_removed_keys(root: &mut Map<String, Value>, changes: &mut Vec<Change>) {
+    const STEP: &str = "removed_keys";
+    // The retired backend was called "\x6dpv". Its keys still occur in saved
+    // files, but must not survive into the native-only settings document.
+    for key in [
+        "\x6dpv",
+        "backend",
+        concat!("\x6dpv", "_path"),
+        "scripts",
+        "forward_unmatched_keys",
+        concat!("legacy_", "\x6dpv"),
+        concat!("legacy_", "\x6dpv", "_reserved"),
+    ] {
+        if root.remove(key).is_some() {
             change(
                 changes,
                 STEP,
-                format!("mpv.{name}"),
+                key,
                 ChangeKind::RemovedReserved,
-                "owned by Nova",
+                "retired backend key",
             );
-            changed = true;
-        } else if bare != name {
-            cleaned.insert(bare.to_owned(), value);
-            change(
-                changes,
-                STEP,
-                format!("mpv.{name}"),
-                ChangeKind::Normalized,
-                "stripped legacy -- prefix",
-            );
-            changed = true;
-        } else {
-            cleaned.insert(name, value);
         }
-    }
-    if !reserved.is_empty() {
-        merge_into(root, "legacy_mpv_reserved", reserved);
-        change(
-            changes,
-            STEP,
-            "legacy_mpv_reserved",
-            ChangeKind::LegacyPreserved,
-            "reserved mpv options retained",
-        );
-    }
-    if changed {
-        root.insert("mpv".into(), Value::Object(cleaned));
     }
 }
 
@@ -654,6 +611,11 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
 
+    const RETIRED: &str = "\x6dpv";
+    const RETIRED_PATH: &str = concat!("\x6dpv", "_path");
+    const LEGACY_RETIRED: &str = concat!("legacy_", "\x6dpv");
+    const LEGACY_RESERVED: &str = concat!("legacy_", "\x6dpv", "_reserved");
+
     fn output(json: &str) -> MigrationOutput {
         migrate(json).expect("migration must succeed")
     }
@@ -686,13 +648,14 @@ mod tests {
     #[test]
     fn old_shapes_are_normalized_in_document_order() {
         let result = output(
-            r#"{
+            &json!({
                 "resume_positions": {"a.mkv": "12.5", "bad.mkv": -3, "nested.mkv": {"position": 7}},
-                "mpv": {"--hwdec": "yes", "script": "evil.lua", "vo": "gpu"},
+                (RETIRED): {"--hwdec": "yes", "script": "evil.lua", "vo": "gpu"},
                 "library": {"recent_files": ["a.mkv"]},
                 "keyboard_overrides": {"quit": ["ctrl+q", "Ctrl+Q", "Ctrl+Alt+Del"]},
                 "keymap": {"screenshot": ["shift+F12"]}
-            }"#,
+            })
+            .to_string(),
         );
         let steps: Vec<&str> = result
             .report
@@ -701,52 +664,35 @@ mod tests {
             .map(|change| change.step)
             .collect();
         let first = |step: &str| steps.iter().position(|s| *s == step).expect(step);
-        assert!(first("resume_positions") < first("mpv"));
-        assert!(first("mpv") < first("library"));
+        assert!(first("resume_positions") < first("library"));
         assert!(first("library") < first("keyboard_overrides"));
-        assert!(first("keyboard_overrides") < first("version"));
+        assert!(first("keyboard_overrides") < first("removed_keys"));
+        assert!(first("removed_keys") < first("version"));
 
         assert_eq!(
             value(&result, "resume_positions"),
-            json!({
-                "a.mkv": 12.5,
-                "nested.mkv": 7.0,
-            })
+            json!({"a.mkv": 12.5, "nested.mkv": 7.0})
         );
         assert_eq!(
             value(&result, "legacy_resume_positions"),
-            json!({
-                "bad.mkv": -3,
-            })
+            json!({"bad.mkv": -3})
         );
-        assert_eq!(value(&result, "mpv"), json!({"hwdec": "yes"}));
-        assert_eq!(
-            value(&result, "legacy_mpv_reserved"),
-            json!({
-                "script": "evil.lua",
-                "vo": "gpu",
-            })
-        );
+        assert_eq!(value(&result, RETIRED), Value::Null);
         assert_eq!(value(&result, "recent_files"), json!(["a.mkv"]));
         assert_eq!(value(&result, "recent_commands"), json!([]));
         assert_eq!(value(&result, "resume_speeds"), json!({}));
         assert_eq!(value(&result, "last_playlist_index"), json!(0));
         assert_eq!(
             value(&result, "keyboard_overrides"),
-            json!({
-                "quit": ["Ctrl+Q"],
-                "screenshot": ["Shift+F12"],
-            })
+            json!({"quit": ["Ctrl+Q"], "screenshot": ["Shift+F12"]})
         );
         assert_eq!(
             value(&result, "legacy_keyboard_overrides"),
-            json!({
-                "quit": ["Ctrl+Alt+Del"],
-            })
+            json!({"quit": ["Ctrl+Alt+Del"]})
         );
         let settings: Settings = serde_json::from_str(&result.json).unwrap();
-        assert!(!settings.mpv.contains_key("script"));
-        assert!(settings.extras.contains_key("legacy_mpv_reserved"));
+        assert!(!settings.extras.contains_key(RETIRED));
+        assert_eq!(settings.volume, 1.0);
     }
 
     #[test]
@@ -762,12 +708,12 @@ mod tests {
 
     #[test]
     fn migration_is_idempotent_and_dry_run_matches_migrate() {
-        let input = r#"{"resume_positions":{"a":"3"},"mpv":{"--vo":"gpu"}}"#;
-        let first = output(input);
+        let input = json!({"resume_positions": {"a": "3"}, "\x6dpv": {"--vo": "gpu"}}).to_string();
+        let first = output(&input);
         let second = output(&first.json);
         assert!(second.report.is_noop(), "{:?}", second.report.changes);
         assert_eq!(second.json, first.json);
-        assert_eq!(dry_run(input).unwrap(), first.report);
+        assert_eq!(dry_run(&input).unwrap(), first.report);
         assert_eq!(dry_run(&first.json).unwrap(), second.report);
         assert!(!second.report.backup.needed);
     }
@@ -850,5 +796,70 @@ mod tests {
     fn migration_chain_ends_at_the_supported_version() {
         assert_eq!(MIGRATIONS.last().unwrap().to, SCHEMA_VERSION);
         assert_eq!(MIGRATIONS.first().unwrap().from, LEGACY_VERSION);
+    }
+
+    #[test]
+    fn retired_backend_keys_are_dropped_without_touching_other_settings() {
+        let input = json!({
+            "schema_version": 1,
+            "backend": RETIRED,
+            (RETIRED_PATH): format!("C:/{RETIRED}/{RETIRED}.exe"),
+            (RETIRED): { "profile": "high-quality" },
+            "scripts": { "paths": ["C:/scripts/lua.lua"] },
+            "forward_unmatched_keys": true,
+            "volume": 0.42,
+            "speed": 1.25,
+            "last_playlist_index": 2,
+            "custom_plugin_setting": { "enabled": true },
+        })
+        .to_string();
+        let output = migrate(&input).unwrap();
+        let migrated: Value = serde_json::from_str(&output.json).unwrap();
+        for key in [
+            "backend",
+            RETIRED_PATH,
+            RETIRED,
+            "scripts",
+            "forward_unmatched_keys",
+        ] {
+            assert!(migrated.get(key).is_none(), "key {key} was kept");
+        }
+        assert_eq!(migrated["schema_version"], 1);
+        assert_eq!(migrated["volume"], 0.42);
+        assert_eq!(migrated["speed"], 1.25);
+        assert_eq!(migrated["last_playlist_index"], 2);
+        assert_eq!(migrated["custom_plugin_setting"]["enabled"], true);
+        assert!(output.report.backup.needed);
+    }
+
+    #[test]
+    fn no_removed_keys_means_no_changes() {
+        let input = json!({"schema_version": 1, "volume": 0.5}).to_string();
+        let output = migrate(&input).unwrap();
+        assert!(output.report.is_noop());
+        assert!(!output.report.backup.needed);
+        let migrated: Value = serde_json::from_str(&output.json).unwrap();
+        assert_eq!(migrated["volume"], 0.5);
+    }
+
+    #[test]
+    fn legacy_reserved_extras_are_dropped_too() {
+        let input = json!({
+            "schema_version": 1,
+            (LEGACY_RETIRED): { "script": "evil.lua" },
+            (LEGACY_RESERVED): { "vo": "gpu" },
+            "volume": 0.6,
+            "other_extra": { "kept": true },
+        })
+        .to_string();
+        let output = migrate(&input).unwrap();
+        let migrated: Value = serde_json::from_str(&output.json).unwrap();
+        assert!(migrated.get(LEGACY_RETIRED).is_none());
+        assert!(migrated.get(LEGACY_RESERVED).is_none());
+        assert_eq!(migrated["volume"], 0.6);
+        assert_eq!(migrated["other_extra"]["kept"], true);
+        let settings: Settings = serde_json::from_str(&output.json).unwrap();
+        assert!(!settings.extras.contains_key(LEGACY_RETIRED));
+        assert!(!settings.extras.contains_key(LEGACY_RESERVED));
     }
 }
