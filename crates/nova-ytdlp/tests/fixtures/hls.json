@@ -1,0 +1,14 @@
+{
+  "title": "HLS Only",
+  "formats": [
+    {
+      "format_id": "hls-720",
+      "url": "https://cdn.fixture.test/hls/master.m3u8?token=SECRET",
+      "protocol": "m3u8_native",
+      "ext": "mp4",
+      "vcodec": "avc1",
+      "acodec": "mp4a",
+      "height": 720
+    }
+  ]
+}

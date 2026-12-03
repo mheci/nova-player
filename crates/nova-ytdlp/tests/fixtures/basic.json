@@ -1,0 +1,71 @@
+{
+  "_type": "video",
+  "id": "abc123",
+  "title": "  Example\u202e Video\nTitle  ",
+  "uploader": "Example Channel",
+  "extractor": "Fixture",
+  "duration": 125.5,
+  "is_live": false,
+  "live_status": "not_live",
+  "availability": "public",
+  "http_headers": {
+    "User-Agent": "FixtureAgent/1.0",
+    "Referer": "https://fixture.test/watch",
+    "Cookie": "session=SECRET"
+  },
+  "formats": [
+    {
+      "format_id": "18",
+      "url": "https://cdn.fixture.test/v/18.mp4?token=SECRET18",
+      "protocol": "https",
+      "ext": "mp4",
+      "container": "mp4",
+      "vcodec": "avc1.42001E",
+      "acodec": "mp4a.40.2",
+      "width": 640,
+      "height": 360,
+      "fps": 30,
+      "tbr": 500,
+      "filesize": 1000,
+      "http_headers": {
+        "User-Agent": "FormatAgent/1.0"
+      }
+    },
+    {
+      "format_id": "137",
+      "url": "https://cdn.fixture.test/v/137.mp4?token=SECRET137",
+      "protocol": "https",
+      "ext": "mp4",
+      "vcodec": "avc1.640028",
+      "acodec": "none",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "tbr": 4500,
+      "vbr": 4400,
+      "filesize_approx": 900000
+    },
+    {
+      "format_id": "140",
+      "url": "https://cdn.fixture.test/a/140.m4a?token=SECRET140",
+      "protocol": "https",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "abr": 128,
+      "tbr": 128,
+      "asr": 44100,
+      "audio_channels": 2,
+      "language": "en"
+    },
+    {
+      "format_id": "hls-720",
+      "url": "https://cdn.fixture.test/hls/master.m3u8?token=SECRET_HLS",
+      "protocol": "m3u8_native",
+      "ext": "mp4",
+      "vcodec": "avc1",
+      "acodec": "mp4a",
+      "height": 720
+    }
+  ]
+}

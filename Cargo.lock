@@ -4429,6 +4429,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-ytdlp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
