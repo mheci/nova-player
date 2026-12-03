@@ -5,7 +5,7 @@ use std::path::Path;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 
@@ -43,8 +43,26 @@ pub struct SeekOutcome {
     pub first_audio_pts: Option<i64>,
 }
 
+type SourceFactory =
+    Box<dyn Fn() -> Result<Box<dyn MediaSource>, MediaError> + Send + Sync + 'static>;
+
+struct MediaOrigin {
+    hint: Option<String>,
+    /// Only local files can use the path-based MP4 chapter fallback.
+    local_path: Option<String>,
+    factory: SourceFactory,
+}
+
+struct OpenedMedia {
+    format: Box<dyn FormatReader>,
+    tracks: Vec<Track>,
+    chapters: Vec<MediaChapter>,
+    duration_seconds: Option<f64>,
+    decoders: MediaDecoders,
+}
+
 pub struct MediaFile {
-    path: String,
+    origin: MediaOrigin,
     format: Box<dyn FormatReader>,
     tracks: Vec<Track>,
     chapters: Vec<MediaChapter>,
@@ -57,41 +75,42 @@ pub struct MediaFile {
 
 impl MediaFile {
     pub fn open(path: &str) -> Result<Self, MediaError> {
-        let file = File::open(path)?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
-        }
-        let format = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|e| MediaError::Container(e.to_string()))?;
-        let duration_seconds = media_duration(&*format);
-        let mut chapters = format
-            .chapters()
-            .map(chapter::from_group)
-            .unwrap_or_default();
-        if chapters.is_empty() {
-            chapters = chapter::mp4_chapters(Path::new(path));
-        }
-        finalize_chapter_ends(&mut chapters, duration_seconds);
-        let mut tracks = Vec::new();
-        for t in format.tracks() {
-            tracks.push(build_track(t));
-        }
-        let decoders = MediaDecoders::new(&tracks)?;
+        let label = path.to_owned();
+        let reopen_path = label.clone();
+        let factory: SourceFactory =
+            Box::new(move || Ok(Box::new(File::open(&reopen_path)?) as Box<dyn MediaSource>));
+        Self::from_origin(MediaOrigin {
+            hint: extension_hint(path),
+            local_path: Some(label),
+            factory,
+        })
+    }
+
+    /// Open from a caller-supplied seekable media source.
+    ///
+    /// `hint` is the container extension used for probing. `factory` is called
+    /// once at open and again after every accurate seek (the demuxer is rebuilt
+    /// from a fresh reader), so it must return a reader positioned at zero.
+    pub fn open_with_source<F>(hint: Option<String>, factory: F) -> Result<Self, MediaError>
+    where
+        F: Fn() -> Result<Box<dyn MediaSource>, MediaError> + Send + Sync + 'static,
+    {
+        Self::from_origin(MediaOrigin {
+            hint,
+            local_path: None,
+            factory: Box::new(factory),
+        })
+    }
+
+    fn from_origin(origin: MediaOrigin) -> Result<Self, MediaError> {
+        let opened = open_origin(&origin)?;
         Ok(Self {
-            path: path.to_owned(),
-            format,
-            tracks,
-            chapters,
-            duration_seconds,
-            decoders,
+            origin,
+            format: opened.format,
+            tracks: opened.tracks,
+            chapters: opened.chapters,
+            duration_seconds: opened.duration_seconds,
+            decoders: opened.decoders,
             pending_output: VecDeque::new(),
             seek_target: None,
             decoder_flushed: false,
@@ -244,9 +263,10 @@ impl MediaFile {
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
-        let fresh = MediaFile::open(&self.path)?;
+        let fresh = open_origin(&self.origin)?;
         self.format = fresh.format;
         self.tracks = fresh.tracks;
+        self.chapters = fresh.chapters;
         self.duration_seconds = fresh.duration_seconds;
         self.decoders = fresh.decoders;
         self.pending_output.clear();
@@ -451,6 +471,52 @@ impl MediaFile {
         self.pending_output.extend(collected);
         Ok(Some(outcome))
     }
+}
+
+fn open_origin(origin: &MediaOrigin) -> Result<OpenedMedia, MediaError> {
+    let mss = MediaSourceStream::new((origin.factory)()?, Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = origin.hint.as_deref() {
+        hint.with_extension(ext);
+    }
+    let format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| MediaError::Container(e.to_string()))?;
+    let duration_seconds = media_duration(&*format);
+    let mut chapters = format
+        .chapters()
+        .map(chapter::from_group)
+        .unwrap_or_default();
+    if chapters.is_empty() {
+        if let Some(path) = origin.local_path.as_deref() {
+            chapters = chapter::mp4_chapters(Path::new(path));
+        }
+    }
+    finalize_chapter_ends(&mut chapters, duration_seconds);
+    let mut tracks = Vec::new();
+    for t in format.tracks() {
+        tracks.push(build_track(t));
+    }
+    let decoders = MediaDecoders::new(&tracks)?;
+    Ok(OpenedMedia {
+        format,
+        tracks,
+        chapters,
+        duration_seconds,
+        decoders,
+    })
+}
+
+fn extension_hint(label: &str) -> Option<String> {
+    Path::new(label)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_owned)
 }
 
 fn set_track_id(output: &mut MediaOutput, track_id: u32) {

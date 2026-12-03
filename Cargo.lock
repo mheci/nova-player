@@ -4414,7 +4414,7 @@ version = "0.1.0"
 dependencies = [
  "log",
  "same-file",
- "symphonia-core 0.5.5",
+ "symphonia-core 0.6.1",
  "ureq",
  "url",
 ]
@@ -4426,6 +4426,15 @@ dependencies = [
  "cosmic-text 0.19.0",
  "fontdb 0.23.0",
  "png 0.18.1",
+]
+
+[[package]]
+name = "nova-url-playback"
+version = "0.1.0"
+dependencies = [
+ "nova-media",
+ "nova-source",
+ "url",
 ]
 
 [[package]]

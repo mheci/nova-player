@@ -19,4 +19,5 @@ pub use demux::{MediaFile, SeekOutcome};
 pub use error::MediaError;
 pub use frame::{AudioBlock, MediaDecoders, MediaOutput, VideoFrame, VideoPicture};
 pub use packet::Packet;
+pub use symphonia::core::io::MediaSource;
 pub use track::{Track, TrackKind};
