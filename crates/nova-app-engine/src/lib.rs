@@ -4,9 +4,9 @@
 //! `RustPlayer::open` opens a local media file, creates a headless/device audio
 //! master clock and moves everything to one decode worker. The worker pulls
 //! decoded audio to pace time, selects the frame due at that time, converts
-//! YUV420p to BGRA through `nova-render`'s surface-free offscreen path and
-//! offers the result on a bounded channel. A slow consumer causes frames to be
-//! dropped, never an unbounded queue.
+//! YUV420p to BGRA in Rust and offers the result on a bounded channel. A slow
+//! consumer causes frames to be dropped, never an unbounded queue. There is no
+//! second wgpu instance, device or readback in the player path.
 //!
 //! No FFmpeg, mpv, window, surface or display handle is involved. `NOVA_MUTE=1`
 //! selects `nova-audio`'s headless output; otherwise the device path is used.
@@ -28,8 +28,6 @@ use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
     PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
 };
-use nova_render::gpu::RenderError;
-use nova_render::offscreen::{ColorSpace, OffscreenRenderer};
 
 const COMMAND_CAPACITY: usize = 16;
 const EVENT_CAPACITY: usize = 256;
@@ -72,12 +70,6 @@ impl From<AudioError> for Error {
     }
 }
 
-impl From<RenderError> for Error {
-    fn from(error: RenderError) -> Self {
-        Self::new(error.to_string())
-    }
-}
-
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::new(error.to_string())
@@ -91,6 +83,105 @@ impl From<TrySendError<Command>> for Error {
             TrySendError::Disconnected(_) => Self::new("playback worker is gone"),
         }
     }
+}
+
+/// Convert one YUV420p frame into tightly packed, top-down BGRA8 (four bytes
+/// per pixel, alpha 255). Chroma is sampled once per 2x2 luma block and shared
+/// by its pixels; BT.709 limited-range coefficients are fixed-point (1/1024).
+/// Odd dimensions use a ceil-half chroma grid. `out` is resized to exactly
+/// `width * height * 4` so a pooled allocation can be reused.
+pub fn yuv420p_to_bgra(frame: &VideoFrameYuv, out: &mut Vec<u8>) -> Result<(), Error> {
+    convert_yuv420p_bgra(
+        frame.width,
+        frame.height,
+        frame.stride,
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        out,
+    )
+}
+
+/// Lower-level form of [`yuv420p_to_bgra`], for callers that already hold the
+/// planes. `stride` is the luma row pitch; chroma is tightly packed at
+/// `width.div_ceil(2)` bytes per row.
+pub fn convert_yuv420p_bgra(
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if width == 0 || height == 0 {
+        return Err(Error::new("frame dimensions must be non-zero"));
+    }
+    if stride < width {
+        return Err(Error::new("stride is smaller than the frame width"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::new("frame size overflows usize"))?;
+    let needed = pixels
+        .checked_mul(4)
+        .ok_or_else(|| Error::new("BGRA size overflows usize"))?;
+    let luma = stride
+        .checked_mul(height)
+        .ok_or_else(|| Error::new("luma plane size overflows usize"))?;
+    if y.len() < luma {
+        return Err(Error::new("luma plane is too small"));
+    }
+    let uv_width = width.div_ceil(2);
+    let uv_height = height.div_ceil(2);
+    let chroma = uv_width
+        .checked_mul(uv_height)
+        .ok_or_else(|| Error::new("chroma size overflows usize"))?;
+    if u.len() < chroma || v.len() < chroma {
+        return Err(Error::new("chroma plane is too small"));
+    }
+
+    out.clear();
+    out.try_reserve_exact(needed)
+        .map_err(|error| Error::new(error.to_string()))?;
+    out.resize(needed, 0);
+
+    for block_row in 0..uv_height {
+        let chroma_row = block_row * uv_width;
+        for block_col in 0..uv_width {
+            let cb = i32::from(u[chroma_row + block_col]) - 128;
+            let cr = i32::from(v[chroma_row + block_col]) - 128;
+            // Coefficients fold in 255/224 chroma normalization and the
+            // 1024 fixed-point scale, matching the BT.709 limited shader.
+            let cb_g = -cb * 218;
+            let cr_g = -cr * 546;
+            let cr_r = cr * 1835;
+            let cb_b = cb * 2163;
+            for row in [block_row * 2, block_row * 2 + 1] {
+                if row >= height {
+                    continue;
+                }
+                let y_row = row * stride;
+                for col in [block_col * 2, block_col * 2 + 1] {
+                    if col >= width {
+                        continue;
+                    }
+                    let base = (i32::from(y[y_row + col]) - 16) * 1192;
+                    let index = (row * width + col) * 4;
+                    out[index] = clamp_byte((base + cb_b + 512) >> 10);
+                    out[index + 1] = clamp_byte((base + cb_g + cr_g + 512) >> 10);
+                    out[index + 2] = clamp_byte((base + cr_r + 512) >> 10);
+                    out[index + 3] = 255;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn clamp_byte(value: i32) -> u8 {
+    value.clamp(0, 255) as u8
 }
 
 /// Explicit worker settings. 240/180 Hz are the supported high-refresh values;
@@ -456,12 +547,6 @@ impl RustPlayer {
             .into_iter()
             .map(ChapterInfo::from)
             .collect();
-        let renderer = if config.video {
-            Some(OffscreenRenderer::new()?)
-        } else {
-            None
-        };
-
         let audio = Box::new(media.audio()) as Box<dyn AudioSource>;
         let video = media.video();
         let mut core = PlaybackCore::new_with_video_limits_or_headless(
@@ -505,7 +590,6 @@ impl RustPlayer {
             requests: request_rx,
             events: event_tx,
             frames: frame_tx,
-            renderer,
             video_enabled: config.video,
             generation: 0,
             pool: pool.clone(),
@@ -611,7 +695,6 @@ struct Worker {
     requests: Receiver<Command>,
     events: SyncSender<Event>,
     frames: SyncSender<VideoFrame>,
-    renderer: Option<OffscreenRenderer>,
     video_enabled: bool,
     /// Bumped on every accepted seek; tags positions and frames so the host
     /// can drop anything queued before the seek.
@@ -818,9 +901,6 @@ impl Worker {
     }
 
     fn render_and_send(&mut self, frame: VideoFrameYuv) -> SendOutcome {
-        let Some(renderer) = self.renderer.as_ref() else {
-            return SendOutcome::Dropped;
-        };
         let width = match u32::try_from(frame.width) {
             Ok(width) => width,
             Err(_) => return SendOutcome::Dropped,
@@ -829,25 +909,12 @@ impl Worker {
             Ok(height) => height,
             Err(_) => return SendOutcome::Dropped,
         };
-        let uv_stride = frame.width / 2;
         let mut bgra = self.pool.take();
-        let rendered = renderer.render_yuv_into(
-            width,
-            height,
-            &frame.y,
-            &frame.u,
-            &frame.v,
-            frame.stride,
-            uv_stride,
-            ColorSpace::Bt709Limited,
-            &mut bgra,
-        );
-        if let Err(error) = rendered {
+        if let Err(error) = yuv420p_to_bgra(&frame, &mut bgra) {
             self.error(error.to_string());
             self.pool.give(bgra);
             return SendOutcome::Dropped;
         }
-        rgba_to_bgra(&mut bgra);
         let frame = VideoFrame {
             bgra,
             width,
@@ -873,14 +940,6 @@ enum SendOutcome {
     Sent,
     Dropped,
     Stopped,
-}
-
-/// The offscreen shader emits RGBA; GPUI's frame shape is BGRA. Swap in place
-/// so no second frame-sized allocation is needed.
-fn rgba_to_bgra(pixels: &mut [u8]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
 }
 
 fn emit_playback_events(events: &SyncSender<Event>, playback: Vec<PlaybackEvent>, generation: u64) {
@@ -919,11 +978,146 @@ pub fn probe_duration(path: impl AsRef<Path>) -> Result<Option<f64>, Error> {
 mod tests {
     use super::*;
 
+    /// Limited-range BT.709 luma/chroma for the five check colors.
+    fn solid(yuv: [u8; 3], width: usize, height: usize) -> VideoFrameYuv {
+        let chroma = width.div_ceil(2) * height.div_ceil(2);
+        VideoFrameYuv {
+            y: vec![yuv[0]; width * height],
+            u: vec![yuv[1]; chroma],
+            v: vec![yuv[2]; chroma],
+            width,
+            height,
+            stride: width,
+            pts: 0.0,
+        }
+    }
+
+    fn assert_pixel(out: &[u8], pixel: usize, expected: [u8; 3]) {
+        let base = pixel * 4;
+        for (channel, want) in expected.iter().enumerate() {
+            assert!(
+                out[base + channel].abs_diff(*want) <= 3,
+                "pixel {pixel} channel {channel}: expected {want}, got {}",
+                out[base + channel]
+            );
+        }
+        assert_eq!(out[base + 3], 255, "alpha must be opaque");
+    }
+
     #[test]
-    fn rgba_to_bgra_swaps_only_red_and_blue() {
-        let mut pixels = vec![1, 2, 3, 255, 4, 5, 6, 255];
-        rgba_to_bgra(&mut pixels);
-        assert_eq!(pixels, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+    fn known_bt709_colors_convert_to_bgra() {
+        let mut out = Vec::new();
+        for (yuv, bgra) in [
+            ([16, 128, 128], [0, 0, 0]),
+            ([235, 128, 128], [255, 255, 255]),
+            ([63, 102, 240], [0, 0, 255]),
+            ([173, 42, 26], [0, 255, 0]),
+            ([32, 240, 118], [255, 0, 0]),
+        ] {
+            let frame = solid(yuv, 2, 2);
+            yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+            assert_eq!(out.len(), 16);
+            assert_pixel(&out, 0, bgra);
+            assert_pixel(&out, 3, bgra);
+        }
+    }
+
+    #[test]
+    fn odd_dimensions_reuse_the_output_buffer_and_keep_exact_length() {
+        let frame = solid([32, 240, 118], 5, 3);
+        let mut out = vec![7u8; 1024];
+        yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+        assert_eq!(out.len(), 5 * 3 * 4);
+        for pixel in 0..15 {
+            assert_pixel(&out, pixel, [255, 0, 0]);
+        }
+        // A second frame fully overwrites the reused allocation.
+        yuv420p_to_bgra(&solid([235, 128, 128], 5, 3), &mut out).expect("conversion");
+        assert_eq!(out.len(), 60);
+        for pixel in 0..15 {
+            assert_pixel(&out, pixel, [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn padded_luma_stride_and_chroma_subsampling_are_correct() {
+        let (width, height, stride) = (4usize, 4usize, 8usize);
+        let mut y = vec![16u8; stride * height];
+        for row in 0..height {
+            y[row * stride..row * stride + width].fill(235);
+        }
+        let frame = VideoFrameYuv {
+            y,
+            u: vec![128; 2 * 2],
+            v: vec![128; 2 * 2],
+            width,
+            height,
+            stride,
+            pts: 0.0,
+        };
+        let mut out = Vec::new();
+        yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+        assert_eq!(out.len(), width * height * 4);
+        for pixel in 0..width * height {
+            assert_pixel(&out, pixel, [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn invalid_planes_return_errors_without_panicking() {
+        let frame = solid([16, 128, 128], 2, 2);
+        let mut out = Vec::new();
+        assert!(convert_yuv420p_bgra(0, 2, 0, &frame.y, &frame.u, &frame.v, &mut out).is_err());
+        assert!(convert_yuv420p_bgra(2, 0, 2, &frame.y, &frame.u, &frame.v, &mut out).is_err());
+        assert!(convert_yuv420p_bgra(2, 2, 1, &frame.y, &frame.u, &frame.v, &mut out).is_err());
+        assert!(
+            convert_yuv420p_bgra(2, 2, 2, &frame.y[..3], &frame.u, &frame.v, &mut out).is_err()
+        );
+        assert!(
+            convert_yuv420p_bgra(2, 2, 2, &frame.y, &frame.u[..0], &frame.v, &mut out).is_err()
+        );
+        assert!(
+            convert_yuv420p_bgra(2, 2, 2, &frame.y, &frame.u, &frame.v[..0], &mut out).is_err()
+        );
+        assert!(convert_yuv420p_bgra(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            &mut out,
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "manual 1080p conversion benchmark"]
+    fn benchmark_1080p_conversion() {
+        let (width, height) = (1920usize, 1080usize);
+        let frame = solid([235, 128, 128], width, height);
+        let mut out = Vec::with_capacity(width * height * 4);
+        for _ in 0..3 {
+            yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+        }
+        let mut micros = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let started = Instant::now();
+            yuv420p_to_bgra(&frame, &mut out).expect("conversion");
+            micros.push(started.elapsed().as_micros() as u64);
+        }
+        let total: u64 = micros.iter().sum();
+        micros.sort_unstable();
+        let p50 = micros[micros.len() / 2];
+        let p99 = micros[micros.len() * 99 / 100];
+        let bytes = (width * height * 4) as f64;
+        let throughput = (30.0 * bytes) / (total as f64 / 1_000_000.0) / 1e6;
+        eprintln!(
+            "yuv420p->bgra 1920x1080: p50 {p50}us p99 {p99}us throughput {throughput:.1} MB/s"
+        );
+        if !cfg!(debug_assertions) {
+            assert!(p50 < 41_667, "1080p24 frame budget missed: p50 {p50}us");
+        }
     }
 
     #[test]

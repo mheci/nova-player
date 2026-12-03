@@ -19,7 +19,6 @@ path = "src/bin/app_engine_probe.rs"
 nova-media = { path = "../nova-media" }
 nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }
-nova-render = { path = "../nova-render" }
 
 [lints.rust]
 unsafe_code = "forbid"
