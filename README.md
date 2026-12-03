@@ -4,9 +4,11 @@
 
 A native video/audio player for Windows 11 and Wayland/X11 desktops, written in
 Rust. Windows uses a Win32/Mica GPUI host; Linux uses GPUI's Wayland backend with
-fractional scaling, viewporter, xdg-decoration, xdg-activation and MPRIS. Both
-front ends share the native engine: Rust for local files, FFmpeg for remote URLs
-and the named parity gaps.
+fractional scaling, viewporter, xdg-decoration, xdg-activation and MPRIS. Local
+playback defaults to the Rust engine with the GPUI front end (CPU YUV->BGRA
+conversion before upload today; dedicated GPU video path in progress). FFmpeg is
+used only for remote URLs and named fallback gaps (`speed != 1`, audio disabled,
+or explicit `NOVA_ENGINE=auto`); unsupported local codecs error by default.
 
 Highlights:
 
@@ -49,8 +51,10 @@ Requirements:
 
 - Windows 10/11 x64
 - Rust 1.95+ and Cargo
-- FFmpeg and ffprobe on `PATH` for remote URLs, unsupported features and smoke
-  tests; local files need only the built-in Rust engine
+- FFmpeg and ffprobe on `PATH` for remote URLs and named fallback gaps
+  (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`), and for smoke tests;
+  local files use the built-in Rust engine by default and unsupported local
+  codecs error by default
 - optional: yt-dlp, rqbit
 
 ```powershell
@@ -83,8 +87,9 @@ Requirements:
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libxcb-xkb-dev libssl-dev`
-- FFmpeg and ffprobe on `PATH` for remote URLs, unsupported features and smoke
-  tests; optional rqbit, yt-dlp
+- FFmpeg and ffprobe on `PATH` for remote URLs and named fallback gaps
+  (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`), and for smoke tests;
+  unsupported local codecs error by default; optional rqbit, yt-dlp
 
 ```bash
 cargo build --locked --release --bin nova-player
