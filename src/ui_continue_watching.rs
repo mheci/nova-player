@@ -19,12 +19,7 @@ use crate::watch_state_ui::{
     self, ContinueFilter, ContinueRow, ListOptions, NavKey, WatchEntry, WatchList,
 };
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const SELECTED_BG: u32 = 0x2e2e2e;
+use crate::palette::*;
 const UNKNOWN_LABEL: &str = "—";
 
 /// Effects the host must carry out.
@@ -343,7 +338,7 @@ impl Render for ContinueWatchingView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.header(cx))
@@ -390,7 +385,7 @@ impl ContinueWatchingView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!(
                                 "{} in progress · {} recent · {} most played",
                                 self.rows.len(),
@@ -428,15 +423,19 @@ impl ContinueWatchingView {
                     .h(px(24.0))
                     .px(px(9.0))
                     .rounded_md()
-                    .bg(if active { rgb(0x3a3a3a) } else { rgb(0x262626) })
+                    .bg(if active {
+                        rgb(SURFACE_HOVER)
+                    } else {
+                        rgb(SURFACE_ALT)
+                    })
                     .border_1()
                     .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
                     .flex()
                     .items_center()
                     .text_size(px(10.5))
-                    .text_color(if active { rgb(ACCENT) } else { rgb(0xd4d4d4) })
+                    .text_color(if active { rgb(ACCENT_TEXT) } else { rgb(TEXT) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x343434)))
+                    .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_kind(kind);
@@ -460,7 +459,7 @@ impl ContinueWatchingView {
             .w(px(210.0))
             .px(px(8.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if self.searching {
                 rgb(ACCENT)
@@ -472,7 +471,7 @@ impl ContinueWatchingView {
             .cursor_text()
             .text_size(px(11.0))
             .text_color(if self.search.text().is_empty() {
-                rgb(MUTED)
+                rgb(TEXT_DIM)
             } else {
                 rgb(TEXT)
             })
@@ -486,7 +485,7 @@ impl ContinueWatchingView {
                 div()
                     .id("continue-search-clear")
                     .pl(px(6.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .cursor_pointer()
                     .child("x")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -510,9 +509,9 @@ impl ContinueWatchingView {
                     .px(px(9.0))
                     .rounded_md()
                     .bg(if self.filter.hide_finished {
-                        rgb(0x3a3a3a)
+                        rgb(SURFACE_HOVER)
                     } else {
-                        rgb(0x262626)
+                        rgb(SURFACE_ALT)
                     })
                     .border_1()
                     .border_color(if self.filter.hide_finished {
@@ -524,9 +523,9 @@ impl ContinueWatchingView {
                     .items_center()
                     .text_size(px(10.5))
                     .text_color(if self.filter.hide_finished {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     } else {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     })
                     .cursor_pointer()
                     .child("Hide finished")
@@ -558,7 +557,7 @@ impl ContinueWatchingView {
                 div()
                     .max_w(px(420.0))
                     .text_size(px(11.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Play something, or clear the filters to see more items."),
             )
             .child(
@@ -598,7 +597,7 @@ impl ContinueWatchingView {
             .w(px(232.0))
             .rounded_md()
             .bg(if selected {
-                rgb(SELECTED_BG)
+                rgb(SURFACE_HOVER)
             } else {
                 rgb(SURFACE)
             })
@@ -608,7 +607,7 @@ impl ContinueWatchingView {
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(0x6f6f6f)))
+            .hover(|style| style.border_color(rgb(MUTED)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_row(index);
                 cx.notify();
@@ -636,10 +635,10 @@ impl ContinueWatchingView {
                         .items_center()
                         .justify_center()
                         .rounded_sm()
-                        .bg(rgb(0x2a2a2a))
+                        .bg(rgb(SURFACE_ALT))
                         .text_size(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x6f6f6f))
+                        .text_color(rgb(MUTED))
                         .child(row.title.chars().next().unwrap_or('?').to_string())
                         .into_any_element()
                 })
@@ -663,7 +662,7 @@ impl ContinueWatchingView {
                             this.child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -673,7 +672,7 @@ impl ContinueWatchingView {
                         .child(
                             div()
                                 .text_size(px(9.5))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(TEXT_DIM))
                                 .child(format!("{} · {}", kind_label(row.kind), last_played)),
                         ),
                 ),
@@ -691,7 +690,7 @@ impl ContinueWatchingView {
                         .h(px(4.0))
                         .w_full()
                         .rounded_full()
-                        .bg(rgb(0x363636))
+                        .bg(rgb(SURFACE_HOVER))
                         .child(
                             div()
                                 .h_full()
@@ -706,7 +705,7 @@ impl ContinueWatchingView {
                         .items_center()
                         .justify_between()
                         .text_size(px(9.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(format!("{} left", row.remaining_label()))
                         .child(row.percent_label()),
                 ),
@@ -792,14 +791,14 @@ impl ContinueWatchingView {
                 .flex_shrink_0()
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x6f6f6f))
+                .text_color(rgb(MUTED))
                 .child(title.to_ascii_uppercase()),
         );
         if entries.is_empty() {
             row = row.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Nothing here yet"),
             );
         }
@@ -821,14 +820,14 @@ impl ContinueWatchingView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded_full()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x343434)))
+                    .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                     .text_size(px(10.0))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -855,14 +854,26 @@ impl ContinueWatchingView {
             .h(px(22.0))
             .px(px(7.0))
             .rounded_md()
-            .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
+            .bg(if accent {
+                rgb(ACCENT)
+            } else {
+                rgb(SURFACE_ALT)
+            })
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.0))
-            .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
+            .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x343434)))
+            .hover(|style| {
+                style
+                    .bg(if accent {
+                        rgb(ACCENT_HOVER)
+                    } else {
+                        rgb(SURFACE_HOVER)
+                    })
+                    .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+            })
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 on_click(this);
@@ -881,7 +892,7 @@ impl ContinueWatchingView {
             .items_center()
             .gap(px(16.0))
             .text_size(px(9.5))
-            .text_color(rgb(0x6f6f6f))
+            .text_color(rgb(MUTED))
             .child("Arrows  Navigate")
             .child("Enter  Resume")
             .child("Delete  Remove")

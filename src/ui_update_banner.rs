@@ -19,14 +19,7 @@ use crate::update_notification::{
     ERROR_BANNER_DURATION,
 };
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR_SURFACE: u32 = 0x2a1316;
-const ERROR_BORDER: u32 = 0x5a2228;
-const ERROR_TEXT: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 
 /// Maximum characters of the release-notes preview shown in the banner.
@@ -414,16 +407,12 @@ impl Render for UpdateBannerView {
             .py(px(10.0))
             .rounded_md()
             .bg(if error {
-                rgb(ERROR_SURFACE)
+                rgb(SURFACE_ALT)
             } else {
                 rgb(SURFACE)
             })
             .border_1()
-            .border_color(if error {
-                rgb(ERROR_BORDER)
-            } else {
-                rgb(BORDER)
-            })
+            .border_color(if error { rgb(DANGER) } else { rgb(BORDER) })
             .shadow_lg()
             .font_family(FONT)
             .text_color(rgb(TEXT))
@@ -436,7 +425,7 @@ impl Render for UpdateBannerView {
                     .items_center()
                     .gap(px(8.0))
                     .child(div().size(px(6.0)).rounded_full().bg(if error {
-                        rgb(ERROR_TEXT)
+                        rgb(DANGER)
                     } else {
                         rgb(ACCENT)
                     }))
@@ -444,14 +433,14 @@ impl Render for UpdateBannerView {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if error { rgb(ERROR_TEXT) } else { rgb(TEXT) })
+                            .text_color(if error { rgb(DANGER) } else { rgb(TEXT) })
                             .child(self.state.title().to_owned()),
                     )
                     .when_some(self.state.version_chip(), |this, version| {
                         this.child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(TEXT_DIM))
                                 .child(version),
                         )
                     })
@@ -459,30 +448,31 @@ impl Render for UpdateBannerView {
                         div()
                             .ml_auto()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Esc"),
                     ),
             )
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(if error {
-                        rgb(ERROR_TEXT)
-                    } else {
-                        rgb(0xd4d4d4)
-                    })
+                    .text_color(if error { rgb(DANGER) } else { rgb(TEXT) })
                     .child(self.state.message()),
             );
         if !self.state.release_notes_preview().is_empty() {
             card = card.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(self.state.release_notes_preview().to_owned()),
             );
         }
         if let Some(hint) = self.state.hint() {
-            card = card.child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child(hint));
+            card = card.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT_DIM))
+                    .child(hint),
+            );
         }
         let actions = self.state.actions();
         let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
@@ -534,9 +524,9 @@ fn button(
         .px(px(9.0))
         .rounded_md()
         .bg(if focused {
-            rgb(0x2e2e2e)
+            rgb(SURFACE_HOVER)
         } else {
-            rgb(0x2a2a2a)
+            rgb(SURFACE_ALT)
         })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -544,9 +534,9 @@ fn button(
         .items_center()
         .justify_center()
         .text_size(px(10.5))
-        .text_color(rgb(0xd4d4d4))
+        .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this);

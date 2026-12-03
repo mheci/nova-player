@@ -18,12 +18,7 @@ use crate::library_ui::KeyStep;
 use crate::magnet_ui::{self, PlayRequest, TorrentFile, TorrentProgress, FALLBACK_NAME};
 use crate::playback_errors::PlaybackIssue;
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const DANGER: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const PAGE_SIZE: usize = 8;
 
@@ -497,7 +492,7 @@ impl MagnetView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Magnet session"),
                     ),
             )
@@ -527,7 +522,7 @@ impl MagnetView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(state.size_text()),
                     ),
             )
@@ -537,7 +532,7 @@ impl MagnetView {
                     .w_full()
                     .h(px(5.0))
                     .rounded_full()
-                    .bg(rgb(0x3a3a3a))
+                    .bg(rgb(SURFACE_HOVER))
                     .child(
                         div()
                             .absolute()
@@ -556,7 +551,7 @@ impl MagnetView {
             .child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(state.progress_text()),
             )
     }
@@ -588,10 +583,14 @@ impl MagnetView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(11.0))
-                    .bg(if focused { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                    .bg(if focused {
+                        rgb(SURFACE_HOVER)
+                    } else {
+                        rgb(SURFACE)
+                    })
                     .when(selectable && playable, |this| {
                         this.cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x303030)))
+                            .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if this.state.toggle_file(index) {
                                     cx.notify();
@@ -601,14 +600,18 @@ impl MagnetView {
                     .child(
                         div()
                             .w(px(12.0))
-                            .text_color(if selected { rgb(ACCENT) } else { rgb(MUTED) })
+                            .text_color(if selected {
+                                rgb(ACCENT_TEXT)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
                             .child(if selected { "✓" } else { "·" }),
                     )
                     .child(div().flex_1().child(file.name.clone()))
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(if playable { rgb(MUTED) } else { rgb(0x6f6f6f) })
+                            .text_color(if playable { rgb(TEXT_DIM) } else { rgb(MUTED) })
                             .child(if playable {
                                 format_size(file.size)
                             } else {
@@ -644,14 +647,14 @@ impl MagnetView {
                 .child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(issue.body().to_owned()),
                 );
         } else {
             body = body.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("↑↓ browse · Space/Enter toggle · Ctrl+Enter play · Esc close"),
             );
         }
@@ -721,12 +724,12 @@ impl MagnetView {
             .items_center()
             .justify_center()
             .text_size(px(11.0))
-            .bg(rgb(if enabled { 0x333333 } else { 0x242424 }))
-            .text_color(if enabled { rgb(TEXT) } else { rgb(MUTED) });
+            .bg(rgb(if enabled { BORDER } else { SURFACE_ALT }))
+            .text_color(if enabled { rgb(TEXT) } else { rgb(TEXT_DIM) });
         if enabled {
             button = button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x363636)));
+                .hover(|style| style.bg(rgb(SURFACE_HOVER)));
         }
         button
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

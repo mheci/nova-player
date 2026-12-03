@@ -15,12 +15,7 @@ use crate::smart_playlists::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xf0717d;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_CHEVRON: &str = "\u{e76c}";
 
@@ -766,7 +761,7 @@ impl Render for SmartRulesView {
             .flex_col()
             .gap(px(10.0))
             .p(px(16.0))
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.header(cx))
@@ -854,7 +849,7 @@ impl SmartRulesView {
             column = column.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("No rules — every item matches."),
             );
         }
@@ -931,7 +926,7 @@ impl SmartRulesView {
                     div()
                         .ml(px(8.0))
                         .text_size(px(10.0))
-                        .text_color(rgb(ERROR))
+                        .text_color(rgb(DANGER))
                         .child(error),
                 );
             }
@@ -1001,7 +996,7 @@ impl SmartRulesView {
             .gap(px(8.0))
             .p(px(8.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(BORDER))
             .child(
@@ -1010,7 +1005,7 @@ impl SmartRulesView {
                     .text_color(if self.preview.is_some() {
                         rgb(TEXT)
                     } else {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     })
                     .child(text),
             )
@@ -1033,7 +1028,7 @@ impl SmartRulesView {
             footer = footer.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(error.to_owned()),
             );
         }
@@ -1084,8 +1079,12 @@ impl SmartRulesView {
             .rounded_md()
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
-            .bg(if primary { rgb(ACCENT) } else { rgb(0x262626) })
-            .text_color(if primary { rgb(0x181818) } else { rgb(TEXT) })
+            .bg(if primary {
+                rgb(ACCENT)
+            } else {
+                rgb(SURFACE_ALT)
+            })
+            .text_color(if primary { rgb(ON_ACCENT) } else { rgb(TEXT) })
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .flex()
@@ -1094,9 +1093,9 @@ impl SmartRulesView {
             .cursor_pointer()
             .hover(|style| {
                 style.bg(if primary {
-                    rgb(0xfafafa)
+                    rgb(ACCENT_HOVER)
                 } else {
-                    rgb(0x262626)
+                    rgb(SURFACE_ALT)
                 })
             })
             .child(text.to_owned())
@@ -1117,7 +1116,7 @@ impl SmartRulesView {
             .px(px(8.0))
             .min_w(px(96.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()
@@ -1127,13 +1126,13 @@ impl SmartRulesView {
             .text_size(px(11.5))
             .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x262626)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)))
             .child(text.to_owned())
             .child(
                 div()
                     .font_family(ICON_FONT)
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(ICON_CHEVRON),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_click(this, cx)))
@@ -1156,7 +1155,7 @@ impl SmartRulesView {
             .flex_1()
             .min_w(px(0.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()
@@ -1164,7 +1163,7 @@ impl SmartRulesView {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_size(px(11.5))
-            .text_color(if empty { rgb(MUTED) } else { rgb(TEXT) })
+            .text_color(if empty { rgb(TEXT_DIM) } else { rgb(TEXT) })
             .cursor_text()
             .child(if empty {
                 placeholder.to_owned()
@@ -1179,7 +1178,7 @@ fn label(text: &str) -> gpui::Div {
     div()
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(MUTED))
+        .text_color(rgb(TEXT_DIM))
         .child(text.to_owned())
 }
 

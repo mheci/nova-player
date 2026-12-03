@@ -19,13 +19,7 @@ use gpui::{
 use crate::smb_browser::{self, BrowserError, Entry, EntryKind};
 use crate::text_edit::{self, EditEvent, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xff9aa2;
-const SELECTED: u32 = 0x2e2e2e;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 
 const ICON_FOLDER: &str = "\u{e8b7}";
@@ -528,7 +522,7 @@ impl Render for SmbBrowserView {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(
+                            .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
                                 "↑↓ select · Enter open · Backspace up · Tab address · Esc close",
                             ))
                             .child(
@@ -537,10 +531,10 @@ impl Render for SmbBrowserView {
                                     .px(px(10.0))
                                     .py(px(5.0))
                                     .rounded_md()
-                                    .bg(rgb(0x2a2a2a))
+                                    .bg(rgb(SURFACE_ALT))
                                     .text_size(px(10.5))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(0x343434)))
+                                    .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                                     .child("Close")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.cancel();
@@ -571,7 +565,7 @@ impl Render for SmbBrowserView {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(self.status_text()),
             )
     }
@@ -627,7 +621,7 @@ impl SmbBrowserView {
                 .h(px(34.0))
                 .px(px(10.0))
                 .rounded_md()
-                .bg(rgb(0x262626))
+                .bg(rgb(SURFACE_ALT))
                 .border_1()
                 .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
                 .flex()
@@ -635,7 +629,7 @@ impl SmbBrowserView {
                 .cursor_text()
                 .text_size(px(12.0))
                 .text_color(if self.address_text().is_empty() {
-                    rgb(MUTED)
+                    rgb(TEXT_DIM)
                 } else {
                     rgb(TEXT)
                 })
@@ -669,11 +663,11 @@ impl SmbBrowserView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if enabled { 0x2a2a2a } else { 0x1f1f1f }))
-                .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                .bg(rgb(if enabled { SURFACE_ALT } else { SURFACE }))
+                .text_color(rgb(if enabled { TEXT } else { TEXT_DIM }))
                 .text_size(px(12.0))
                 .when(enabled, |this| {
-                    this.cursor_pointer().hover(|s| s.bg(rgb(0x303030)))
+                    this.cursor_pointer().hover(|s| s.bg(rgb(SURFACE_HOVER)))
                 })
                 .child(glyph)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx))),
@@ -689,11 +683,11 @@ impl SmbBrowserView {
             .px(px(18.0))
             .py(px(8.0))
             .text_size(px(10.5))
-            .text_color(rgb(MUTED));
+            .text_color(rgb(TEXT_DIM));
         let crumbs = self.breadcrumb();
         for (index, path) in crumbs.iter().enumerate() {
             if index > 0 {
-                row = row.child(div().text_color(rgb(0x5a5a5a)).child("›"));
+                row = row.child(div().text_color(rgb(MUTED)).child("›"));
             }
             row = row.child(
                 div()
@@ -704,7 +698,7 @@ impl SmbBrowserView {
                     .text_color(rgb(if index + 1 == crumbs.len() {
                         TEXT
                     } else {
-                        0xababab
+                        TEXT_DIM
                     }))
                     .child(path.file_name().map_or_else(
                         || path.to_string_lossy().into_owned(),
@@ -723,7 +717,7 @@ impl SmbBrowserView {
                 .flex_col()
                 .gap(px(6.0))
                 .text_size(px(12.0))
-                .text_color(rgb(ERROR))
+                .text_color(rgb(DANGER))
                 .child("This location cannot be browsed")
                 .child(div().text_size(px(11.0)).child(error))
                 .into_any_element();
@@ -732,7 +726,7 @@ impl SmbBrowserView {
             return div()
                 .id("smb-loading")
                 .text_size(px(12.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child("Reading folder…")
                 .into_any_element();
         }
@@ -740,7 +734,7 @@ impl SmbBrowserView {
             return div()
                 .id("smb-empty")
                 .text_size(px(12.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child("This folder is empty.")
                 .into_any_element();
         }
@@ -761,16 +755,20 @@ impl SmbBrowserView {
                     .items_center()
                     .gap(px(10.0))
                     .text_size(px(11.5))
-                    .bg(if active { rgb(SELECTED) } else { rgb(SURFACE) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .bg(if active {
+                        rgb(SURFACE_HOVER)
+                    } else {
+                        rgb(SURFACE)
+                    })
+                    .text_color(rgb(TEXT))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x262626)))
+                    .hover(|style| style.bg(rgb(SURFACE_ALT)))
                     .child(
                         div()
                             .w(px(18.0))
                             .font_family(ICON_FONT)
                             .text_size(px(13.0))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_TEXT))
                             .child(icon),
                     )
                     .child(div().flex_1().overflow_hidden().text_ellipsis().child(name))

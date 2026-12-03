@@ -17,13 +17,7 @@ use crate::probe::{ChapterInfo, MediaInfo};
 use crate::subtitle_service::Candidate;
 use crate::track_model::SubtitleChoice;
 
-const SURFACE: u32 = 0x1f1f1f;
-const PANEL: u32 = 0x262626;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const DANGER: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_CHECK: &str = "\u{e73e}";
@@ -537,7 +531,7 @@ impl Render for TrackMenuView {
             .py(px(6.0))
             .font_family(FONT)
             .text_color(rgb(TEXT))
-            .bg(rgb(PANEL))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_lg()
@@ -578,7 +572,7 @@ impl Render for TrackMenuView {
                     .pt(px(5.0))
                     .pb(px(2.0))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format!("{} ({})", group.title(), group_rows.len())),
             );
             if group_rows.is_empty() {
@@ -589,7 +583,7 @@ impl Render for TrackMenuView {
                         .flex()
                         .items_center()
                         .text_size(px(10.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child("none"),
                 );
             }
@@ -677,17 +671,17 @@ impl TrackMenuView {
             .text_size(px(11.5))
             .cursor_pointer()
             .bg(if focused {
-                rgb(0x2a2a2a)
+                rgb(SURFACE_ALT)
             } else if row.selected {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
                 rgb(SURFACE)
             })
             .hover(|style| {
                 style.bg(if focused {
-                    rgb(0x2a2a2a)
+                    rgb(SURFACE_HOVER)
                 } else {
-                    rgb(0x262626)
+                    rgb(SURFACE_ALT)
                 })
             })
             .child(
@@ -696,9 +690,9 @@ impl TrackMenuView {
                     .font_family(ICON_FONT)
                     .text_size(px(11.0))
                     .text_color(if row.selected {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     } else {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     })
                     .child(if row.selected { ICON_CHECK } else { "" }),
             )
@@ -709,7 +703,7 @@ impl TrackMenuView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_color(if disabled { rgb(MUTED) } else { rgb(TEXT) })
+                    .text_color(if disabled { rgb(TEXT_DIM) } else { rgb(TEXT) })
                     .child(row.label.clone()),
             )
             .child(
@@ -720,7 +714,7 @@ impl TrackMenuView {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .text_size(px(10.5))
-                    .text_color(if disabled { rgb(DANGER) } else { rgb(MUTED) })
+                    .text_color(if disabled { rgb(DANGER) } else { rgb(TEXT_DIM) })
                     .child(
                         row.disabled_reason
                             .map(str::to_owned)
@@ -760,15 +754,11 @@ fn button(
         .items_center()
         .justify_center()
         .text_size(px(9.5))
-        .text_color(if enabled {
-            rgb(0xd4d4d4)
-        } else {
-            rgb(0x6f6f6f)
-        })
+        .text_color(if enabled { rgb(TEXT) } else { rgb(MUTED) })
         .bg(if enabled {
-            rgb(0x262626)
+            rgb(SURFACE_ALT)
         } else {
-            rgb(0x232323)
+            rgb(SURFACE_DISABLED)
         })
         .child(label.into());
     if enabled {
