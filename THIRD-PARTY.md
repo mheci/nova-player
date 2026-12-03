@@ -7,23 +7,44 @@ and of any FFmpeg build you ship before redistributing. The portable build
 downloads nothing. The installer vendor fetch caches verified external binaries
 under ignored `vendor/`; they are not committed to the repository.
 
-## Build-time (Rust crates from `Cargo.toml`)
+For the Rust engine (`nova-*` crates) dependency inventory, license
+classification, copyleft review, bundled test fixtures, and FFmpeg/mpv status,
+see `docs/rust-engine-license-report.md` (generated 2026-12-03 from
+`cargo metadata --locked --offline`).
 
-| Component | Role |
-| --- | --- |
-| `gpui` (0.2.2) | Native window, GPU rendering and UI layout |
-| `image` (0.25), `smallvec` (1) | Decoded frames handed to GPUI as `RenderImage` |
-| `ffmpeg-sidecar` (2.7) | Locating and spawning FFmpeg/ffprobe subprocesses |
-| `rodio` (0.23) | Audio output for the native backend |
-| `serde`, `serde_json` | Settings persistence, JSON IPC and torrent metadata |
-| `rfd` (0.18) | Native open-file dialogs (portal on Linux) |
-| `windows` (0.62) | Native HWND discovery, geometry, DWM attributes and clipboard |
-| `mpris-server` (0.11) | MPRIS media controls on Wayland/KDE/GNOME (MPL-2.0) |
-| `async-io`, `futures-lite` | MPRIS worker scheduling on Linux |
-| `xattr` (local shim) | `setxattr(2)` shim for zed-async-tar on Linux (MIT) |
+## Build-time (Rust crates)
 
-Transitive dependencies are pinned in `Cargo.lock`; use
-`cargo tree` / `cargo metadata` for the complete list.
+Transitive dependencies are pinned in `Cargo.lock`. The complete Rust engine
+inventory (all `nova-*` crates and their transitive normal/build/dev
+dependencies, license expressions, sources, copyleft review, bundled fixtures,
+and FFmpeg/mpv status) is in `docs/rust-engine-license-report.md`.
+
+### Key direct/runtime components
+
+| Component | Role | License (crate metadata) |
+| --- | --- | --- |
+| `gpui` (0.2.2) | Native window, GPU rendering and UI layout | Apache-2.0 (verify exact crate license in Cargo.lock/metadata) |
+| `image` (0.25), `smallvec` (1) | Decoded frames handed to GPUI as `RenderImage` | MIT OR Apache-2.0 (typical; verify exact versions) |
+| `ffmpeg-sidecar` (2.7.1) | Locating and spawning FFmpeg/ffprobe subprocesses | MIT |
+| `rodio` (0.23) | Audio output for the native backend | MIT OR Apache-2.0 (verify exact version) |
+| `serde`, `serde_json` | Settings persistence, JSON IPC and torrent metadata | MIT OR Apache-2.0 |
+| `rfd` (0.18) | Native open-file dialogs (portal on Linux) | MIT (verify exact version) |
+| `windows` (0.62) | Native HWND discovery, geometry, DWM attributes and clipboard | MIT OR Apache-2.0 |
+| `mpris-server` (0.11) | MPRIS media controls on Wayland/KDE/GNOME | MPL-2.0 |
+| `async-io`, `futures-lite` | MPRIS worker scheduling on Linux | Apache-2.0 OR MIT |
+| `xattr` (local shim, `third_party/xattr`) | `setxattr(2)` shim for zed-async-tar on Linux | MIT |
+| `stacksafe-macro` (local patch, `third_party/stacksafe-macro`) | stacksafe proc-macro patch for gpui | Apache-2.0 (see `third_party/stacksafe-macro/LICENSE-APACHE`) |
+
+### Rust engine compliance notes (2026-12-03 audit)
+
+- **No AGPL/GPL/LGPL hard conflict found** in resolved nova-* dependency license expressions when OR-license options are selected permissively. Two OR-licensed packages require explicit selection: `self_cell` (`Apache-2.0 OR GPL-2.0-only`, select Apache-2.0) and `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, select MIT/Apache-2.0).
+- **MPL-2.0 (file-level copyleft)**: Symphonia crates, `mpris-server`, `dwrote`, `option-ext`, and build dep `cbindgen` are MPL-2.0. Preserve notices; modified MPL-covered source files must remain available under MPL.
+- **Font/data notices**: `epaint_default_fonts` carries OFL-1.1/Ubuntu-font-1.0 terms; `webpki-roots` is CDLA-Permissive-2.0. Include required notices in distributions that ship these components.
+- **Bundled test fixtures**: nova-* crates include small generated/repo-authored audio/video/subtitle fixtures; see report for paths and provenance. `crates/nova-e2e/tests/data/README.md` documents FFmpeg-lavfi generation.
+- **FFmpeg/mpv**: external tools/programs, not bundled by nova-* crates. FFmpeg installer bundling is GPL-3.0-or-later with separate source-offer obligations; mpv remains external. See NOTICE and installer license manifests.
+
+Use `cargo metadata --locked` / `cargo tree --locked` for the complete resolved
+graph.
 
 ## Bundled fonts
 
