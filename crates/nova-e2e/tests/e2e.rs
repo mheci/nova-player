@@ -89,7 +89,7 @@ fn assert_clean(name: &str, report: &ProbeReport) {
 #[test]
 fn real_h264_three_seconds_decodes_plays_and_renders() {
     let options = ProbeOptions::default();
-    let Some(report) = probe_or_skip("h264_3s.mp4", &options) else {
+    let Some(report) = probe_or_skip("h264_32s.mp4", &options) else {
         return;
     };
     assert_clean("h264", &report);
@@ -98,7 +98,7 @@ fn real_h264_three_seconds_decodes_plays_and_renders() {
 #[test]
 fn real_hevc_three_seconds_decodes_plays_and_renders() {
     let options = ProbeOptions::default();
-    let Some(report) = probe_or_skip("hevc_3s.mp4", &options) else {
+    let Some(report) = probe_or_skip("hevc_32s.mp4", &options) else {
         return;
     };
     assert_clean("hevc", &report);
@@ -107,7 +107,10 @@ fn real_hevc_three_seconds_decodes_plays_and_renders() {
 #[test]
 fn fixture_first_frames_have_expected_pixels() {
     mute();
-    for (name, expected) in [("h264_3s.mp4", [0u8, 0, 255]), ("hevc_3s.mp4", [5, 0, 252])] {
+    for (name, expected) in [
+        ("h264_32s.mp4", [0u8, 0, 255]),
+        ("hevc_32s.mp4", [5, 0, 252]),
+    ] {
         let path = fixture(name);
         let frame = match first_frame_rgba(path.to_str().expect("fixture path is UTF-8")) {
             Ok(frame) => frame,
@@ -162,7 +165,7 @@ fn fixture_seek_reports_target_pts_and_clears_queue_at_180_hz() {
         refresh_hz: 180.0,
         seeks: vec![1.5],
     };
-    let Some(report) = probe_or_skip("h264_3s.mp4", &options) else {
+    let Some(report) = probe_or_skip("h264_32s.mp4", &options) else {
         return;
     };
     assert_clean("h264 seek", &report);
