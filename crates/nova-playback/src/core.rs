@@ -576,6 +576,10 @@ impl PlaybackCore {
                 produced += frames;
                 Some(buffer[..frames * channels].to_vec())
             })?;
+            // Headless has no device consumer, but frames fed after prefill
+            // still belong to the played timeline; report them so callers can
+            // reconcile source frames with the wall-paced clock.
+            self.played_media_frames += feed.played_frames as f64 * speed;
             // Wall pacing: media time advances by real elapsed time, never by
             // the chunk granularity of the headless feeder.
             let media = self.clock.at(now) + wall.as_secs_f64() * speed;
