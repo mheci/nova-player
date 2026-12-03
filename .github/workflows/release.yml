@@ -223,6 +223,7 @@ jobs:
         shell: pwsh
         env:
           NOVA_MUTE: "1"
+          NOVA_E2E_REQUIRE_GPU: "1"
           RUST_TEST_THREADS: "1"
         run: |
           $ErrorActionPreference = 'Stop'
@@ -232,6 +233,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'cargo check failed.' }
           cargo clippy --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
+          $crates = @('nova-e2e', 'nova-gpu-player', 'nova-hdr', 'nova-render', 'nova-media-playback', 'nova-playback')
+          foreach ($crate in $crates) {
+            if (-not (Test-Path "crates/$crate/Cargo.toml")) {
+              Write-Host "SKIP: $crate is not in this tree"
+              continue
+            }
+            cargo test --locked -p $crate
+            if ($LASTEXITCODE -ne 0) { throw "cargo test -p $crate failed." }
+          }
+          if (Test-Path 'crates/nova-hwdecode/Cargo.toml') {
+            cargo check --locked -p nova-hwdecode --all-targets
+            if ($LASTEXITCODE -ne 0) { throw 'cargo check -p nova-hwdecode failed.' }
+          } else {
+            Write-Host "SKIP: nova-hwdecode is not in this tree"
+          }
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
           cargo test --locked --release
