@@ -4,22 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// One device for the whole suite: adapter/device creation dominates otherwise.
-fn renderer_or_skip() -> Option<MutexGuard<'static, HdrRenderer>> {
-    static RENDERER: OnceLock<Option<Mutex<HdrRenderer>>> = OnceLock::new();
-    let slot = RENDERER.get_or_init(|| match HdrRenderer::new() {
-        Ok(renderer) => Some(Mutex::new(renderer)),
-        Err(HdrError::NoAdapter) => {
-            eprintln!("SKIP: no GPU adapter available for nova-hdr tests");
-            None
-        }
-        Err(error) => panic!("HDR device creation failed: {error}"),
+/// One device for the whole GPU suite. GPU tests are `#[ignore]` so headless
+/// CI can run the CPU-only tests; running the ignored set without an adapter
+/// must fail instead of silently passing.
+fn renderer() -> MutexGuard<'static, HdrRenderer> {
+    static RENDERER: OnceLock<Mutex<HdrRenderer>> = OnceLock::new();
+    let renderer = RENDERER.get_or_init(|| match HdrRenderer::new() {
+        Ok(renderer) => Mutex::new(renderer),
+        Err(error) => panic!("nova-hdr GPU tests require a working adapter: {error}"),
     });
-    slot.as_ref().map(|renderer| {
-        renderer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    })
+    renderer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct Encoded {
@@ -231,10 +227,48 @@ fn bt709_eotf(value: f32) -> f32 {
 }
 
 #[test]
+fn ten_bit_quantizer_uses_896_code_chroma_range() {
+    assert_eq!(ycbcr10([0.0, 0.0, 0.0], Matrix::Bt709), [64, 512, 512]);
+    assert_eq!(ycbcr10([1.0, 1.0, 1.0], Matrix::Bt709), [940, 512, 512]);
+    assert_eq!(ycbcr10([0.75, 0.75, 0.75], Matrix::Bt709), [721, 512, 512]);
+
+    // BT.709 red drives Cr to +0.5 -> 512 + 896 * 0.5 = 960. The old 448
+    // scale produced 736 and doubled the chroma signal.
+    assert_eq!(ycbcr10([1.0, 0.0, 0.0], Matrix::Bt709), [250, 409, 960]);
+    // BT.709 blue drives Cb to +0.5 -> 960.
+    assert_eq!(ycbcr10([0.0, 0.0, 1.0], Matrix::Bt709), [127, 960, 471]);
+}
+
+#[test]
+fn p010_packs_high_bits_and_interleaves_uv() {
+    let (y, uv) = encode_p010(2, 2, [0.0, 0.0, 0.0], Matrix::Bt709);
+    assert_eq!(&y[..2], &[0x00, 0x10], "black Y=64 << 6 = 0x1000");
+    assert_eq!(
+        &uv[..4],
+        &[0x00, 0x80, 0x00, 0x80],
+        "neutral U/V=512 << 6 = 0x8000, U then V"
+    );
+
+    let (y, uv) = encode_p010(2, 2, [0.0, 0.0, 1.0], Matrix::Bt709);
+    assert_eq!(&y[..2], &[0xC0, 0x1F], "blue Y=127 << 6 = 0x1FC0");
+    assert_eq!(&uv[..2], &[0x00, 0xF0], "blue U=960 << 6 = 0xF000");
+    assert_eq!(&uv[2..4], &[0xC0, 0x75], "blue V=471 << 6 = 0x75C0");
+
+    for word in y
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .chain(uv.as_chunks::<2>().0.iter())
+    {
+        let raw = u16::from_le_bytes(*word);
+        assert_eq!(raw & 0x3f, 0, "P010 low six bits must stay zero");
+    }
+}
+
+#[test]
+#[ignore = "requires GPU adapter"]
 fn sdr_known_colors_pass_through() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     for rgb in [
         [0, 0, 0],
         [255, 255, 255],
@@ -257,10 +291,9 @@ fn sdr_known_colors_pass_through() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn hdr_pq_black_white_and_reference_white() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let reference_white = srgb_byte(tone_curve(203.0));
     assert!(
         (230..=233).contains(&reference_white),
@@ -282,10 +315,9 @@ fn hdr_pq_black_white_and_reference_white() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn hdr_pq_primaries_stay_saturated() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let high = pq_oetf(1000.0);
     for (index, signal) in [[high, 0.0, 0.0], [0.0, high, 0.0], [0.0, 0.0, high]]
         .into_iter()
@@ -311,10 +343,9 @@ fn hdr_pq_primaries_stay_saturated() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn hlg_reference_white_and_black() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let expected_203 = [srgb_byte(tone_curve(203.0)); 3];
     for (signal, expected) in [
         (0.0, [0, 0, 0]),
@@ -330,10 +361,9 @@ fn hlg_reference_white_and_black() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn rows_are_top_down() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let nits = [0.0, 100.0, 500.0, 1000.0];
     let rows: Vec<_> = nits.iter().map(|nits| pq_signal(*nits)).collect();
     let planes = encode_planar_rows(2, 4, &rows, Matrix::Bt2020);
@@ -347,10 +377,9 @@ fn rows_are_top_down() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn padded_strides_are_honored() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let (width, height) = (3u32, 3u32);
     let [luma, cb, cr] = ycbcr10([1.0, 1.0, 1.0], Matrix::Bt709);
     let y_stride = 16usize;
@@ -389,10 +418,9 @@ fn padded_strides_are_honored() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn bt709_10bit_75_percent_bars_match_reference() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     // BT.709 75% bars in 10-bit narrow range. Codes come from the standard
     // BT.709 quantization: Y = 64 + 876*Y', Cb/Cr = 512 + 896*(B'-Y')/...
     // for R'G'B' in {0.0, 0.75}. Expected RGB is decoded independently with
@@ -438,10 +466,9 @@ fn bt709_10bit_75_percent_bars_match_reference() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn p010_matches_planar_10() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let (width, height) = (6u32, 4u32);
     let signal = [0.62, 0.48, 0.37];
 
@@ -468,10 +495,9 @@ fn p010_matches_planar_10() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn tone_map_curve_matches_reference() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let mut previous = 0u8;
     for nits in [0.0, 0.5, 1.0, 10.0, 100.0, 203.0, 500.0, 1000.0, 4000.0] {
         let planes = encode_planar(2, 2, pq_signal(nits), Matrix::Bt2020);
@@ -492,10 +518,9 @@ fn tone_map_curve_matches_reference() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn odd_dimensions_use_ceil_chroma() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let planes = encode_planar(5, 3, [0.5, 0.5, 0.5], Matrix::Bt709);
     let frame = planes.frame(5, 3, Transfer::Sdr, Matrix::Bt709);
     let pixels = render_pixels(&renderer, &frame);
@@ -507,10 +532,9 @@ fn odd_dimensions_use_ceil_chroma() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn invalid_frames_are_rejected() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let planes = encode_planar(2, 2, [0.5; 3], Matrix::Bt709);
 
     let frame = planes.frame(0, 2, Transfer::Sdr, Matrix::Bt709);
@@ -556,10 +580,9 @@ fn invalid_frames_are_rejected() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter"]
 fn renders_1080p_and_4k_offscreen() {
-    let Some(renderer) = renderer_or_skip() else {
-        return;
-    };
+    let renderer = renderer();
     let expected = srgb_byte(tone_curve(203.0));
     for (width, height) in [(1920u32, 1080u32), (3840u32, 2160u32)] {
         if width > renderer.device.limits().max_texture_dimension_2d

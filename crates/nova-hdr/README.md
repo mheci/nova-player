@@ -59,16 +59,28 @@ thread.
 ```text
 cargo fmt --all -- --check
 cargo test -p nova-hdr
+cargo test -p nova-hdr -- --ignored
 cargo clippy -p nova-hdr --all-targets -- -D warnings
 cargo check --all-targets
 ```
 
-GPU tests skip with a printed note when no adapter is available. The offscreen
-suite covers SDR black/white/primaries, BT.709 10-bit 75% bars against
-hard-coded reference RGB, PQ black/white/reference white and primaries, HLG
-black/75%/white, P010 versus planar equivalence, the tone curve at nine
-luminance points, odd-dimension chroma, padded strides, invalid frames, row
-order, and 1080p plus 4K rendering.
+The default test run covers CPU-only quantizer and P010 packing checks. GPU
+rendering tests are marked `#[ignore = "requires GPU adapter"]`, so a headless
+run shows them as ignored instead of silently passing. The `--ignored` run
+executes them and fails if no adapter is available. Windows CI runs both sets;
+Linux CI runs the default set.
+
+The ignored offscreen suite covers SDR black/white/primaries, BT.709 10-bit 75%
+bars against hard-coded reference RGB, PQ black/white/reference white and
+primaries, HLG black/75%/white, P010 versus planar equivalence, the tone curve
+at nine luminance points, odd-dimension chroma, padded strides, invalid frames,
+row order, and 1080p plus 4K rendering.
+
+## Follow-up
+
+`nova-render` gained `GpuVideoSurface` in PR #39 with its own BT.709 plane
+upload and shader math. Once that surface grows 10-bit/HDR input, share the
+color pipeline or shader with this crate instead of keeping two BT.709 paths.
 
 ## Not covered
 
