@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use nova_media::{MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
+use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
 use nova_media_playback::{MediaSource, MediaVideoSource};
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
@@ -184,6 +184,23 @@ impl From<MediaTrack> for TrackInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterInfo {
+    pub start: f64,
+    pub end: f64,
+    pub title: Option<String>,
+}
+
+impl From<MediaChapter> for ChapterInfo {
+    fn from(chapter: MediaChapter) -> Self {
+        Self {
+            start: chapter.start,
+            end: chapter.end.unwrap_or(chapter.start),
+            title: chapter.title,
+        }
+    }
+}
+
 /// Events emitted by the worker. Position is throttled to 10 Hz. Position and
 /// Ended carry the seek generation so a host can drop events queued before a
 /// seek.
@@ -193,6 +210,7 @@ pub enum Event {
     Position(f64, u64),
     Duration(f64),
     Tracks(Vec<TrackInfo>),
+    Chapters(Vec<ChapterInfo>),
     Ended(u64),
     Error(Error),
 }
@@ -433,6 +451,11 @@ impl RustPlayer {
         let media = MediaSource::open(source)?;
         let duration = media.duration_seconds();
         let tracks: Vec<TrackInfo> = media.tracks().into_iter().map(TrackInfo::from).collect();
+        let chapters: Vec<ChapterInfo> = media
+            .chapters()
+            .into_iter()
+            .map(ChapterInfo::from)
+            .collect();
         let renderer = if config.video {
             Some(OffscreenRenderer::new()?)
         } else {
@@ -441,7 +464,7 @@ impl RustPlayer {
 
         let audio = Box::new(media.audio()) as Box<dyn AudioSource>;
         let video = media.video();
-        let mut core = PlaybackCore::new_with_video_limits(
+        let mut core = PlaybackCore::new_with_video_limits_or_headless(
             audio,
             config.period(),
             VideoQueueLimits::default(),
@@ -473,6 +496,7 @@ impl RustPlayer {
             let _ = event_tx.try_send(Event::Duration(seconds));
         }
         let _ = event_tx.try_send(Event::Tracks(tracks));
+        let _ = event_tx.try_send(Event::Chapters(chapters));
 
         let worker = Worker {
             media,

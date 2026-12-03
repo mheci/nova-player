@@ -4,7 +4,7 @@
 //! Timing checks run in debug too, with a relaxed tolerance; release tightens
 //! them to the 2% wall-versus-duration gate.
 
-use nova_app_engine::{Command, Config, Event, RustPlayer};
+use nova_app_engine::{ChapterInfo, Command, Config, Event, RustPlayer};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -40,6 +40,7 @@ struct Events {
     ended: bool,
     durations: Vec<f64>,
     tracks: usize,
+    chapters: Vec<ChapterInfo>,
 }
 
 fn drain_events(player: &RustPlayer, out: &mut Events) {
@@ -50,6 +51,7 @@ fn drain_events(player: &RustPlayer, out: &mut Events) {
             Event::Ended(_) => out.ended = true,
             Event::Duration(seconds) => out.durations.push(seconds),
             Event::Tracks(tracks) => out.tracks = tracks.len(),
+            Event::Chapters(chapters) => out.chapters = chapters,
             Event::State(_) => {}
         }
     }
@@ -345,6 +347,38 @@ fn audio_disabled_is_rejected_and_video_disabled_skips_frames() {
         0,
         "video-disabled playback emitted frames"
     );
+}
+
+#[test]
+fn chapters_are_reported_from_the_container() {
+    let _serial = serial();
+    mute();
+    let player = open(&fixture("h264_aac_720p_3s_chapters.mp4"), config(60));
+    std::thread::sleep(Duration::from_millis(100));
+    let mut events = Events::default();
+    drain_events(&player, &mut events);
+    assert_eq!(events.chapters.len(), 2, "chapter list was not emitted");
+    assert_eq!(events.chapters[0].start, 0.0);
+    assert!((events.chapters[1].start - 1.5).abs() < 0.01);
+    assert_eq!(events.chapters[0].title.as_deref(), Some("One"));
+    assert_eq!(events.chapters[1].title.as_deref(), Some("Two"));
+}
+
+#[test]
+fn audio_unavailable_falls_back_to_wall_paced_headless() {
+    let _serial = serial();
+    mute();
+    std::env::set_var("NOVA_TEST_NO_AUDIO_DEVICE", "1");
+    let player = RustPlayer::open(fixture("h264_aac_720p_3s.mp4"), config(60))
+        .expect("local playback must survive a missing audio device");
+    assert!(player.is_headless(), "no-device fallback was not headless");
+    let frame = player
+        .frames()
+        .recv_timeout(Duration::from_secs(3))
+        .expect("no video frames after the no-device fallback");
+    assert!(!frame.bgra.is_empty());
+    player.frames().recycle(frame);
+    std::env::remove_var("NOVA_TEST_NO_AUDIO_DEVICE");
 }
 
 #[test]

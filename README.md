@@ -5,7 +5,8 @@
 A native video/audio player for Windows 11 and Wayland/X11 desktops, written in
 Rust. Windows uses a Win32/Mica GPUI host; Linux uses GPUI's Wayland backend with
 fractional scaling, viewporter, xdg-decoration, xdg-activation and MPRIS. Both
-front ends share the native FFmpeg engine.
+front ends share the native engine: Rust for local files, FFmpeg for remote URLs
+and the named parity gaps.
 
 Highlights:
 
@@ -48,7 +49,8 @@ Requirements:
 
 - Windows 10/11 x64
 - Rust 1.95+ and Cargo
-- FFmpeg and ffprobe on `PATH` for the native backend and smoke tests
+- FFmpeg and ffprobe on `PATH` for remote URLs, unsupported features and smoke
+  tests; local files need only the built-in Rust engine
 - optional: yt-dlp, rqbit
 
 ```powershell
@@ -81,7 +83,8 @@ Requirements:
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libxcb-xkb-dev libssl-dev`
-- FFmpeg and ffprobe on `PATH`; optional rqbit, yt-dlp
+- FFmpeg and ffprobe on `PATH` for remote URLs, unsupported features and smoke
+  tests; optional rqbit, yt-dlp
 
 ```bash
 cargo build --locked --release --bin nova-player

@@ -109,10 +109,15 @@ pub struct Health {
 
 impl Health {
     /// Read the real environment once at host startup. The model only consumes
-    /// the resulting plain data.
+    /// the resulting plain data. Local playback uses the built-in Rust engine;
+    /// an explicit FFmpeg opt-out makes the native choice unavailable.
     pub fn detect() -> Self {
+        Self::detect_for(std::env::var("NOVA_ENGINE").ok().as_deref())
+    }
+
+    pub(crate) fn detect_for(engine: Option<&str>) -> Self {
         Self {
-            native_available: crate::engine::ffmpeg_available(),
+            native_available: crate::engine::rust_local_available(engine),
         }
     }
 
@@ -577,6 +582,21 @@ mod tests {
         assert_eq!(available.next().unwrap(), Step::Engine);
         available.answers_mut().engine = EngineChoice::Native;
         assert_eq!(available.next().unwrap(), Step::LibraryFolders);
+    }
+
+    #[test]
+    fn local_health_does_not_require_ffmpeg_and_follows_the_effective_engine() {
+        assert!(
+            Health::detect_for(None).native_available,
+            "default local Rust playback must not depend on FFmpeg/ffprobe"
+        );
+        assert!(Health::detect_for(Some("rust")).native_available);
+        assert!(Health::detect_for(Some("auto")).native_available);
+        assert!(
+            !Health::detect_for(Some("ffmpeg")).native_available,
+            "a forced FFmpeg session must not claim native availability"
+        );
+        assert!(Health::detect_for(None).supports(EngineChoice::Native));
     }
 
     #[test]

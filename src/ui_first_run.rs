@@ -547,9 +547,9 @@ impl FirstRunView {
                 let choice = EngineChoice::Native;
                 let available = health.supports(choice);
                 let detail = if available {
-                    "FFmpeg engine available"
+                    "Rust engine for local files; FFmpeg for remote and unsupported features"
                 } else {
-                    "FFmpeg engine not available"
+                    "Rust engine not available"
                 };
                 body = body.child(option(
                     format!("first-run-engine-{}", choice.label()),

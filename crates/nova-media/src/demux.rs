@@ -10,6 +10,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 
 use crate::bitstream::{self, BitstreamFormat, NalLengthSize, NalSyntax};
+use crate::chapter::{self, MediaChapter};
 use crate::error::MediaError;
 use crate::frame::{MediaDecoders, MediaOutput};
 use crate::packet::Packet;
@@ -46,6 +47,7 @@ pub struct MediaFile {
     path: String,
     format: Box<dyn FormatReader>,
     tracks: Vec<Track>,
+    chapters: Vec<MediaChapter>,
     duration_seconds: Option<f64>,
     decoders: MediaDecoders,
     pending_output: VecDeque<MediaOutput>,
@@ -70,6 +72,14 @@ impl MediaFile {
             )
             .map_err(|e| MediaError::Container(e.to_string()))?;
         let duration_seconds = media_duration(&*format);
+        let mut chapters = format
+            .chapters()
+            .map(chapter::from_group)
+            .unwrap_or_default();
+        if chapters.is_empty() {
+            chapters = chapter::mp4_chapters(Path::new(path));
+        }
+        finalize_chapter_ends(&mut chapters, duration_seconds);
         let mut tracks = Vec::new();
         for t in format.tracks() {
             tracks.push(build_track(t));
@@ -79,6 +89,7 @@ impl MediaFile {
             path: path.to_owned(),
             format,
             tracks,
+            chapters,
             duration_seconds,
             decoders,
             pending_output: VecDeque::new(),
@@ -89,6 +100,10 @@ impl MediaFile {
 
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    pub fn chapters(&self) -> &[MediaChapter] {
+        &self.chapters
     }
 
     /// Duration in seconds when the container declares one.
@@ -509,6 +524,18 @@ fn media_duration(format: &dyn FormatReader) -> Option<f64> {
         .fold(None::<f64>, |best, seconds| {
             Some(best.map_or(seconds, |b| b.max(seconds)))
         })
+}
+
+fn finalize_chapter_ends(chapters: &mut [MediaChapter], duration: Option<f64>) {
+    for index in 0..chapters.len() {
+        let next = chapters.get(index + 1).map(|chapter| chapter.start);
+        let fallback = next.or(duration).unwrap_or(chapters[index].start);
+        let end = chapters[index]
+            .end
+            .filter(|end| end.is_finite() && *end > chapters[index].start)
+            .unwrap_or(fallback);
+        chapters[index].end = Some(end.max(chapters[index].start));
+    }
 }
 
 fn map_container_error(e: &SymError) -> MediaError {

@@ -121,6 +121,7 @@ impl Playback {
             http_headers,
             display_hz,
             settings.smooth_motion,
+            settings.speed,
         )?;
         settings.apply_to_engine(&mut e);
         if let Some(t) = start_at.filter(|t| t.is_finite()) {
@@ -156,6 +157,7 @@ impl Playback {
             Vec::new(),
             crate::display::refresh_hz(display_window),
             settings.smooth_motion,
+            settings.speed,
         )?;
         settings.apply_to_engine(&mut e);
         if let Some(at) = start_at.filter(|t| t.is_finite()) {
@@ -284,10 +286,10 @@ pub fn local_subtitles_supported(path: &Path) -> bool {
 }
 
 /// Duration used by the UI to decide whether a saved watch position is still
-/// usable. `0` means unknown. The Rust path reads the duration with its own
-/// demuxer instead of spawning ffprobe.
-pub fn probe_duration(path: &Path) -> f64 {
-    if engine::rust_backend_selected(path) {
+/// usable. `0` means unknown. The effective backend decides whether the Rust
+/// demuxer or ffprobe supplies it.
+pub fn probe_duration(path: &Path, settings: &Settings) -> f64 {
+    if engine::rust_backend_selected_for(path, settings.speed, !settings.audio_disabled()) {
         return nova_app_engine::probe_duration(path)
             .ok()
             .flatten()
@@ -319,12 +321,12 @@ pub fn apply_speed(
 
 /// Resume guard shared by both GPUI hosts. The Rust path requires a known
 /// duration so a stale position cannot seek past EOF.
-pub fn resume_allowed(path: &Path, position: f64) -> bool {
+pub fn resume_allowed(path: &Path, position: f64, settings: &Settings) -> bool {
     if position <= 5.0 {
         return false;
     }
-    let duration = probe_duration(path);
-    if engine::rust_backend_selected(path) {
+    let duration = probe_duration(path, settings);
+    if engine::rust_backend_selected_for(path, settings.speed, !settings.audio_disabled()) {
         duration > 0.0 && position < duration - 5.0
     } else {
         duration <= 0.0 || position < duration - 5.0
@@ -345,11 +347,7 @@ fn resume_start(source: &NormalizedSource, start_at: Option<f64>) -> Option<f64>
 
 /// Human-readable backend label for host UI and diagnostics.
 pub fn backend_label() -> &'static str {
-    if engine::rust_requested() {
-        "native (Rust for local files, FFmpeg fallback)"
-    } else {
-        "native (FFmpeg)"
-    }
+    engine::local_backend_label(std::env::var("NOVA_ENGINE").ok().as_deref())
 }
 
 /// Verify the ffmpeg-based native engine is usable.

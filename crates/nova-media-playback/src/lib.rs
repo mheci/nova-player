@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 
 use nova_media::{
-    AudioBlock, MediaError, MediaFile, MediaOutput, SeekOutcome, Track, TrackKind,
+    AudioBlock, MediaChapter, MediaError, MediaFile, MediaOutput, SeekOutcome, Track, TrackKind,
     VideoFrame as MediaVideoFrame, VideoPicture,
 };
 use nova_playback::{
@@ -436,6 +436,11 @@ impl MediaSource {
     /// Container track metadata, copied so callers can move it to a worker.
     pub fn tracks(&self) -> Vec<Track> {
         lock(&self.shared).media.tracks().to_vec()
+    }
+
+    /// Container chapter metadata, copied for the app engine event stream.
+    pub fn chapters(&self) -> Vec<MediaChapter> {
+        lock(&self.shared).media.chapters().to_vec()
     }
 
     /// Last error seen by the adapter, including dropped frames and backpressure.

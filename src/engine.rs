@@ -1,4 +1,5 @@
-//! Native playback engine: Rust player logic on top of FFmpeg.
+//! Native playback engine: a Rust path for supported local files and an FFmpeg
+//! subprocess path for remote URLs and the named parity gaps.
 //! Video frames are decoded to BGRA and streamed over a channel; audio is decoded
 //! to f32 PCM and fed to a rodio sink. Playlist, seeking, speed, pause, volume,
 //! loop and option mapping are reimplemented here in Rust.
@@ -27,8 +28,8 @@ use std::time::{Duration, Instant};
 use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 use nova_app_engine::{
-    Command as RustCommand, Config as RustConfig, Event as RustEvent, RustPlayer,
-    TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
+    ChapterInfo as RustChapterInfo, Command as RustCommand, Config as RustConfig,
+    Event as RustEvent, RustPlayer, TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
 };
 
 use crate::clock::{
@@ -63,14 +64,103 @@ fn headless_muted() -> bool {
     std::env::var_os("NOVA_MUTE").is_some()
 }
 
-/// `NOVA_ENGINE=rust` opts local files into the Rust decode backend. Remote
-/// sources, and the default when the variable is unset, stay on FFmpeg.
-pub(crate) fn rust_requested() -> bool {
-    std::env::var("NOVA_ENGINE").as_deref() == Ok("rust")
+/// `NOVA_ENGINE=ffmpeg`/`0` forces FFmpeg, `rust` forces Rust for local files,
+/// and `auto` allows the FFmpeg fallback when Rust cannot open. Unset means the
+/// Rust backend for supported local files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EnginePreference {
+    Default,
+    Rust,
+    RustWithFallback,
+    Ffmpeg,
 }
 
-pub(crate) fn rust_backend_selected(path: &Path) -> bool {
-    select_rust_backend(std::env::var("NOVA_ENGINE").ok().as_deref(), path)
+fn engine_preference(engine: Option<&str>) -> EnginePreference {
+    match engine
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("ffmpeg") | Some("0") => EnginePreference::Ffmpeg,
+        Some("rust") => EnginePreference::Rust,
+        Some("auto") => EnginePreference::RustWithFallback,
+        _ => EnginePreference::Default,
+    }
+}
+
+/// Local sessions still served by FFmpeg until the Rust path reaches parity.
+/// Remove an entry only when nova-app-engine supports it end to end.
+pub const FFMPEG_GAPS: &[&str] = &[
+    "tempo change (speed other than 1x)",
+    "audio-disabled playback",
+];
+const GAP_SPEED: &str = FFMPEG_GAPS[0];
+const GAP_AUDIO_DISABLED: &str = FFMPEG_GAPS[1];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BackendChoice {
+    Rust,
+    Ffmpeg { gap: Option<&'static str> },
+}
+
+impl BackendChoice {
+    fn is_rust(self) -> bool {
+        matches!(self, Self::Rust)
+    }
+}
+
+fn select_backend(engine: Option<&str>, path: &Path, speed: f32, audio: bool) -> BackendChoice {
+    if classify_source(path) != SourceProtocol::Local {
+        return BackendChoice::Ffmpeg { gap: None };
+    }
+    match engine_preference(engine) {
+        EnginePreference::Ffmpeg => BackendChoice::Ffmpeg { gap: None },
+        EnginePreference::Rust => BackendChoice::Rust,
+        EnginePreference::Default | EnginePreference::RustWithFallback => {
+            let gap = if !audio {
+                Some(GAP_AUDIO_DISABLED)
+            } else if (speed - 1.0).abs() > 1e-6 {
+                Some(GAP_SPEED)
+            } else {
+                None
+            };
+            match gap {
+                Some(gap) => BackendChoice::Ffmpeg { gap: Some(gap) },
+                None => BackendChoice::Rust,
+            }
+        }
+    }
+}
+
+/// Explicit `NOVA_ENGINE=auto` allows an FFmpeg retry when Rust cannot open a
+/// local file. The default and `rust` return the Rust error instead.
+fn ffmpeg_fallback_allowed(engine: Option<&str>) -> bool {
+    engine_preference(engine) == EnginePreference::RustWithFallback
+}
+
+/// Effective decision for a session, including the speed and audio gaps.
+pub(crate) fn rust_backend_selected_for(path: &Path, speed: f32, audio: bool) -> bool {
+    select_backend(
+        std::env::var("NOVA_ENGINE").ok().as_deref(),
+        path,
+        speed,
+        audio,
+    )
+    .is_rust()
+}
+
+pub(crate) fn local_backend_label(engine: Option<&str>) -> &'static str {
+    if engine_preference(engine) == EnginePreference::Ffmpeg {
+        "native (FFmpeg)"
+    } else {
+        "native (Rust for local files; FFmpeg for remote and unsupported)"
+    }
+}
+
+/// True when the effective local choice is the built-in Rust engine. An
+/// explicit `NOVA_ENGINE=ffmpeg` opt-out makes the native choice unavailable.
+pub(crate) fn rust_local_available(engine: Option<&str>) -> bool {
+    engine_preference(engine) != EnginePreference::Ffmpeg
 }
 
 /// Host-facing notices for features the Rust backend does not implement yet.
@@ -78,10 +168,6 @@ pub const RUST_SPEED_NOTICE: &str =
     "Playback speed is not supported on the Rust engine; keeping 1x.";
 pub const RUST_SMOOTH_MOTION_NOTICE: &str =
     "Motion smoothing is not available on the Rust engine; using off.";
-
-fn select_rust_backend(engine: Option<&str>, path: &Path) -> bool {
-    engine == Some("rust") && classify_source(path) == SourceProtocol::Local
-}
 const MAX_SUBTITLE_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 const SUBTITLE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const ENGINE_COMMAND_CAPACITY: usize = 16;
@@ -450,7 +536,7 @@ fn run_engine_commands(
                 let result = normalize_source(&path)
                     .map_err(EngineError::from)
                     .and_then(|source| {
-                        Engine::open_inner(source, config, headers, None, SmoothMotion::Off)
+                        Engine::open_inner(source, config, headers, None, SmoothMotion::Off, 1.0)
                     })
                     .map(|opened| {
                         engine = opened;
@@ -704,7 +790,7 @@ pub struct Engine {
     /// generation cannot report errors or finish pipelines on a newer generation.
     generation: u64,
     chapter: Option<usize>,
-    /// Present when `NOVA_ENGINE=rust` selected the local-file backend.
+    /// Present when the selection chose the Rust local-file backend.
     rust: Option<RustBackend>,
 }
 
@@ -835,6 +921,7 @@ impl RustBackend {
         };
         let mut duration = 0.0;
         let mut tracks = Vec::new();
+        let mut chapters = Vec::new();
         while let Ok(event) = backend.player.events().try_recv() {
             match event {
                 RustEvent::Duration(seconds) => {
@@ -843,6 +930,7 @@ impl RustBackend {
                     }
                 }
                 RustEvent::Tracks(list) => tracks = list,
+                RustEvent::Chapters(list) => chapters = list,
                 RustEvent::Position(seconds, generation) => {
                     if generation == 0 {
                         backend.store_position(seconds);
@@ -857,7 +945,10 @@ impl RustBackend {
                 RustEvent::State(_) => {}
             }
         }
-        Ok((backend, rust_media_info(source, duration, &tracks)))
+        Ok((
+            backend,
+            rust_media_info(source, duration, &tracks, &chapters),
+        ))
     }
 
     fn refresh(&self) {
@@ -876,6 +967,7 @@ impl RustBackend {
                 RustEvent::State(_)
                 | RustEvent::Duration(_)
                 | RustEvent::Tracks(_)
+                | RustEvent::Chapters(_)
                 | RustEvent::Position(_, _)
                 | RustEvent::Ended(_) => {}
             }
@@ -964,6 +1056,7 @@ fn rust_media_info(
     source: &NormalizedSource,
     duration: f64,
     tracks: &[RustTrackInfo],
+    chapters: &[RustChapterInfo],
 ) -> MediaInfo {
     let mut info = MediaInfo {
         duration,
@@ -994,6 +1087,16 @@ fn rust_media_info(
             RustTrackKind::Other => {}
         }
     }
+    info.chapters = chapters
+        .iter()
+        .enumerate()
+        .map(|(index, chapter)| ChapterInfo {
+            id: Some(index as i64),
+            start: chapter.start,
+            end: chapter.end,
+            title: chapter.title.clone(),
+        })
+        .collect();
     info
 }
 
@@ -1029,20 +1132,28 @@ impl Engine {
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
     ) -> Result<Engine, String> {
-        Self::open_normalized_with_display(source, cfg, http_headers, None, SmoothMotion::Off)
+        Self::open_normalized_with_display(source, cfg, http_headers, None, SmoothMotion::Off, 1.0)
     }
 
-    /// Display-aware entry point used by playback, where the host window and
-    /// the user's smoothing choice are known.
+    /// Display-aware entry point used by playback, where the host window, the
+    /// user's smoothing choice and the requested speed are known.
     pub(crate) fn open_normalized_with_display(
         source: &NormalizedSource,
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
         display_hz: Option<f64>,
         smooth_motion: SmoothMotion,
+        speed: f32,
     ) -> Result<Engine, String> {
-        Self::open_inner(source.clone(), cfg, http_headers, display_hz, smooth_motion)
-            .map_err(|error| error.message.to_string())
+        Self::open_inner(
+            source.clone(),
+            cfg,
+            http_headers,
+            display_hz,
+            smooth_motion,
+            speed,
+        )
+        .map_err(|error| error.message.to_string())
     }
 
     fn open_inner(
@@ -1051,20 +1162,28 @@ impl Engine {
         http_headers: Vec<(String, String)>,
         display_hz: Option<f64>,
         smooth_motion: SmoothMotion,
+        speed: f32,
     ) -> Result<Engine, EngineError> {
-        if rust_backend_selected(&source.path) {
+        let env_engine = std::env::var("NOVA_ENGINE").ok();
+        let backend = select_backend(env_engine.as_deref(), &source.path, speed, cfg.audio);
+        if backend.is_rust() {
             match Self::open_rust(&source, cfg, display_hz, smooth_motion) {
                 Ok(engine) => {
                     crate::diag::info("playback backend: Rust (local file, no FFmpeg process)");
                     return Ok(engine);
                 }
-                Err(error) => {
+                Err(error) if ffmpeg_fallback_allowed(env_engine.as_deref()) => {
                     crate::diag::warn(format_args!(
-                        "Rust engine could not open {}; falling back to FFmpeg: {error}",
+                        "Rust engine could not open {}; NOVA_ENGINE=auto allows the FFmpeg fallback: {error}",
                         source_display(&source.path)
                     ));
                 }
+                Err(error) => return Err(error),
             }
+        } else if let BackendChoice::Ffmpeg { gap: Some(gap) } = backend {
+            crate::diag::info(format_args!(
+                "playback backend: FFmpeg ({gap} is a named Rust gap until parity)"
+            ));
         }
         check_ffmpeg()?;
         let http_headers = if source.protocol.is_http_family() {
@@ -1354,7 +1473,13 @@ impl Engine {
             ));
         };
         // Chapter starts are absolute positions; the index is never used as a time.
-        self.restart_at(chapter.start, "chapter seek")?;
+        let start = chapter.start;
+        if self.rust.is_some() {
+            self.seek(start);
+            self.chapter = Some(index);
+            return Ok(());
+        }
+        self.restart_at(start, "chapter seek")?;
         self.chapter = Some(index);
         Ok(())
     }
@@ -3745,13 +3870,14 @@ pub fn ffmpeg_available() -> bool {
 mod tests {
     use super::{
         advance_played_frames, atempo_filters, chapter_state_at, chapter_step,
-        create_subtitle_cache_dir, decode_pcm, generation_current, read_bounded_line, read_chunk,
-        render_dimensions, rust_media_info, select_rust_backend, set_error, stderr_reader,
-        subtitle_asset_format, video_filter_chain, video_frame_size, video_reader, AudioClockState,
-        ChapterState, Engine, EngineCommand, EngineCommands, EngineError, EngineErrorKind,
-        EngineErrorSeverity, EngineReply, EngineRequest, MediaInfo, NormalizedSource, Pipeline,
-        RustTrackInfo, RustTrackKind, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat,
-        TrackInfo, TrackSelection, VideoFormat,
+        create_subtitle_cache_dir, decode_pcm, ffmpeg_fallback_allowed, generation_current,
+        local_backend_label, read_bounded_line, read_chunk, render_dimensions, rust_media_info,
+        select_backend, set_error, stderr_reader, subtitle_asset_format, video_filter_chain,
+        video_frame_size, video_reader, AudioClockState, BackendChoice, ChapterState, Engine,
+        EngineCommand, EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity,
+        EngineReply, EngineRequest, MediaInfo, NormalizedSource, Pipeline, RustTrackInfo,
+        RustTrackKind, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo,
+        TrackSelection, VideoFormat, FFMPEG_GAPS, GAP_AUDIO_DISABLED, GAP_SPEED,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3826,16 +3952,74 @@ mod tests {
     }
 
     #[test]
-    fn rust_backend_selection_requires_env_and_a_local_path() {
+    fn rust_backend_is_the_default_for_supported_local_files() {
         let local = Path::new("movie.mkv");
         let remote = Path::new("https://example.test/movie.mkv");
-        assert!(!select_rust_backend(None, local), "default is FFmpeg");
-        assert!(!select_rust_backend(Some("ffmpeg"), local));
-        assert!(select_rust_backend(Some("rust"), local));
-        assert!(
-            !select_rust_backend(Some("rust"), remote),
+        assert_eq!(select_backend(None, local, 1.0, true), BackendChoice::Rust);
+        assert_eq!(
+            select_backend(Some("rust"), local, 1.0, true),
+            BackendChoice::Rust
+        );
+        assert_eq!(
+            select_backend(Some("ffmpeg"), local, 1.0, true),
+            BackendChoice::Ffmpeg { gap: None }
+        );
+        assert_eq!(
+            select_backend(Some("0"), local, 1.0, true),
+            BackendChoice::Ffmpeg { gap: None }
+        );
+        assert_eq!(
+            select_backend(None, remote, 1.0, true),
+            BackendChoice::Ffmpeg { gap: None },
             "remote sources stay on FFmpeg"
         );
+    }
+
+    #[test]
+    fn ffmpeg_serves_the_named_rust_gaps() {
+        let local = Path::new("movie.mkv");
+        assert_eq!(
+            select_backend(None, local, 2.0, true),
+            BackendChoice::Ffmpeg {
+                gap: Some(GAP_SPEED)
+            }
+        );
+        assert_eq!(
+            select_backend(Some("auto"), local, 0.5, true),
+            BackendChoice::Ffmpeg {
+                gap: Some(GAP_SPEED)
+            }
+        );
+        assert_eq!(
+            select_backend(None, local, 1.0, false),
+            BackendChoice::Ffmpeg {
+                gap: Some(GAP_AUDIO_DISABLED)
+            }
+        );
+        assert_eq!(
+            select_backend(Some("rust"), local, 2.0, true),
+            BackendChoice::Rust,
+            "an explicit Rust force keeps the existing reject-with-notice path"
+        );
+        assert_eq!(FFMPEG_GAPS.len(), 2);
+    }
+
+    #[test]
+    fn fallback_needs_an_explicit_auto_environment() {
+        assert!(!ffmpeg_fallback_allowed(None));
+        assert!(!ffmpeg_fallback_allowed(Some("rust")));
+        assert!(!ffmpeg_fallback_allowed(Some("ffmpeg")));
+        assert!(ffmpeg_fallback_allowed(Some("auto")));
+        assert!(ffmpeg_fallback_allowed(Some(" AUTO ")));
+    }
+
+    #[test]
+    fn backend_label_reflects_the_default_local_backend() {
+        assert!(local_backend_label(None).contains("Rust"));
+        assert!(local_backend_label(Some("rust")).contains("Rust"));
+        assert!(local_backend_label(Some("auto")).contains("Rust"));
+        assert_eq!(local_backend_label(Some("ffmpeg")), "native (FFmpeg)");
+        assert_eq!(local_backend_label(Some("0")), "native (FFmpeg)");
     }
 
     #[test]
@@ -3873,7 +4057,19 @@ mod tests {
                 channels: None,
             },
         ];
-        let info = rust_media_info(&source, 12.5, &tracks);
+        let chapters = [
+            nova_app_engine::ChapterInfo {
+                start: 0.0,
+                end: 5.0,
+                title: Some("One".into()),
+            },
+            nova_app_engine::ChapterInfo {
+                start: 5.0,
+                end: 12.5,
+                title: Some("Two".into()),
+            },
+        ];
+        let info = rust_media_info(&source, 12.5, &tracks, &chapters);
         assert_eq!(info.duration, 12.5);
         assert_eq!(info.title.as_deref(), Some("movie"));
         assert!(info.has_video && info.has_audio);
@@ -3884,6 +4080,9 @@ mod tests {
         assert_eq!(info.audio_tracks[0].index, 1);
         assert_eq!(info.audio_tracks[0].codec, "aac");
         assert_eq!(info.subtitle_tracks.len(), 1);
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[1].start, 5.0);
+        assert_eq!(info.chapters[1].title.as_deref(), Some("Two"));
     }
 
     /// Engine with probe metadata but no decoder/audio devices: enough to

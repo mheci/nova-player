@@ -18,9 +18,11 @@ display and no `src/**` changes.
   only at 1x: `MediaAudioSource` has no tempo path, so other values emit an
   `Error` instead of desynchronising audio and video.
 - `Event`: `State`, throttled `Position(seconds, generation)` (10 Hz),
-  `Duration`, `Tracks`, `Ended(generation)`, `Error`. Position and Ended carry
-  the seek generation so a host can drop events queued before a seek. The event
-  queue is bounded and repeated worker errors are coalesced.
+  `Duration`, `Tracks`, `Chapters`, `Ended(generation)`, `Error`. Position and
+  Ended carry the seek generation so a host can drop events queued before a
+  seek. The event queue is bounded and repeated worker errors are coalesced.
+  Chapter metadata is emitted from the container at open; `Seek` navigates to a
+  chapter start.
 - `frames()` yields `VideoFrame { bgra, width, height, pts, generation }` (tight,
   top-down BGRA). Call `FrameReceiver::recycle(frame)` or `recycle_buffer` after
   the texture upload so the worker reuses the same allocation. `pool_stats()`
@@ -32,10 +34,11 @@ display and no `src/**` changes.
   adapter counts and decode+render p50/p99 for probes. `is_headless()` reports
   the actual audio output mode.
 - `NOVA_MUTE=1` selects `nova-audio`'s headless output; otherwise the device
-  path is used. Headless media time advances by real elapsed wall time per
-  refresh (not by whole 512-frame feeder chunks); device time comes from
-  device-written frames, with a wall-debt accumulator so a 4 ms refresh does
-  not feed a full 10.7 ms chunk every time.
+  path is used. If no device can be opened, the core falls back to the same
+  wall-paced headless clock so local video still plays. Headless media time
+  advances by real elapsed wall time per refresh (not by whole 512-frame feeder
+  chunks); device time comes from device-written frames, with a wall-debt
+  accumulator so a 4 ms refresh does not feed a full 10.7 ms chunk every time.
 - Dropping `RustPlayer` sets a shared stop flag as well as trying `Stop`, so a
   full command queue cannot keep the worker alive.
 
@@ -59,7 +62,18 @@ dropped frames, decode+render p50/p99, RSS, event errors and end-of-file state.
 
 ## Wiring
 
-`src/engine.rs` selects this player for local files when `NOVA_ENGINE=rust`.
-The host keeps FFmpeg for remote sources, the unset default and Rust open
-failures. Audio track switching, embedded subtitles, chapters and speed changes
-are still FFmpeg-only; the Rust path reports them as unsupported.
+`src/engine.rs` selects this player by default for supported local files. Remote
+sources and the named gaps below stay on FFmpeg. Set `NOVA_ENGINE=ffmpeg` (or
+`0`) to force FFmpeg, `NOVA_ENGINE=rust` to force Rust, or `NOVA_ENGINE=auto` to
+allow an FFmpeg retry if Rust cannot open a local file. An unset variable and a
+Rust open failure return the Rust error instead of silently falling back.
+
+FFmpeg-only gaps, tracked in `FFMPEG_GAPS`:
+
+- tempo change (`speed != 1x`), which `MediaAudioSource` cannot render; those
+  sessions open on FFmpeg, while an in-session change is rejected with a notice.
+- audio-disabled playback, because the Rust master clock requires audio.
+
+Audio track switching and embedded subtitle extraction are still FFmpeg-only;
+the Rust path reports them as unsupported. Chapters are read from the container
+(Symphonia chapter groups plus MP4 `chpl`) and seek through the Rust player.
