@@ -1,0 +1,23 @@
+[package]
+name = "nova-source"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Seekable, bounded-memory byte sources for the Nova demuxer: local file, HTTP range, growing file"
+license = "MIT"
+
+[lib]
+name = "nova_source"
+path = "src/lib.rs"
+
+[[bin]]
+name = "source_probe"
+path = "src/bin/source_probe.rs"
+
+[dependencies]
+log = "0.4"
+symphonia-core = { version = "0.5.5", default-features = false }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+
+[lints.rust]
+unsafe_code = "forbid"
