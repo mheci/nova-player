@@ -1,0 +1,19 @@
+{
+  "title": "Audio Only",
+  "duration": 60,
+  "is_live": false,
+  "formats": [
+    {
+      "format_id": "140",
+      "url": "https://cdn.fixture.test/a/140.m4a?token=SECRET140",
+      "protocol": "https",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "abr": 128,
+      "asr": 44100,
+      "audio_channels": 2,
+      "language": "en"
+    }
+  ]
+}

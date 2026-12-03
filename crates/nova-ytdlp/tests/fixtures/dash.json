@@ -1,0 +1,42 @@
+{
+  "title": "DASH Video",
+  "duration": 90,
+  "is_live": false,
+  "formats": [
+    {
+      "format_id": "137",
+      "url": "https://cdn.fixture.test/v/137.mp4?token=SECRET137",
+      "protocol": "https",
+      "ext": "mp4",
+      "vcodec": "avc1.640028",
+      "acodec": "none",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "tbr": 4500
+    },
+    {
+      "format_id": "136",
+      "url": "https://cdn.fixture.test/v/136.mp4?token=SECRET136",
+      "protocol": "https",
+      "ext": "mp4",
+      "vcodec": "avc1.4d401f",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "tbr": 2500
+    },
+    {
+      "format_id": "140",
+      "url": "https://cdn.fixture.test/a/140.m4a?token=SECRET140",
+      "protocol": "https",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "abr": 128,
+      "asr": 44100,
+      "audio_channels": 2
+    }
+  ]
+}

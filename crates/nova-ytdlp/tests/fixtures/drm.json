@@ -1,0 +1,23 @@
+{
+  "title": "DRM Video",
+  "formats": [
+    {
+      "format_id": "drm-1",
+      "url": "https://cdn.fixture.test/drm/1.mp4?token=SECRET",
+      "protocol": "https",
+      "vcodec": "avc1",
+      "acodec": "mp4a",
+      "height": 1080,
+      "has_drm": true
+    },
+    {
+      "format_id": "drm-maybe",
+      "url": "https://cdn.fixture.test/drm/2.mp4?token=SECRET",
+      "protocol": "https",
+      "vcodec": "avc1",
+      "acodec": "mp4a",
+      "height": 720,
+      "has_drm": "maybe"
+    }
+  ]
+}
