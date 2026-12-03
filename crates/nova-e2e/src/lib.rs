@@ -429,41 +429,46 @@ impl Probe {
             pending_wall -= advance;
             tick_remaining -= advance;
             self.advance_audio(now, advance);
-            let max_pts = self.core.media_time() + VIDEO_LEAD;
-            self.video.push_until(&mut self.core, max_pts);
-
-            let now = Instant::now();
-            while let Some(frame) = self.core.next_video_frame(now) {
-                self.selected = self.selected.saturating_add(1);
-                selected = selected.saturating_add(1);
-                match self.core.video_present_decision(now, &frame) {
-                    PresentAction::Present => {
-                        self.present = self.present.saturating_add(1);
-                        self.pending.push_back(PendingFrame {
-                            frame,
-                            present_at: now,
-                        });
+            // Selection is a refresh event. Presentation-deadline wakes may
+            // advance audio by a fraction of a refresh, but they must not
+            // shift the selection cadence.
+            let tick_complete = tick_remaining <= 1e-6;
+            if tick_complete {
+                let max_pts = self.core.media_time() + VIDEO_LEAD;
+                self.video.push_until(&mut self.core, max_pts);
+                let now = Instant::now();
+                while let Some(frame) = self.core.next_video_frame(now) {
+                    self.selected = self.selected.saturating_add(1);
+                    selected = selected.saturating_add(1);
+                    match self.core.video_present_decision(now, &frame) {
+                        PresentAction::Present => {
+                            self.present = self.present.saturating_add(1);
+                            self.pending.push_back(PendingFrame {
+                                frame,
+                                present_at: now,
+                            });
+                        }
+                        PresentAction::WaitUntil(present_at) => {
+                            self.wait = self.wait.saturating_add(1);
+                            self.pending.push_back(PendingFrame { frame, present_at });
+                        }
+                        PresentAction::Drop => {
+                            self.decision_drops = self.decision_drops.saturating_add(1);
+                            self.run_errors = self.run_errors.saturating_add(1);
+                        }
                     }
-                    PresentAction::WaitUntil(present_at) => {
-                        self.wait = self.wait.saturating_add(1);
-                        self.pending.push_back(PendingFrame { frame, present_at });
+                    if let Some(previous) = last_selected {
+                        intervals.push(now.duration_since(previous).as_secs_f64() * 1000.0);
                     }
-                    PresentAction::Drop => {
-                        self.decision_drops = self.decision_drops.saturating_add(1);
-                        self.run_errors = self.run_errors.saturating_add(1);
-                    }
+                    last_selected = Some(now);
                 }
-                if let Some(previous) = last_selected {
-                    intervals.push(now.duration_since(previous).as_secs_f64() * 1000.0);
-                }
-                last_selected = Some(now);
             }
             self.drain_pending(Instant::now(), false, &mut rendered)?;
             if self.eof {
                 break;
             }
 
-            if tick_remaining <= 1e-6 {
+            if tick_complete {
                 tick_remaining = tick_secs;
                 next_tick += tick;
                 let after = Instant::now();

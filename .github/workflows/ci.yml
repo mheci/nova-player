@@ -159,7 +159,9 @@ jobs:
           NOVA_E2E_REQUIRE_GPU: "1"
         run: |
           cargo test --locked -p nova-e2e
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p nova-e2e --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: cargo test
         shell: pwsh

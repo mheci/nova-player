@@ -81,3 +81,22 @@ xattr = { path = "third_party/xattr" }
 [profile.release]
 opt-level = 3
 lto = true
+
+# The test profile otherwise leaves the pure-Rust decoders at opt-level 0,
+# which cannot decode 1080p24 in real time and makes the pacing tests measure
+# the debug build rather than the pipeline. Keep decoder hot paths optimized;
+# production profiles are unchanged.
+[profile.test.package.rusty_h264-decoder]
+opt-level = 3
+
+[profile.test.package.rusty_h265]
+opt-level = 3
+
+[profile.test.package.rusty_aac]
+opt-level = 3
+
+[profile.test.package.nova-media]
+opt-level = 3
+
+[profile.test.package.nova-media-playback]
+opt-level = 3
