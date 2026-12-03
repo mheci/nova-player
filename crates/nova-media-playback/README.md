@@ -6,7 +6,11 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
 ## API
 
 - `MediaSource::open(path)` opens a `nova_media::MediaFile` and selects the first
-  video and audio tracks.
+  video and audio tracks. It decodes up to 64 outputs to find the first audio
+  block: MP4/AAC often declares `ch=None`, so `AudioBlock.channels` is
+  authoritative for the source and the `Feeder`. A container that declares a
+  different count is rejected instead of reinterpreting the interleaved stream;
+  when the container omits the rate, the block supplies it too.
 - `MediaSource::audio()` returns a `MediaAudioSource` (`nova_playback::AudioSource`).
   It pulls `AudioBlock`s, passes interleaved f32 through at the source rate and
   channels, and lets the `Feeder`/`to_output_channels` do 5.1/7.1 -> stereo
@@ -14,6 +18,14 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
 - `MediaSource::video()` returns a `MediaVideoSource` (`nova_playback::VideoSource`).
   It maps H.264/HEVC planes, stride/crop, bit depth and PTS to owned 8-bit
   YUV420p `VideoFrame`s in display order, and drops frames before a seek target.
+  `next_frame_checked()` reports unsupported 4:2:2/4:4:4, odd dimensions and
+  invalid bit depth as `AdapterError`; `MediaSource::stats().dropped_video_frames`
+  and `last_error()` expose the same drop without changing the core trait.
+- `audio_pending` and `video_pending` are capped (256 blocks / 8 MiB and 16
+  frames / 64 MiB). A full queue drops further outputs of that kind, records
+  `queue_full`/`dropped_*` and exposes `is_stalled()`/`pending()`. Pausing the
+  shared demuxer would starve the other half when its consumer is idle, so the
+  other half keeps decoding.
 - `MediaVideoSource::push_next` captures `PlaybackCore::video_generation()` at
   decode start and pushes with that token. `push_until(core, max_pts)` bounds
   decoding to the audio-master clock.
@@ -26,14 +38,18 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
 
 `media_playback_probe <file> [--seconds 3] [--seek N]... [--slice-ms 100]
 [--device]` plays headless when `NOVA_MUTE=1` and prints decoded counts, first
-and last PTS, queue counters, seek target/actual/first PTS and errors. Run the
-probe with a release build; debug decoding cannot keep real-time pace.
+and last PTS, effective/container channels, clock, adapter queue caps and
+counters, fatal/seek/backpressure errors and seek target/actual/first PTS. Run
+the probe with a release build; debug decoding cannot keep real-time pace.
 
 ## Tests / gaps
 
+`tests/data` has small 7.1/5.1/stereo/mono AAC fixtures (including a 7.1 MP4
+with video) and a longer audio-only fixture for the stalled-consumer tests.
 Real-file tests are env-gated with `NOVA_MEDIA_720P` and
 `NOVA_MEDIA_1080P_HEVC` (same as `nova-media`); `NOVA_TEST_SECONDS` changes the
 decode window and `NOVA_AUDIO_DEVICE_TEST=1` enables the device underrun test.
-Non-4:2:0 HEVC is not representable by the core's YUV420p frame and is skipped.
+Non-4:2:0 HEVC is not representable by the core's YUV420p frame; it is dropped
+with a reported error. 8..=16-bit samples are narrowed to 8-bit YUV420p.
 The renderer shell still owns window/display integration, frame presentation
 and the seek worker that drives `CompleteSeek`.

@@ -1,4 +1,6 @@
-use nova_media_playback::{MediaSource, MediaStats};
+use nova_media_playback::{
+    AdapterError, MediaSource, MediaStats, MAX_AUDIO_PENDING_BLOCKS, MAX_VIDEO_PENDING_FRAMES,
+};
 use nova_playback::{
     AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PushOutcome, SineSource,
     VideoQueueLimits, VideoSource,
@@ -16,6 +18,12 @@ fn mute() {
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nova-media/tests/data/small_b.mp4")
+}
+
+fn data_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
 }
 
 fn test_seconds() -> f64 {
@@ -289,4 +297,188 @@ fn device_audio_zero_underruns() {
     let report = core.run_for(Duration::from_secs(1)).unwrap();
     let counters = report.counters.expect("device counters missing");
     assert_eq!(counters.underruns, 0);
+}
+
+/// AAC in MP4/M4A commonly has `ch=None`; the decoded block is authoritative.
+fn assert_channel_fixture(name: &str, expected_channels: usize) {
+    mute();
+    let path = data_path(name);
+    let media = MediaSource::open(path.to_str().unwrap()).unwrap();
+    if let Some(declared) = media.declared_channels() {
+        assert_eq!(
+            declared as usize, expected_channels,
+            "{name} declared channels"
+        );
+    }
+    assert_eq!(
+        media.channels(),
+        expected_channels,
+        "{name} resolved channels"
+    );
+    assert_eq!(media.sample_rate(), 48_000, "{name} sample rate");
+
+    let mut audio = media.audio();
+    let mut out = vec![0.0f32; 512 * expected_channels];
+    let mut produced = 0u64;
+    while !audio.is_eof() {
+        let frames = audio.produce(&mut out) as u64;
+        assert!(frames <= 512, "{name}: produce overflowed: {frames}");
+        produced += frames;
+        assert!(produced < 100_000, "{name}: producer never reached EOF");
+    }
+    let stats = media.stats();
+    assert_eq!(stats.demux_errors, 0, "{name}: demux errors");
+    assert!(stats.audio_frames >= 47_000, "{name}: {stats:?}");
+    assert_eq!(
+        produced, stats.audio_frames,
+        "{name}: produced frames differ from decoded frames"
+    );
+    println!(
+        "{name}: declared={:?} channels={} rate={} audio_blocks={} audio_frames={}",
+        media.declared_channels(),
+        media.channels(),
+        media.sample_rate(),
+        stats.audio_blocks,
+        stats.audio_frames,
+    );
+}
+
+#[test]
+fn m4a_fixtures_keep_their_decoded_channel_counts() {
+    assert_channel_fixture("nova_71.m4a", 8);
+    assert_channel_fixture("nova_51.m4a", 6);
+    assert_channel_fixture("nova_stereo.m4a", 2);
+    assert_channel_fixture("nova_mono.m4a", 1);
+}
+
+#[test]
+fn seventy_one_mp4_keeps_eight_channels_and_the_clock() {
+    mute();
+    let path = data_path("nova_71.mp4");
+    let media = MediaSource::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(media.declared_channels(), None);
+    assert_eq!(media.channels(), 8);
+
+    let mut core = PlaybackCore::headless(
+        Box::new(media.audio()) as Box<dyn AudioSource>,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let report = core.run_for(Duration::from_millis(500)).unwrap();
+    let clock = core.media_time();
+    let stats = media.stats();
+    println!(
+        "7.1 mp4: channels={} clock={clock:.3}s played_frames={} written_frames={} prefill_frames={} audio_frames={} video_frames={}",
+        media.channels(),
+        report.played_frames,
+        report.written_frames,
+        report.prefill_frames,
+        stats.audio_frames,
+        stats.video_frames,
+    );
+    assert!(
+        (clock - 0.5).abs() <= 0.1,
+        "clock {clock:.3}s after 0.5s wall time"
+    );
+    assert!(
+        (report.played_frames as f64 - 24_000.0).abs() <= 4_800.0,
+        "played_frames={} in 0.5s",
+        report.played_frames
+    );
+    // Prefill is decoded but not played yet; the probe's first block is too.
+    // At 8 channels, one source frame is one clock frame. Misreading the stream
+    // as stereo would decode a quarter of these frames for the same clock.
+    let clock_frames = (report.played_frames + report.prefill_frames) as f64;
+    assert!(
+        (stats.audio_frames as f64 - clock_frames).abs() <= 2_048.0,
+        "source frames={} vs clock frames={clock_frames:.0} (8 ch expected)",
+        stats.audio_frames
+    );
+    assert!(stats.video_frames > 0);
+    assert_eq!(stats.demux_errors, 0);
+}
+
+#[test]
+fn video_consumer_stall_is_bounded_and_reported() {
+    mute();
+    let path = data_path("nova_71.mp4");
+    let media = MediaSource::open(path.to_str().unwrap()).unwrap();
+    let mut audio = media.audio();
+    let mut out = vec![0.0f32; 8 * 512];
+    // Never drain video_pending: the audio pull keeps decoding video frames.
+    for _ in 0..400 {
+        audio.produce(&mut out);
+        // Reaching a cap is not itself a drop: keep pulling until the next
+        // video frame is rejected and the error is recorded.
+        if media.stats().queue_full > 0 {
+            break;
+        }
+    }
+    let (_, _, queued, bytes) = media.pending();
+    assert!(media.is_stalled(), "producer never signalled backpressure");
+    assert!(queued <= MAX_VIDEO_PENDING_FRAMES, "video queue: {queued}");
+    assert!(media.stats().queue_full > 0);
+    assert_eq!(
+        media.last_error(),
+        Some(AdapterError::QueueFull {
+            queue: "video",
+            limit: MAX_VIDEO_PENDING_FRAMES
+        })
+    );
+    assert_eq!(bytes, queued * 320 * 240 * 3 / 2, "byte accounting drift");
+    println!(
+        "video stall: queued={queued}/{MAX_VIDEO_PENDING_FRAMES} bytes={bytes} queue_full={}",
+        media.stats().queue_full
+    );
+
+    // Draining the video half clears the stall; decoding can resume.
+    let mut video = media.video();
+    assert!(video.next_frame_checked().unwrap().is_some());
+    assert!(
+        !media.is_stalled(),
+        "draining one frame did not resume decoding"
+    );
+}
+
+#[test]
+fn audio_consumer_stall_is_bounded_and_reported() {
+    mute();
+    let path = data_path("nova_stall.m4a");
+    let media = MediaSource::open(path.to_str().unwrap()).unwrap();
+    let mut video = media.video();
+    // Never drain audio_pending: the video pull keeps decoding audio blocks.
+    for _ in 0..600 {
+        if video.next_frame_checked().unwrap().is_none() {
+            break;
+        }
+    }
+    let (queued, bytes, _, _) = media.pending();
+    assert!(media.is_stalled(), "producer never signalled backpressure");
+    assert!(queued <= MAX_AUDIO_PENDING_BLOCKS, "audio queue: {queued}");
+    assert!(media.stats().queue_full > 0);
+    assert_eq!(
+        media.last_error(),
+        Some(AdapterError::QueueFull {
+            queue: "audio",
+            limit: MAX_AUDIO_PENDING_BLOCKS
+        })
+    );
+    assert_eq!(bytes, queued * 1024 * 2 * 4, "byte accounting drift");
+    println!(
+        "audio stall: queued={queued}/{MAX_AUDIO_PENDING_BLOCKS} bytes={bytes} queue_full={}",
+        media.stats().queue_full
+    );
+
+    // Draining audio_pending clears the stall.
+    let mut audio = media.audio();
+    let mut out = vec![0.0f32; 8 * 512];
+    for _ in 0..600 {
+        if audio.produce(&mut out) == 0 {
+            break;
+        }
+    }
+    assert!(
+        !media.is_stalled(),
+        "draining audio did not resume decoding"
+    );
 }

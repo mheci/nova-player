@@ -1,4 +1,7 @@
-use nova_media_playback::{MediaSource, MediaStats};
+use nova_media_playback::{
+    MediaSource, MediaStats, MAX_AUDIO_PENDING_BLOCKS, MAX_AUDIO_PENDING_BYTES,
+    MAX_VIDEO_PENDING_BYTES, MAX_VIDEO_PENDING_FRAMES,
+};
 use nova_playback::{AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, VideoQueueLimits};
 use std::env;
 use std::path::Path;
@@ -67,12 +70,22 @@ fn main() {
         eprintln!("note: set NOVA_MUTE=1 for a headless run");
     }
     println!(
-        "file: {}  audio: {} ch @ {} Hz  headless: {}  refresh: 60 Hz  video queue: {:?}",
+        "file: {}  audio: {} ch (container: {}) @ {} Hz  headless: {}  refresh: 60 Hz  video queue: {:?}",
         name,
         channels,
+        media
+            .declared_channels()
+            .map_or("unknown".into(), |c| c.to_string()),
         rate,
         core.is_headless(),
         limits
+    );
+    println!(
+        "pending caps: audio {} blocks / {} bytes  video {} frames / {} bytes",
+        MAX_AUDIO_PENDING_BLOCKS,
+        MAX_AUDIO_PENDING_BYTES,
+        MAX_VIDEO_PENDING_FRAMES,
+        MAX_VIDEO_PENDING_BYTES
     );
 
     let mut video = media.video();
@@ -81,12 +94,15 @@ fn main() {
     let mut run_errors = 0usize;
     let mut selected = 0u64;
     let mut presented = 0u64;
+    let mut last_report = None;
     let deadline = started + Duration::from_secs_f64(seconds.max(0.0));
 
     while Instant::now() < deadline {
         match core.run_for(slice.min(deadline.saturating_duration_since(Instant::now()))) {
             Ok(report) => {
-                if report.eof {
+                let eof = report.eof;
+                last_report = Some(report);
+                if eof {
                     break;
                 }
             }
@@ -112,7 +128,36 @@ fn main() {
         }
     }
 
-    print_stats(&media.stats(), "playback");
+    let stats = media.stats();
+    print_stats(&stats, "playback");
+    if let Some(report) = last_report {
+        println!(
+            "clock: media_time: {:.3}s  played_frames: {}  prefill_frames: {}",
+            core.media_time(),
+            report.played_frames,
+            report.prefill_frames
+        );
+    }
+    let (audio_queued, audio_bytes, video_queued, video_bytes) = media.pending();
+    println!(
+        "adapter queue: audio {}/{} blocks ({} bytes)  video {}/{} frames ({} bytes)  stalled: {}",
+        audio_queued,
+        MAX_AUDIO_PENDING_BLOCKS,
+        audio_bytes,
+        video_queued,
+        MAX_VIDEO_PENDING_FRAMES,
+        video_bytes,
+        media.is_stalled()
+    );
+    println!(
+        "adapter errors: fatal: {}  seek: {}  queue_full: {}  dropped_video: {}  dropped_audio: {}  last: {:?}",
+        stats.fatal_errors,
+        stats.seek_errors,
+        stats.queue_full,
+        stats.dropped_video_frames,
+        stats.dropped_audio_blocks,
+        media.last_error()
+    );
     let counters = core.video_counters();
     println!(
         "queue: pushed: {}  accepted: {}  selected: {}  superseded: {}  late: {}  rejected: {}  dropped: {}  queued: {}  bytes: {}",
@@ -172,11 +217,15 @@ fn main() {
         }
     }
 
-    println!(
-        "errors: {}",
-        run_errors + media.stats().demux_errors as usize
-    );
-    if run_errors > 0 || media.stats().demux_errors > 0 {
+    let stats = media.stats();
+    let errors = run_errors
+        + (stats.demux_errors
+            + stats.seek_errors
+            + stats.queue_full
+            + stats.dropped_video_frames
+            + stats.dropped_audio_blocks) as usize;
+    println!("errors: {errors}");
+    if errors > 0 {
         std::process::exit(1);
     }
 }

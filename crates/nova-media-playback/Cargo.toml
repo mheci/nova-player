@@ -18,5 +18,8 @@ path = "src/bin/media_playback_probe.rs"
 nova-media = { path = "../nova-media" }
 nova-playback = { path = "../nova-playback" }
 
+[dev-dependencies]
+rusty_h265 = "0.8.0"
+
 [lints.rust]
 unsafe_code = "forbid"
