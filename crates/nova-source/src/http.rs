@@ -15,6 +15,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
+#[cfg(test)]
+#[path = "../../../tools/fuzz_harness.rs"]
+mod harness;
+
 pub(crate) type HttpResponse = ureq::http::Response<ureq::Body>;
 
 #[derive(Clone, Copy)]
@@ -636,7 +640,10 @@ pub(crate) fn build_agent(config: &HttpConfig) -> ureq::Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_content_range, parse_unsatisfied_total, parse_url, resolve_redirect};
+    use super::{
+        harness, has_control_or_whitespace, parse_content_range, parse_unsatisfied_total,
+        parse_url, resolve_redirect,
+    };
     use crate::error::SourceError;
     use url::Url;
 
@@ -743,5 +750,70 @@ mod tests {
             control,
             SourceError::RedirectRejected("control characters")
         ));
+    }
+
+    fn assert_safe(url: &Url, base: Option<&Url>) {
+        assert!(matches!(url.scheme(), "http" | "https"));
+        assert!(url.host_str().is_some());
+        assert!(url.fragment().is_none());
+        assert!(!url.authority().contains('@'));
+        assert!(url.username().is_empty() && url.password().is_none());
+        assert!(!has_control_or_whitespace(url.as_str()));
+        if let Some(base) = base {
+            assert!(base.scheme() != "https" || url.scheme() != "http");
+        }
+    }
+
+    #[test]
+    fn malformed_range_and_url_inputs_never_panic_or_leak_unsafe_urls() {
+        std::env::set_var("NOVA_MUTE", "1");
+        assert!(harness::seeds_cover_all_patterns());
+        let bases = [
+            Url::parse("http://example.com/video").unwrap(),
+            Url::parse("https://example.com/video").unwrap(),
+        ];
+        let mut saw_content_range = false;
+        let mut saw_unsatisfied_range = false;
+        let mut saw_valid_url = false;
+        let mut saw_valid_redirect = false;
+        for &seed in harness::SEEDS {
+            for &len in harness::LENGTHS {
+                let input = harness::text(seed, len);
+                if let Some(range) = parse_content_range(&input) {
+                    saw_content_range = true;
+                    assert!(range.start <= range.end);
+                    assert!(range.total.is_none_or(|total| range.end < total));
+                }
+                if parse_unsatisfied_total(&input).is_some() {
+                    saw_unsatisfied_range = true;
+                }
+                if let Ok(url) = parse_url(&input) {
+                    saw_valid_url = true;
+                    assert_safe(&url, None);
+                }
+                for base in &bases {
+                    if let Ok(url) = resolve_redirect(base, &input) {
+                        saw_valid_redirect = true;
+                        assert_safe(&url, Some(base));
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_content_range,
+            "corpus must exercise valid Content-Range"
+        );
+        assert!(
+            saw_unsatisfied_range,
+            "corpus must exercise unsatisfied Content-Range"
+        );
+        assert!(
+            saw_valid_url,
+            "corpus must exercise accepted absolute HTTP(S) URLs"
+        );
+        assert!(
+            saw_valid_redirect,
+            "corpus must exercise accepted redirects"
+        );
     }
 }
