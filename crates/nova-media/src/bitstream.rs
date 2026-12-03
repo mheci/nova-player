@@ -3,57 +3,124 @@ use crate::error::MediaError;
 pub type AvccInfo = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>);
 pub type HvccInfo = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
+/// NAL length field size from avcC/hvcC (`lengthSizeMinusOne + 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NalLengthSize {
+    One,
+    Two,
+    Four,
+}
+
+impl NalLengthSize {
+    pub fn from_bits(bits: u8) -> Result<Self, MediaError> {
+        match bits & 0x03 {
+            0 => Ok(Self::One),
+            1 => Ok(Self::Two),
+            3 => Ok(Self::Four),
+            other => Err(MediaError::Bitstream(format!(
+                "invalid NAL length size bits {other}"
+            ))),
+        }
+    }
+
+    pub fn from_bytes(bytes: usize) -> Result<Self, MediaError> {
+        match bytes {
+            1 => Ok(Self::One),
+            2 => Ok(Self::Two),
+            4 => Ok(Self::Four),
+            other => Err(MediaError::Bitstream(format!(
+                "invalid NAL length size {other}"
+            ))),
+        }
+    }
+
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+        }
+    }
+}
+
+/// Bitstream layout. This comes from the container/codec configuration, never
+/// from guessing at packet bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitstreamFormat {
+    LengthPrefixed(NalLengthSize),
+    AnnexB,
+}
+
 pub fn contains_start_code(data: &[u8]) -> bool {
-    // A buffer is Annex B only if it starts with a start code. This is used as
-    // a fallback when length-prefixed parsing fails.
     data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])
 }
 
-fn length_prefixed_consumes(data: &[u8], length_size: usize) -> bool {
-    let mut pos = 0usize;
-    while pos < data.len() {
-        if pos + length_size > data.len() {
-            return false;
-        }
-        let mut len = 0usize;
-        for i in 0..length_size {
-            len = (len << 8) | data[pos + i] as usize;
-        }
-        pos += length_size;
-        if len == 0 {
-            return false;
-        }
-        let remaining = data.len() - pos;
-        if len > remaining {
-            return false;
-        }
-        pos += len;
-    }
-    pos == data.len()
+/// Which NAL header layout to validate. HEVC type 0 is TRAIL_N (valid); H.264
+/// type 0 is undefined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NalSyntax {
+    H264,
+    H265,
+    Any,
 }
 
-/// Convert a length-prefixed (MP4/MKV style) NAL unit buffer into Annex B.
-/// If `data` already contains start codes it is returned unchanged.
-pub fn to_annexb(data: &[u8], length_size: usize) -> Result<Vec<u8>, MediaError> {
-    if length_size != 1 && length_size != 2 && length_size != 4 {
-        return Err(MediaError::Bitstream(format!(
-            "invalid NAL length size {length_size}"
-        )));
+fn valid_nal(nal: &[u8], syntax: NalSyntax) -> bool {
+    if nal.is_empty() || nal[0] & 0x80 != 0 {
+        return false;
     }
+    match syntax {
+        NalSyntax::H264 => nal[0] & 0x1f != 0,
+        NalSyntax::H265 | NalSyntax::Any => true,
+    }
+}
+
+fn validate_annexb(data: &[u8], syntax: NalSyntax) -> Result<(), MediaError> {
+    let mut pos = 0usize;
+    let mut found = false;
+    while pos + 2 < data.len() {
+        if data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 1 {
+            found = true;
+            let start = pos + 3;
+            let mut end = start;
+            while end + 2 < data.len()
+                && !(data[end] == 0 && data[end + 1] == 0 && data[end + 2] == 1)
+            {
+                end += 1;
+            }
+            let nal = &data[start..end];
+            if nal.iter().all(|&b| b == 0) {
+                pos = start;
+                continue;
+            }
+            if !valid_nal(nal, syntax) {
+                return Err(MediaError::Bitstream(format!(
+                    "invalid NAL header 0x{:02x} in Annex B stream",
+                    nal[0]
+                )));
+            }
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    if !found {
+        return Err(MediaError::Bitstream(
+            "ambiguous bitstream: explicit Annex B format but no start code".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn convert_length_prefixed(
+    data: &[u8],
+    length_size: usize,
+    syntax: NalSyntax,
+) -> Result<Vec<u8>, MediaError> {
+    let length_size = NalLengthSize::from_bytes(length_size)?.bytes();
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    // Prefer length-prefixed parsing when it cleanly consumes the whole packet.
-    if length_prefixed_consumes(data, length_size) {
-        // fall through to conversion below
-    } else if contains_start_code(data) {
-        return Ok(data.to_vec());
-    } else {
-        return Err(MediaError::Bitstream(
-            "packet is neither Annex B nor length-prefixed".into(),
-        ));
-    }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len() + data.len() / 16 + 16);
     let mut pos = 0usize;
     while pos < data.len() {
         if pos + length_size > data.len() {
@@ -76,11 +143,40 @@ pub fn to_annexb(data: &[u8], length_size: usize) -> Result<Vec<u8>, MediaError>
                 "declared NAL length {len} exceeds remaining packet bytes {remaining}"
             )));
         }
+        let nal = &data[pos..pos + len];
+        if !valid_nal(nal, syntax) {
+            return Err(MediaError::Bitstream(format!(
+                "invalid NAL header 0x{:02x} in length-prefixed packet: ambiguous bitstream format",
+                nal[0]
+            )));
+        }
         out.extend_from_slice(&[0u8, 0, 0, 1]);
-        out.extend_from_slice(&data[pos..pos + len]);
+        out.extend_from_slice(nal);
         pos += len;
     }
     Ok(out)
+}
+
+/// Convert a packet using the format declared by the container. No heuristic:
+/// a length-looking Annex B prefix is only interpreted when the config says so.
+pub fn to_annexb_with_format(
+    data: &[u8],
+    format: BitstreamFormat,
+    syntax: NalSyntax,
+) -> Result<Vec<u8>, MediaError> {
+    match format {
+        BitstreamFormat::LengthPrefixed(ls) => convert_length_prefixed(data, ls.bytes(), syntax),
+        BitstreamFormat::AnnexB => {
+            validate_annexb(data, syntax)?;
+            Ok(data.to_vec())
+        }
+    }
+}
+
+/// Convert an explicitly length-prefixed packet to Annex B, with generic NAL
+/// header validation. Codec-aware callers should use `to_annexb_with_format`.
+pub fn to_annexb(data: &[u8], length_size: usize) -> Result<Vec<u8>, MediaError> {
+    convert_length_prefixed(data, length_size, NalSyntax::Any)
 }
 
 /// Parse an avcC (AVCDecoderConfigurationRecord) payload.
@@ -95,7 +191,7 @@ pub fn parse_avcc(data: &[u8]) -> Result<AvccInfo, MediaError> {
             data[0]
         )));
     }
-    let length_size = (data[4] & 0x03) as usize + 1;
+    let length_size = NalLengthSize::from_bits(data[4])?.bytes();
     let mut pos = 5usize;
     let num_sps = (data[pos] & 0x1f) as usize;
     pos += 1;
@@ -145,15 +241,11 @@ pub fn parse_hvcc(data: &[u8]) -> Result<HvccInfo, MediaError> {
             data[0]
         )));
     }
-    // Skip to numTemporalLayers / lengthSizeMinusOne byte.
-    // Layout: version(1)+profile(1)+compat(4)+constraint(6)+level(1)+minspatial(2)+parallelism(1)+chroma(1)+bitdepthLuma(1)+bitdepthChroma(1)+avgFrameRate(2) = 22 bytes before that field? Let's compute: 1+1+4+6+1+2+1+1+1+1+2 = 21, so field at index 21.
+    // lengthSizeMinusOne lives in the low two bits of byte 21.
     let mut pos = 21usize;
-    if pos >= data.len() {
-        return Err(MediaError::Bitstream("hvcC too short".into()));
-    }
     let byte = data[pos];
     pos += 1;
-    let length_size = (byte & 0x03) as usize + 1;
+    let length_size = NalLengthSize::from_bits(byte & 0x03)?.bytes();
     if pos >= data.len() {
         return Err(MediaError::Bitstream("hvcC missing array count".into()));
     }
@@ -235,7 +327,6 @@ mod tests {
 
     #[test]
     fn to_annexb_multi_nal() {
-        // two NALs: lengths 3 and 4
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&[0, 0, 0, 3]);
         pkt.extend_from_slice(&[1, 2, 3]);
@@ -247,13 +338,10 @@ mod tests {
 
     #[test]
     fn to_annexb_one_and_two_byte_lengths() {
-        let _ = [0u8, 2, 9, 9, 0, 1, 7, 1, 2, 3];
-        // test 2-byte
         let mut p2 = Vec::new();
         p2.extend_from_slice(&[0, 2]);
         p2.extend_from_slice(&[10, 20]);
         assert_eq!(to_annexb(&p2, 2).unwrap(), vec![0, 0, 0, 1, 10, 20]);
-        // test 1-byte
         let mut p1 = Vec::new();
         p1.push(2);
         p1.extend_from_slice(&[30, 40]);
@@ -262,7 +350,6 @@ mod tests {
 
     #[test]
     fn to_annexb_malformed_length_errors() {
-        // declared length 10 > remaining
         let pkt = [0u8, 0, 0, 10, 1, 2].to_vec();
         assert!(to_annexb(&pkt, 4).is_err());
     }
@@ -275,15 +362,69 @@ mod tests {
 
     #[test]
     fn to_annexb_truncated_packet_errors() {
-        // only 2 bytes for 4-byte length
         let pkt = [0u8, 0].to_vec();
         assert!(to_annexb(&pkt, 4).is_err());
     }
 
     #[test]
-    fn to_annexb_passthrough_start_code() {
-        let data = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 0, 1, 0x68];
-        assert_eq!(to_annexb(&data, 4).unwrap(), data);
+    fn length_prefixed_never_passes_through_start_codes() {
+        // A genuine Annex B packet must not be reinterpreted as a length prefix
+        // when the caller declared length-prefixed; it is rejected instead.
+        let data = vec![0, 0, 0, 1, 0x65, 0x88];
+        assert!(to_annexb(&data, 4).is_err());
+    }
+
+    #[test]
+    fn explicit_annexb_preserves_length_looking_prefix() {
+        // 00 00 00 01 is both a start code and a 4-byte length of one.
+        let data = vec![0, 0, 0, 1, 0x65, 1, 2, 3, 0, 0, 0, 1, 0x41];
+        let out = to_annexb_with_format(&data, BitstreamFormat::AnnexB, NalSyntax::H264).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn explicit_length_prefixed_with_start_code_looking_prefix() {
+        let mut pkt = vec![0, 0, 0, 4];
+        pkt.extend_from_slice(&[0x65, 1, 2, 3]);
+        let out = to_annexb_with_format(
+            &pkt,
+            BitstreamFormat::LengthPrefixed(NalLengthSize::Four),
+            NalSyntax::H264,
+        )
+        .unwrap();
+        assert_eq!(out, vec![0, 0, 0, 1, 0x65, 1, 2, 3]);
+    }
+
+    #[test]
+    fn ambiguous_format_errors() {
+        let err = to_annexb_with_format(&[0x65, 1, 2], BitstreamFormat::AnnexB, NalSyntax::H264)
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous"));
+        let err = to_annexb_with_format(
+            &[0, 0, 0, 1, 0, 2, 3],
+            BitstreamFormat::LengthPrefixed(NalLengthSize::Four),
+            NalSyntax::H264,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid NAL header"));
+    }
+
+    #[test]
+    fn hevc_trail_n_type_zero_is_valid() {
+        // HEVC nal_unit_type 0 is TRAIL_N; H.264 type 0 is undefined.
+        let pkt = [0, 0, 0, 2, 0x00, 0x80];
+        assert!(to_annexb_with_format(
+            &pkt,
+            BitstreamFormat::LengthPrefixed(NalLengthSize::Four),
+            NalSyntax::H265
+        )
+        .is_ok());
+        assert!(to_annexb_with_format(
+            &pkt,
+            BitstreamFormat::LengthPrefixed(NalLengthSize::Four),
+            NalSyntax::H264
+        )
+        .is_err());
     }
 
     #[test]
@@ -300,7 +441,6 @@ mod tests {
 
     #[test]
     fn parse_avcc_basic() {
-        // minimal avcC: version1, profile, compat, level, lengthSizeMinusOne=3 (4 bytes), 1 sps len 3, 1 pps len 2
         let mut d = vec![1, 0x42, 0, 0x1e, 0xff, 0xe1];
         d.extend_from_slice(&[0, 3, 1, 2, 3]);
         d.push(1);
@@ -313,21 +453,14 @@ mod tests {
 
     #[test]
     fn parse_hvcc_length_size() {
-        // Build minimal hvcC with length size 4 and one VPS
         let mut d = vec![0u8; 21];
         d[0] = 1;
-        // field at index 21: numTemporalLayers(3 bits)<<5 | temporalIdNested(1)<<4 | lengthSizeMinusOne(2)<<2? Actually length_size bits are lowest 2 bits. Set lengthSizeMinusOne=3 -> +3? We'll set byte = 0x0f? Let's set low 2 bits = 3.
-        d.push(3); // lengthSizeMinusOne=3 => 4 bytes, num_arrays follows
-                   // num_arrays = 1
+        d.push(3);
         d.push(1);
-        // array header: nal_type VPS (32) -> 0x20? lower 6 bits 32 = 0x20
         d.push(0x20);
-        // num_nals = 1
         d.extend_from_slice(&[0, 1]);
-        // nal length 3
         d.extend_from_slice(&[0, 3]);
         d.extend_from_slice(&[10, 20, 30]);
-        // ensure length >=22: currently 21+... ok
         let (ls, vps, _sps, _pps) = parse_hvcc(&d).unwrap();
         assert_eq!(ls, 4);
         assert_eq!(vps, vec![vec![10, 20, 30]]);

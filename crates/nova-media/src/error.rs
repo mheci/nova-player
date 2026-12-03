@@ -3,7 +3,10 @@ use std::fmt;
 #[derive(Debug)]
 pub enum MediaError {
     Io(std::io::Error),
+    /// Recoverable demux error: skip the packet and keep going.
     Container(String),
+    /// Container-level failure that cannot be skipped (IO, limits, reset).
+    ContainerFatal(String),
     Bitstream(String),
     Decode(String),
     Unsupported(String),
@@ -14,6 +17,7 @@ impl fmt::Display for MediaError {
         match self {
             MediaError::Io(e) => write!(f, "io: {e}"),
             MediaError::Container(s) => write!(f, "container: {s}"),
+            MediaError::ContainerFatal(s) => write!(f, "fatal container: {s}"),
             MediaError::Bitstream(s) => write!(f, "bitstream: {s}"),
             MediaError::Decode(s) => write!(f, "decode: {s}"),
             MediaError::Unsupported(s) => write!(f, "unsupported: {s}"),

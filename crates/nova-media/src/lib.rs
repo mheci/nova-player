@@ -7,7 +7,10 @@ pub mod error;
 pub mod packet;
 pub mod track;
 
-pub use bitstream::{avcc_param_sets, hvcc_param_sets, parse_avcc, parse_hvcc, to_annexb};
+pub use bitstream::{
+    avcc_param_sets, hvcc_param_sets, parse_avcc, parse_hvcc, to_annexb, to_annexb_with_format,
+    BitstreamFormat, NalLengthSize, NalSyntax,
+};
 pub use decode::{AudioDecoder, VideoCodec, VideoDecoder};
 pub use demux::MediaFile;
 pub use error::MediaError;

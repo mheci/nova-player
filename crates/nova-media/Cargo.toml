@@ -17,6 +17,7 @@ path = "src/bin/media_probe.rs"
 [dependencies]
 symphonia = { version = "0.6.1", features = ["all"] }
 rusty_h264-decoder = "0.17.4"
+rusty_h264-common = "0.17.4"
 rusty_h265 = "0.8.0"
 rusty_aac = "2.3.0"
 

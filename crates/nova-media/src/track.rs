@@ -1,3 +1,5 @@
+use crate::bitstream::BitstreamFormat;
+
 #[derive(Clone, Debug)]
 pub enum TrackKind {
     Video,
@@ -17,4 +19,6 @@ pub struct Track {
     pub channels: Option<u16>,
     pub time_base: Option<(u32, u32)>,
     pub extra_data: Option<Vec<u8>>,
+    /// Declared by the container/codec config (never guessed from packet bytes).
+    pub bitstream_format: Option<BitstreamFormat>,
 }

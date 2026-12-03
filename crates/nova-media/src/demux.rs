@@ -2,10 +2,12 @@ use std::fs::File;
 use std::path::Path;
 
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{probe::Hint, FormatOptions, FormatReader, Track as SymTrack};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+use crate::bitstream::{BitstreamFormat, NalLengthSize};
 use crate::error::MediaError;
 use crate::packet::Packet;
 use crate::track::{Track, TrackKind};
@@ -50,9 +52,35 @@ impl MediaFile {
                 data: p.data.into_vec(),
             })),
             Ok(None) => Ok(None),
-            Err(e) => Err(MediaError::Container(e.to_string())),
+            Err(e) => Err(match &e {
+                SymError::IoError(_)
+                | SymError::LimitError(_)
+                | SymError::Unsupported(_)
+                | SymError::ResetRequired => MediaError::ContainerFatal(e.to_string()),
+                _ => MediaError::Container(e.to_string()),
+            }),
         }
     }
+}
+
+fn video_bitstream_format(
+    codec: &symphonia::core::codecs::video::VideoCodecParameters,
+    extra: Option<&[u8]>,
+) -> Option<BitstreamFormat> {
+    let data = extra?;
+    if crate::bitstream::contains_start_code(data) {
+        return Some(BitstreamFormat::AnnexB);
+    }
+    let length = if codec.codec == symphonia::core::codecs::video::well_known::CODEC_ID_H264 {
+        crate::bitstream::parse_avcc(data).ok()?.0
+    } else if codec.codec == symphonia::core::codecs::video::well_known::CODEC_ID_HEVC {
+        crate::bitstream::parse_hvcc(data).ok()?.0
+    } else {
+        return None;
+    };
+    Some(BitstreamFormat::LengthPrefixed(
+        NalLengthSize::from_bytes(length).ok()?,
+    ))
 }
 
 fn build_track(t: &SymTrack) -> Track {
@@ -97,6 +125,14 @@ fn build_track(t: &SymTrack) -> Track {
         _ => {}
     }
     let time_base = t.time_base.map(|tb| (tb.numer.get(), tb.denom.get()));
+    let bitstream_format = if matches!(kind, TrackKind::Video) {
+        match &t.codec_params {
+            Some(CodecParameters::Video(v)) => video_bitstream_format(v, extra_data.as_deref()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     Track {
         id: t.id,
         kind,
@@ -107,5 +143,6 @@ fn build_track(t: &SymTrack) -> Track {
         channels,
         time_base,
         extra_data,
+        bitstream_format,
     }
 }

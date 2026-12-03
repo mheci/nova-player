@@ -11,7 +11,7 @@ Pure-Rust media demux + decode spike for Nova Player.
 
 ## Stack
 
-- Demux: `symphonia` 0.6.1 (features `all`) - MP4/MKV/WebM.
+- Demux: `symphonia` 0.6.1 (features `all`) — MP4/MKV/WebM.
 - Video: `rusty_h264-decoder` 0.17.4 (H.264), `rusty_h265` 0.8.0 (HEVC).
 - Audio: `rusty_aac` 2.3.0 (AAC, including 5.1). Symphonia's own AAC decoder is
   stereo-only and rejects the 5.1 test file, so `rusty_aac` is used.
@@ -20,19 +20,52 @@ Pure-Rust media demux + decode spike for Nova Player.
 
 - Demux of real MP4 (H.264/AAC stereo) and MKV (HEVC/AAC 5.1) via symphonia.
 - Conversion of length-prefixed (MP4/MKV) NAL units to Annex B, with avcC/hvcC
-  parsing and VPS/SPS/PPS injection.
+  parsing and VPS/SPS/PPS injection. The bitstream format is **explicit**:
+  `Track::bitstream_format` reports `LengthPrefixed(NalLengthSize)` derived from
+  avcC/hvcC, or `AnnexB` for raw streams. Packets are never sniffed to guess the
+  format; malformed NAL headers produce a clear bitstream error rather than
+  silent corruption (HEVC type 0 / TRAIL_N is accepted, H.264 type 0 is not).
 - H.264 and HEVC decode of every video packet with zero decode errors.
+- H.264 display order: a bounded reorder buffer (capacity derived from the SPS
+  DPB size, capped at 16 frames) sorts decoded pictures by `PicOrderCnt`, splits
+  packets containing multiple access units, flushes at each IDR/GOP boundary,
+  and drains on `flush()`. Output matches `decode_stream` /
+  `decode_stream_threaded_sink` exactly on a synthetic B-frame clip, across a
+  duplicated GOP/IDR, and on a 1000-frame slice of the real 720p file. No whole
+  GOP or whole file is retained.
 - AAC decode including 5.1, with audio frame counts reported by the probe.
+- Release throughput, 2026-12-03, `cargo build --release -p nova-media`:
+  - Independent verifier baseline: 300.74 fps (720p H.264), 95.71 fps (1080p
+    HEVC).
+  - Final post-fix probe: 318.27 fps (720p H.264, 1807 frames), 117.30 fps
+    (1080p HEVC, 1003 frames), zero demux/decode errors. The old 10.18 / 2.76
+    fps figures were debug-build measurements and are obsolete.
+  - Floors: 60 fps 720p H.264 / 30 fps 1080p HEVC.
+
+## Error policy
+
+- A recoverable demux error (malformed packet) is counted and skipped; the run
+  continues with the next packet. IO, container limits, unsupported features and
+  reset-required errors are fatal and abort the run. To avoid spinning on a
+  demuxer that repeats the same fault, 64 consecutive demux errors also abort.
+- A decode error is counted and the offending packet is skipped; decoding
+  continues. `media_probe` reports `demux_errors`, `decode_errors` and their sum
+  as `errors`.
+- No packet payload, payload hex, or full file path is ever logged. Logs carry
+  only packet index, size and codec.
 
 ## What is not
 
 - VP9/AV1/Opus and other codecs are out of scope for this PR.
-- No rendering, sync, or player integration.
+- No rendering, sync, or player integration into Nova; no HDR/tone mapping.
 - No hardware acceleration.
 - Container edge cases beyond the two test files are not exercised.
 
 ## Gaps / named
 
 - `rusty_vp9`, `rusty_av1`, Opus decoding are not wired up.
-- MKV Annex B detection is heuristic (length-prefixed vs start-code) and may
-  need refinement for exotic muxers.
+- HEVC has no explicit display-order reorder buffer: `rusty_h265` handles DPB
+  drain, but its frame ordering is not yet cross-checked against a reference.
+- The 1000-frame display-order check needs a local test file via
+  `NOVA_MEDIA_720P` (and optionally `NOVA_MEDIA_1080P_HEVC`); it is skipped by
+  default so `cargo test -p nova-media` stays self-contained.

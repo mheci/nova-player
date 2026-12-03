@@ -1,5 +1,13 @@
-use nova_media::{AudioDecoder, MediaFile, TrackKind, VideoCodec, VideoDecoder};
+use nova_media::{
+    AudioDecoder, BitstreamFormat, MediaError, MediaFile, TrackKind, VideoCodec, VideoDecoder,
+};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::Instant;
+
+/// A demuxer that keeps returning the same bad packet is not recoverable.
+const MAX_CONSECUTIVE_DEMUX_ERRORS: usize = 64;
+const MAX_REPORTED_ERRORS: usize = 20;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -33,21 +41,17 @@ fn main() {
     let start = Instant::now();
     let mut media = MediaFile::open(&path).expect("open failed");
 
-    println!("file: {}", path);
+    // Never log a full path.
+    println!(
+        "file: {}",
+        Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<file>")
+    );
     for t in media.tracks() {
-        let hex: String = t
-            .extra_data
-            .as_ref()
-            .map(|d| {
-                d.iter()
-                    .take(16)
-                    .map(|b| format!("{:02x}", b))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
         println!(
-            "track {} {:?} codec={} {}x{} sr={:?} ch={:?} tb={:?} extra=[{}]",
+            "track {} {:?} codec={} {}x{} sr={:?} ch={:?} tb={:?} format={:?}",
             t.id,
             t.kind,
             t.codec,
@@ -56,14 +60,12 @@ fn main() {
             t.sample_rate,
             t.channels,
             t.time_base,
-            hex
+            t.bitstream_format
         );
     }
 
-    let mut video_decoders: std::collections::HashMap<u32, VideoDecoder> =
-        std::collections::HashMap::new();
-    let mut audio_decoders: std::collections::HashMap<u32, AudioDecoder> =
-        std::collections::HashMap::new();
+    let mut video_decoders: HashMap<u32, VideoDecoder> = HashMap::new();
+    let mut audio_decoders: HashMap<u32, AudioDecoder> = HashMap::new();
     for t in media.tracks() {
         match t.kind {
             TrackKind::Video => {
@@ -74,7 +76,10 @@ fn main() {
                 } else {
                     continue;
                 };
-                match VideoDecoder::new(vc, t.extra_data.as_deref()) {
+                // The format comes from the container/codec configuration, not
+                // from sniffing packet bytes.
+                let format = t.bitstream_format.unwrap_or(BitstreamFormat::AnnexB);
+                match VideoDecoder::with_format(vc, t.extra_data.as_deref(), format) {
                     Ok(d) => {
                         video_decoders.insert(t.id, d);
                     }
@@ -93,23 +98,49 @@ fn main() {
         }
     }
 
+    let codecs: HashMap<u32, String> = media
+        .tracks()
+        .iter()
+        .map(|t| (t.id, t.codec.clone()))
+        .collect();
     let mut video_packets = 0usize;
     let mut video_frames = 0usize;
     let mut audio_packets = 0usize;
     let mut audio_frames = 0usize;
-    let mut errors = 0usize;
+    let mut demux_errors = 0usize;
+    let mut decode_errors = 0usize;
+    let mut consecutive_demux_errors = 0usize;
+    let mut packet_index = 0usize;
     let mut frames_decoded_limit_hit = false;
+    let mut aborted = false;
 
     loop {
         let pkt = match media.next_packet() {
             Ok(Some(p)) => p,
             Ok(None) => break,
-            Err(e) => {
-                eprintln!("demux error: {e}");
-                errors += 1;
+            Err(MediaError::ContainerFatal(e)) => {
+                eprintln!("fatal demux error at packet_index={packet_index}: {e}");
+                aborted = true;
                 break;
             }
+            Err(e) => {
+                demux_errors += 1;
+                consecutive_demux_errors += 1;
+                if demux_errors <= MAX_REPORTED_ERRORS {
+                    eprintln!(
+                        "skip demux error #{demux_errors} at packet_index={packet_index}: {e}"
+                    );
+                }
+                if consecutive_demux_errors >= MAX_CONSECUTIVE_DEMUX_ERRORS {
+                    eprintln!("too many consecutive demux errors; aborting");
+                    aborted = true;
+                    break;
+                }
+                continue;
+            }
         };
+        consecutive_demux_errors = 0;
+        packet_index += 1;
 
         if let Some(limit) = seconds_limit {
             let tb = media
@@ -126,35 +157,21 @@ fn main() {
             }
         }
 
-        if video_decoders.contains_key(&pkt.track_id) {
+        if let Some(dec) = video_decoders.get_mut(&pkt.track_id) {
             video_packets += 1;
-            let dec = video_decoders.get_mut(&pkt.track_id).unwrap();
+            let codec = codecs
+                .get(&pkt.track_id)
+                .map(String::as_str)
+                .unwrap_or("video");
             match dec.decode_packet(&pkt) {
                 Ok(n) => video_frames += n,
                 Err(e) => {
-                    if errors == 0 {
-                        std::fs::write(
-                            "C:/Users/ash/AppData/Local/Temp/opencode/failpkt.bin",
-                            &pkt.data,
-                        )
-                        .ok();
-                    }
-                    errors += 1;
-                    if errors <= 20 {
-                        let hex: String = pkt
-                            .data
-                            .iter()
-                            .take(16)
-                            .map(|b| format!("{:02x}", b))
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                    decode_errors += 1;
+                    if decode_errors <= MAX_REPORTED_ERRORS {
+                        // Never log payload bytes or a full path.
                         eprintln!(
-                            "video decode error #{}: {} pkt_num={} pkt_len={} first=[{}]",
-                            errors,
-                            e,
-                            video_packets,
-                            pkt.data.len(),
-                            hex
+                            "skip video decode error #{decode_errors}: index={packet_index} size={} codec={codec}: {e}",
+                            pkt.data.len()
                         );
                     }
                 }
@@ -165,15 +182,18 @@ fn main() {
                     break;
                 }
             }
-        } else if audio_decoders.contains_key(&pkt.track_id) {
+        } else if let Some(dec) = audio_decoders.get_mut(&pkt.track_id) {
             audio_packets += 1;
-            let dec = audio_decoders.get_mut(&pkt.track_id).unwrap();
             match dec.decode_packet(&pkt) {
                 Ok(n) => audio_frames += n,
                 Err(e) => {
-                    errors += 1;
-                    if errors <= 20 {
-                        eprintln!("audio decode error: {e}");
+                    decode_errors += 1;
+                    if decode_errors <= MAX_REPORTED_ERRORS {
+                        eprintln!(
+                            "skip audio decode error #{decode_errors}: index={packet_index} size={} codec={}: {e}",
+                            pkt.data.len(),
+                            codecs.get(&pkt.track_id).map(String::as_str).unwrap_or("audio")
+                        );
                     }
                 }
             }
@@ -194,13 +214,18 @@ fn main() {
     println!("video_frames: {}", video_frames);
     println!("audio_packets: {}", audio_packets);
     println!("audio_frames: {}", audio_frames);
-    println!("errors: {}", errors);
+    println!("demux_errors: {}", demux_errors);
+    println!("decode_errors: {}", decode_errors);
+    println!("errors: {}", demux_errors + decode_errors);
     println!("elapsed_sec: {:.3}", elapsed.as_secs_f64());
     println!("fps: {:.2}", fps);
+    if aborted {
+        println!("aborted: true");
+    }
     if frames_decoded_limit_hit {
         println!("stopped_by_limit: true");
     }
-    if errors > 0 {
+    if demux_errors + decode_errors > 0 || aborted {
         std::process::exit(1);
     }
 }
