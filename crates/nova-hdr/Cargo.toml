@@ -1,0 +1,16 @@
+[package]
+name = "nova-hdr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Headless HDR/10-bit YUV GPU renderer: BT.2020 PQ/HLG to tone-mapped SDR"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+pollster = "1.0.3"
+wgpu = "30.0.2"
+
+[lints.rust]
+unsafe_code = "forbid"
