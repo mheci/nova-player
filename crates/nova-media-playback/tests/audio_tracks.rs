@@ -16,6 +16,40 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nova-media/tests/data/multi_audio_720p.mp4")
 }
 
+fn data_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
+}
+
+#[test]
+fn unsupported_first_audio_track_does_not_make_the_source_silent() {
+    mute();
+    let path = data_path("ac3_first_aac_second.mkv");
+    let media = MediaSource::open(path.to_str().unwrap()).unwrap();
+    let tracks = media.tracks();
+    assert_eq!(tracks.len(), 3);
+    assert_ne!(
+        tracks[1].codec, "aac",
+        "first track must be the unsupported one"
+    );
+    assert_eq!(tracks[2].codec, "aac");
+    assert_eq!(media.audio_tracks().len(), 2);
+    // nova-media skips the AC3 track; the adapter must follow that selection.
+    assert_eq!(media.channels(), 2);
+
+    let mut audio = media.audio();
+    let mut out = vec![0.0f32; 512 * 2];
+    let mut produced = 0;
+    for _ in 0..64 {
+        produced += audio.produce(&mut out);
+        if produced > 0 {
+            break;
+        }
+    }
+    assert!(produced > 0, "first unsupported audio track caused silence");
+}
+
 #[test]
 fn selecting_audio_track_updates_channels_and_samples() {
     mute();

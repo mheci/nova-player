@@ -693,6 +693,8 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
         Some(CodecParameters::Subtitle(s)) => {
             kind = TrackKind::Subtitle;
             codec = subtitle_codec(s.codec).into();
+            // Matroska puts the ASS script header (including `Format:`) here.
+            extra_data = s.extra_data.as_ref().map(|data| data.to_vec());
         }
         None => {}
         _ => {}

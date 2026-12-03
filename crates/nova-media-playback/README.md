@@ -6,7 +6,8 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
 ## API
 
 - `MediaSource::open(path)` opens a `nova_media::MediaFile` and selects the first
-  video and audio tracks. It decodes up to 64 outputs to find the first audio
+  video track and the first *decodable* audio track (`nova-media` skips e.g.
+  AC3 when AAC follows, so an unsupported first track cannot cause silence). It decodes up to 64 outputs to find the first audio
   block: MP4/AAC often declares `ch=None`, so `AudioBlock.channels` is
   authoritative for the source and the `Feeder`. A container that declares a
   different count is rejected instead of reinterpreting the interleaved stream;

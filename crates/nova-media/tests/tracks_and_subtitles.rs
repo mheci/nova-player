@@ -115,6 +115,23 @@ fn embedded_text_subtitles_decode_to_per_track_cues() {
 }
 
 #[test]
+fn mkv_ass_dialogue_cues_keep_only_the_text_field() {
+    let path = fixture("ass_cues.mkv");
+    let tracks = extract_subtitles(path.to_str().unwrap()).unwrap();
+    assert_eq!(tracks.len(), 1, "expected one ASS subtitle track");
+    assert_eq!(tracks[0].codec, "ass");
+    let cues = &tracks[0].cues;
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].text, "First ASS cue");
+    assert_eq!(cues[1].text, "{\\i1}Second{\\i0} ASS cue");
+    assert_eq!((cues[0].start, cues[0].end), (0.0, 1.0));
+    assert_eq!((cues[1].start, cues[1].end), (1.0, 2.0));
+    for cue in cues {
+        println!("ass cue {:.0}-{:.0}: {:?}", cue.start, cue.end, cue.text);
+    }
+}
+
+#[test]
 fn subtitle_extraction_does_not_change_playback_position() {
     let path = fixture("multi_audio_720p.mp4");
     let mut media = MediaFile::open(path.to_str().unwrap()).unwrap();

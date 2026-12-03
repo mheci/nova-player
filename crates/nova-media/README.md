@@ -40,8 +40,11 @@ Pure-Rust media demux + decode spike for Nova Player.
   seek state are untouched.
 - Embedded text subtitles: `extract_subtitles(path)` returns per-track cues as
   `nova_subtitle::Event`s from MP4 mov_text and Matroska SRT/ASS/UTF-8 packets.
-  Bitmap subtitle tracks are rejected with `MediaError::Unsupported`. Symphonia
-  0.6.1's isomp4 reader does not surface MP4 language tags; Matroska does.
+  Bitmap subtitle tracks are rejected with `MediaError::Unsupported`. ASS cue
+  text keeps the raw Text field (including `{\...}` override blocks) for
+  `nova-subtitle`'s renderer; Matroska's 9-field block order is used when the
+  CodecPrivate `Format:` line describes full script dialogue. Symphonia 0.6.1's
+  isomp4 reader does not surface MP4 language tags; Matroska does.
 - Per-frame timing: `VideoFrame { pts, duration, width, height, picture }` and
   `AudioBlock { pts, frames, channels, sample_rate, samples }` carry the packet
   PTS through the decoder/reorder path. `MediaFile::next_output()` returns them

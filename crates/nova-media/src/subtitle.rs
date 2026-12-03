@@ -27,6 +27,7 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
     let mut media = MediaFile::open(path)?;
     let mut tracks: Vec<SubtitleTrack> = Vec::new();
     let mut ticks = HashMap::new();
+    let mut formats = HashMap::new();
     for track in media.tracks() {
         if !matches!(track.kind, TrackKind::Subtitle) {
             continue;
@@ -38,6 +39,14 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
                 .time_base
                 .map(|(n, d)| if d == 0 { 0.0 } else { n as f64 / d as f64 })
                 .unwrap_or(0.0),
+        );
+        formats.insert(
+            track.id,
+            track
+                .extra_data
+                .as_deref()
+                .and_then(ass_event_format)
+                .unwrap_or_else(default_ass_format),
         );
         tracks.push(SubtitleTrack {
             id: track.id,
@@ -58,9 +67,12 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
         let tick = ticks[&packet.track_id];
         let start = packet.pts as f64 * tick;
         let end = (packet.pts.saturating_add(packet.duration as i64)) as f64 * tick;
-        tracks[index]
-            .cues
-            .extend(cues_from_packet(&text, start, end));
+        let cues = if matches!(tracks[index].codec.as_str(), "ass" | "ssa") {
+            cues_from_ass_packet(&text, &formats[&packet.track_id], start, end)
+        } else {
+            cues_from_packet(&text, start, end)
+        };
+        tracks[index].cues.extend(cues);
     }
     for track in &mut tracks {
         track.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -122,9 +134,130 @@ fn cues_from_packet(text: &str, start: f64, end: f64) -> Vec<Event> {
     }]
 }
 
+/// Matroska S_TEXT/ASS blocks carry 9 fields (no Start/End — timing comes from
+/// the block). This order is the fallback when CodecPrivate has no usable
+/// `Format:` line, or when that line describes full ASS script dialogue.
+const MATROSKA_ASS_FIELDS: [&str; 9] = [
+    "readorder",
+    "layer",
+    "style",
+    "name",
+    "marginl",
+    "marginr",
+    "marginv",
+    "effect",
+    "text",
+];
+
+fn default_ass_format() -> Vec<String> {
+    MATROSKA_ASS_FIELDS
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect()
+}
+
+/// Matroska stores the whole ASS script header as CodecPrivate. Pick the
+/// `Format:` line that declares `Text`; the style block has one too.
+fn ass_event_format(extra_data: &[u8]) -> Option<Vec<String>> {
+    let header = String::from_utf8_lossy(extra_data);
+    for line in header.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        let lower = line.to_ascii_lowercase();
+        let Some(value) = lower.strip_prefix("format:") else {
+            continue;
+        };
+        let fields: Vec<String> = value
+            .split(',')
+            .map(|field| {
+                field
+                    .trim()
+                    .trim_matches('\r')
+                    .to_ascii_lowercase()
+                    .replace(' ', "")
+            })
+            .collect();
+        if fields.iter().any(|field| field == "text") {
+            return Some(fields);
+        }
+    }
+    None
+}
+
+/// Extract one ASS `Dialogue:` line. The leading fields follow the declared
+/// `Format:` order; everything from `Text` onward is raw cue text, so commas
+/// and `{\...}` override blocks inside it are preserved. The renderer feeds
+/// that text to `nova_subtitle::parse_ass_text`, which applies the spans.
+fn cues_from_ass_packet(line: &str, format: &[String], start: f64, end: f64) -> Vec<Event> {
+    // Matroska stores only the field list; a full ASS script line carries the
+    // `Dialogue:` label. Both forms occur in the wild.
+    if line
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("comment:"))
+    {
+        return Vec::new();
+    }
+    let value = if line
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dialogue:"))
+    {
+        &line[9..]
+    } else {
+        line
+    };
+    let fields: Vec<&str> = value.split(',').collect();
+    // Prefer the declared Format when it matches the packet. Matroska normally
+    // declares the full 10-field ASS dialogue format but stores 9-field blocks.
+    let resolved = if format.len() <= fields.len() && format.iter().any(|f| f == "text") {
+        format.to_vec()
+    } else {
+        default_ass_format()
+    };
+    let text_index = resolved
+        .iter()
+        .position(|field| field == "text")
+        .unwrap_or_else(|| resolved.len().saturating_sub(1));
+    // shortcut: fields declared after Text would be appended to the cue text;
+    // upgrade if a container ever uses such an event format.
+    let raw = fields
+        .get(text_index..)
+        .unwrap_or_default()
+        .join(",")
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    let text = raw.replace("\\N", "\n").replace("\\n", "\n");
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let style = resolved
+        .iter()
+        .position(|field| field == "style")
+        .and_then(|index| fields.get(index))
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Default");
+    vec![Event {
+        layer: 0,
+        start,
+        end: end.max(start),
+        text,
+        style: style.to_string(),
+        margin_l: None,
+        margin_r: None,
+        margin_v: None,
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nova_subtitle::{parse_ass_text, Style};
+
+    fn script_format() -> Vec<String> {
+        ass_event_format(
+            b"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        )
+        .unwrap()
+    }
 
     #[test]
     fn mov_text_length_prefix_is_stripped() {
@@ -154,5 +287,111 @@ mod tests {
         assert_eq!((cues[0].start, cues[0].end), (2.0, 3.0));
         assert_eq!(cues[0].text, "world");
         assert!(cues_from_packet("", 0.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn ass_event_format_comes_from_codec_private() {
+        let header = b"[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n";
+        let format = ass_event_format(header).unwrap();
+        assert_eq!(format[0], "layer");
+        assert_eq!(format.last().map(String::as_str), Some("text"));
+
+        // A style-block Format has no Text field and must not be picked.
+        assert!(ass_event_format(b"Format: Name, Fontname, Fontsize").is_none());
+        assert_eq!(
+            ass_event_format(b"no format here")
+                .unwrap_or_else(default_ass_format)
+                .len(),
+            MATROSKA_ASS_FIELDS.len()
+        );
+    }
+
+    #[test]
+    fn matroska_nine_field_blocks_use_the_fallback_order() {
+        // CodecPrivate declares the full ASS format, but Matroska stores only
+        // ReadOrder, Layer, Style, Name, MarginL/R/V, Effect, Text in a block.
+        let cues = cues_from_ass_packet(
+            "0,0,Default,,0,0,0,,First ASS cue",
+            &script_format(),
+            0.0,
+            1.0,
+        );
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "First ASS cue");
+        assert_eq!(cues[0].style, "Default");
+        let cues = cues_from_ass_packet(
+            "1,0,Default,,0,0,0,,{\\i1}Second{\\i0} ASS cue",
+            &script_format(),
+            1.0,
+            2.0,
+        );
+        assert_eq!(cues[0].text, "{\\i1}Second{\\i0} ASS cue");
+    }
+
+    #[test]
+    fn ass_dialogue_keeps_the_text_field_and_its_override_tags() {
+        let format = script_format();
+        let cues = cues_from_ass_packet(
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,First ASS cue",
+            &format,
+            0.0,
+            1.0,
+        );
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "First ASS cue");
+        assert_eq!(cues[0].style, "Default");
+        assert_eq!((cues[0].start, cues[0].end), (0.0, 1.0));
+
+        let cues = cues_from_ass_packet(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}Second{\\i0} ASS cue",
+            &format,
+            1.0,
+            2.0,
+        );
+        assert_eq!(cues[0].text, "{\\i1}Second{\\i0} ASS cue");
+        // The renderer feeds this text to parse_ass_text, which applies spans.
+        let styled = parse_ass_text(&cues[0].text, &Style::srt_default(), &[]);
+        let joined: String = styled.spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, "Second ASS cue");
+        assert!(styled.spans.iter().any(|span| span.italic == Some(true)));
+    }
+
+    #[test]
+    fn ass_commas_in_text_and_custom_field_order_are_preserved() {
+        let format = script_format();
+        let cues = cues_from_ass_packet(
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hello, world",
+            &format,
+            0.0,
+            1.0,
+        );
+        assert_eq!(cues[0].text, "hello, world");
+
+        let custom: Vec<String> = ["end", "start", "text"]
+            .iter()
+            .map(|f| (*f).into())
+            .collect();
+        let cues = cues_from_ass_packet(
+            "Dialogue: 0:00:02.00,0:00:01.00,hello, world",
+            &custom,
+            1.0,
+            2.0,
+        );
+        assert_eq!(cues[0].text, "hello, world");
+        assert!(cues_from_ass_packet(
+            "Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,ignored",
+            &format,
+            0.0,
+            1.0,
+        )
+        .is_empty());
+        assert!(cues_from_ass_packet(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,one\\Ntwo",
+            &format,
+            0.0,
+            1.0,
+        )[0]
+        .text
+        .contains('\n'));
     }
 }

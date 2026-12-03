@@ -151,11 +151,10 @@ impl Shared {
             .iter()
             .find(|t| matches!(t.kind, TrackKind::Video))
             .map(|t| t.id);
-        let audio_track = media
-            .tracks()
-            .iter()
-            .find(|t| matches!(t.kind, TrackKind::Audio))
-            .map(|t| t.id);
+        // nova-media picks the first audio track it can actually decode. Using
+        // the first container audio track here would select an unsupported
+        // codec (e.g. AC3) and leave the source silent.
+        let audio_track = media.selected_audio_track();
         let video_tick = video_track.map_or(0.0, |id| track_tick(&media, id));
         let audio_tick = audio_track.map_or(0.0, |id| track_tick(&media, id));
         let declared_channels = audio_track.and_then(|id| {
