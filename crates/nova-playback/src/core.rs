@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 const CHUNK_FRAMES: usize = 512;
 const LEAD: Duration = Duration::from_millis(2);
 const LATE_DROP: Duration = Duration::from_millis(10);
+/// A decode stall accumulates feed debt. Catch up at most this many chunks in
+/// one call; a longer gap is a real underrun and must not block for seconds.
+const MAX_CATCHUP_CHUNKS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlaybackCommand {
@@ -577,21 +580,54 @@ impl PlaybackCore {
                 Some(buffer[..frames * channels].to_vec())
             })?;
             // Wall pacing: media time advances by real elapsed time, never by
-            // the chunk granularity of the headless feeder.
-            let media = self.clock.at(now) + wall.as_secs_f64() * speed;
-            self.clock.rebase(now, media, speed, true);
+            // the chunk granularity of the headless feeder. Include the feeder
+            // call itself so one long run_for(duration) advances by duration.
+            let after = Instant::now();
+            let elapsed = wall + after.saturating_duration_since(now);
+            let media = self.clock.at(now) + elapsed.as_secs_f64() * speed;
+            self.clock.rebase(after, media, speed, true);
             self.clock.reset_audio_epoch();
+            // Diagnostics only: headless has no device sample counter, so
+            // report the wall-paced source position in source-frame units.
+            self.played_media_frames = media * f64::from(self.src_rate);
         } else {
             self.device_feed_debt = self.device_feed_debt.saturating_add(wall);
-            if self.device_feed_debt >= chunk {
-                self.device_feed_debt = Duration::ZERO;
-                feed = self.feeder.run_eof(chunk, || {
+            // A chunk of audio costs real time inside the feeder. Feed every
+            // chunk the accumulated wall debt covers, not one per call: after a
+            // 10 ms decode the ring must be able to catch up immediately.
+            let mut catchup = 0usize;
+            let mut resyncs = 0u64;
+            let mut prefill_frames = 0u64;
+            let mut eof = false;
+            while self.device_feed_debt >= chunk && catchup < MAX_CATCHUP_CHUNKS {
+                self.device_feed_debt = self.device_feed_debt.saturating_sub(chunk);
+                let report = self.feeder.run_eof(chunk, || {
                     if source.is_eof() {
                         return None;
                     }
                     let frames = source.produce(&mut buffer);
                     Some(buffer[..frames * channels].to_vec())
                 })?;
+                resyncs = resyncs.saturating_add(report.resyncs);
+                prefill_frames = prefill_frames.saturating_add(report.prefill_frames);
+                eof |= report.eof;
+                catchup += 1;
+                if eof {
+                    break;
+                }
+            }
+            if self.device_feed_debt >= chunk {
+                // The ring already underran (a chunk is ~10.7 ms); dropping the
+                // backlog is better than replaying seconds of audio late.
+                self.device_feed_debt = Duration::ZERO;
+            }
+            if catchup > 0 {
+                feed = FeedReport {
+                    resyncs,
+                    prefill_frames,
+                    eof,
+                    ..Default::default()
+                };
             }
             let written = self.ring().written_samples() / self.channels().max(1) as u64;
             written_delta = written.saturating_sub(self.last_written_frames);
