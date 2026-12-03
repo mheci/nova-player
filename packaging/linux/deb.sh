@@ -25,10 +25,10 @@ Architecture: amd64
 Maintainer: Nova Player contributors <noreply@github.com>
 Homepage: https://github.com/mheci/nova-player
 Depends: ffmpeg, libc6, libasound2t64 | libasound2, libfontconfig1, libfreetype6, libxkbcommon0, libwayland-client0, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libssl3t64 | libssl3
-Recommends: xdg-desktop-portal, mpv, yt-dlp
+Recommends: xdg-desktop-portal, yt-dlp
 Description: Native video player with magnet streaming and picture-in-picture
- Nova Player plays local and network media with a native FFmpeg engine and an
- optional mpv backend. It supports magnet links with per-file selection, resume
+ Nova Player plays local and network media with a native FFmpeg engine. It
+ supports magnet links with per-file selection, resume
  prompts, a queue, subtitles and a separate picture-in-picture window.
 EOF
 

@@ -6,8 +6,8 @@
   Finds ISCC, reads the package version from Cargo.toml unless -Version is set,
   fetches or reuses verified vendor tools, optionally runs tools\build.ps1,
   stages the release files, compiles dist\NovaPlayer-Setup-<version>.exe and
-  prints its SHA256 hash. Nothing is installed. FFmpeg, mpv and yt-dlp are
-  bundled only in the Setup executable.
+  prints its SHA256 hash. Nothing is installed. FFmpeg and yt-dlp are bundled
+  only in the Setup executable.
 
 .EXAMPLE
   pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1
@@ -105,11 +105,10 @@ try {
         }
         $vendorManifest = Get-Content -LiteralPath (Join-Path $VendorDir 'tools-manifest.json') -Raw | ConvertFrom-Json
         $ffmpegTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'FFmpeg' })
-        $mpvTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'mpv' })
         $ytdlpTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'yt-dlp' })
         $rqbitTool = @($vendorManifest.tools | Where-Object { $_.tool -eq 'rqbit' })
-        if (($ffmpegTool.Count -ne 1) -or ($mpvTool.Count -ne 1) -or ($ytdlpTool.Count -ne 1) -or ($rqbitTool.Count -ne 1)) {
-            throw 'Vendor manifest must contain exactly one FFmpeg, mpv, yt-dlp and rqbit entry.'
+        if (($ffmpegTool.Count -ne 1) -or ($ytdlpTool.Count -ne 1) -or ($rqbitTool.Count -ne 1)) {
+            throw 'Vendor manifest must contain exactly one FFmpeg, yt-dlp and rqbit entry.'
         }
 
         if ($SkipBuild) {
@@ -172,7 +171,6 @@ try {
                 "/DAppVersion=$appVersion",
                 "/DAppVersionFull=$Version",
                 "/DFFmpegVersion=$($ffmpegTool[0].version)",
-                "/DMpvVersion=$($mpvTool[0].version)",
                 "/DYtdlpVersion=$($ytdlpTool[0].version)",
                 "/DRqbitVersion=$($rqbitTool[0].version)",
                 (Join-Path $root 'installer\nova.iss')

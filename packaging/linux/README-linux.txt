@@ -11,10 +11,9 @@ This archive contains:
 Requirements
 ------------
 - A Wayland compositor (KDE Plasma, Hyprland, Sway) or an X11 session.
-- FFmpeg and ffprobe on PATH for the native engine. The mpv backend is used
-  automatically when FFmpeg is unavailable and mpv is installed.
-- Optional: rqbit for magnet streaming, yt-dlp for URLs, mpv for the fallback
-  backend. Set NOVA_RQBIT, NOVA_YTDLP or NOVA_MPV to explicit paths.
+- FFmpeg and ffprobe on PATH for the native engine.
+- Optional: rqbit for magnet streaming, yt-dlp for URLs. Set NOVA_RQBIT or
+  NOVA_YTDLP to explicit paths.
 - File and folder pickers use the XDG desktop portal. Install
   xdg-desktop-portal plus the backend for your desktop (for example
   xdg-desktop-portal-kde or xdg-desktop-portal-gtk).

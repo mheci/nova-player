@@ -3,7 +3,7 @@
 Nova Player is licensed under the MIT license (see `LICENSE`). This file lists
 what the portable EXE, Windows Setup and Linux tarball depend on; each component
 keeps its own license. Verify the license of the exact versions in `Cargo.lock`
-and of any FFmpeg/mpv build you ship before redistributing. The portable build
+and of any FFmpeg build you ship before redistributing. The portable build
 downloads nothing. The installer vendor fetch caches verified external binaries
 under ignored `vendor/`; they are not committed to the repository.
 
@@ -15,7 +15,7 @@ under ignored `vendor/`; they are not committed to the repository.
 | `image` (0.25), `smallvec` (1) | Decoded frames handed to GPUI as `RenderImage` |
 | `ffmpeg-sidecar` (2.7) | Locating and spawning FFmpeg/ffprobe subprocesses |
 | `rodio` (0.23) | Audio output for the native backend |
-| `serde`, `serde_json` | Settings persistence, mpv JSON IPC and torrent metadata |
+| `serde`, `serde_json` | Settings persistence, JSON IPC and torrent metadata |
 | `rfd` (0.18) | Native open-file dialogs (portal on Linux) |
 | `windows` (0.62) | Native HWND discovery, geometry, DWM attributes and clipboard |
 | `mpris-server` (0.11) | MPRIS media controls on Wayland/KDE/GNOME (MPL-2.0) |
@@ -41,9 +41,6 @@ install these separate programs under `tools\`:
 - **FFmpeg + ffprobe** from Gyan Doshi's release-full build. Required for the
   native backend and the headless smoke tests. This static full build is
   GPL-3.0-or-later and includes additional GPL components.
-- **mpv** from shinchiro/mpv-winbuild-cmake. Drives the preferred backend over
-  JSON IPC. mpv is GPL-2.0-or-later, and its bundled dependencies keep their own
-  licenses.
 - **yt-dlp**. Resolves supported URLs. yt-dlp is Unlicense; the official Windows
   executable is PyInstaller-based and includes additional licensed components.
 - **rqbit**. Streams magnet links over a loopback HTTP interface. rqbit is
