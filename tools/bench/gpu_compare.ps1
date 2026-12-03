@@ -187,39 +187,45 @@ function Move-WindowToScreen {
   return [Win32Bench]::SetWindowPos($Handle, [Win32Bench]::HWND_TOP, $x, $y, $W, $H, [Win32Bench]::SWP_NOZORDER -bor [Win32Bench]::SWP_SHOWWINDOW)
 }
 
+$script:GpuCounterCache = $null
+$script:GpuCounterCacheAt = [DateTime]::MinValue
 function Get-GpuCountersForPids {
-  param([int[]]$Pids)
+  param([int[]]$Pids, [switch]$UseCache)
   $result = @{ DedicatedBytes = 0.0; CommittedBytes = 0.0; Engine3DPct = 0.0; EngineTotalPct = 0.0; Available = $false }
   if (-not $Pids -or $Pids.Count -eq 0) { return $result }
+  $now = [DateTime]::UtcNow
+  if ($UseCache -and $script:GpuCounterCache -and ($now - $script:GpuCounterCacheAt).TotalSeconds -lt 3) {
+    $cached = $script:GpuCounterCache
+  } else {
+    $cached = @{ Mem = @(); Eng = @(); Ok = $false }
+    try { $cached.Mem = @((Get-Counter '\GPU Process Memory(*)\*' -ErrorAction Stop).CounterSamples); $cached.Ok = $true } catch {}
+    try { $cached.Eng = @((Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop).CounterSamples); $cached.Ok = $true } catch {}
+    $script:GpuCounterCache = $cached
+    $script:GpuCounterCacheAt = $now
+  }
   $pidSet = @{}
   foreach ($p in $Pids) { $pidSet[[string]$p] = $true }
-  try {
-    $memSamples = (Get-Counter '\GPU Process Memory(*)\*' -ErrorAction Stop).CounterSamples
-    foreach ($s in $memSamples) {
-      if ($s.Path -match 'pid_(\d+)') {
-        $spid = $Matches[1]
-        if ($pidSet.ContainsKey($spid)) {
-          $result.Available = $true
-          if ($s.Path -like '*Dedicated Usage*') { $result.DedicatedBytes += [double]$s.CookedValue }
-          if ($s.Path -like '*Total Committed*') { $result.CommittedBytes += [double]$s.CookedValue }
-        }
+  foreach ($s in $cached.Mem) {
+    if ($s.Path -match 'pid_(\d+)') {
+      $spid = $Matches[1]
+      if ($pidSet.ContainsKey($spid)) {
+        $result.Available = $true
+        if ($s.Path -like '*Dedicated Usage*') { $result.DedicatedBytes += [double]$s.CookedValue }
+        if ($s.Path -like '*Total Committed*') { $result.CommittedBytes += [double]$s.CookedValue }
       }
     }
-  } catch {}
-  try {
-    $engSamples = (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop).CounterSamples
-    foreach ($s in $engSamples) {
-      if ($s.Path -match 'pid_(\d+)') {
-        $spid = $Matches[1]
-        if ($pidSet.ContainsKey($spid)) {
-          $result.Available = $true
-          $val = [double]$s.CookedValue
-          $result.EngineTotalPct += $val
-          if ($s.Path -match 'engtype_3D') { $result.Engine3DPct += $val }
-        }
+  }
+  foreach ($s in $cached.Eng) {
+    if ($s.Path -match 'pid_(\d+)') {
+      $spid = $Matches[1]
+      if ($pidSet.ContainsKey($spid)) {
+        $result.Available = $true
+        $val = [double]$s.CookedValue
+        $result.EngineTotalPct += $val
+        if ($s.Path -match 'engtype_3D') { $result.Engine3DPct += $val }
       }
     }
-  } catch {}
+  }
   return $result
 }
 
@@ -235,7 +241,7 @@ function Sample-ProcessMetrics {
     try { $ws += [double]$p.WorkingSet64 } catch {}
     try { $priv += [double]$p.PrivateMemorySize64 } catch {}
   }
-  $gpu = Get-GpuCountersForPids -Pids $tree
+  $gpu = Get-GpuCountersForPids -Pids $tree -UseCache
   return @{
     Pids = $tree
     CpuSeconds = ($procs | ForEach-Object { try { $_.CPU } catch { 0.0 } } | Measure-Object -Sum).Sum
@@ -404,16 +410,18 @@ function Invoke-BenchRun {
     $prevT = $null
     $lastMpvStats = $null
     $deadlineSec = [double]$DurationSeconds
-    $nextTick = [double]$SampleIntervalMs / 1000.0
-    # baseline CPU sample
+    # baseline CPU sample (prime counters/cache)
     $baseM = Sample-ProcessMetrics -RootPid $rootPid
     $prevCpu = $baseM.CpuSeconds
-    $prevT = $sw.Elapsed.TotalSeconds
-    while ($sw.Elapsed.TotalSeconds -lt $deadlineSec) {
+    $sampleStart = $sw.Elapsed.TotalSeconds
+    $prevT = $sampleStart
+    $nextTick = $sampleStart + ([double]$SampleIntervalMs / 1000.0)
+    $sampleDeadline = $sampleStart + $deadlineSec
+    while ($sw.Elapsed.TotalSeconds -lt $sampleDeadline) {
       $sleepMs = [int][math]::Max(0, ($nextTick - $sw.Elapsed.TotalSeconds) * 1000)
       if ($sleepMs -gt 0) { Start-Sleep -Milliseconds $sleepMs }
       $now = $sw.Elapsed.TotalSeconds
-      if ($now -gt $deadlineSec + 0.5) { break }
+      if ($now -gt $sampleDeadline + 0.5) { break }
       $procAlive = -not $p.HasExited
       $m = Sample-ProcessMetrics -RootPid $rootPid
       $cpuPct = $null
@@ -425,7 +433,7 @@ function Invoke-BenchRun {
       $prevT = $now
       if ($MpvPipeName -and $procAlive) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
       $samples.Add([pscustomobject]@{
-        t = [math]::Round($now,3)
+        t = [math]::Round(($now - $sampleStart),3)
         cpu_pct = $cpuPct
         ws_mb = $m.WorkingSetBytes / 1MB
         priv_mb = $m.PrivateBytes / 1MB
@@ -551,7 +559,7 @@ if (-not $SkipMpv) {
     '--no-osc',
     '--quiet',
     '--start=0',
-    "--length=$DurationSeconds",
+    "--end=$DurationSeconds",
     '--force-window=immediate',
     '--keep-open=no',
     '--pause=no',

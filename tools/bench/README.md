@@ -52,7 +52,7 @@ Runs system mpv with required args:
 - `--no-osc`
 - `--quiet`
 
-The harness also adds non-interactive/run-control args (`--no-config --start=0 --length=<s> --force-window=immediate --keep-open=no --pause=no --input-ipc-server=... --osd-level=0 --geometry=...`). No display settings are changed.
+The harness also adds non-interactive/run-control args (`--no-config --start=0 --end=<s> --force-window=immediate --keep-open=no --pause=no --input-ipc-server=... --osd-level=0 --geometry=...`). No display settings are changed.
 
 mpv metrics are captured via IPC properties: `estimated-vf-fps`, `frame-drop-count`, `mistimed-frame-count`, `vo-drop-frame-count` (and also reports `decoder-frame-drop-count`, `vo-delayed-frame-count` in note when available). If a value is unavailable, the note includes the reason.
 
