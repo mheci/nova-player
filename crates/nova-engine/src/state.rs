@@ -91,7 +91,8 @@ impl Transport {
     /// Apply a command without blocking. Returns events emitted.
     pub fn handle(&mut self, cmd: Command) -> Vec<Event> {
         let mut events = Vec::new();
-        // Failed is sticky until an explicit Load.
+        // Failed is sticky until an explicit Load, so a duplicate MarkFailed
+        // (or any other command) is silent there.
         if self.state == PlaybackState::Failed && !matches!(cmd, Command::Load { .. }) {
             return events;
         }
@@ -183,6 +184,9 @@ impl Transport {
                 }
             }
             Command::MarkEnded => {
+                if self.state == PlaybackState::Ended {
+                    return events;
+                }
                 self.seek_target = None;
                 self.seek_paused = false;
                 self.load_pending = false;
@@ -192,6 +196,9 @@ impl Transport {
                 events.push(Event::Ended);
             }
             Command::MarkFailed { code } => {
+                if self.state == PlaybackState::Ended {
+                    return events;
+                }
                 self.seek_target = None;
                 self.seek_paused = false;
                 self.seek_generation = self.seek_generation.saturating_add(1);
@@ -492,5 +499,60 @@ mod tests {
         assert!(!t.load_pending());
         assert!(t.handle(Command::MarkLoaded).is_empty());
         assert_eq!(t.state(), PlaybackState::Ended);
+    }
+
+    #[test]
+    fn repeated_mark_ended_is_silent() {
+        let mut t = playing();
+        assert_eq!(
+            t.handle(Command::MarkEnded),
+            vec![Event::StateChanged(PlaybackState::Ended), Event::Ended]
+        );
+        let generation = t.seek_generation();
+        assert!(t.handle(Command::MarkEnded).is_empty());
+        assert!(t.handle(Command::MarkEnded).is_empty());
+        assert_eq!(t.state(), PlaybackState::Ended);
+        assert_eq!(t.seek_generation(), generation);
+    }
+
+    #[test]
+    fn repeated_mark_failed_is_silent() {
+        let mut t = playing();
+        assert_eq!(
+            t.handle(Command::MarkFailed { code: 7 }),
+            vec![
+                Event::StateChanged(PlaybackState::Failed),
+                Event::Failed { code: 7 }
+            ]
+        );
+        let generation = t.seek_generation();
+        assert!(t.handle(Command::MarkFailed { code: 8 }).is_empty());
+        assert!(t.handle(Command::MarkFailed { code: 7 }).is_empty());
+        assert_eq!(t.state(), PlaybackState::Failed);
+        assert_eq!(t.seek_generation(), generation);
+    }
+
+    #[test]
+    fn terminal_states_reject_the_other_terminal_command() {
+        let mut ended = playing();
+        ended.handle(Command::MarkEnded);
+        let generation = ended.seek_generation();
+        assert!(ended.handle(Command::MarkFailed { code: 3 }).is_empty());
+        assert_eq!(ended.state(), PlaybackState::Ended);
+        assert_eq!(ended.seek_generation(), generation);
+
+        let mut failed = playing();
+        failed.handle(Command::MarkFailed { code: 3 });
+        let generation = failed.seek_generation();
+        assert!(failed.handle(Command::MarkEnded).is_empty());
+        assert_eq!(failed.state(), PlaybackState::Failed);
+        assert_eq!(failed.seek_generation(), generation);
+    }
+
+    fn playing() -> Transport {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t
     }
 }

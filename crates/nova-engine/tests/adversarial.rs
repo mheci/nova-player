@@ -1,8 +1,8 @@
 //! Independent adversarial tests (42 cases), restored from the 331411e suite.
 //! Public API only. Only `MarkSeeked` call sites and the `SeekRequested`
 //! pattern were adapted to the generation-carrying command/event shapes.
-//! Six expectations superseded by later fixes are marked `#[ignore]` with the
-//! reason; their assertions are kept verbatim as an audit record.
+//! Six expectations superseded by later fixes were rewritten below to assert
+//! the current contract. No cases are ignored; `--include-ignored` is green.
 
 use nova_engine::clock::{frame_action, FRAME_LATE_LIMIT, PACE_CHECK};
 use nova_engine::{
@@ -157,25 +157,25 @@ fn fq_newest_due_and_future_retention() {
     assert_eq!(q.frames()[0].pts, 0.3);
 }
 
-// Superseded: push now rejects non-finite PTS as RejectedInvalid (see the
-// fresh suite's fq_nonfinite_pts_rejected_without_mutation). The old
-// expectation "NaN-PTS frame cannot be dropped; queue is permanently wedged"
-// was replaced by a validation-at-the-boundary rule, not rewritten here.
+// Rewritten: the old expectation was "NaN-PTS frame cannot be dropped; queue
+// is permanently wedged". Non-finite PTS is now rejected at the push boundary
+// so a single bad frame cannot wedge the queue.
 #[test]
-#[ignore = "superseded: NaN PTS is rejected on push, not accepted"]
-fn fq_nan_pts_frame_is_not_wedged() {
-    // A NaN PTS is accepted by push (no validation), never selected, and never
-    // removed by drop_stale or select_due, so it permanently occupies a slot.
-    let mut q = FrameQueue::new(1, 1024);
-    assert_eq!(q.push(frame(f64::NAN, 10, 0)), PushOutcome::Accepted);
-    assert_eq!(q.push(frame(1.0, 10, 0)), PushOutcome::RejectedFull);
-    assert!(q.select_due(f64::INFINITY).is_none());
-    assert_eq!(
-        q.drop_stale(f64::INFINITY),
-        1,
-        "NaN-PTS frame cannot be dropped; queue is permanently wedged"
-    );
-    assert!(q.is_empty());
+fn fq_nonfinite_pts_rejected_without_mutation() {
+    for pts in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut q = FrameQueue::new(2, 1024);
+        assert_eq!(q.push(frame(0.0, 10, 0)), PushOutcome::Accepted);
+        let len = q.len();
+        let bytes = q.bytes();
+        assert_eq!(q.push(frame(pts, 999, 0)), PushOutcome::RejectedInvalid);
+        assert_eq!(q.len(), len);
+        assert_eq!(q.bytes(), bytes);
+        assert!(!q.is_full());
+        assert_eq!(q.push(frame(1.0, 10, 0)), PushOutcome::Accepted);
+        assert_eq!(q.select_due(f64::INFINITY).unwrap().pts, 1.0);
+        assert!(q.is_empty());
+        assert_eq!(q.bytes(), 0);
+    }
 }
 
 // ----------------------------------------------------------------- Transport
@@ -515,23 +515,18 @@ fn clk_huge_negative_finite_pts_does_not_panic() {
     );
 }
 
-// Superseded: ARCHITECTURE.md says deadline() returns None for out-of-range
-// deltas, and the fresh suite asserts exactly that in
-// clock_out_of_instant_range_is_none. Old expectation:
-// "finite delta returned None, contradicting 'None only for non-finite deltas'".
+// Rewritten: the old expectation was "finite delta returned None,
+// contradicting 'None only for non-finite deltas'". Out-of-Instant-range
+// deltas now correctly return None, as ARCHITECTURE.md states.
 #[test]
-#[ignore = "superseded: out-of-Instant-range finite pts returns None"]
-fn clk_out_of_instant_range_finite_pts_returns_none() {
+fn clk_out_of_instant_range_returns_none() {
     let t0 = Instant::now();
     let c = PlaybackClock::new(t0, 0.0, 1.0, false);
     // Largest f64 seconds below u64::MAX; valid for Duration, but adding it to
     // Instant::now() overflows Instant on this platform.
     let secs = 18_446_744_073_709_549_568.0_f64;
-    let d = c.deadline(secs);
-    assert!(
-        d.is_some(),
-        "finite delta returned None, contradicting 'None only for non-finite deltas'"
-    );
+    assert_eq!(c.deadline(secs), None);
+    assert_eq!(c.deadline(f64::MAX), None);
 }
 
 #[test]
@@ -601,14 +596,18 @@ fn clk_wait_is_capped_by_pace_check() {
     );
 }
 
-// Superseded: rate 0 is now explicitly rejected (samples_to_media returns
-// NaN and set_played_samples refuses it). Old expectation:
-// "samples_to_media(1, 0, 1.0).is_infinite()".
+// Rewritten: the old expectation was "samples_to_media(1, 0, 1.0).is_infinite()".
+// Rate 0 is now explicitly rejected by the helper and by the clock.
 #[test]
-#[ignore = "superseded: sample rate 0 is rejected"]
-fn clk_samples_rate_zero_is_not_validated() {
+fn clk_samples_rate_zero_is_rejected() {
     assert!(samples_to_media(0, 0, 1.0).is_nan());
-    assert!(samples_to_media(1, 0, 1.0).is_infinite());
+    assert!(samples_to_media(1, 0, 1.0).is_nan());
+    let t0 = Instant::now();
+    let mut c = PlaybackClock::new(t0, 5.0, 1.0, true);
+    assert!(!c.set_played_samples(t0 + ms(1000), 48_000, 0));
+    assert!((c.at(t0 + ms(1000)) - 5.0).abs() < 1e-9);
+    assert_eq!(c.played_samples(), 0);
+    assert_eq!(c.sample_rate(), 48_000);
 }
 
 // ------------------------------------------------------ PresentationScheduler
@@ -688,19 +687,15 @@ fn ps_present_decision_before_at_after_present_at() {
     );
 }
 
-// Superseded: the drop boundary is measured from present_at(deadline), not
-// from deadline. Here deadline+late_drop (20ms) precedes present+late_drop
-// (26ms), so the frame is still Present. Old expectation:
-// "s.present_decision(boundary, deadline) == Drop" for boundary = deadline+10ms.
-// The fresh suite's presentation_drop_boundary_at_present_plus_late is the
-// current contract.
+// Rewritten: the old expectation dropped at deadline + late_drop (20ms). The
+// drop boundary is now present_at(deadline) + late_drop (26ms).
 #[test]
-#[ignore = "superseded: drop boundary is present_at + late_drop"]
-fn ps_late_drop_exact_boundary() {
+fn ps_late_drop_exact_boundary_at_present() {
     let origin = Instant::now();
     let s = PresentationScheduler::with_origin(origin, ms(16), Duration::ZERO, ms(10));
     let deadline = origin + ms(10);
-    let boundary = deadline + ms(10);
+    let boundary = s.present_at(deadline) + ms(10);
+    assert_eq!(boundary, origin + ms(26));
     assert_eq!(
         s.present_decision(boundary, deadline),
         PresentAction::Present
@@ -721,9 +716,9 @@ fn ps_late_drop_exact_boundary() {
 
 #[test]
 fn ps_wait_rule_holds_when_now_before_release() {
-    // ARCHITECTURE.md: "Wait occurs when now < release_at(deadline)."
-    // With zero late_drop, a frame just past its PTS is still before the next
-    // refresh, but the drop rule wins. These two stated rules conflict.
+    // Drop is checked first, then Wait when now < release_at(deadline).
+    // With zero late_drop a frame just past its PTS is still before the next
+    // refresh, so it waits rather than dropping.
     let origin = Instant::now();
     let s = PresentationScheduler::with_origin(origin, ms(16), Duration::ZERO, Duration::ZERO);
     let deadline = origin + ms(9);
@@ -737,36 +732,33 @@ fn ps_wait_rule_holds_when_now_before_release() {
     );
 }
 
-// Superseded by the documented (0, 1s] refresh-period clamp. A 584-year
-// requested period is treated as 1s, so a 1168-year deadline is not a
-// boundary. Old expectation: "nearest_refresh truncated the i128 nanosecond
-// result into u64"; the fresh suite's
-// presentation_non_boundary_huge_input_still_snaps is the current contract.
+// Rewritten: the old expectation was "nearest_refresh truncated the i128
+// nanosecond result into u64" and demanded the input back unchanged. The
+// documented (0, 1s] clamp makes this a 1s grid, and a non-boundary input
+// beyond u64 nanoseconds must still snap.
 #[test]
-#[ignore = "superseded: refresh_period is clamped to 1s"]
-fn ps_huge_refresh_period_does_not_truncate() {
+fn ps_huge_non_boundary_refresh_snaps() {
     let origin = Instant::now();
     let period = Duration::from_nanos(u64::MAX);
     let s = PresentationScheduler::with_origin(origin, period, Duration::ZERO, ms(10));
+    assert_eq!(s.refresh_period(), Duration::from_secs(1));
     let two_periods = period.checked_mul(2).unwrap();
-    let deadline = origin.checked_add(two_periods).unwrap();
-    assert_eq!(
-        s.nearest_refresh(deadline),
-        deadline,
-        "nearest_refresh truncated the i128 nanosecond result into u64"
-    );
+    let deadline = origin
+        .checked_add(two_periods)
+        .unwrap()
+        .checked_add(Duration::from_nanos(1))
+        .unwrap();
+    let nearest = s.nearest_refresh(deadline);
+    assert_ne!(nearest, deadline);
+    let delta = nearest.duration_since(origin).as_nanos();
+    assert_eq!(delta % 1_000_000_000, 0, "not a 1s refresh boundary");
 }
 
-// Superseded: drop is measured from present_at + late_drop, so with zero
-// late_drop a frame still before present_at is waited for, not dropped.
-// Old expectation: "the frame is dropped while present_at is still in the
-// future"; the fresh suite's presentation_late_drop_measured_from_present
-// asserts WaitUntil instead.
+// Rewritten: the old expectation was "the frame is dropped while present_at
+// is still in the future". Drop is measured from present_at + late_drop, so
+// with zero late_drop a frame before present_at must be waited for.
 #[test]
-#[ignore = "superseded: drop is measured from present_at"]
-fn ps_late_drop_can_precede_scheduled_present() {
-    // Documents the same conflict through present_decision: the frame is
-    // dropped while present_at is still in the future.
+fn ps_late_drop_before_present_waits() {
     let origin = Instant::now();
     let s = PresentationScheduler::with_origin(origin, ms(16), Duration::ZERO, Duration::ZERO);
     let deadline = origin + ms(9);
@@ -774,7 +766,14 @@ fn ps_late_drop_can_precede_scheduled_present() {
     assert_eq!(present, origin + ms(16));
     let now = deadline + Duration::from_nanos(1);
     assert!(now < present);
-    assert_eq!(s.present_decision(now, deadline), PresentAction::Drop);
+    assert_eq!(
+        s.present_decision(now, deadline),
+        PresentAction::WaitUntil(present)
+    );
+    assert_eq!(
+        s.release_decision(now, deadline),
+        ReleaseAction::WaitUntil(present)
+    );
 }
 
 #[test]

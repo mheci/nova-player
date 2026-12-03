@@ -6,6 +6,13 @@ Remove mpv from Nova and make a modern, Rust-owned playback engine the only
 path, tuned for speed, low memory, and full features. This crate is the pilot:
 a pure-Rust, dependency-free core. It does not change app playback behavior.
 
+Scope note: the repository `AGENTS.md` still says to preserve the native FFmpeg
+and optional mpv backends. The user explicitly directed this program to
+supersede that instruction; the roadmap below (mpv removal, new shell) is the
+current direction, and `AGENTS.md` is intentionally left unchanged. This
+`nova-engine` crate does not touch any backend: no mpv, no `src/**`, no app
+playback behavior.
+
 ## Crate map
 
 - `crates/nova-engine`: core traits and state machines (this crate). No codec,

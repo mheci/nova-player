@@ -6,6 +6,13 @@ Rework Nova to remove the mpv dependency and make a modern, Rust-owned
 playback engine the only path, tuned for maximum performance, low memory use,
 and full features.
 
+Scope note: the repository `AGENTS.md` still says to preserve the native FFmpeg
+and optional mpv backends. The user explicitly directed this program to
+supersede that instruction; the roadmap below is the current direction and
+`AGENTS.md` is intentionally unchanged. This pilot crate (`nova-engine`) does
+not touch any backend, mpv, or app playback behavior. This `notes.md` is
+intentionally part of PR #3 as the program's state and evidence file.
+
 ## The problem with the current tree
 
 - `src/mpv.rs` plus the mpv option/script/profile/event modules make mpv a
@@ -144,6 +151,8 @@ cargo clippy -p nova-engine --all-targets -- -D warnings
 - Branch: `engine/core-pilot`.
 - Crate: `crates/nova-engine` (pure Rust, no runtime deps, no unsafe).
 - Verification: `cargo fmt --all -- --check`, `cargo test -p nova-engine`
-  (29 passed), `cargo clippy -p nova-engine --all-targets -- -D warnings`,
+  (57 unit + 42 adversarial + 4 targeted = 103 passed; 0 failed; 0 ignored),
+  `cargo test -p nova-engine -- --include-ignored` (same totals, 0 ignored),
+  `cargo clippy -p nova-engine --all-targets -- -D warnings`,
   `cargo check --all-targets` all green.
 - App playback behavior unchanged; mpv untouched.
