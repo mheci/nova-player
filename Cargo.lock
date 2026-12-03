@@ -4360,6 +4360,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-hwdecode"
+version = "0.1.0"
+dependencies = [
+ "nova-media",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "nova-media"
 version = "0.1.0"
 dependencies = [
