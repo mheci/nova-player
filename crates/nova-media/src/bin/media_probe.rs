@@ -1,5 +1,6 @@
 use nova_media::{
-    AudioDecoder, BitstreamFormat, MediaError, MediaFile, TrackKind, VideoCodec, VideoDecoder,
+    AudioDecoder, BitstreamFormat, MediaError, MediaFile, Packet, Track, TrackKind, VideoCodec,
+    VideoDecoder,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,12 +13,13 @@ const MAX_REPORTED_ERRORS: usize = 20;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: media_probe <file> [--seconds N | --frames N]");
+        eprintln!("usage: media_probe <file> [--seconds N | --frames N | --seek N]");
         std::process::exit(2);
     }
     let mut path: Option<String> = None;
     let mut seconds_limit: Option<f64> = None;
     let mut frames_limit: Option<usize> = None;
+    let mut seek_seconds: Option<f64> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -28,6 +30,10 @@ fn main() {
             "--frames" => {
                 i += 1;
                 frames_limit = Some(args[i].parse().expect("bad frames"));
+            }
+            "--seek" => {
+                i += 1;
+                seek_seconds = Some(args[i].parse().expect("bad seek seconds"));
             }
             _ => {
                 if path.is_none() {
@@ -103,6 +109,26 @@ fn main() {
         .iter()
         .map(|t| (t.id, t.codec.clone()))
         .collect();
+
+    let mut seek_actual: Option<f64> = None;
+    let mut pre_seek_packets = 0usize;
+    let mut pre_seek_frames = 0usize;
+    if let Some(target) = seek_seconds {
+        let outcome = media.seek(target).expect("seek failed");
+        for dec in video_decoders.values_mut() {
+            dec.reset().expect("video decoder reset failed");
+        }
+        for dec in audio_decoders.values_mut() {
+            dec.reset().expect("audio decoder reset failed");
+        }
+        println!("seek_target_sec: {:.3}", outcome.target_seconds);
+        println!("seek_actual_sec: {:.3}", outcome.actual_seconds);
+        println!("seek_track_id: {}", outcome.track_id);
+        println!("seek_packets_discarded: {}", outcome.packets_discarded);
+        println!("seek_packets_after_seek: {}", outcome.packets_after_seek);
+        seek_actual = Some(outcome.actual_seconds);
+    }
+
     let mut video_packets = 0usize;
     let mut video_frames = 0usize;
     let mut audio_packets = 0usize;
@@ -141,6 +167,14 @@ fn main() {
         };
         consecutive_demux_errors = 0;
         packet_index += 1;
+
+        let pre_seek = seek_actual.is_some_and(|actual| {
+            packet_seconds(&pkt, media.tracks()).is_some_and(|s| s < actual - 1e-4)
+        });
+        if pre_seek {
+            pre_seek_packets += 1;
+        }
+        let frames_before = video_frames + audio_frames;
 
         if let Some(limit) = seconds_limit {
             let tb = media
@@ -198,6 +232,9 @@ fn main() {
                 }
             }
         }
+        if pre_seek {
+            pre_seek_frames += video_frames + audio_frames - frames_before;
+        }
     }
 
     for dec in video_decoders.values_mut() {
@@ -214,6 +251,10 @@ fn main() {
     println!("video_frames: {}", video_frames);
     println!("audio_packets: {}", audio_packets);
     println!("audio_frames: {}", audio_frames);
+    if seek_actual.is_some() {
+        println!("pre_seek_packets: {}", pre_seek_packets);
+        println!("pre_seek_frames: {}", pre_seek_frames);
+    }
     println!("demux_errors: {}", demux_errors);
     println!("decode_errors: {}", decode_errors);
     println!("errors: {}", demux_errors + decode_errors);
@@ -225,7 +266,13 @@ fn main() {
     if frames_decoded_limit_hit {
         println!("stopped_by_limit: true");
     }
-    if demux_errors + decode_errors > 0 || aborted {
+    if demux_errors + decode_errors > 0 || aborted || pre_seek_packets > 0 || pre_seek_frames > 0 {
         std::process::exit(1);
     }
+}
+
+fn packet_seconds(pkt: &Packet, tracks: &[Track]) -> Option<f64> {
+    let track = tracks.iter().find(|t| t.id == pkt.track_id)?;
+    let (n, d) = track.time_base?;
+    Some(pkt.pts as f64 * (n as f64) / (d as f64))
 }

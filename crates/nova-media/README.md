@@ -34,6 +34,17 @@ Pure-Rust media demux + decode spike for Nova Player.
   duplicated GOP/IDR, and on a 1000-frame slice of the real 720p file. No whole
   GOP or whole file is retained.
 - AAC decode including 5.1, with audio frame counts reported by the probe.
+- Accurate seek: `MediaFile::seek(seconds)` uses Symphonia `SeekMode::Accurate`,
+  discards packets older than the reported `SeekOutcome::actual_seconds`, and
+  keeps keyframe-to-target preroll packets so a reset decoder can reconstruct
+  the target frame. NaN/negative/out-of-range positions are rejected; seek to 0
+  and near-EOF work. `VideoDecoder::reset` / `AudioDecoder::reset` clear DPB,
+  POC, reorder and AAC state; callers must invoke them after a seek. Because
+  some Symphonia readers cannot seek backwards and Symphonia's MP4 reader can
+  lose atom sync at EOF, the demux reader is rebuilt from the source path when
+  seeking — the process and decoder engine are not restarted.
+- `media_probe --seek N` reports target, actual position, discarded/buffered
+  packets, post-seek packet/frame counts and zero pre-seek packets/frames.
 - Release throughput, 2026-12-03, `cargo build --release -p nova-media`:
   - Independent verifier baseline: 300.74 fps (720p H.264), 95.71 fps (1080p
     HEVC).
@@ -69,3 +80,10 @@ Pure-Rust media demux + decode spike for Nova Player.
 - The 1000-frame display-order check needs a local test file via
   `NOVA_MEDIA_720P` (and optionally `NOVA_MEDIA_1080P_HEVC`); it is skipped by
   default so `cargo test -p nova-media` stays self-contained.
+- Seek preroll is a fixed 16-second window. Containers with GOPs longer than
+  that fall back to a scan from zero; very long GOPs therefore seek more
+  slowly and report an earlier actual position.
+- Packets arrive in decode order: B-frame PTS may step back by a frame or two
+  even after a seek. Monotonicity is checked with a small reorder tolerance,
+  not as strict PTS ordering. `YuvFrame` does not carry per-frame PTS, so frame
+  position is verified via the packets/frames decoded around the target.

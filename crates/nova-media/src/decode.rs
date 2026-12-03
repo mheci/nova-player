@@ -162,6 +162,17 @@ impl VideoDecoder {
         Ok(out)
     }
 
+    /// Drop DPB/POC/CABAC and reorder state after a demux seek. Parameter sets
+    /// and bitstream format are static config and stay in place.
+    pub fn reset(&mut self) -> Result<(), MediaError> {
+        match self.codec {
+            VideoCodec::H264 => self.h264 = Some(rusty_h264_decoder::Decoder::new()),
+            VideoCodec::H265 => self.h265 = Some(rusty_h265::Decoder::new()),
+        }
+        self.reorder.clear();
+        Ok(())
+    }
+
     /// Drain the H.264 reorder buffer in display order.
     pub fn flush_h264(&mut self) -> Vec<YuvFrame> {
         let mut out = Vec::new();
@@ -220,16 +231,22 @@ impl VideoDecoder {
 
 pub struct AudioDecoder {
     aac: rusty_aac::AacDecoder,
+    extra_data: Option<Vec<u8>>,
 }
 
 impl AudioDecoder {
     pub fn new(extra_data: Option<&[u8]>) -> Result<Self, MediaError> {
-        let aac = match extra_data {
-            Some(d) => rusty_aac::AacDecoder::with_config_bytes(d)
-                .map_err(|e| MediaError::Unsupported(e.to_string()))?,
-            None => rusty_aac::AacDecoder::new(),
-        };
-        Ok(Self { aac })
+        let aac = make_aac(extra_data)?;
+        Ok(Self {
+            aac,
+            extra_data: extra_data.map(|d| d.to_vec()),
+        })
+    }
+
+    /// Drop decoder delay/overlap state after a demux seek.
+    pub fn reset(&mut self) -> Result<(), MediaError> {
+        self.aac = make_aac(self.extra_data.as_deref())?;
+        Ok(())
     }
 
     pub fn decode_packet(&mut self, packet: &Packet) -> Result<usize, MediaError> {
@@ -238,5 +255,13 @@ impl AudioDecoder {
             Err(rusty_aac::Error::Again) => Ok(0),
             Err(e) => Err(MediaError::Decode(e.to_string())),
         }
+    }
+}
+
+fn make_aac(extra_data: Option<&[u8]>) -> Result<rusty_aac::AacDecoder, MediaError> {
+    match extra_data {
+        Some(d) => rusty_aac::AacDecoder::with_config_bytes(d)
+            .map_err(|e| MediaError::Unsupported(e.to_string())),
+        None => Ok(rusty_aac::AacDecoder::new()),
     }
 }
