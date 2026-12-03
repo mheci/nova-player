@@ -220,8 +220,12 @@ impl Feeder {
     }
 
     /// Drop queued audio, reset the resampler delay line and zero counters.
-    /// Pause the output first so no callback races the ring reset.
+    /// Requires a paused output: a live device callback could otherwise pop a
+    /// slot between the ring's `write` and `read` stores.
     pub fn clear(&mut self) -> Result<(), AudioError> {
+        if self.output.is_playing() {
+            return Err(AudioError::NotPaused);
+        }
         self.output.ring().clear();
         let out_rate = self.output.sample_rate();
         self.resampler = Resampler::new(
@@ -442,6 +446,13 @@ mod tests {
         let ring = feeder.output.ring();
         assert!(ring.available() > 0);
         assert!(ring.pushed_samples() > 0);
+
+        // The guard rejects a clear while the callback is live.
+        assert!(feeder.output.is_playing());
+        assert_eq!(feeder.clear(), Err(AudioError::NotPaused));
+        assert!(ring.available() > 0);
+
+        feeder.output.pause();
         feeder.clear().unwrap();
         assert_eq!(ring.available(), 0);
         assert_eq!(ring.pushed_samples(), 0);

@@ -317,6 +317,63 @@ fn short_and_exact_eof_sources_end_without_hanging() {
 }
 
 #[test]
+fn seek_during_pause_resets_epoch_and_resume_advances() {
+    let mut core = core();
+    core.run_for(Duration::from_millis(200)).unwrap();
+    assert!(core.clock().played_samples() > 0);
+    core.command(PlaybackCommand::Pause);
+    let old_generation = core.seek_generation();
+
+    let requested = core.command(PlaybackCommand::Seek(5.0));
+    let completed = core.command(PlaybackCommand::CompleteSeek(generation(&requested)));
+    assert!(completed.contains(&PlaybackEvent::SeekCompleted));
+    assert!(completed.contains(&PlaybackEvent::State(PlaybackState::Paused)));
+    assert_eq!(core.state(), PlaybackState::Paused);
+    assert_eq!(core.ring_available(), 0);
+    assert_eq!(
+        core.clock().played_samples(),
+        0,
+        "paused seek must reset the epoch"
+    );
+    assert!(approx(core.media_time(), 5.0, 1e-6));
+    assert!(core
+        .command(PlaybackCommand::CompleteSeek(old_generation))
+        .is_empty());
+
+    core.command(PlaybackCommand::Play);
+    let resumed = core.run_for(Duration::from_millis(200)).unwrap();
+    assert!(
+        approx(resumed.media_time - 5.0, 0.2, 0.10),
+        "first resumed run advanced {}",
+        resumed.media_time - 5.0
+    );
+}
+
+#[test]
+fn half_speed_finite_source_reaches_eof() {
+    std::env::set_var("NOVA_MUTE", "1");
+    let source = SineSource::new(48_000, 2, 440.0).with_duration(0.1);
+    let mut core = PlaybackCore::headless(Box::new(source), refresh(240.0)).unwrap();
+    core.command(PlaybackCommand::SetSpeed(0.5));
+    let start = Instant::now();
+    let report = core.run_for(Duration::from_secs(3)).unwrap();
+    assert!(report.eof, "0.5x source must still reach EOF");
+    assert_eq!(
+        report.events,
+        vec![
+            PlaybackEvent::State(PlaybackState::Ended),
+            PlaybackEvent::Ended
+        ]
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(
+        approx(report.media_time, 0.1, 0.03),
+        "EOF media {} for 0.1 s source at 0.5x",
+        report.media_time
+    );
+}
+
+#[test]
 fn finish_emits_ended_and_stops_feeding() {
     let mut core = core();
     let events = core.command(PlaybackCommand::Finish);

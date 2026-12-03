@@ -243,8 +243,10 @@ impl PlaybackCore {
         self.source.seek(position);
         let now = Instant::now();
         self.clock.rebase(now, position, self.speed, true);
-        // The first report of the new epoch is a counter reset (0 < baseline).
-        let _ = self.clock.set_played_samples(now, 0, self.clock_rate());
+        // set_played_samples ignores reports while paused. Reset the counter
+        // directly so a seek from Paused does not swallow the first report
+        // after resume.
+        self.clock.reset_audio_epoch();
         if self.transport.state() == PlaybackState::Playing {
             let _ = self.feeder.output.resume();
         }

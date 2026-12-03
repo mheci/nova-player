@@ -35,8 +35,9 @@ pub struct SineSource {
     channels: usize,
     frequency: f64,
     duration: Option<f64>,
-    /// Source frames in media time (already includes atempo speed).
-    position: u64,
+    /// Source frames in media time (already includes atempo speed). Kept as
+    /// f64 so sub-1x speeds eventually finish a finite source.
+    position: f64,
     speed: f64,
 }
 
@@ -47,7 +48,7 @@ impl SineSource {
             channels: channels.max(1),
             frequency,
             duration: None,
-            position: 0,
+            position: 0.0,
             speed: 1.0,
         }
     }
@@ -58,7 +59,7 @@ impl SineSource {
     }
 
     pub fn position(&self) -> u64 {
-        self.position
+        self.position.round() as u64
     }
 }
 
@@ -75,18 +76,20 @@ impl AudioSource for SineSource {
         let ch = self.channels;
         let mut frames = out.len() / ch;
         if let Some(duration) = self.duration {
-            let total = (duration * f64::from(self.sample_rate)).ceil() as u64;
-            frames = frames.min(total.saturating_sub(self.position) as usize);
+            let total = (duration * f64::from(self.sample_rate)).ceil();
+            // Ceil the remainder so a sub-1x speed can still land exactly on
+            // EOF instead of stalling one frame short of the total.
+            frames = frames.min((total - self.position).ceil().max(0.0) as usize);
         }
         for f in 0..frames {
-            let t = (self.position + f as u64) as f64 / f64::from(self.sample_rate);
+            let t = (self.position + f as f64) / f64::from(self.sample_rate);
             let value = (t * self.frequency * TAU).sin() as f32 * 0.2;
             for sample in &mut out[f * ch..(f + 1) * ch] {
                 *sample = value;
             }
         }
         // atempo: each produced frame advances media by `speed` source frames.
-        self.position += (frames as f64 * self.speed) as u64;
+        self.position += frames as f64 * self.speed;
         frames
     }
 
@@ -102,13 +105,12 @@ impl AudioSource for SineSource {
         } else {
             0.0
         };
-        self.position = (position * f64::from(self.sample_rate)).round() as u64;
+        self.position = position * f64::from(self.sample_rate);
     }
 
     fn is_eof(&self) -> bool {
-        self.duration.is_some_and(|seconds| {
-            self.position >= (seconds * f64::from(self.sample_rate)).ceil() as u64
-        })
+        self.duration
+            .is_some_and(|seconds| self.position >= (seconds * f64::from(self.sample_rate)).ceil())
     }
 
     fn speed(&self) -> f64 {
@@ -138,6 +140,21 @@ mod tests {
         let mut buf = vec![0.0f32; 512 * 2];
         assert_eq!(s.produce(&mut buf), 512);
         assert_eq!(s.position(), 1024);
+    }
+
+    #[test]
+    fn half_speed_reaches_exact_eof() {
+        let mut s = SineSource::new(48_000, 1, 440.0).with_duration(0.1);
+        s.set_speed(0.5);
+        let mut buf = vec![0.0f32; 512];
+        let mut produced = 0usize;
+        while !s.is_eof() && produced < 20_000 {
+            let n = s.produce(&mut buf);
+            assert!(n > 0, "source stalled before EOF");
+            produced += n;
+        }
+        assert!(s.is_eof());
+        assert_eq!(s.position(), 4_800);
     }
 
     #[test]
