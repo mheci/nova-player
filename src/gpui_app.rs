@@ -183,6 +183,7 @@ enum LibraryHostAction {
     SetWatched(Vec<PathBuf>, bool),
     Reveal(PathBuf),
     Hide(Vec<PathBuf>),
+    ManageSources,
     Close,
     Unavailable(&'static str),
 }
@@ -202,6 +203,7 @@ fn library_event_action(event: LibraryEvent, watched: bool) -> LibraryHostAction
         }
         LibraryEvent::Reveal(path) => LibraryHostAction::Reveal(path),
         LibraryEvent::Remove(paths) => LibraryHostAction::Hide(paths),
+        LibraryEvent::ManageSources => LibraryHostAction::ManageSources,
         LibraryEvent::Close => LibraryHostAction::Close,
     }
 }
@@ -4049,6 +4051,12 @@ impl GpuiPlayer {
                 self.library.update(cx, |view, _| view.remove_paths(&paths));
                 self.notice = Some("Hidden from the library view; files were not deleted.".into());
             }
+            LibraryHostAction::ManageSources => {
+                self.show_sources = true;
+                self.show_queue = false;
+                self.show_library = true;
+                self.close_menus();
+            }
             LibraryHostAction::Close => {
                 self.show_library = false;
                 self.show_queue = false;
@@ -7287,6 +7295,11 @@ impl GpuiPlayer {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if !this.settings.library_enabled {
                             this.notice = Some("Library is disabled in settings.".into());
+                        } else if this.library_sources.visible().is_empty() {
+                            this.show_sources = true;
+                            this.show_queue = false;
+                            this.show_library = true;
+                            this.close_menus();
                         } else {
                             this.show_library = true;
                             this.show_queue = false;
@@ -8622,6 +8635,10 @@ mod library_host_tests {
         assert_eq!(
             library_event_action(LibraryEvent::Match(vec![]), false),
             LibraryHostAction::Unavailable("metadata matching is not connected")
+        );
+        assert_eq!(
+            library_event_action(LibraryEvent::ManageSources, false),
+            LibraryHostAction::ManageSources
         );
         assert_eq!(
             library_event_action(LibraryEvent::Close, false),
