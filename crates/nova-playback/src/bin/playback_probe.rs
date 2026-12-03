@@ -1,4 +1,7 @@
-use nova_playback::{AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, SineSource};
+use nova_playback::{
+    AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PushOutcome, SineSource,
+    SyntheticVideoSource, VideoSource,
+};
 use std::env;
 use std::thread;
 use std::time::Duration;
@@ -8,6 +11,84 @@ fn secs(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+/// Synthetic 24 fps YUV420p run against the audio-master clock. Media and
+/// wall advance together on each 41.7 ms tick (virtual `Instant`: no sleeps,
+/// no window and no display mode change).
+fn probe_video(refresh_hz: f64) {
+    let period = Duration::from_secs_f64(1.0 / refresh_hz);
+    let mut core = match PlaybackCore::headless(Box::new(SineSource::new(48_000, 2, 440.0)), period)
+    {
+        Ok(core) => core,
+        Err(error) => {
+            eprintln!("video headless failed: {error}");
+            return;
+        }
+    };
+    let origin = core
+        .clock()
+        .deadline(0.0)
+        .expect("media zero must map to a wall deadline");
+    let mut source = SyntheticVideoSource::new(160, 90, 24.0).with_duration(1.0);
+    let skip = if refresh_hz >= 200.0 {
+        6
+    } else if refresh_hz >= 150.0 {
+        4
+    } else {
+        2
+    };
+    let mut pushed = 0u64;
+
+    while let Some(frame) = source.next_frame().unwrap() {
+        let pts = frame.pts;
+        let tick = origin
+            .checked_add(Duration::from_secs_f64(pts))
+            .expect("virtual tick fits Instant");
+        let generation = core.video_generation();
+        assert_eq!(
+            core.push_video_frame(frame, generation),
+            PushOutcome::Accepted
+        );
+        // Report one audio sample past the frame PTS so it is due at this tick.
+        let samples = ((pts + 1.0 / 48_000.0) * 48_000.0).round() as u64;
+        assert!(core.report_played_samples(tick, samples, 48_000));
+        pushed += 1;
+        if pushed.is_multiple_of(skip) {
+            core.next_video_frame(tick);
+        }
+    }
+
+    // Drain at the stream end with media at 1 s.
+    let end = origin
+        .checked_add(Duration::from_secs(1))
+        .expect("virtual end fits Instant");
+    assert!(core.report_played_samples(end, 48_001, 48_000));
+    core.next_video_frame(end);
+
+    let counters = core.video_counters();
+    let expected = if refresh_hz >= 200.0 {
+        4
+    } else if refresh_hz >= 150.0 {
+        6
+    } else {
+        12
+    };
+    assert_eq!(
+        counters.selected, expected,
+        "{refresh_hz} Hz selected count"
+    );
+    println!(
+        "video: refresh: {} Hz  fps: 24  pushed: {}  accepted: {}  selected: {}  superseded: {}  late: {}  queued: {}  bytes: {}",
+        refresh_hz,
+        counters.pushed,
+        counters.accepted,
+        counters.selected,
+        counters.superseded,
+        counters.late,
+        core.video_queue_len(),
+        core.video_queue_bytes(),
+    );
 }
 
 fn main() {
@@ -150,4 +231,8 @@ fn main() {
         "post-seek run: media: {:.3}s -> {:.3}s  underruns/overruns: {:?}",
         after_seek, post_seek.media_time, post_seek.counters,
     );
+
+    for hz in [60.0, 180.0, 240.0] {
+        probe_video(hz);
+    }
 }
