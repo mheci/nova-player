@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use nova_player::display::SmoothMotion;
 use nova_player::engine::{
     Engine, EngineCommand, EngineConfig, EngineErrorKind, EngineErrorSeverity, EngineReply,
     TrackSelection,
@@ -1051,6 +1052,40 @@ fn audio_video_pipelines_survive_repeated_speed_changes_and_seeks() {
         engine.error().is_none(),
         "FFmpeg pipeline error: {:?}",
         engine.error()
+    );
+}
+
+#[test]
+fn native_smoothing_lifts_frame_delivery_to_the_target_rate() {
+    if !nova_player::engine::ffmpeg_available() {
+        return;
+    }
+    let temp = TempDir::new("smooth-motion");
+    let path = temp.join("smooth.mp4");
+    make_video(&path, 2.0);
+    let settings = Settings {
+        backend: BackendKind::Native,
+        smooth_motion: SmoothMotion::Fps60,
+        ..Settings::default()
+    };
+    let playback = Playback::open(&path, &settings, None, None).expect("open smoothed playback");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while playback.try_recv_frame().is_none() {
+        assert!(Instant::now() < deadline, "no smoothed frame arrived");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let start = Instant::now();
+    let mut frames = 0usize;
+    while start.elapsed() < Duration::from_secs(1) {
+        if playback.try_recv_frame().is_some() {
+            frames += 1;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        frames >= 30,
+        "10 fps source with 60 fps blending delivered only {frames} frames in 1s"
     );
 }
 

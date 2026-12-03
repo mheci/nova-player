@@ -77,7 +77,7 @@ fn native_fallback_reopens_at_the_saved_position() {
         eprintln!("SKIP native fallback position: multitrack fixture is unavailable");
         return;
     };
-    let playback = Playback::open_native_at(&path, &Settings::default(), Some(12.0))
+    let playback = Playback::open_native_at(&path, &Settings::default(), None, Some(12.0))
         .expect("reopen the fixture in the native engine");
     assert!(!playback.is_mpv());
     assert!(

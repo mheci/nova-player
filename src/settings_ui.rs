@@ -17,6 +17,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::display::SmoothMotion;
 use crate::keymap::{Action, KeyChord, Keymap};
 use crate::mpv::RESERVED;
 use crate::mpv_options::{MpvOption, MPV_OPTIONS};
@@ -196,6 +197,7 @@ enum Field {
     Muted,
     Speed,
     Hwdec,
+    SmoothMotion,
     LoopFile,
     AlwaysOnTop,
     RememberPosition,
@@ -417,6 +419,13 @@ pub fn rows() -> Vec<Row> {
             RowKind::Toggle,
             Field::Hwdec,
         ),
+        choice_row(
+            Playback,
+            "playback.smooth_motion",
+            "Smooth motion (native)",
+            Field::SmoothMotion,
+            &["off", "60", "120", "display"],
+        ),
         typed_row(
             Playback,
             "playback.loop_file",
@@ -512,6 +521,25 @@ fn backend_from_name(name: &str) -> Option<BackendKind> {
     }
 }
 
+fn smooth_motion_name(value: SmoothMotion) -> &'static str {
+    match value {
+        SmoothMotion::Off => "off",
+        SmoothMotion::Fps60 => "60",
+        SmoothMotion::Fps120 => "120",
+        SmoothMotion::Display => "display",
+    }
+}
+
+fn smooth_motion_from_name(name: &str) -> Option<SmoothMotion> {
+    match name {
+        "off" => Some(SmoothMotion::Off),
+        "60" => Some(SmoothMotion::Fps60),
+        "120" => Some(SmoothMotion::Fps120),
+        "display" => Some(SmoothMotion::Display),
+        _ => None,
+    }
+}
+
 fn read_field(settings: &Settings, field: Field) -> RowValue {
     match field {
         Field::Backend => RowValue::Choice(backend_name(settings.backend).into()),
@@ -525,6 +553,7 @@ fn read_field(settings: &Settings, field: Field) -> RowValue {
         Field::Muted => RowValue::Toggle(settings.muted),
         Field::Speed => RowValue::Number(settings.speed as f64),
         Field::Hwdec => RowValue::Toggle(settings.hwdec),
+        Field::SmoothMotion => RowValue::Choice(smooth_motion_name(settings.smooth_motion).into()),
         Field::LoopFile => RowValue::Toggle(settings.loop_file),
         Field::AlwaysOnTop => RowValue::Toggle(settings.always_on_top),
         Field::RememberPosition => RowValue::Toggle(settings.remember_position),
@@ -594,6 +623,13 @@ fn write_field(settings: &mut Settings, field: Field, value: &RowValue) -> Resul
         },
         Field::Hwdec => match value {
             RowValue::Toggle(flag) => settings.hwdec = *flag,
+            _ => return Err(mismatch()),
+        },
+        Field::SmoothMotion => match value {
+            RowValue::Choice(name) => {
+                settings.smooth_motion = smooth_motion_from_name(name)
+                    .ok_or_else(|| format!("unknown smooth motion mode: {name}"))?;
+            }
             _ => return Err(mismatch()),
         },
         Field::LoopFile => match value {
@@ -1829,6 +1865,21 @@ mod tests {
         assert!(volume_all.contains(&"playback.volume".to_owned()));
         assert!(state.filter("volume", Some(PageId::Video)).is_empty());
         assert!(!state.filter("shortcut", None).is_empty());
+    }
+
+    #[test]
+    fn smooth_motion_choices_stage_and_apply() {
+        let mut state = state();
+        assert_eq!(
+            state.value("playback.smooth_motion"),
+            Some(RowValue::Choice("60".into()))
+        );
+        state.set_choice("playback.smooth_motion", "120").unwrap();
+        assert_eq!(state.committed().smooth_motion, SmoothMotion::Fps60);
+        assert!(state.validation_error("playback.smooth_motion").is_none());
+        state.apply_all();
+        assert_eq!(state.committed().smooth_motion, SmoothMotion::Fps120);
+        assert!(state.set_choice("playback.smooth_motion", "fast").is_err());
     }
 
     #[test]

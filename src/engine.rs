@@ -7,6 +7,11 @@
 //! against the played-sample audio clock when audio exists, or a wall-clock
 //! PTS clock otherwise. Without PTS (for example a filter that hides them),
 //! pacing falls back to the probed frame rate.
+//!
+//! The display's current refresh sets the pre-present lead, the late-frame
+//! window and the maximum target frame rate. Presentation itself stays on the
+//! content cadence, so a VRR panel can follow the source instead of the panel
+//! being used as a metronome.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -23,9 +28,9 @@ use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 
 use crate::clock::{
-    frame_action, samples_to_media, FrameAction, PlaybackClock, FRAME_LATE_LIMIT, PACE_CHECK,
-    STARTUP_PREROLL,
+    frame_action, samples_to_media, FrameAction, PlaybackClock, PACE_CHECK, STARTUP_PREROLL,
 };
+use crate::display::{self, SmoothMotion};
 use crate::probe::{
     check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, normalize_source,
     probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
@@ -82,6 +87,7 @@ struct SpawnConfig {
     video_filters: Vec<String>,
     audio_filters: Vec<String>,
     extra_args: Vec<String>,
+    smooth_motion: SmoothMotion,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,7 +416,9 @@ fn run_engine_commands(
             } => {
                 let result = normalize_source(&path)
                     .map_err(EngineError::from)
-                    .and_then(|source| Engine::open_inner(source, config, headers))
+                    .and_then(|source| {
+                        Engine::open_inner(source, config, headers, None, SmoothMotion::Off)
+                    })
                     .map(|opened| {
                         engine = opened;
                         current_generation += 1;
@@ -652,6 +660,13 @@ pub struct Engine {
     pub extra_args: Vec<String>,    // raw extra ffmpeg args (currently unused by Settings)
     pub loop_file: bool,
     pub native_fps: f64,
+    /// Native motion smoothing target. Read when a video pipeline is spawned.
+    pub smooth_motion: SmoothMotion,
+    /// Refresh rate of the window's monitor; `None` when it cannot be read.
+    display_hz: Option<f64>,
+    /// Advanced for every decoded frame handed to the UI; drives the redraw
+    /// pump so presentation follows content cadence, not the compositor.
+    frames_sent: Arc<AtomicU64>,
     /// Bumped on every pipeline (re)spawn; helper threads tagged with a stale
     /// generation cannot report errors or finish pipelines on a newer generation.
     generation: u64,
@@ -758,7 +773,19 @@ impl Engine {
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
     ) -> Result<Engine, String> {
-        Self::open_inner(source.clone(), cfg, http_headers)
+        Self::open_normalized_with_display(source, cfg, http_headers, None, SmoothMotion::Off)
+    }
+
+    /// Display-aware entry point used by playback, where the host window and
+    /// the user's smoothing choice are known.
+    pub(crate) fn open_normalized_with_display(
+        source: &NormalizedSource,
+        cfg: EngineConfig,
+        http_headers: Vec<(String, String)>,
+        display_hz: Option<f64>,
+        smooth_motion: SmoothMotion,
+    ) -> Result<Engine, String> {
+        Self::open_inner(source.clone(), cfg, http_headers, display_hz, smooth_motion)
             .map_err(|error| error.message.to_string())
     }
 
@@ -766,6 +793,8 @@ impl Engine {
         source: NormalizedSource,
         cfg: EngineConfig,
         http_headers: Vec<(String, String)>,
+        display_hz: Option<f64>,
+        smooth_motion: SmoothMotion,
     ) -> Result<Engine, EngineError> {
         check_ffmpeg()?;
         let http_headers = if source.protocol.is_http_family() {
@@ -847,6 +876,7 @@ impl Engine {
                 video_filters: Vec::new(),
                 audio_filters: Vec::new(),
                 extra_args: Vec::new(),
+                smooth_motion,
             },
             started_at: Instant::now(),
             paused_accum: 0.0,
@@ -867,6 +897,9 @@ impl Engine {
             extra_args: Vec::new(),
             loop_file: false,
             native_fps,
+            smooth_motion,
+            display_hz,
+            frames_sent: Arc::new(AtomicU64::new(0)),
             generation: 0,
             chapter: None,
         };
@@ -1333,6 +1366,7 @@ impl Engine {
             video_filters: self.video_filters.clone(),
             audio_filters: self.audio_filters.clone(),
             extra_args: self.extra_args.clone(),
+            smooth_motion: self.smooth_motion,
         }
     }
 
@@ -1363,10 +1397,18 @@ impl Engine {
         cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
         // rawvideo carries no timestamps or dimensions. Autorotation plus this
         // final scale guarantees the probed (possibly swapped) canvas size.
-        let mut filters = self.video_filters.clone();
-        filters.push(format!("scale={w}:{h}"));
-        // showinfo emits one pts_time line per decoded frame to stderr.
-        filters.push("showinfo".to_owned());
+        let speed = f64::from(self.speed);
+        let smooth_fps =
+            display::smoothing_fps(self.smooth_motion, self.native_fps, speed, self.display_hz);
+        let filters = video_filter_chain(
+            &self.video_filters,
+            self.native_fps,
+            speed,
+            self.display_hz,
+            smooth_fps,
+            w,
+            h,
+        );
         for a in &self.extra_args {
             cmd.arg(a);
         }
@@ -1415,7 +1457,10 @@ impl Engine {
             generation,
         );
 
-        let fps = self.native_fps;
+        let fps = smooth_fps.unwrap_or(self.native_fps);
+        let lead = display::present_lead(self.display_hz);
+        let late_limit = display::late_limit(self.display_hz, fps, speed);
+        let frames_sent = self.frames_sent.clone();
         let tx = self.frame_tx.clone();
         let reader_shared = shared.clone();
         let path = self.path.clone();
@@ -1435,8 +1480,11 @@ impl Engine {
                         height: h,
                         frame_size,
                         fps,
+                        lead,
+                        late_limit,
                         generation,
                         pts: Some(pts_rx),
+                        frames_sent,
                     },
                     reader_shared,
                     tx,
@@ -1869,6 +1917,16 @@ impl Engine {
         Some(latest)
     }
 
+    /// Frames handed to the UI since this engine was opened.
+    pub fn frames_sent(&self) -> u64 {
+        self.frames_sent.load(Ordering::Acquire)
+    }
+
+    /// Shared counter for the UI redraw pump. It only ever increases.
+    pub fn frame_counter(&self) -> Arc<AtomicU64> {
+        self.frames_sent.clone()
+    }
+
     fn clamp_position(&self, at: f64) -> f64 {
         if self.info.duration > 0.0 {
             at.clamp(0.0, self.info.duration)
@@ -1986,9 +2044,15 @@ struct VideoFormat {
     frame_size: usize,
     /// Fallback frame rate when the decoder supplies no PTS.
     fps: f64,
+    /// How early a frame must be queued for the refresh nearest its deadline.
+    lead: Duration,
+    /// Drop a frame later than this instead of showing it one refresh late.
+    late_limit: Duration,
     generation: u64,
     /// PTS in seconds, one per decoded frame, captured from `showinfo`.
     pts: Option<Receiver<f64>>,
+    /// Counts frames handed to the UI; the redraw pump watches it.
+    frames_sent: Arc<AtomicU64>,
 }
 
 fn video_reader(
@@ -2003,8 +2067,11 @@ fn video_reader(
         height: h,
         frame_size,
         fps: native_fps,
+        lead,
+        late_limit,
         generation,
         pts: pts_rx,
+        frames_sent,
     } = format;
     let report = |shared: &Shared, error: &EngineError| {
         if generation_current(shared, Pipeline::Video, generation) {
@@ -2208,7 +2275,7 @@ fn video_reader(
                         }
                     }
                     let clock = shared.clock_snapshot();
-                    match frame_action(&clock, Instant::now(), media_pts, FRAME_LATE_LIMIT) {
+                    match frame_action(&clock, Instant::now(), media_pts, lead, late_limit) {
                         FrameAction::Show => break,
                         FrameAction::Wait(d) => std::thread::sleep(d.min(PACE_CHECK)),
                         FrameAction::Drop => {
@@ -2250,6 +2317,7 @@ fn video_reader(
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                frames_sent.fetch_add(1, Ordering::Release);
                 continue;
             }
         }
@@ -2289,6 +2357,7 @@ fn video_reader(
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            frames_sent.fetch_add(1, Ordering::Release);
         }
     }
     finish(&shared);
@@ -3076,6 +3145,32 @@ fn ffmpeg_spawn_error(role: &str, path: &Path, error: io::Error) -> EngineError 
     )
 }
 
+/// Build the decoder filter chain. A source that produces more frames per wall
+/// second than the panel can show is reduced before scaling, which also cuts
+/// the BGRA pipe volume. Smoothing runs after the render-size scale, so the
+/// blend cost never exceeds the decoded canvas the UI can actually show.
+fn video_filter_chain(
+    user_filters: &[String],
+    content_fps: f64,
+    speed: f64,
+    display_hz: Option<f64>,
+    smooth_fps: Option<f64>,
+    width: u32,
+    height: u32,
+) -> Vec<String> {
+    let mut filters = user_filters.to_vec();
+    if let Some(fps) = display::fps_cap(content_fps, speed, display_hz) {
+        filters.push(format!("fps={fps:.6}"));
+    }
+    filters.push(format!("scale={width}:{height}"));
+    if let Some(fps) = smooth_fps {
+        filters.push(format!("minterpolate=fps={fps:.6}:mi_mode=blend"));
+    }
+    // showinfo emits one pts_time line per decoded frame to stderr.
+    filters.push("showinfo".to_owned());
+    filters
+}
+
 /// Preserve the aspect ratio while keeping the native BGRA pipeline within
 /// `NATIVE_MAX_HEIGHT`. Even dimensions avoid chroma/row alignment surprises.
 fn render_dimensions(width: u32, height: u32) -> (u32, u32) {
@@ -3161,11 +3256,11 @@ mod tests {
     use super::{
         advance_played_frames, atempo_filters, chapter_state_at, chapter_step,
         create_subtitle_cache_dir, decode_pcm, generation_current, read_bounded_line, read_chunk,
-        render_dimensions, set_error, stderr_reader, subtitle_asset_format, video_frame_size,
-        video_reader, AudioClockState, ChapterState, Engine, EngineCommand, EngineCommands,
-        EngineError, EngineErrorKind, EngineErrorSeverity, EngineReply, EngineRequest, MediaInfo,
-        Pipeline, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo,
-        TrackSelection, VideoFormat,
+        render_dimensions, set_error, stderr_reader, subtitle_asset_format, video_filter_chain,
+        video_frame_size, video_reader, AudioClockState, ChapterState, Engine, EngineCommand,
+        EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity, EngineReply,
+        EngineRequest, MediaInfo, Pipeline, Shared, SourceProtocol, SpawnConfig,
+        SubtitleAssetFormat, TrackInfo, TrackSelection, VideoFormat,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3174,6 +3269,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    use crate::display::SmoothMotion;
 
     #[test]
     fn track_selection_preserves_existing_stream_index_encoding() {
@@ -3262,6 +3359,7 @@ mod tests {
                 video_filters: Vec::new(),
                 audio_filters: Vec::new(),
                 extra_args: Vec::new(),
+                smooth_motion: SmoothMotion::Off,
             },
             started_at: Instant::now(),
             paused_accum: 0.0,
@@ -3282,6 +3380,9 @@ mod tests {
             extra_args: Vec::new(),
             loop_file: false,
             native_fps: 30.0,
+            smooth_motion: SmoothMotion::Off,
+            display_hz: None,
+            frames_sent: Arc::new(AtomicU64::new(0)),
             generation: 0,
             chapter: None,
         }
@@ -3610,6 +3711,42 @@ mod tests {
     }
 
     #[test]
+    fn display_cap_is_applied_before_scaling_and_timestamp_capture() {
+        let capped = video_filter_chain(&[], 120.0, 1.0, Some(60.0), None, 1920, 1080);
+        assert_eq!(capped[0], "fps=60.000000");
+        assert_eq!(capped[1], "scale=1920:1080");
+        assert_eq!(capped[2], "showinfo");
+
+        let untouched = video_filter_chain(&[], 24.0, 1.0, Some(60.0), None, 1920, 1080);
+        assert!(!untouched.iter().any(|filter| filter.starts_with("fps=")));
+
+        // Playback speed multiplies the wall-clock frame rate: 40 fps at 2x
+        // needs 30 output frames per media second to fit a 60 Hz panel.
+        let fast = video_filter_chain(&[], 40.0, 2.0, Some(60.0), None, 1280, 720);
+        assert_eq!(fast[0], "fps=30.000000");
+    }
+
+    #[test]
+    fn smoothing_blends_after_scaling_and_before_timestamps() {
+        let chain = video_filter_chain(&[], 24.0, 1.0, Some(60.0), Some(60.0), 1920, 1080);
+        assert_eq!(chain[0], "scale=1920:1080");
+        assert_eq!(chain[1], "minterpolate=fps=60.000000:mi_mode=blend");
+        assert_eq!(chain[2], "showinfo");
+
+        let none = video_filter_chain(&[], 24.0, 1.0, Some(60.0), None, 1920, 1080);
+        assert!(!none
+            .iter()
+            .any(|filter| filter.starts_with("minterpolate=")));
+
+        // A high-fps source is reduced before the scaler and never smoothed.
+        let capped = video_filter_chain(&[], 120.0, 1.0, Some(60.0), None, 1920, 1080);
+        assert_eq!(capped[0], "fps=60.000000");
+        assert!(!capped
+            .iter()
+            .any(|filter| filter.starts_with("minterpolate=")));
+    }
+
+    #[test]
     fn fatal_errors_replace_fallback_warnings() {
         let shared = Arc::new(Shared::new(false, 1.0, 1.0, false, 1));
         set_error(
@@ -3684,8 +3821,11 @@ mod tests {
                         frame_size,
                         // Effectively no pacing: this exercises the buffer path only.
                         fps: 60_000.0,
+                        lead: Duration::ZERO,
+                        late_limit: Duration::from_millis(250),
                         generation: 0,
                         pts: None,
+                        frames_sent: Arc::new(AtomicU64::new(0)),
                     },
                     shared,
                     tx,
@@ -3734,8 +3874,11 @@ mod tests {
                         height: H,
                         frame_size,
                         fps: 60_000.0,
+                        lead: Duration::ZERO,
+                        late_limit: Duration::from_millis(250),
                         generation: 0,
                         pts: None,
+                        frames_sent: Arc::new(AtomicU64::new(0)),
                     },
                     shared,
                     tx,

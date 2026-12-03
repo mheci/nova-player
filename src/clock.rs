@@ -140,23 +140,22 @@ pub enum FrameAction {
 
 /// Decide when a PTS-bearing frame becomes visible. Re-checking instead of
 /// sleeping until the exact deadline keeps pause/seek/speed changes responsive.
+/// `lead` is how early the frame must be queued for the upload and compositor
+/// pass; releasing it any earlier shows it on the wrong refresh.
 pub fn frame_action(
     clock: &PlaybackClock,
     now: Instant,
     pts: f64,
+    lead: Duration,
     late_limit: Duration,
 ) -> FrameAction {
     let Some(deadline) = clock.deadline(pts) else {
         return FrameAction::Drop;
     };
-    if deadline > now {
-        let wait = deadline.duration_since(now);
-        if wait > PACE_CHECK {
-            FrameAction::Wait(PACE_CHECK)
-        } else {
-            FrameAction::Show
-        }
-    } else if now.duration_since(deadline) > late_limit {
+    let ahead = deadline.saturating_duration_since(now);
+    if ahead > lead {
+        FrameAction::Wait((ahead - lead).min(PACE_CHECK))
+    } else if now.saturating_duration_since(deadline) > late_limit {
         FrameAction::Drop
     } else {
         FrameAction::Show
@@ -274,11 +273,41 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_not_released_before_their_presentation_window() {
+        let zero = Instant::now();
+        let clock = PlaybackClock::new(zero, 0.0, 1.0, false);
+        // 10 ms before the deadline the frame must still wait: releasing it on
+        // a 50 ms poll boundary shows it one or more refreshes too early.
+        assert_eq!(
+            frame_action(
+                &clock,
+                zero + Duration::from_millis(90),
+                0.1,
+                Duration::ZERO,
+                FRAME_LATE_LIMIT
+            ),
+            FrameAction::Wait(Duration::from_millis(10))
+        );
+        // An 8 ms lead queues the same frame for the refresh nearest its
+        // deadline instead of waiting for the last moment.
+        assert_eq!(
+            frame_action(
+                &clock,
+                zero + Duration::from_millis(92),
+                0.1,
+                Duration::from_millis(8),
+                FRAME_LATE_LIMIT
+            ),
+            FrameAction::Show
+        );
+    }
+
+    #[test]
     fn late_frames_are_dropped_and_early_frames_wait() {
         let zero = Instant::now();
         let clock = PlaybackClock::new(zero, 0.0, 1.0, false);
         assert_eq!(
-            frame_action(&clock, zero, 1.0, FRAME_LATE_LIMIT),
+            frame_action(&clock, zero, 1.0, Duration::ZERO, FRAME_LATE_LIMIT),
             FrameAction::Wait(PACE_CHECK)
         );
         assert_eq!(
@@ -286,16 +315,23 @@ mod tests {
                 &clock,
                 zero + Duration::from_millis(20),
                 0.0,
+                Duration::ZERO,
                 FRAME_LATE_LIMIT
             ),
             FrameAction::Show
         );
         assert_eq!(
-            frame_action(&clock, zero + Duration::from_secs(1), 0.0, FRAME_LATE_LIMIT),
+            frame_action(
+                &clock,
+                zero + Duration::from_secs(1),
+                0.0,
+                Duration::ZERO,
+                FRAME_LATE_LIMIT
+            ),
             FrameAction::Drop
         );
         assert_eq!(
-            frame_action(&clock, zero, f64::NAN, FRAME_LATE_LIMIT),
+            frame_action(&clock, zero, f64::NAN, Duration::ZERO, FRAME_LATE_LIMIT),
             FrameAction::Drop
         );
     }

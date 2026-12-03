@@ -71,6 +71,7 @@ use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
 use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
 use crate::ui_error_dialog::{ErrorDialogEvent, ErrorDialogView};
 use crate::ui_first_run::{FirstRunEvent, FirstRunView};
+use crate::ui_frame_pump::FramePump;
 use crate::ui_health::{HealthEvent, HealthView};
 use crate::ui_keybindings::{KeybindingEvent, KeybindingsView};
 use crate::ui_library::{LibraryEvent, LibraryView};
@@ -430,6 +431,8 @@ pub struct GpuiPlayer {
     settings_writer: SettingsWriter,
     image: Option<Arc<RenderImage>>,
     video_size: Option<(f32, f32)>,
+    /// Draws at the decoder's frame cadence instead of every compositor tick.
+    frame_pump: FramePump,
     subtitles: Option<subs::Subtitles>,
     native_subtitles: NativeSubtitleBridge,
     title: SharedString,
@@ -681,6 +684,7 @@ impl GpuiPlayer {
             settings_writer: SettingsWriter::new(),
             image: None,
             video_size: None,
+            frame_pump: FramePump::new(),
             subtitles: None,
             native_subtitles: NativeSubtitleBridge::new(),
             title: "Nova Player".into(),
@@ -4343,7 +4347,9 @@ impl GpuiPlayer {
                     return;
                 }
             },
-            _ => None,
+            // Native playback ignores the embed handle; pass the main window so
+            // display detection reads the monitor the player is actually on.
+            _ => self.hwnd,
         };
         let generation = self.open_generation;
         let settings = self.settings.clone();
@@ -4495,7 +4501,7 @@ impl GpuiPlayer {
     /// Native reopen used by the one-time fallback and by no-mpv launches.
     fn open_native_at(&mut self, path: &Path, title: String, start_at: f64) {
         self.close_playback();
-        match Playback::open_native_at(path, &self.settings, Some(start_at)) {
+        match Playback::open_native_at(path, &self.settings, self.hwnd, Some(start_at)) {
             Ok(playback) => self.finish_open(playback, path, title),
             Err(err) => self.error = Some(err.into()),
         }
@@ -4547,6 +4553,7 @@ impl GpuiPlayer {
         self.playing_source = None;
         self.image = None;
         self.video_size = None;
+        self.frame_pump.reset();
         self.subtitles = None;
         self.resume_prompt = None;
         let generation = self.native_subtitles.generation();
@@ -7836,17 +7843,29 @@ impl Render for GpuiPlayer {
             self.ask_fallback(&path, title, at, "mpv exited unexpectedly");
         }
 
-        let mut live = false;
-        if let Some(playback) = &self.playback {
-            if let Some(frame) = playback.try_recv_frame() {
-                self.video_size = Some((frame.width as f32, frame.height as f32));
-                self.image = frame_to_image(frame);
-                self.sync_pip_video(cx);
-            }
-            live = !self.paused;
+        // Read the counter before draining: a frame that lands during the
+        // drain bumps it again and wakes the pump on the next compositor tick.
+        let sent = self.playback.as_ref().map_or(0, Playback::frames_sent);
+        let counter = self.playback.as_ref().and_then(Playback::frame_counter);
+        let has_video = self.playback.as_ref().is_some_and(Playback::has_video)
+            && !self.settings.video_disabled();
+        if let Some(frame) = self.playback.as_ref().and_then(Playback::try_recv_frame) {
+            self.video_size = Some((frame.width as f32, frame.height as f32));
+            self.image = frame_to_image(frame);
+            self.sync_pip_video(cx);
         }
-        if live || (self.playback.as_ref().is_some_and(Playback::is_mpv) && !self.paused) {
-            window.request_animation_frame();
+        if self.playback.is_some() && !self.paused {
+            if let Some(counter) = counter.filter(|_| has_video) {
+                self.frame_pump.observe(sent);
+                self.frame_pump.ensure_armed(window, counter);
+            } else {
+                // No frame counter to follow (mpv or audio-only): keep the
+                // transport clock and HUD moving every compositor tick.
+                self.frame_pump.detach();
+                window.request_animation_frame();
+            }
+        } else {
+            self.frame_pump.detach();
         }
         if self.library_scans_pending == 0 {
             if let (Some(hwnd), Some(taskbar)) = (self.hwnd, self.taskbar.as_mut()) {

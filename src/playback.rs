@@ -2,6 +2,8 @@
 //! the native Rust/FFmpeg engine and the mpv process backend.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use crate::platform::NativeWindow;
 
@@ -70,7 +72,19 @@ impl Playback {
                     video: !settings.video_disabled(),
                     audio: !settings.audio_disabled(),
                 };
-                let mut e = Engine::open_normalized(&source, cfg, http_headers)?;
+                let display_hz = crate::display::refresh_hz(hwnd);
+                if let Some(hz) = display_hz {
+                    crate::diag::info(format_args!(
+                        "native playback paced for a {hz:.2} Hz display"
+                    ));
+                }
+                let mut e = Engine::open_normalized_with_display(
+                    &source,
+                    cfg,
+                    http_headers,
+                    display_hz,
+                    settings.smooth_motion,
+                )?;
                 settings.apply_to_engine(&mut e);
                 if let Some(t) = start_at.filter(|t| t.is_finite()) {
                     let at = if e.info.duration > 0.0 {
@@ -135,6 +149,7 @@ impl Playback {
     pub fn open_native_at(
         path: &Path,
         settings: &Settings,
+        display_window: Option<NativeWindow>,
         start_at: Option<f64>,
     ) -> Result<Self, String> {
         let source = normalize_source(path).map_err(|error| error.to_string())?;
@@ -144,7 +159,13 @@ impl Playback {
             video: !settings.video_disabled(),
             audio: !settings.audio_disabled(),
         };
-        let mut e = Engine::open_normalized(&source, cfg, Vec::new())?;
+        let mut e = Engine::open_normalized_with_display(
+            &source,
+            cfg,
+            Vec::new(),
+            crate::display::refresh_hz(display_window),
+            settings.smooth_motion,
+        )?;
         settings.apply_to_engine(&mut e);
         if let Some(at) = start_at.filter(|t| t.is_finite()) {
             let at = if e.info.duration > 0.0 {
@@ -292,6 +313,23 @@ impl Playback {
     pub fn try_recv_frame(&self) -> Option<VideoFrame> {
         match self {
             Playback::Native(e) => e.try_recv_frame(),
+            Playback::Mpv(_) => None,
+        }
+    }
+
+    /// Frames handed to the UI by the native engine. mpv presents in its own
+    /// window, so it has no counter here.
+    pub fn frames_sent(&self) -> u64 {
+        match self {
+            Playback::Native(e) => e.frames_sent(),
+            Playback::Mpv(_) => 0,
+        }
+    }
+
+    /// Shared native frame counter for the redraw pump; `None` for mpv.
+    pub fn frame_counter(&self) -> Option<Arc<AtomicU64>> {
+        match self {
+            Playback::Native(e) => Some(e.frame_counter()),
             Playback::Mpv(_) => None,
         }
     }

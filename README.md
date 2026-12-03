@@ -9,6 +9,11 @@ front ends share the native FFmpeg engine and the optional **mpv** backend.
 
 Highlights:
 
+- Display-aware playback: the native engine reads the monitor's current
+  refresh, queues frames for the nearest refresh, and presents at the content
+  cadence so VRR panels follow the source instead of the compositor.
+- Optional native smooth motion: frame blending to 60 fps, 120 fps or the
+  panel rate for SVP-style motion smoothing, with scene cuts preserved.
 - In-player magnet links with a file picker: choose which files stream, queue
   and play, then use the normal transport controls.
 - Picture-in-picture: a separate live-video window (always-on-top on Windows;

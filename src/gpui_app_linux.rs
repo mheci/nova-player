@@ -59,6 +59,7 @@ use crate::ui_collections::{CollectionsEvent, CollectionsView};
 use crate::ui_command_palette::{CommandPaletteView, PaletteEvent};
 use crate::ui_continue_watching::{ContinueEvent, ContinueWatchingView};
 use crate::ui_first_run::{FirstRunEvent, FirstRunView};
+use crate::ui_frame_pump::FramePump;
 use crate::ui_library::{LibraryEvent, LibraryView};
 use crate::ui_magnet::{MagnetEvent, MagnetPhase, MagnetView};
 use crate::ui_media_tools::{MediaToolsEvent, MediaToolsView, ScreenshotPlan};
@@ -119,6 +120,8 @@ pub struct LinuxPlayer {
     playing_source: Option<PathBuf>,
     image: Option<Arc<RenderImage>>,
     video_size: Option<(f32, f32)>,
+    /// Draws at the decoder's frame cadence instead of every compositor tick.
+    frame_pump: FramePump,
     title: SharedString,
     paused: bool,
     error: Option<SharedString>,
@@ -283,6 +286,7 @@ impl LinuxPlayer {
             playing_source: None,
             image: None,
             video_size: None,
+            frame_pump: FramePump::new(),
             title: "Nova Player".into(),
             paused: false,
             error: None,
@@ -385,6 +389,7 @@ impl LinuxPlayer {
         self.playing_source = None;
         self.image = None;
         self.video_size = None;
+        self.frame_pump.reset();
         self.subtitles = None;
         self.subtitle_choice = SubtitleChoice::Off;
         self.show_track_menu = false;
@@ -3643,16 +3648,29 @@ impl LinuxPlayer {
     }
 
     fn poll_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(playback) = &self.playback {
-            if let Some(frame) = playback.try_recv_frame() {
-                self.video_size = Some((frame.width as f32, frame.height as f32));
-                self.image = frame_to_image(frame);
-                self.sync_pip_video(cx);
-            }
+        // Read the counter before draining: a frame that lands during the
+        // drain bumps it again and wakes the pump on the next compositor tick.
+        let sent = self.playback.as_ref().map_or(0, Playback::frames_sent);
+        let counter = self.playback.as_ref().and_then(Playback::frame_counter);
+        let has_video = self.playback.as_ref().is_some_and(Playback::has_video)
+            && !self.settings.video_disabled();
+        if let Some(frame) = self.playback.as_ref().and_then(Playback::try_recv_frame) {
+            self.video_size = Some((frame.width as f32, frame.height as f32));
+            self.image = frame_to_image(frame);
+            self.sync_pip_video(cx);
         }
-        let live = self.playback.is_some() && !self.paused;
-        if live {
-            window.request_animation_frame();
+        if self.playback.is_some() && !self.paused {
+            if let Some(counter) = counter.filter(|_| has_video) {
+                self.frame_pump.observe(sent);
+                self.frame_pump.ensure_armed(window, counter);
+            } else {
+                // No frame counter to follow (mpv or audio-only): keep the
+                // transport clock and HUD moving every compositor tick.
+                self.frame_pump.detach();
+                window.request_animation_frame();
+            }
+        } else {
+            self.frame_pump.detach();
         }
         let finished = self
             .playback

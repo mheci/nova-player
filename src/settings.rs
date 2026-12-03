@@ -23,6 +23,7 @@ use crate::audio_device::{self, AudioDeviceInfo, OutputDescriptor};
 use crate::audio_eq::AudioEq;
 use crate::audio_processing::AudioProcessing;
 use crate::command_palette::RECENT_LIMIT;
+use crate::display::SmoothMotion;
 use crate::engine::Engine;
 use crate::keymap::{Action, Binding, Keymap};
 use crate::mouse_controls::MouseConfig;
@@ -100,6 +101,8 @@ pub struct Settings {
     pub muted: bool,
     pub speed: f32,
     pub hwdec: bool,
+    /// Native motion smoothing target; mpv uses its own `interpolation` option.
+    pub smooth_motion: SmoothMotion,
     pub loop_file: bool,
     pub always_on_top: bool,
     pub preferred_audio_language: String,
@@ -179,6 +182,7 @@ impl Default for Settings {
             muted: false,
             speed: 1.0,
             hwdec: true,
+            smooth_motion: SmoothMotion::Fps60,
             loop_file: false,
             always_on_top: false,
             preferred_audio_language: String::new(),
@@ -605,6 +609,7 @@ impl Settings {
             .mpv_loop("loop-file")
             .or_else(|| self.mpv_loop("loop"))
             .unwrap_or(self.loop_file);
+        e.smooth_motion = self.smooth_motion;
         e.video_enabled = !self.video_disabled();
         e.audio_enabled = !self.audio_disabled();
         // audio track selection: `aid` = auto | no | <absolute FFmpeg stream index>
@@ -737,6 +742,7 @@ mod tests {
     use crate::audio_eq::{AudioEq, EqPreset};
     use crate::audio_processing::{AudioProcessing, Preset as AudioPreset};
     use crate::command_palette::RECENT_LIMIT;
+    use crate::display::SmoothMotion;
     use crate::keymap::{Action, Modifiers};
     use crate::mouse_controls::MouseConfig;
     use crate::playback_limits::{PlaybackLimits, Preset as LimitsPreset};
@@ -761,6 +767,27 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn smooth_motion_defaults_on_and_round_trips() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.smooth_motion, SmoothMotion::Fps60);
+
+        let dir = temp_dir("smooth-motion");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"schema_version":1}"#).unwrap();
+        assert_eq!(
+            Settings::load_from(&path).smooth_motion,
+            SmoothMotion::Fps60,
+            "legacy files pick up the default"
+        );
+
+        let mut changed = defaults.clone();
+        changed.smooth_motion = SmoothMotion::Off;
+        changed.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).smooth_motion, SmoothMotion::Off);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
