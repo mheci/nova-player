@@ -1,0 +1,18 @@
+[package]
+name = "nova-subtitle"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Pure-Rust SRT/ASS subtitle parsing and rasterization spike for Nova Player"
+license = "MIT"
+
+[dependencies]
+# fontconfig is deliberately off: it is a C library. fontdb's `fs` backend
+# scans the platform font directories instead.
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+fontdb = { version = "0.23.0", default-features = false, features = ["std", "fs", "memmap"] }
+png = "0.18.1"
+
+[[bin]]
+name = "subtitle_probe"
+path = "src/bin/subtitle_probe.rs"
