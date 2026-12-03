@@ -4,10 +4,10 @@
 //! never links FFmpeg, mpv, or a C codec library, and it does not convert
 //! colour on the CPU: decoded pictures stay NV12 textures on the GPU.
 //!
-//! H.264 is decoded end-to-end for progressive 8-bit 4:2:0 streams with short
-//! slice control. HEVC init is probed (profile, config, decoder, texture) but
-//! its slice/picture parameter assembly is not implemented yet. See the PR for
-//! the exact blockers.
+//! H.264 and HEVC are decoded end-to-end for progressive 8-bit 4:2:0 streams
+//! with short slice control. Interlaced/MBAFF, long-term references, HEVC SPS
+//! RPS tables, tiles, scaling lists and 10-bit input are rejected with typed
+//! errors. See the crate README for the exact limits.
 
 use std::fmt;
 
