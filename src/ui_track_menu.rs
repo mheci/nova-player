@@ -758,7 +758,7 @@ fn button(
         .bg(if enabled {
             rgb(SURFACE_ALT)
         } else {
-            rgb(SURFACE_HOVER)
+            rgb(SURFACE_DISABLED)
         })
         .child(label.into());
     if enabled {

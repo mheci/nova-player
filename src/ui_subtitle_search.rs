@@ -796,7 +796,7 @@ fn button(
         .bg(if enabled {
             rgb(SURFACE_ALT)
         } else {
-            rgb(SURFACE_HOVER)
+            rgb(SURFACE_DISABLED)
         })
         .flex()
         .items_center()

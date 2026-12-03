@@ -121,9 +121,11 @@ mod tests {
 
     #[test]
     fn disabled_surface_is_darker_than_normal() {
-        assert!(
-            luminance(SURFACE_DISABLED) < luminance(SURFACE_ALT),
-            "SURFACE_DISABLED must be darker than SURFACE_ALT"
-        );
+        for surface in [SURFACE_ALT, SURFACE_HOVER] {
+            assert!(
+                luminance(SURFACE_DISABLED) < luminance(surface),
+                "SURFACE_DISABLED must be darker than {surface:#08x}"
+            );
+        }
     }
 }
