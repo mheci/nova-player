@@ -56,6 +56,9 @@ pub enum RenderError {
     Validation,
     /// The requested present mode is not supported by the surface.
     UnsupportedPresentMode,
+    /// The target format would apply an sRGB transfer on top of the shader's
+    /// gamma-encoded BT.709 output.
+    UnsupportedTargetFormat(wgpu::TextureFormat),
     /// The surface reported no supported formats.
     NoFormats,
     /// No GPU adapter was available for a surface-free device.
@@ -76,6 +79,10 @@ impl std::fmt::Display for RenderError {
             Self::DeviceLost => write!(f, "device lost"),
             Self::Validation => write!(f, "surface acquisition failed validation"),
             Self::UnsupportedPresentMode => write!(f, "unsupported present mode"),
+            Self::UnsupportedTargetFormat(format) => write!(
+                f,
+                "unsupported target format {format:?}: the shader writes gamma-encoded BT.709 values, use a non-sRGB format"
+            ),
             Self::NoFormats => write!(f, "surface reports no supported formats"),
             Self::NoAdapter => write!(f, "no GPU adapter is available"),
             Self::InvalidPlane(message) => write!(f, "invalid YUV plane: {message}"),

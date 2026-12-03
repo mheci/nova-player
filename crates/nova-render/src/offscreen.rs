@@ -14,7 +14,7 @@ use crate::gpu::{plane_dimensions, texture_entry, validate_dimensions, RenderErr
 const COPY_ALIGNMENT: u32 = 256;
 /// Cap input at 16 M luma samples (64 MiB of RGBA) so bad callers cannot
 /// drive an unbounded texture allocation.
-const MAX_PIXELS: u32 = 16 * 1024 * 1024;
+pub(crate) const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 
 /// Color interpretation accepted by the offscreen path. The shared shader
 /// implements limited-range BT.709 only; other spaces are not silently
@@ -574,7 +574,7 @@ fn upload_plane(
     }
 }
 
-fn readback_buffer(
+pub(crate) fn readback_buffer(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
     height: usize,
@@ -688,17 +688,7 @@ fn packed_plane(
 mod tests {
     use super::*;
     use crate::synthetic::rgb_to_yuv709;
-
-    fn renderer_or_skip() -> Option<OffscreenRenderer> {
-        match OffscreenRenderer::new() {
-            Ok(renderer) => Some(renderer),
-            Err(RenderError::NoAdapter) => {
-                eprintln!("SKIP: no GPU adapter available for offscreen render tests");
-                None
-            }
-            Err(error) => panic!("offscreen device creation failed: {error}"),
-        }
-    }
+    use crate::test_support::require_offscreen;
 
     fn solid_planes(rgb: [u8; 3], width: u32, height: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let yuv = rgb_to_yuv709(rgb);
@@ -725,9 +715,7 @@ mod tests {
 
     #[test]
     fn known_bt709_colors_offscreen() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         for rgb in [
             [0, 0, 0],
             [255, 255, 255],
@@ -747,9 +735,7 @@ mod tests {
 
     #[test]
     fn row_gradient_is_top_down() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         let (width, height) = (5u32, 4u32);
         let greys = [0u8, 80, 160, 240];
         let mut y = vec![0u8; (width * height) as usize];
@@ -780,9 +766,7 @@ mod tests {
 
     #[test]
     fn odd_dimensions_and_stride_padding() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         let (y, u, v) = solid_planes([0, 0, 255], 5, 3);
         let out = renderer
             .render_yuv(5, 3, &y, &u, &v, 5, 3, ColorSpace::Bt709Limited)
@@ -818,9 +802,7 @@ mod tests {
 
     #[test]
     fn invalid_planes_return_errors() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         let (y, u, v) = solid_planes([255, 255, 255], 2, 2);
         assert!(renderer
             .render_yuv(0, 2, &y, &u, &v, 2, 1, ColorSpace::Bt709Limited)
@@ -850,9 +832,7 @@ mod tests {
 
     #[test]
     fn reused_output_buffer_receives_exact_frame() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         let mut out = vec![0u8; 16];
         let (y, u, v) = solid_planes([255, 0, 0], 2, 2);
         renderer
@@ -871,9 +851,7 @@ mod tests {
 
     #[test]
     fn renders_1080p_with_exact_readback_length() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         let width = 1920u32;
         let height = 1080u32;
         let (y, u, v) = solid_planes([255, 255, 255], width, height);
@@ -899,9 +877,7 @@ mod tests {
 
     #[test]
     fn no_readback_reuses_the_cached_target() {
-        let Some(renderer) = renderer_or_skip() else {
-            return;
-        };
+        let renderer = require_offscreen();
         let (y, u, v) = solid_planes([0, 0, 255], 4, 4);
         for _ in 0..2 {
             renderer

@@ -8,7 +8,12 @@ pub mod gpu;
 pub mod offscreen;
 pub mod schedule;
 pub mod synthetic;
+pub mod video_surface;
+
+#[cfg(test)]
+mod test_support;
 
 pub use schedule::{
     duration_stats, source_frame, summarize, DurationStats, PacingSummary, SourceFrame,
 };
+pub use video_surface::{GpuVideoSurface, PoolStats, Yuv420pPlanes};
