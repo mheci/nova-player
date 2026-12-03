@@ -36,7 +36,7 @@ Prior runs reported Fifo holding the 240 Hz cadence; this was not re-verified he
 - YUV420p planes are uploaded once as two-layer R8 textures and converted in WGSL. There is no per-frame CPU pixel conversion.
 - Two frames blend in the fragment shader from a uniform written each frame.
 - egui 0.38 renders over the video in the same frame.
-- The headless suite has 27 tests: 22 for scheduling, synthetic frames and renderer state/geometry, plus five offscreen tests (known colors, top-down orientation, odd/stride handling, invalid inputs and 1920x1080 readback).
+- The headless suite has 37 tests: scheduling, synthetic frames, renderer state/geometry, five offscreen tests (known colors, top-down orientation, odd/stride handling, invalid inputs and 1920x1080 readback) and eight persistent-surface tests (known colors, orientation, odd/stride, resize, steady-state pool, invalid inputs, GPU scaling and 1080p/4K timing).
 
 ## Offscreen bridge
 
@@ -56,9 +56,48 @@ A 5x4 row-gradient regression test pins this contract.
 
 **Timing caveat:** debug runs measured 146.53 ms and 153.21 ms for 1920x1080
 submit+readback on this machine; the verifier measured 23–26 ms on another.
-Neither is a steady-state playback figure: the bridge allocates textures, a bind
-group and a readback buffer per call, and the number depends on backend and
-adapter. No window, surface, event loop or display setting is involved.
+Neither is a steady-state playback figure: each call repacks the three planes
+into tight `Vec`s and uploads both array layers (the first call at a size also
+allocates the textures, bind group, target and readback buffer), and the number
+depends on backend and adapter. No window, surface, event loop or display
+setting is involved.
+
+## Persistent GPU video surface
+
+`src/video_surface.rs` adds `GpuVideoSurface`, the windowed counterpart with no
+readback:
+
+```rust
+let mut video = GpuVideoSurface::new(&device, &queue, width, height, surface_format)?;
+video.upload(Yuv420pPlanes { y, u, v, y_stride, uv_stride })?;
+video.render(&mut encoder, &swapchain_view);
+// On a source-resolution change only:
+video.resize(new_width, new_height)?;
+```
+
+Luma is one `R8Unorm` texture and chroma is one interleaved `Rg8Unorm` texture.
+The plane textures, bind group, pipeline, sampler and fixed chroma interleave
+buffer are created once and rebuilt only when the dimensions change; a
+same-size `resize` is a no-op. Uploads call `Queue::write_texture` directly from
+the caller's stride and never allocate a per-frame `Vec`. `render` draws into a
+caller-provided view, clears it to black first, and scales to any target size
+with the linear sampler. `bind_group()`, `bind_group_layout()` and `pipeline()`
+are exposed for a caller-owned pass or viewport. `PoolStats` reports rebuilds,
+frames and persistent bytes.
+
+Release timing on this machine (RTX 4060, 300 frames, render-thread
+upload+render+submit, no GPU wait):
+
+| Size | `GpuVideoSurface` p50 / p99 | Cached offscreen path p50 / p99 |
+|---|---:|---:|
+| 1920x1080 | 0.84 / 1.01 ms | 1.87 / 2.25 ms |
+| 3840x2160 | 3.16 / 3.36 ms | 6.99 / 7.87 ms |
+
+p50 stayed within a few percent across runs; p99 was environment-sensitive and
+spiked into the hundreds of milliseconds on a busy desktop for both paths.
+Persistent bytes are 3,110,400 B at 1080p and 12,441,600 B at 4K (Y plus UV
+textures), plus 1,036,800 B and 4,147,200 B for the CPU chroma interleave
+buffer.
 
 ## What is not proven
 
@@ -107,5 +146,7 @@ cargo check --all-targets
 - `src/synthetic.rs`: two BT.709 limited-range YUV420p test frames.
 - `src/gpu.rs`: wgpu surface, YUV texture arrays, WGSL pipeline, egui overlay.
 - `src/offscreen.rs`: headless device, YUV plane upload, offscreen render and RGBA readback.
+- `src/video_surface.rs`: persistent R8/Rg8 windowed surface, stride-aware upload, caller-target render.
 - `src/video.wgsl`: YUV to RGB, two-frame blend, and the V-flipping offscreen vertex entry.
+- `src/video_surface.wgsl`: R8/Rg8 YUV to RGB for the persistent surface (top-down rows).
 - `src/bin/render_probe.rs`: winit application, present loop, 10-second statistics.

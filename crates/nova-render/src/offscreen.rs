@@ -14,7 +14,7 @@ use crate::gpu::{plane_dimensions, texture_entry, validate_dimensions, RenderErr
 const COPY_ALIGNMENT: u32 = 256;
 /// Cap input at 16 M luma samples (64 MiB of RGBA) so bad callers cannot
 /// drive an unbounded texture allocation.
-const MAX_PIXELS: u32 = 16 * 1024 * 1024;
+pub(crate) const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 
 /// Color interpretation accepted by the offscreen path. The shared shader
 /// implements limited-range BT.709 only; other spaces are not silently
@@ -574,7 +574,7 @@ fn upload_plane(
     }
 }
 
-fn readback_buffer(
+pub(crate) fn readback_buffer(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
     height: usize,
