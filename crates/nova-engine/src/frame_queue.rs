@@ -4,6 +4,7 @@
 pub struct FrameMeta {
     pub pts: f64,
     pub byte_len: usize,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub struct FrameQueue {
     max_bytes: usize,
     frames: Vec<FrameMeta>,
     bytes: usize,
+    generation: u64,
 }
 
 impl FrameQueue {
@@ -28,6 +30,7 @@ impl FrameQueue {
             max_bytes,
             frames: Vec::new(),
             bytes: 0,
+            generation: 0,
         }
     }
 
@@ -37,6 +40,10 @@ impl FrameQueue {
 
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn len(&self) -> usize {
@@ -55,14 +62,22 @@ impl FrameQueue {
         self.frames.len() >= self.max_frames || self.bytes >= self.max_bytes
     }
 
-    pub fn push(&mut self, frame: FrameMeta) -> PushOutcome {
+    pub fn push(&mut self, mut frame: FrameMeta) -> PushOutcome {
         if frame.byte_len > self.max_bytes {
             return PushOutcome::RejectedOversize;
         }
-        if self.frames.len() >= self.max_frames || self.bytes + frame.byte_len > self.max_bytes {
+        let new_bytes = match self.bytes.checked_add(frame.byte_len) {
+            Some(v) => v,
+            None => return PushOutcome::RejectedFull,
+        };
+        if self.frames.len() >= self.max_frames
+            || self.bytes >= self.max_bytes
+            || new_bytes > self.max_bytes
+        {
             return PushOutcome::RejectedFull;
         }
-        self.bytes += frame.byte_len;
+        frame.generation = self.generation;
+        self.bytes = new_bytes;
         self.frames.push(frame);
         PushOutcome::Accepted
     }
@@ -83,10 +98,32 @@ impl FrameQueue {
         removed
     }
 
-    /// Select the newest frame whose PTS is <= `due_pts`. Removes it and any
-    /// older frames. Future frames are retained.
+    /// Remove all frames and byte accounting. Does not change generation.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+    }
+
+    /// Advance the generation, dropping all frames from the previous generation.
+    pub fn advance_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.clear();
+    }
+
+    /// Select the newest frame whose PTS is <= `due_pts` and whose generation
+    /// matches the current generation. Removes it and older same-generation frames.
+    /// Future frames are retained.
     pub fn select_due(&mut self, due_pts: f64) -> Option<FrameMeta> {
-        // find newest due
+        // Drop stale generations first.
+        let mut i = 0;
+        while i < self.frames.len() {
+            if self.frames[i].generation != self.generation {
+                self.bytes = self.bytes.saturating_sub(self.frames[i].byte_len);
+                self.frames.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         let mut best: Option<usize> = None;
         for (idx, f) in self.frames.iter().enumerate() {
             if f.pts <= due_pts {
@@ -100,7 +137,6 @@ impl FrameQueue {
         let idx = best?;
         let selected = self.frames.remove(idx);
         self.bytes = self.bytes.saturating_sub(selected.byte_len);
-        // drop older frames
         let mut i = 0;
         while i < self.frames.len() {
             if self.frames[i].pts < selected.pts {
@@ -128,21 +164,24 @@ mod tests {
         assert_eq!(
             q.push(FrameMeta {
                 pts: 0.0,
-                byte_len: 10
+                byte_len: 10,
+                generation: 0,
             }),
             PushOutcome::Accepted
         );
         assert_eq!(
             q.push(FrameMeta {
                 pts: 0.1,
-                byte_len: 10
+                byte_len: 10,
+                generation: 0,
             }),
             PushOutcome::Accepted
         );
         assert_eq!(
             q.push(FrameMeta {
                 pts: 0.2,
-                byte_len: 10
+                byte_len: 10,
+                generation: 0,
             }),
             PushOutcome::RejectedFull
         );
@@ -155,14 +194,16 @@ mod tests {
         assert_eq!(
             q.push(FrameMeta {
                 pts: 0.0,
-                byte_len: 15
+                byte_len: 15,
+                generation: 0,
             }),
             PushOutcome::Accepted
         );
         assert_eq!(
             q.push(FrameMeta {
                 pts: 0.1,
-                byte_len: 10
+                byte_len: 10,
+                generation: 0,
             }),
             PushOutcome::RejectedFull
         );
@@ -175,11 +216,13 @@ mod tests {
         assert_eq!(
             q.push(FrameMeta {
                 pts: 0.0,
-                byte_len: 30
+                byte_len: 30,
+                generation: 0,
             }),
             PushOutcome::RejectedOversize
         );
         assert!(q.is_empty());
+        assert_eq!(q.bytes(), 0);
     }
 
     #[test]
@@ -188,10 +231,12 @@ mod tests {
         q.push(FrameMeta {
             pts: 0.0,
             byte_len: 10,
+            generation: 0,
         });
         q.push(FrameMeta {
             pts: 0.5,
             byte_len: 10,
+            generation: 0,
         });
         let removed = q.drop_stale(0.3);
         assert_eq!(removed, 1);
@@ -205,18 +250,20 @@ mod tests {
         q.push(FrameMeta {
             pts: 0.0,
             byte_len: 10,
+            generation: 0,
         });
         q.push(FrameMeta {
             pts: 0.1,
             byte_len: 10,
+            generation: 0,
         });
         q.push(FrameMeta {
             pts: 0.2,
             byte_len: 10,
+            generation: 0,
         });
         let f = q.select_due(0.15).unwrap();
         assert!((f.pts - 0.1).abs() < 1e-9);
-        // older dropped, future retained
         assert_eq!(q.len(), 1);
         assert!((q.frames()[0].pts - 0.2).abs() < 1e-9);
     }
@@ -227,6 +274,7 @@ mod tests {
         q.push(FrameMeta {
             pts: 1.0,
             byte_len: 10,
+            generation: 0,
         });
         assert!(q.select_due(0.5).is_none());
         assert_eq!(q.len(), 1);
@@ -238,6 +286,7 @@ mod tests {
         q.push(FrameMeta {
             pts: 0.0,
             byte_len: 10,
+            generation: 0,
         });
         assert!(q.is_full());
     }
@@ -246,5 +295,81 @@ mod tests {
     fn select_due_none_when_empty() {
         let mut q = FrameQueue::new(4, 1024);
         assert!(q.select_due(1.0).is_none());
+    }
+
+    #[test]
+    fn old_generation_not_selectable_after_seek() {
+        let mut q = FrameQueue::new(10, 1024);
+        q.push(FrameMeta {
+            pts: 0.0,
+            byte_len: 10,
+            generation: 99,
+        });
+        q.advance_generation();
+        q.push(FrameMeta {
+            pts: 1.0,
+            byte_len: 10,
+            generation: 0,
+        });
+        // old gen frame dropped by select_due
+        let f = q.select_due(2.0).unwrap();
+        assert!((f.pts - 1.0).abs() < 1e-9);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn clear_empties_queue() {
+        let mut q = FrameQueue::new(10, 1024);
+        q.push(FrameMeta {
+            pts: 0.0,
+            byte_len: 10,
+            generation: 0,
+        });
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.bytes(), 0);
+    }
+
+    #[test]
+    fn overflow_rejected_without_mutation() {
+        let mut q = FrameQueue::new(10, usize::MAX);
+        q.bytes = usize::MAX - 1;
+        // simulate by pushing impossible? Instead test checked_add path via direct? We'll push large.
+        let out = q.push(FrameMeta {
+            pts: 0.0,
+            byte_len: 10,
+            generation: 0,
+        });
+        assert_eq!(out, PushOutcome::RejectedFull);
+        assert_eq!(q.bytes(), usize::MAX - 1);
+    }
+
+    #[test]
+    fn zero_bounds_reject() {
+        let mut q = FrameQueue::new(0, 0);
+        assert!(q.is_full());
+        assert_eq!(
+            q.push(FrameMeta {
+                pts: 0.0,
+                byte_len: 0,
+                generation: 0,
+            }),
+            PushOutcome::RejectedFull
+        );
+    }
+
+    #[test]
+    fn exact_byte_fit() {
+        let mut q = FrameQueue::new(10, 20);
+        assert_eq!(
+            q.push(FrameMeta {
+                pts: 0.0,
+                byte_len: 20,
+                generation: 0,
+            }),
+            PushOutcome::Accepted
+        );
+        assert_eq!(q.bytes(), 20);
+        assert!(q.is_full());
     }
 }

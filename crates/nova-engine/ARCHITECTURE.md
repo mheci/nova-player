@@ -46,23 +46,30 @@ pub struct PresentationScheduler {
     pre_present_lead: Duration,
     late_drop: Duration,
 }
-pub enum PresentAction { Present, WaitUntil(Instant), Drop }
+pub enum ReleaseAction { Release, WaitUntil(Instant), Drop }
 ```
 
+Methods:
+- `release_at(deadline)` = nearest refresh minus lead (engine may hand frame to renderer)
+- `present_at(deadline)` = nearest refresh (renderer may present)
+
 Invariants:
-- No thread sleeps; `decide(now, deadline)` is pure given inputs.
+- No thread sleeps; `release_decision(now, deadline)` is pure given inputs.
 - `nearest_refresh` snaps to the injected phase origin.
 - Drop occurs when `now > deadline + late_drop`.
-- Wait occurs when `now < nearest_refresh(deadline) - pre_present_lead`.
-- Otherwise Present.
+- Wait occurs when `now < release_at(deadline)`.
+- Otherwise Release.
+- A frame is not presentable before `present_at(deadline)`.
 
 ### FrameQueue
 
 ```rust
-pub struct FrameMeta { pts: f64, byte_len: usize }
+pub struct FrameMeta { pts: f64, byte_len: usize, generation: u64 }
 pub enum PushOutcome { Accepted, RejectedFull, RejectedOversize }
-pub struct FrameQueue { max_frames, max_bytes, frames: Vec<FrameMeta>, bytes: usize }
+pub struct FrameQueue { max_frames, max_bytes, frames: Vec<FrameMeta>, bytes: usize, generation: u64 }
 ```
+
+Methods: `clear`, `advance_generation`, `generation`.
 
 Invariants:
 - `len() <= max_frames`, `bytes() <= max_bytes` always.
@@ -77,9 +84,11 @@ Invariants:
 
 ```rust
 pub enum PlaybackState { Loading, Playing, Paused, Seeking, Ended, Failed }
-pub enum Command { Load{uri}, Play, Pause, Seek{position_seconds}, SetSpeed(f64), SetVolume(f64), MarkEnded, MarkFailed{code} }
-pub enum Event { StateChanged(PlaybackState), SeekRequested(f64), SpeedChanged(f64), VolumeChanged(f64), Ended, Failed{code} }
+pub enum Command { Load{uri}, Play, Pause, Seek{position_seconds}, SetSpeed(f64), SetVolume(f64), MarkLoaded, MarkSeeked, MarkEnded, MarkFailed{code} }
+pub enum Event { StateChanged(PlaybackState), Loaded, SeekRequested(f64), SeekCompleted, SpeedChanged(f64), VolumeChanged(f64), Ended, Failed{code} }
 ```
+
+Invariants: Failed is sticky until Load; MarkLoaded/MarkSeeked complete transitions and clear seek_target.
 
 Invariants:
 - Commands return immediately (no blocking, no I/O).

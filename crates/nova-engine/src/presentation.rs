@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresentAction {
-    Present,
+pub enum ReleaseAction {
+    Release,
     WaitUntil(Instant),
     Drop,
 }
@@ -75,17 +75,31 @@ impl PresentationScheduler {
         }
     }
 
-    pub fn decide(&self, now: Instant, deadline: Instant) -> PresentAction {
+    /// Earliest instant the engine may hand the frame to the renderer.
+    pub fn release_at(&self, deadline: Instant) -> Instant {
+        let present = self.present_at(deadline);
+        present
+            .checked_sub(self.pre_present_lead)
+            .unwrap_or(present)
+    }
+
+    /// Instant at which the renderer may present the frame.
+    pub fn present_at(&self, deadline: Instant) -> Instant {
+        self.nearest_refresh(deadline)
+    }
+
+    /// Release decision: whether the frame may be handed to the renderer now.
+    pub fn release_decision(&self, now: Instant, deadline: Instant) -> ReleaseAction {
         let late_deadline = deadline.checked_add(self.late_drop).unwrap_or(deadline);
         if now > late_deadline {
-            return PresentAction::Drop;
+            return ReleaseAction::Drop;
         }
         let target = self.nearest_refresh(deadline);
         let release = target.checked_sub(self.pre_present_lead).unwrap_or(target);
         if now < release {
-            PresentAction::WaitUntil(release)
+            ReleaseAction::WaitUntil(release)
         } else {
-            PresentAction::Present
+            ReleaseAction::Release
         }
     }
 }
@@ -105,8 +119,8 @@ mod tests {
         );
         let now = origin;
         let deadline = origin + Duration::from_millis(100);
-        match sched.decide(now, deadline) {
-            PresentAction::WaitUntil(t) => assert!(t > now),
+        match sched.release_decision(now, deadline) {
+            ReleaseAction::WaitUntil(t) => assert!(t > now),
             other => panic!("expected wait, got {:?}", other),
         }
     }
@@ -125,7 +139,10 @@ mod tests {
         let now = target
             .checked_sub(Duration::from_millis(1))
             .unwrap_or(target);
-        assert_eq!(sched.decide(now, deadline), PresentAction::Present);
+        assert_eq!(
+            sched.release_decision(now, deadline),
+            ReleaseAction::Release
+        );
     }
 
     #[test]
@@ -139,7 +156,7 @@ mod tests {
         );
         let deadline = origin + Duration::from_millis(10);
         let now = deadline + Duration::from_millis(20);
-        assert_eq!(sched.decide(now, deadline), PresentAction::Drop);
+        assert_eq!(sched.release_decision(now, deadline), ReleaseAction::Drop);
     }
 
     #[test]
@@ -180,5 +197,79 @@ mod tests {
             a.nearest_refresh(origin + Duration::from_millis(5)),
             b.nearest_refresh(origin + Duration::from_millis(5))
         );
+    }
+
+    #[test]
+    fn not_presentable_before_nearest_refresh() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::from_millis(2),
+            Duration::from_millis(10),
+        );
+        let deadline = origin + Duration::from_millis(24);
+        let present = sched.present_at(deadline);
+        let now = present
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or(present);
+        assert!(now < present);
+        // Presentation must wait for present_at, even if release already happened.
+        assert!(now < sched.present_at(deadline));
+    }
+
+    #[test]
+    fn exact_half_period_rounds_down() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+        let deadline = origin + Duration::from_millis(8);
+        assert_eq!(sched.present_at(deadline), origin);
+    }
+
+    #[test]
+    fn lead_larger_than_period() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+        );
+        let deadline = origin + Duration::from_millis(32);
+        assert!(sched.release_at(deadline) < sched.present_at(deadline));
+    }
+
+    #[test]
+    fn now_before_origin() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+        let before = origin.checked_sub(Duration::from_millis(5)).unwrap();
+        let deadline = origin + Duration::from_millis(10);
+        let _ = sched.release_decision(before, deadline);
+        assert!(sched.present_at(deadline) >= origin);
+    }
+
+    #[test]
+    fn late_drop_zero() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let deadline = origin + Duration::from_millis(10);
+        let now = deadline + Duration::from_nanos(1);
+        assert_eq!(sched.release_decision(now, deadline), ReleaseAction::Drop);
     }
 }

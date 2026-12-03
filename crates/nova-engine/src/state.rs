@@ -18,6 +18,8 @@ pub enum Command {
     Seek { position_seconds: f64 },
     SetSpeed(f64),
     SetVolume(f64),
+    MarkLoaded,
+    MarkSeeked,
     MarkEnded,
     MarkFailed { code: i32 },
 }
@@ -25,7 +27,9 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     StateChanged(PlaybackState),
+    Loaded,
     SeekRequested(f64),
+    SeekCompleted,
     SpeedChanged(f64),
     VolumeChanged(f64),
     Ended,
@@ -69,6 +73,10 @@ impl Transport {
     /// Apply a command without blocking. Returns events emitted.
     pub fn handle(&mut self, cmd: Command) -> Vec<Event> {
         let mut events = Vec::new();
+        // Failed is sticky until an explicit Load.
+        if self.state == PlaybackState::Failed && !matches!(cmd, Command::Load { .. }) {
+            return events;
+        }
         match cmd {
             Command::Load { .. } => {
                 self.state = PlaybackState::Loading;
@@ -76,10 +84,8 @@ impl Transport {
                 events.push(Event::StateChanged(PlaybackState::Loading));
             }
             Command::Play => {
-                if self.state != PlaybackState::Failed {
-                    self.state = PlaybackState::Playing;
-                    events.push(Event::StateChanged(PlaybackState::Playing));
-                }
+                self.state = PlaybackState::Playing;
+                events.push(Event::StateChanged(PlaybackState::Playing));
             }
             Command::Pause => {
                 if self.state == PlaybackState::Playing || self.state == PlaybackState::Seeking {
@@ -116,6 +122,21 @@ impl Transport {
                 self.volume = v;
                 events.push(Event::VolumeChanged(v));
             }
+            Command::MarkLoaded => {
+                if self.state == PlaybackState::Loading {
+                    self.state = PlaybackState::Playing;
+                    events.push(Event::StateChanged(PlaybackState::Playing));
+                    events.push(Event::Loaded);
+                }
+            }
+            Command::MarkSeeked => {
+                if self.state == PlaybackState::Seeking {
+                    self.state = PlaybackState::Playing;
+                    self.seek_target = None;
+                    events.push(Event::StateChanged(PlaybackState::Playing));
+                    events.push(Event::SeekCompleted);
+                }
+            }
             Command::MarkEnded => {
                 self.state = PlaybackState::Ended;
                 events.push(Event::StateChanged(PlaybackState::Ended));
@@ -144,6 +165,8 @@ mod tests {
     #[test]
     fn load_sets_loading() {
         let mut t = Transport::new();
+        // start playing then load resets
+        t.handle(Command::Play);
         let ev = t.handle(Command::Load { uri: "x".into() });
         assert_eq!(t.state(), PlaybackState::Loading);
         assert!(ev
@@ -154,6 +177,8 @@ mod tests {
     #[test]
     fn play_pause() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
         t.handle(Command::Play);
         assert_eq!(t.state(), PlaybackState::Playing);
         t.handle(Command::Pause);
@@ -163,6 +188,9 @@ mod tests {
     #[test]
     fn seek_emits_target() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         let ev = t.handle(Command::Seek {
             position_seconds: 5.0,
         });
@@ -176,6 +204,9 @@ mod tests {
     #[test]
     fn seek_clamps_negative() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         t.handle(Command::Seek {
             position_seconds: -1.0,
         });
@@ -185,6 +216,9 @@ mod tests {
     #[test]
     fn seek_nan_becomes_zero() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         t.handle(Command::Seek {
             position_seconds: f64::NAN,
         });
@@ -192,31 +226,98 @@ mod tests {
     }
 
     #[test]
+    fn mark_loaded() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        let ev = t.handle(Command::MarkLoaded);
+        assert_eq!(t.state(), PlaybackState::Playing);
+        assert!(ev.iter().any(|e| matches!(e, Event::Loaded)));
+    }
+
+    #[test]
+    fn mark_seeked_clears_target() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
+        t.handle(Command::Seek {
+            position_seconds: 5.0,
+        });
+        let ev = t.handle(Command::MarkSeeked);
+        assert_eq!(t.state(), PlaybackState::Playing);
+        assert_eq!(t.seek_target(), None);
+        assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
+    }
+
+    #[test]
+    fn full_seek_path() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        assert_eq!(t.state(), PlaybackState::Playing);
+        t.handle(Command::Seek {
+            position_seconds: 2.0,
+        });
+        assert_eq!(t.state(), PlaybackState::Seeking);
+        t.handle(Command::MarkSeeked);
+        assert_eq!(t.state(), PlaybackState::Playing);
+        t.handle(Command::Pause);
+        assert_eq!(t.state(), PlaybackState::Paused);
+    }
+
+    #[test]
+    fn failed_sticky() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
+        t.handle(Command::MarkFailed { code: 9 });
+        assert_eq!(t.state(), PlaybackState::Failed);
+        // Play and Seek ignored
+        t.handle(Command::Play);
+        assert_eq!(t.state(), PlaybackState::Failed);
+        t.handle(Command::Seek {
+            position_seconds: 1.0,
+        });
+        assert_eq!(t.state(), PlaybackState::Failed);
+        assert_eq!(t.seek_target(), None);
+    }
+
+    #[test]
+    fn failed_cleared_by_load() {
+        let mut t = Transport::new();
+        t.handle(Command::MarkFailed { code: 1 });
+        t.handle(Command::Load { uri: "y".into() });
+        assert_eq!(t.state(), PlaybackState::Loading);
+    }
+
+    #[test]
     fn mark_ended() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         t.handle(Command::MarkEnded);
         assert_eq!(t.state(), PlaybackState::Ended);
     }
 
     #[test]
-    fn mark_failed() {
+    fn mark_failed_event() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         let ev = t.handle(Command::MarkFailed { code: 7 });
         assert_eq!(t.state(), PlaybackState::Failed);
         assert!(ev.iter().any(|e| matches!(e, Event::Failed { code: 7 })));
     }
 
     #[test]
-    fn play_after_failed_ignored() {
-        let mut t = Transport::new();
-        t.handle(Command::MarkFailed { code: 1 });
-        t.handle(Command::Play);
-        assert_eq!(t.state(), PlaybackState::Failed);
-    }
-
-    #[test]
     fn set_speed_volume() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         t.handle(Command::SetSpeed(2.0));
         assert!((t.speed() - 2.0).abs() < 1e-9);
         t.handle(Command::SetVolume(0.5));
@@ -226,6 +327,9 @@ mod tests {
     #[test]
     fn pause_while_seeking() {
         let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Play);
         t.handle(Command::Seek {
             position_seconds: 1.0,
         });
