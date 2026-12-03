@@ -1,0 +1,26 @@
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioError {
+    NoDevice,
+    Device(String),
+    Format(String),
+    Resampler(String),
+    InvalidConfig(String),
+    Headless,
+}
+
+impl fmt::Display for AudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AudioError::NoDevice => write!(f, "no output audio device available"),
+            AudioError::Device(s) => write!(f, "audio device error: {s}"),
+            AudioError::Format(s) => write!(f, "unsupported audio format: {s}"),
+            AudioError::Resampler(s) => write!(f, "resampler error: {s}"),
+            AudioError::InvalidConfig(s) => write!(f, "invalid audio config: {s}"),
+            AudioError::Headless => write!(f, "headless mode: no device"),
+        }
+    }
+}
+
+impl std::error::Error for AudioError {}

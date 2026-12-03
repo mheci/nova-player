@@ -1,0 +1,21 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust audio output spike for Nova.
+//!
+//! Provides a bounded ring buffer, cpal device output, 5.1/7.1 -> stereo downmix,
+//! rubato resampling, atomic volume/mute, device-loss reporting and a headless
+//! (`NOVA_MUTE=1`) path. No decoder is included; callers feed synthetic/PCM data.
+
+pub mod buffer;
+pub mod downmix;
+pub mod error;
+pub mod output;
+pub mod resampler;
+pub mod volume;
+
+pub use buffer::RingBuffer;
+pub use downmix::{downmix_frame, downmix_interleaved, ChannelLayout};
+pub use error::AudioError;
+pub use output::{AudioOutput, DeviceOutput, HeadlessOutput};
+pub use resampler::Resampler;
+pub use volume::Volume;
