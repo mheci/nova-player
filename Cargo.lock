@@ -4330,6 +4330,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-media-playback"
+version = "0.1.0"
+dependencies = [
+ "nova-media",
+ "nova-playback",
+ "rusty_h265",
+]
+
+[[package]]
 name = "nova-playback"
 version = "0.1.0"
 dependencies = [

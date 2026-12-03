@@ -1,0 +1,25 @@
+[package]
+name = "nova-media-playback"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Adapter exposing nova-media decoded audio/video as nova-playback sources"
+license = "MIT"
+
+[lib]
+name = "nova_media_playback"
+path = "src/lib.rs"
+
+[[bin]]
+name = "media_playback_probe"
+path = "src/bin/media_playback_probe.rs"
+
+[dependencies]
+nova-media = { path = "../nova-media" }
+nova-playback = { path = "../nova-playback" }
+
+[dev-dependencies]
+rusty_h265 = "0.8.0"
+
+[lints.rust]
+unsafe_code = "forbid"
