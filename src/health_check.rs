@@ -276,10 +276,10 @@ fn check_ffmpeg(ffmpeg: &ToolResult, ffprobe: &ToolResult) -> CheckResult {
         check(
             "ffmpeg",
             "FFmpeg / ffprobe",
-            Status::Fail,
-            Severity::Error,
+            Status::Skip,
+            Severity::Info,
             format!(
-                "{} Install FFmpeg (including ffprobe).",
+                "{} Local files use the built-in Rust engine; install FFmpeg (including ffprobe) for remote URLs and unsupported features.",
                 problems.join("; ")
             ),
             "Settings > Playback",
@@ -931,15 +931,18 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_check_passes_with_both_tools_and_fails_when_either_is_broken() {
+    fn ffmpeg_check_passes_with_both_tools_and_skips_when_missing() {
         let pass = check_ffmpeg(&ready("ffmpeg 7"), &ready("ffprobe 7"));
         assert_eq!(pass.status, Status::Pass);
-        let fail = check_ffmpeg(&ready("ffmpeg 7"), &Ok(None));
-        assert_eq!(fail.status, Status::Fail);
-        assert_eq!(fail.severity, Severity::Error);
-        assert!(formatter(&fail).contains("ffprobe"));
+        let missing = check_ffmpeg(&ready("ffmpeg 7"), &Ok(None));
+        assert_eq!(missing.status, Status::Skip);
+        assert_eq!(missing.severity, Severity::Info);
+        assert!(formatter(&missing).contains("ffprobe"));
+        assert!(formatter(&missing).contains("Rust engine"));
+        let neither = check_ffmpeg(&Ok(None), &Ok(None));
+        assert_eq!(neither.status, Status::Skip);
         let broken = check_ffmpeg(&Err("ffmpeg timed out".into()), &ready("ffprobe 7"));
-        assert_eq!(broken.status, Status::Fail);
+        assert_eq!(broken.status, Status::Skip);
         assert!(formatter(&broken).contains("timed out"));
     }
 

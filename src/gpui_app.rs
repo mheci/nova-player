@@ -6728,7 +6728,13 @@ impl GpuiPlayer {
                     .px(px(18.0))
                     .py(px(8.0))
                     .child(info_row("Title", title))
-                    .child(info_row("Backend", playback::backend_label()))
+                    .child(info_row(
+                        "Backend",
+                        self.playback
+                            .as_ref()
+                            .map(Playback::backend)
+                            .unwrap_or_else(playback::backend_label),
+                    ))
                     .child(info_row("Container", container))
                     .child(info_row("Video", video_codec))
                     .child(info_row("Audio", audio_codec))

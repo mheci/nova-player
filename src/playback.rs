@@ -121,6 +121,7 @@ impl Playback {
             http_headers,
             display_hz,
             settings.smooth_motion,
+            settings.speed,
         )?;
         settings.apply_to_engine(&mut e);
         if let Some(t) = start_at.filter(|t| t.is_finite()) {
@@ -156,6 +157,7 @@ impl Playback {
             Vec::new(),
             crate::display::refresh_hz(display_window),
             settings.smooth_motion,
+            settings.speed,
         )?;
         settings.apply_to_engine(&mut e);
         if let Some(at) = start_at.filter(|t| t.is_finite()) {
@@ -345,11 +347,7 @@ fn resume_start(source: &NormalizedSource, start_at: Option<f64>) -> Option<f64>
 
 /// Human-readable backend label for host UI and diagnostics.
 pub fn backend_label() -> &'static str {
-    if engine::rust_requested() {
-        "native (Rust for local files, FFmpeg fallback)"
-    } else {
-        "native (FFmpeg)"
-    }
+    engine::local_backend_label(std::env::var("NOVA_ENGINE").ok().as_deref())
 }
 
 /// Verify the ffmpeg-based native engine is usable.

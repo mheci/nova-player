@@ -1,21 +1,25 @@
-//! Headless local-file playback through the `NOVA_ENGINE=rust` selection.
-//! No window, no display, no FFmpeg child process.
+//! Headless local-file playback through the default Rust selection. No window,
+//! no display, and no FFmpeg child process for supported local files.
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Once;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nova_player::engine::{Engine, EngineConfig};
 use nova_player::playback::{self, Playback};
 use nova_player::settings::Settings;
 
-fn rust_env() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        std::env::set_var("NOVA_MUTE", "1");
-        std::env::set_var("NOVA_ENGINE", "rust");
-    });
+/// Environment variables are process-global; real-file tests run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn default_env() {
+    std::env::set_var("NOVA_MUTE", "1");
+    std::env::remove_var("NOVA_ENGINE");
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -60,8 +64,9 @@ fn ffmpeg_processes() -> usize {
 }
 
 #[test]
-fn rust_engine_plays_local_file_without_ffmpeg() {
-    rust_env();
+fn default_local_playback_uses_rust_without_ffmpeg() {
+    let _serial = serial();
+    default_env();
 
     let path = fixture("h264_aac_720p_10s.mp4");
     assert!(path.is_file(), "missing fixture {}", path.display());
@@ -75,6 +80,11 @@ fn rust_engine_plays_local_file_without_ffmpeg() {
     );
 
     let before = ffmpeg_processes();
+    assert!(
+        playback::backend_label().contains("Rust"),
+        "backend label must reflect the default local backend: {}",
+        playback::backend_label()
+    );
     let mut playback =
         Playback::open(&path, &Settings::default(), None, None).expect("open Rust playback");
     assert_eq!(playback.backend(), "Rust");
@@ -183,7 +193,8 @@ fn rust_engine_plays_local_file_without_ffmpeg() {
 
 #[test]
 fn seek_back_after_eof_rebases_position_and_delivers_frames() {
-    rust_env();
+    let _serial = serial();
+    default_env();
     let path = fixture("h264_aac_720p_3s.mp4");
     let mut playback =
         Playback::open(&path, &Settings::default(), None, None).expect("open Rust playback");
@@ -230,7 +241,8 @@ fn seek_back_after_eof_rebases_position_and_delivers_frames() {
 
 #[test]
 fn rust_engine_forwards_video_disabled_config() {
-    rust_env();
+    let _serial = serial();
+    default_env();
     let path = fixture("h264_aac_720p_3s.mp4");
     let engine = Engine::open(
         &path,
@@ -249,8 +261,83 @@ fn rust_engine_forwards_video_disabled_config() {
 }
 
 #[test]
+fn ffmpeg_serves_forced_speed_gap_and_audio_disabled_sessions() {
+    let _serial = serial();
+    default_env();
+    if !playback::native_available() {
+        eprintln!("skipping FFmpeg selection checks: FFmpeg/ffprobe unavailable");
+        return;
+    }
+    let path = fixture("h264_aac_720p_3s.mp4");
+
+    std::env::set_var("NOVA_ENGINE", "ffmpeg");
+    assert!(playback::backend_label().contains("FFmpeg"));
+    let forced = Playback::open(&path, &Settings::default(), None, None)
+        .expect("open forced-FFmpeg local playback");
+    assert_eq!(forced.backend(), "FFmpeg");
+    drop(forced);
+
+    default_env();
+    let settings = Settings {
+        speed: 2.0,
+        ..Settings::default()
+    };
+    let speed = Playback::open(&path, &settings, None, None)
+        .expect("open speed-2x local playback on FFmpeg");
+    assert_eq!(
+        speed.backend(),
+        "FFmpeg",
+        "speed != 1x is a named Rust gap and must route to FFmpeg"
+    );
+    assert_eq!(speed.speed(), 2.0);
+    drop(speed);
+
+    let audio_off = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: false,
+        },
+    )
+    .expect("open audio-disabled local playback on FFmpeg");
+    assert_eq!(
+        audio_off.backend_label(),
+        "FFmpeg",
+        "audio-disabled playback is a named Rust gap and must route to FFmpeg"
+    );
+}
+
+#[test]
+fn local_rust_open_failure_returns_the_rust_error_unless_auto() {
+    let _serial = serial();
+    default_env();
+    let missing = std::env::temp_dir().join("nova-missing-rust-open.mp4");
+    let _ = std::fs::remove_file(&missing);
+
+    let error = Playback::open(&missing, &Settings::default(), None, None)
+        .err()
+        .expect("a missing local file must fail on the default Rust path");
+    assert!(
+        error.contains("Rust engine could not open"),
+        "default must return the Rust error, got: {error}"
+    );
+
+    std::env::set_var("NOVA_ENGINE", "auto");
+    let error = Playback::open(&missing, &Settings::default(), None, None)
+        .err()
+        .expect("a missing local file still fails after the fallback");
+    assert!(
+        !error.contains("Rust engine could not open"),
+        "NOVA_ENGINE=auto must fall through to FFmpeg, got: {error}"
+    );
+    default_env();
+}
+
+#[test]
 fn rust_resume_guard_uses_the_container_duration() {
-    rust_env();
+    let _serial = serial();
+    default_env();
     let path = fixture("h264_aac_720p_10s.mp4");
     assert!(
         playback::probe_duration(&path) > 9.0,

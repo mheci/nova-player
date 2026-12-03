@@ -261,11 +261,20 @@ fn write_http_response(
     Ok(())
 }
 
+fn ffmpeg_engine() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("NOVA_ENGINE", "ffmpeg"));
+}
+
 fn ffmpeg_available() -> bool {
+    // These smoke tests exercise the FFmpeg path explicitly; local playback
+    // defaults to Rust in the app.
+    ffmpeg_engine();
     nova_player::engine::ffmpeg_available()
 }
 
 fn expect_open_error(path: &Path, cfg: EngineConfig, reason: &str) -> String {
+    ffmpeg_engine();
     match Engine::open(path, cfg) {
         Err(error) => error,
         Ok(_) => panic!("{reason}"),

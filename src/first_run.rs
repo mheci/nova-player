@@ -109,10 +109,11 @@ pub struct Health {
 
 impl Health {
     /// Read the real environment once at host startup. The model only consumes
-    /// the resulting plain data.
+    /// the resulting plain data. Local playback uses the built-in Rust engine,
+    /// so FFmpeg/ffprobe are only needed for remote and unsupported sessions.
     pub fn detect() -> Self {
         Self {
-            native_available: crate::engine::ffmpeg_available(),
+            native_available: true,
         }
     }
 
@@ -577,6 +578,16 @@ mod tests {
         assert_eq!(available.next().unwrap(), Step::Engine);
         available.answers_mut().engine = EngineChoice::Native;
         assert_eq!(available.next().unwrap(), Step::LibraryFolders);
+    }
+
+    #[test]
+    fn local_health_does_not_require_ffmpeg() {
+        let health = Health::detect();
+        assert!(
+            health.native_available,
+            "local Rust playback must not depend on FFmpeg/ffprobe"
+        );
+        assert!(health.supports(EngineChoice::Native));
     }
 
     #[test]

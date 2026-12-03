@@ -59,7 +59,17 @@ dropped frames, decode+render p50/p99, RSS, event errors and end-of-file state.
 
 ## Wiring
 
-`src/engine.rs` selects this player for local files when `NOVA_ENGINE=rust`.
-The host keeps FFmpeg for remote sources, the unset default and Rust open
-failures. Audio track switching, embedded subtitles, chapters and speed changes
-are still FFmpeg-only; the Rust path reports them as unsupported.
+`src/engine.rs` selects this player by default for supported local files. Remote
+sources and the named gaps below stay on FFmpeg. Set `NOVA_ENGINE=ffmpeg` (or
+`0`) to force FFmpeg, `NOVA_ENGINE=rust` to force Rust, or `NOVA_ENGINE=auto` to
+allow an FFmpeg retry if Rust cannot open a local file. An unset variable and a
+Rust open failure return the Rust error instead of silently falling back.
+
+FFmpeg-only gaps, tracked in `FFMPEG_GAPS`:
+
+- tempo change (`speed != 1x`), which `MediaAudioSource` cannot render; those
+  sessions open on FFmpeg, while an in-session change is rejected with a notice.
+- audio-disabled playback, because the Rust master clock requires audio.
+
+Audio track switching, embedded subtitles and chapters are still FFmpeg-only;
+the Rust path reports them as unsupported.
