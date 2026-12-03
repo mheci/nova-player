@@ -75,10 +75,24 @@ impl PresentationScheduler {
         let rem = delta.rem_euclid(period);
         let nearest_q = if rem * 2 > period { q + 1 } else { q };
         let nearest_delta = nearest_q * period;
+        // If the instant is already on a refresh boundary, return it directly.
+        if nearest_delta == delta {
+            return instant;
+        }
         if nearest_delta >= 0 {
-            self.origin + Duration::from_nanos(nearest_delta as u64)
+            if nearest_delta <= i128::from(u64::MAX) {
+                self.origin
+                    .checked_add(Duration::from_nanos(nearest_delta as u64))
+                    .unwrap_or(instant)
+            } else {
+                instant
+            }
+        } else if -nearest_delta <= i128::from(u64::MAX) {
+            self.origin
+                .checked_sub(Duration::from_nanos((-nearest_delta) as u64))
+                .unwrap_or(instant)
         } else {
-            self.origin - Duration::from_nanos((-nearest_delta) as u64)
+            instant
         }
     }
 
@@ -97,7 +111,8 @@ impl PresentationScheduler {
 
     /// Release decision: whether the frame may be handed to the renderer now.
     pub fn release_decision(&self, now: Instant, deadline: Instant) -> ReleaseAction {
-        let late_deadline = deadline.checked_add(self.late_drop).unwrap_or(deadline);
+        let present = self.present_at(deadline);
+        let late_deadline = present.checked_add(self.late_drop).unwrap_or(present);
         if now > late_deadline {
             return ReleaseAction::Drop;
         }
@@ -112,7 +127,8 @@ impl PresentationScheduler {
 
     /// Present decision: a renderer must never present before `present_at`.
     pub fn present_decision(&self, now: Instant, deadline: Instant) -> PresentAction {
-        let late_deadline = deadline.checked_add(self.late_drop).unwrap_or(deadline);
+        let present = self.present_at(deadline);
+        let late_deadline = present.checked_add(self.late_drop).unwrap_or(present);
         if now > late_deadline {
             return PresentAction::Drop;
         }
@@ -313,7 +329,8 @@ mod tests {
             Duration::ZERO,
         );
         let deadline = origin + Duration::from_millis(10);
-        let now = deadline + Duration::from_nanos(1);
+        let present = sched.present_at(deadline);
+        let now = present + Duration::from_nanos(1);
         assert_eq!(sched.release_decision(now, deadline), ReleaseAction::Drop);
     }
 }

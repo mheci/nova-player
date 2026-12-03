@@ -34,7 +34,8 @@ Invariants:
 - `rebase` preserves paused flag.
 - `set_speed` preserves media time at `now`.
 - `set_paused(true)` freezes media time; wall time no longer advances it.
-- `deadline(pts)` returns `None` only for non-finite deltas.
+- `deadline(pts)` returns `None` for non-finite or out-of-range deltas.
+- Audio master: `at()` does not advance by wall time; media time comes from played samples via `set_played_samples`. A clock with no played samples stays at its origin media time.
 - Audio master advances from played samples only, never appended samples.
 
 ### PresentationScheduler
@@ -65,7 +66,7 @@ Invariants:
 
 ```rust
 pub struct FrameMeta { pts: f64, byte_len: usize, generation: u64 }
-pub enum PushOutcome { Accepted, RejectedFull, RejectedOversize }
+pub enum PushOutcome { Accepted, RejectedFull, RejectedOversize, RejectedStale, RejectedInvalid }
 pub struct FrameQueue { max_frames, max_bytes, frames: Vec<FrameMeta>, bytes: usize, generation: u64 }
 ```
 
@@ -89,6 +90,18 @@ pub enum Event { StateChanged(PlaybackState), Loaded, SeekRequested(f64), SeekCo
 ```
 
 Invariants: Failed is sticky until Load; MarkLoaded/MarkSeeked complete transitions and clear seek_target.
+
+State transition table:
+- Loading --MarkLoaded--> Playing
+- Playing --Seek--> Seeking (seek_paused=false)
+- Paused --Seek--> Seeking (seek_paused=true)
+- Seeking --Pause--> Paused (seek_paused=true)
+- Seeking --Play--> Playing (clears seek_target)
+- Seeking/Paused --MarkSeeked--> Playing or Paused per seek_paused, clears target
+- Any --MarkEnded--> Ended (clears target)
+- Any --MarkFailed--> Failed (clears target)
+- Failed --Load--> Loading
+- Load resets seek_target and seek_paused.
 
 Invariants:
 - Commands return immediately (no blocking, no I/O).
@@ -140,5 +153,5 @@ until the new shell reaches parity, then it is deleted.
 - 4K60: < 500 MB RSS.
 - No unbounded queues.
 - No per-frame texture growth.
-- Dropped/late frames visible in diagnostics.
-- No per-frame hot-path allocation; recycle buffers; explicit frame ownership.
+- Target: dropped/late frames visible in diagnostics (counters not yet implemented in this crate).
+- Target: no per-frame hot-path allocation; recycle buffers; explicit frame ownership. (Transport::handle allocates its event Vec; queue growth is bounded by configured limits.)

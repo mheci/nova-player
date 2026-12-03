@@ -13,6 +13,7 @@ pub enum PushOutcome {
     RejectedFull,
     RejectedOversize,
     RejectedStale,
+    RejectedInvalid,
 }
 
 #[derive(Debug)]
@@ -64,6 +65,9 @@ impl FrameQueue {
     }
 
     pub fn push(&mut self, frame: FrameMeta) -> PushOutcome {
+        if !frame.pts.is_finite() {
+            return PushOutcome::RejectedInvalid;
+        }
         if frame.generation != self.generation {
             return PushOutcome::RejectedStale;
         }

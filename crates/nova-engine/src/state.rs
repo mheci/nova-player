@@ -88,6 +88,7 @@ impl Transport {
             }
             Command::Play => {
                 self.seek_paused = false;
+                self.seek_target = None;
                 self.state = PlaybackState::Playing;
                 events.push(Event::StateChanged(PlaybackState::Playing));
             }
@@ -106,7 +107,7 @@ impl Transport {
                 } else {
                     0.0
                 };
-                self.seek_paused = self.state == PlaybackState::Paused;
+                self.seek_paused = self.seek_paused || self.state == PlaybackState::Paused;
                 self.seek_target = Some(pos);
                 self.state = PlaybackState::Seeking;
                 events.push(Event::StateChanged(PlaybackState::Seeking));
@@ -134,11 +135,13 @@ impl Transport {
                 if self.state == PlaybackState::Loading {
                     self.state = PlaybackState::Playing;
                     events.push(Event::StateChanged(PlaybackState::Playing));
-                    events.push(Event::Loaded);
                 }
+                events.push(Event::Loaded);
             }
             Command::MarkSeeked => {
-                if self.seek_target.is_some() {
+                if self.seek_target.is_some()
+                    && (self.state == PlaybackState::Seeking || self.state == PlaybackState::Paused)
+                {
                     let paused = self.seek_paused;
                     if paused {
                         self.state = PlaybackState::Paused;
@@ -153,11 +156,15 @@ impl Transport {
                 }
             }
             Command::MarkEnded => {
+                self.seek_target = None;
+                self.seek_paused = false;
                 self.state = PlaybackState::Ended;
                 events.push(Event::StateChanged(PlaybackState::Ended));
                 events.push(Event::Ended);
             }
             Command::MarkFailed { code } => {
+                self.seek_target = None;
+                self.seek_paused = false;
                 self.state = PlaybackState::Failed;
                 events.push(Event::StateChanged(PlaybackState::Failed));
                 events.push(Event::Failed { code });

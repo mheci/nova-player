@@ -1,8 +1,4 @@
 //! Media clock for PTS-based A/V pacing.
-//!
-//! Adapted from the app's `src/clock.rs` data shapes; this crate owns the
-//! reusable, dependency-free version. A frame's PTS is a media timestamp; the
-//! clock maps it to a wall-clock deadline.
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +13,8 @@ pub struct PlaybackClock {
     speed: f64,
     audio_master: bool,
     paused: bool,
+    played_samples: u64,
+    sample_rate: u32,
 }
 
 impl PlaybackClock {
@@ -37,13 +35,32 @@ impl PlaybackClock {
             speed,
             audio_master,
             paused: false,
+            played_samples: 0,
+            sample_rate: 48_000,
         }
     }
 
     pub fn rebase(&mut self, now: Instant, media_at_now: f64, speed: f64, audio_master: bool) {
         let paused = self.paused;
-        *self = Self::new(now, media_at_now, speed, audio_master);
+        let played_samples = self.played_samples;
+        let sample_rate = self.sample_rate;
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.05, 16.0)
+        } else {
+            self.speed
+        };
+        let origin_media = if media_at_now.is_finite() {
+            media_at_now.max(0.0)
+        } else {
+            self.origin_media
+        };
+        self.origin_wall = now;
+        self.origin_media = origin_media;
+        self.speed = speed;
+        self.audio_master = audio_master;
         self.paused = paused;
+        self.played_samples = played_samples;
+        self.sample_rate = sample_rate;
     }
 
     pub fn set_speed(&mut self, now: Instant, speed: f64) {
@@ -59,8 +76,30 @@ impl PlaybackClock {
         self.paused = paused;
     }
 
+    pub fn set_played_samples(&mut self, now: Instant, played_samples: u64, rate: u32) {
+        if !self.audio_master {
+            return;
+        }
+        let rate = if rate == 0 {
+            if self.sample_rate == 0 {
+                48_000
+            } else {
+                self.sample_rate
+            }
+        } else {
+            rate
+        };
+        let media = samples_to_media(played_samples, rate, self.speed);
+        self.played_samples = played_samples;
+        self.sample_rate = rate;
+        self.rebase(now, media, self.speed, true);
+    }
+
     pub fn at(&self, now: Instant) -> f64 {
         if self.paused {
+            return self.origin_media;
+        }
+        if self.audio_master {
             return self.origin_media;
         }
         let elapsed = now
@@ -70,22 +109,30 @@ impl PlaybackClock {
     }
 
     pub fn deadline(&self, pts: f64) -> Option<Instant> {
+        if !pts.is_finite() {
+            return None;
+        }
         if self.paused {
-            return if pts <= self.origin_media + 0.000_5 {
-                Some(self.origin_wall)
-            } else {
-                self.origin_wall.checked_add(Duration::from_secs(3600))
-            };
+            if pts <= self.origin_media + 0.000_5 {
+                return Some(self.origin_wall);
+            }
+            let delta = (pts - self.origin_media) / self.speed;
+            if !delta.is_finite() || delta < 0.0 {
+                return None;
+            }
+            let dur = Duration::try_from_secs_f64(delta).ok()?;
+            return self.origin_wall.checked_add(dur);
         }
         let delta = (pts - self.origin_media) / self.speed;
         if !delta.is_finite() {
             return None;
         }
         if delta >= 0.0 {
-            self.origin_wall.checked_add(Duration::from_secs_f64(delta))
+            let dur = Duration::try_from_secs_f64(delta).ok()?;
+            self.origin_wall.checked_add(dur)
         } else {
-            self.origin_wall
-                .checked_sub(Duration::from_secs_f64(-delta))
+            let dur = Duration::try_from_secs_f64(-delta).ok()?;
+            self.origin_wall.checked_sub(dur)
         }
     }
 
@@ -100,9 +147,20 @@ impl PlaybackClock {
     pub fn paused(&self) -> bool {
         self.paused
     }
+
+    pub fn played_samples(&self) -> u64 {
+        self.played_samples
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
 }
 
 pub fn samples_to_media(played_samples: u64, rate: u32, speed: f64) -> f64 {
+    if rate == 0 {
+        return 0.0;
+    }
     let speed = if speed.is_finite() && speed > 0.0 {
         speed.clamp(0.05, 16.0)
     } else {
@@ -200,5 +258,12 @@ mod tests {
         assert!(clock.audio_master());
         clock.rebase(zero, 0.5, 1.0, false);
         assert!(!clock.audio_master());
+    }
+
+    #[test]
+    fn audio_master_zero_samples_does_not_advance() {
+        let zero = Instant::now();
+        let clock = PlaybackClock::new(zero, 0.0, 1.0, true);
+        assert!((clock.at(zero + Duration::from_secs(1)) - 0.0).abs() < 1e-9);
     }
 }
