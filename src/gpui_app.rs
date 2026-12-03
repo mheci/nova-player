@@ -430,6 +430,9 @@ pub struct GpuiPlayer {
     settings: Settings,
     settings_writer: SettingsWriter,
     image: Option<Arc<RenderImage>>,
+    /// Last frame removed from the view, waiting for a render to drop its
+    /// GPUI atlas entry (closing playback has no Window handle).
+    retired_image: Option<Arc<RenderImage>>,
     video_size: Option<(f32, f32)>,
     /// Draws at the decoder's frame cadence instead of every compositor tick.
     frame_pump: FramePump,
@@ -683,6 +686,7 @@ impl GpuiPlayer {
             settings,
             settings_writer: SettingsWriter::new(),
             image: None,
+            retired_image: None,
             video_size: None,
             frame_pump: FramePump::new(),
             subtitles: None,
@@ -4551,7 +4555,7 @@ impl GpuiPlayer {
     fn close_playback(&mut self) {
         self.playback = None;
         self.playing_source = None;
-        self.image = None;
+        self.retired_image = self.image.take();
         self.video_size = None;
         self.frame_pump.reset();
         self.subtitles = None;
@@ -7684,6 +7688,9 @@ fn frame_to_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
 
 impl Render for GpuiPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(old) = self.retired_image.take() {
+            cx.drop_image(old, Some(window));
+        }
         if !self.focused_once {
             window.focus(&self.focus);
             self.focused_once = true;
@@ -7850,8 +7857,15 @@ impl Render for GpuiPlayer {
         let has_video = self.playback.as_ref().is_some_and(Playback::has_video)
             && !self.settings.video_disabled();
         if let Some(frame) = self.playback.as_ref().and_then(Playback::try_recv_frame) {
-            self.video_size = Some((frame.width as f32, frame.height as f32));
-            self.image = frame_to_image(frame);
+            let size = (frame.width as f32, frame.height as f32);
+            if let Some(image) = frame_to_image(frame) {
+                if let Some(old) = self.image.replace(image) {
+                    // A new RenderImage gets a new id; without removing the old
+                    // one, GPUI keeps its texture in the atlas forever.
+                    cx.drop_image(old, Some(window));
+                }
+            }
+            self.video_size = Some(size);
             self.sync_pip_video(cx);
         }
         if self.playback.is_some() && !self.paused {
