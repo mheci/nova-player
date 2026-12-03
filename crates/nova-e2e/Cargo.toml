@@ -1,0 +1,24 @@
+[package]
+name = "nova-e2e"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Headless end-to-end probe: nova-media decode through nova-playback into offscreen RGBA"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nova_e2e"
+path = "src/lib.rs"
+
+[[bin]]
+name = "e2e_probe"
+path = "src/bin/e2e_probe.rs"
+
+[dependencies]
+nova-media-playback = { path = "../nova-media-playback" }
+nova-playback = { path = "../nova-playback" }
+nova-render = { path = "../nova-render" }
+
+[lints.rust]
+unsafe_code = "forbid"

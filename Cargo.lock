@@ -4315,6 +4315,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-e2e"
+version = "0.1.0"
+dependencies = [
+ "nova-media-playback",
+ "nova-playback",
+ "nova-render",
+]
+
+[[package]]
 name = "nova-engine"
 version = "0.1.0"
 
