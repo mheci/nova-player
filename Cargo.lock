@@ -4351,6 +4351,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-hdr"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster 1.0.3",
+ "wgpu",
+]
+
+[[package]]
 name = "nova-media"
 version = "0.1.0"
 dependencies = [
