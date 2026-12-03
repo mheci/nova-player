@@ -2,6 +2,10 @@
 
 use crate::model::{Event, ParseError, SubtitleFormat, Track};
 
+#[cfg(test)]
+#[path = "../../../tools/fuzz_harness.rs"]
+mod harness;
+
 /// Parse a complete SRT document.
 ///
 /// Numeric cue indexes are optional. Both `,` and `.` millisecond separators
@@ -172,5 +176,22 @@ mod tests {
         let track = parse_srt("00:00:01,000 --> 00:00:02,000 X1:1 X2:2 Y1:3 Y2:4\nHi\n").unwrap();
         assert_eq!(track.events().len(), 1);
         assert_eq!(track.events()[0].text, "Hi");
+    }
+
+    #[test]
+    fn malformed_documents_never_panic_or_oversize() {
+        for &seed in harness::SEEDS {
+            for &len in harness::LENGTHS {
+                let input = harness::text(seed, len);
+                if let Ok(track) = parse_srt(&input) {
+                    assert!(track.events().len() <= input.lines().count());
+                    for event in track.events() {
+                        assert!(event.text.len() <= input.len());
+                        assert!(event.start.is_finite() && event.end.is_finite());
+                        assert!(event.start <= event.end);
+                    }
+                }
+            }
+        }
     }
 }

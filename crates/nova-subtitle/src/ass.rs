@@ -2,6 +2,10 @@
 
 use crate::model::{Alignment, Event, ParseError, Rgba, Style, SubtitleFormat, Track};
 
+#[cfg(test)]
+#[path = "../../../tools/fuzz_harness.rs"]
+mod harness;
+
 const ASS_STYLE_FORMAT: &str = "Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding";
 const SSA_STYLE_FORMAT: &str = "Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding";
 const EVENT_FORMAT: &str =
@@ -433,5 +437,25 @@ Dialogue: Marked=0,0:00:00.50,0:00:02.00,Default,,0,0,0,,SSA
         )
         .unwrap();
         assert_eq!(track.events()[0].text, "Hello, world, again");
+    }
+
+    #[test]
+    fn malformed_documents_never_panic_or_oversize() {
+        for &seed in harness::SEEDS {
+            for &len in harness::LENGTHS {
+                let input = harness::text(seed, len);
+                if let Ok(track) = parse_ass(&input) {
+                    let lines = input.lines().count();
+                    assert!(track.events().len() <= lines);
+                    // parse_ass clears the default style and restores one.
+                    assert!(track.styles().len() <= lines + 1);
+                    for event in track.events() {
+                        assert!(event.text.len() <= input.len());
+                        assert!(event.start.is_finite() && event.end.is_finite());
+                        assert!(event.start <= event.end);
+                    }
+                }
+            }
+        }
     }
 }
