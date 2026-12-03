@@ -188,8 +188,18 @@ impl OffscreenRenderer {
         uv_stride: usize,
         color: ColorSpace,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render(width, height, y, u, v, y_stride, uv_stride, color, Readback::New)?
-            .ok_or_else(|| RenderError::Other("offscreen readback missing".into()))
+        self.render(
+            width,
+            height,
+            y,
+            u,
+            v,
+            y_stride,
+            uv_stride,
+            color,
+            Readback::New,
+        )?
+        .ok_or_else(|| RenderError::Other("offscreen readback missing".into()))
     }
 
     /// Like [`Self::render_yuv`], but reads back into a caller-owned buffer so a
@@ -207,8 +217,18 @@ impl OffscreenRenderer {
         color: ColorSpace,
         out: &mut Vec<u8>,
     ) -> Result<(), RenderError> {
-        self.render(width, height, y, u, v, y_stride, uv_stride, color, Readback::Into(out))
-            .map(|_| ())
+        self.render(
+            width,
+            height,
+            y,
+            u,
+            v,
+            y_stride,
+            uv_stride,
+            color,
+            Readback::Into(out),
+        )
+        .map(|_| ())
     }
 
     /// Render one YUV420p frame into the cached offscreen target without a
@@ -226,8 +246,18 @@ impl OffscreenRenderer {
         uv_stride: usize,
         color: ColorSpace,
     ) -> Result<(), RenderError> {
-        self.render(width, height, y, u, v, y_stride, uv_stride, color, Readback::None)
-            .map(|_| ())
+        self.render(
+            width,
+            height,
+            y,
+            u,
+            v,
+            y_stride,
+            uv_stride,
+            color,
+            Readback::None,
+        )
+        .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
