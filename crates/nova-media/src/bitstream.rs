@@ -173,6 +173,41 @@ pub fn to_annexb_with_format(
     }
 }
 
+/// True when the packet contains an IDR/IRAP NAL, i.e. a frame a fresh decoder
+/// can start from. Used to pick the preroll point for a seek.
+pub fn is_keyframe_packet(data: &[u8], format: BitstreamFormat, syntax: NalSyntax) -> bool {
+    let Ok(annexb) = to_annexb_with_format(data, format, syntax) else {
+        return false;
+    };
+    let mut pos = 0usize;
+    while pos + 2 < annexb.len() {
+        if annexb[pos] == 0 && annexb[pos + 1] == 0 && annexb[pos + 2] == 1 {
+            let start = pos + 3;
+            pos = start;
+            while pos + 2 < annexb.len()
+                && !(annexb[pos] == 0 && annexb[pos + 1] == 0 && annexb[pos + 2] == 1)
+            {
+                pos += 1;
+            }
+            let header = annexb[start];
+            let ty = match syntax {
+                NalSyntax::H265 => (header >> 1) & 0x3f,
+                NalSyntax::H264 | NalSyntax::Any => header & 0x1f,
+            };
+            let irap = match syntax {
+                NalSyntax::H265 => (16..=21).contains(&ty),
+                NalSyntax::H264 | NalSyntax::Any => ty == 5,
+            };
+            if irap {
+                return true;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
 /// Convert an explicitly length-prefixed packet to Annex B, with generic NAL
 /// header validation. Codec-aware callers should use `to_annexb_with_format`.
 pub fn to_annexb(data: &[u8], length_size: usize) -> Result<Vec<u8>, MediaError> {
@@ -324,6 +359,18 @@ pub fn hvcc_param_sets(data: &[u8]) -> Result<Vec<u8>, MediaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframe_detection_uses_nal_type() {
+        let format = BitstreamFormat::LengthPrefixed(NalLengthSize::Four);
+        let idr = [0, 0, 0, 2, 0x65, 0x80];
+        let non_idr = [0, 0, 0, 2, 0x41, 0x80];
+        assert!(is_keyframe_packet(&idr, format, NalSyntax::H264));
+        assert!(!is_keyframe_packet(&non_idr, format, NalSyntax::H264));
+        let irap = [0, 0, 0, 2, 0x26, 0x80];
+        assert!(is_keyframe_packet(&irap, format, NalSyntax::H265));
+        assert!(!is_keyframe_packet(&non_idr, format, NalSyntax::H265));
+    }
 
     #[test]
     fn to_annexb_multi_nal() {

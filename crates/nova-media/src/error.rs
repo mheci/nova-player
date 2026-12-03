@@ -7,6 +7,8 @@ pub enum MediaError {
     Container(String),
     /// Container-level failure that cannot be skipped (IO, limits, reset).
     ContainerFatal(String),
+    /// Invalid or unsupported seek position.
+    Seek(String),
     Bitstream(String),
     Decode(String),
     Unsupported(String),
@@ -18,6 +20,7 @@ impl fmt::Display for MediaError {
             MediaError::Io(e) => write!(f, "io: {e}"),
             MediaError::Container(s) => write!(f, "container: {s}"),
             MediaError::ContainerFatal(s) => write!(f, "fatal container: {s}"),
+            MediaError::Seek(s) => write!(f, "seek: {s}"),
             MediaError::Bitstream(s) => write!(f, "bitstream: {s}"),
             MediaError::Decode(s) => write!(f, "decode: {s}"),
             MediaError::Unsupported(s) => write!(f, "unsupported: {s}"),
