@@ -1,7 +1,8 @@
 use std::f64::consts::TAU;
 
-/// A producer of interleaved f32 frames.
-pub trait AudioSource {
+/// A producer of interleaved f32 frames. `Send` lets a media-backed source be
+/// moved with the playback core onto a decode worker thread.
+pub trait AudioSource: Send {
     fn channels(&self) -> usize;
     fn sample_rate(&self) -> u32;
 

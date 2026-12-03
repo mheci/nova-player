@@ -1,0 +1,25 @@
+[package]
+name = "nova-app-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "App-facing Rust playback engine: decode worker, audio-master clock and BGRA frame channel"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nova_app_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "app_engine_probe"
+path = "src/bin/app_engine_probe.rs"
+
+[dependencies]
+nova-media = { path = "../nova-media" }
+nova-media-playback = { path = "../nova-media-playback" }
+nova-playback = { path = "../nova-playback" }
+nova-render = { path = "../nova-render" }
+
+[lints.rust]
+unsafe_code = "forbid"
