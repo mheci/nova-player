@@ -23,9 +23,19 @@ fn frame(pts: f64, side: usize) -> VideoFrame {
     VideoFrame::solid(side, side, pts).unwrap()
 }
 
+fn push(core: &mut PlaybackCore, pts: f64, side: usize) -> PushOutcome {
+    let generation = core.video_generation();
+    core.push_video_frame(frame(pts, side), generation)
+}
+
+fn push_frame(core: &mut PlaybackCore, frame: VideoFrame) -> PushOutcome {
+    let generation = core.video_generation();
+    core.push_video_frame(frame, generation)
+}
+
 fn report(core: &mut PlaybackCore, pts: f64) -> Instant {
     let now = Instant::now();
-    assert!(core.report_played_samples(now, (pts * 48_000.0).round() as u64, 48_000,));
+    assert!(core.report_played_samples(now, (pts * 48_000.0).round() as u64, 48_000));
     now
 }
 
@@ -53,23 +63,18 @@ fn bounded_count_bytes_and_oversize() {
     };
     let mut core = new_core(limits);
     assert_eq!(core.video_queue_limits(), limits);
-    assert_eq!(core.push_video_frame(frame(0.0, 8)), PushOutcome::Accepted);
-    assert_eq!(
-        core.push_video_frame(frame(0.001, 8)),
-        PushOutcome::Accepted
-    );
+    assert_eq!(push(&mut core, 0.0, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.001, 8), PushOutcome::Accepted);
     assert_eq!(core.video_queue_len(), 2);
     assert_eq!(core.video_queue_bytes(), 192);
-    assert_eq!(
-        core.push_video_frame(frame(0.002, 8)),
-        PushOutcome::RejectedFull
-    );
-    assert_eq!(
-        core.push_video_frame(frame(0.003, 32)),
-        PushOutcome::RejectedOversize
-    );
+    assert_eq!(push(&mut core, 0.002, 8), PushOutcome::RejectedFull);
+    assert_eq!(push(&mut core, 0.003, 32), PushOutcome::RejectedOversize);
     assert_eq!(core.video_queue_len(), 2);
     assert_eq!(core.video_queue_bytes(), 192);
+    let counters = core.video_counters();
+    assert_eq!(counters.pushed, 4);
+    assert_eq!(counters.accepted, 2);
+    assert_eq!(counters.rejected, 2);
 }
 
 #[test]
@@ -94,14 +99,11 @@ fn zero_odd_dimensions_stride_and_pts_are_rejected_on_push() {
 
     let mut bad = VideoFrame::solid(8, 8, 0.0).unwrap();
     bad.stride = 7;
-    assert_eq!(core.push_video_frame(bad), PushOutcome::RejectedInvalid);
+    assert_eq!(push_frame(&mut core, bad), PushOutcome::RejectedInvalid);
     let mut bad = VideoFrame::solid(8, 8, 0.0).unwrap();
     bad.u.truncate(4);
-    assert_eq!(core.push_video_frame(bad), PushOutcome::RejectedInvalid);
-    assert_eq!(
-        core.push_video_frame(frame(f64::NAN, 8)),
-        PushOutcome::RejectedInvalid
-    );
+    assert_eq!(push_frame(&mut core, bad), PushOutcome::RejectedInvalid);
+    assert_eq!(push(&mut core, f64::NAN, 8), PushOutcome::RejectedInvalid);
     assert_eq!(core.video_queue_len(), 0);
     assert_eq!(core.video_queue_bytes(), 0);
 }
@@ -110,18 +112,9 @@ fn zero_odd_dimensions_stride_and_pts_are_rejected_on_push() {
 fn newest_due_selected_and_future_frames_retained() {
     let mut core = new_core(VideoQueueLimits::default());
     let now = report(&mut core, 0.01);
-    assert_eq!(
-        core.push_video_frame(frame(0.004, 8)),
-        PushOutcome::Accepted
-    );
-    assert_eq!(
-        core.push_video_frame(frame(0.008, 8)),
-        PushOutcome::Accepted
-    );
-    assert_eq!(
-        core.push_video_frame(frame(0.020, 8)),
-        PushOutcome::Accepted
-    );
+    assert_eq!(push(&mut core, 0.004, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.008, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.020, 8), PushOutcome::Accepted);
 
     let selected = core.next_video_frame(now).unwrap();
     assert!(approx(selected.pts, 0.008));
@@ -133,6 +126,7 @@ fn newest_due_selected_and_future_frames_retained() {
     );
     assert_eq!(core.video_queue_len(), 1);
     assert_eq!(selected.byte_len(), 96);
+    assert_eq!(core.video_counters().superseded, 1);
 
     let later = report(&mut core, 0.025);
     let selected = core.next_video_frame(later).unwrap();
@@ -142,36 +136,138 @@ fn newest_due_selected_and_future_frames_retained() {
 }
 
 #[test]
-fn late_frames_are_dropped_by_presentation_scheduler() {
+fn stale_generation_from_before_seek_is_rejected_and_never_presented() {
     let mut core = new_core(VideoQueueLimits::default());
-    report(&mut core, 0.01);
-    assert_eq!(core.push_video_frame(frame(0.0, 8)), PushOutcome::Accepted);
+    report(&mut core, 5.0);
+    let old_generation = core.video_generation();
+    assert_eq!(push(&mut core, 5.0, 8), PushOutcome::Accepted);
+
+    let requested = core.command(PlaybackCommand::Seek(1.0));
+    let generation = seek_generation(&requested);
+    core.command(PlaybackCommand::CompleteSeek(generation));
+    assert_eq!(core.video_generation(), old_generation + 2);
+
+    // Both the pre-seek decode token and the seek-request token are stale.
     assert_eq!(
-        core.push_video_frame(frame(0.009, 8)),
-        PushOutcome::Accepted
+        core.push_video_frame(frame(5.0, 8), old_generation),
+        PushOutcome::RejectedStale
     );
+    assert_eq!(
+        core.push_video_frame(frame(5.0, 8), old_generation + 1),
+        PushOutcome::RejectedStale
+    );
+    assert_eq!(core.video_queue_len(), 0);
+    assert!(core.next_video_frame(Instant::now()).is_none());
+
+    assert_eq!(push(&mut core, 1.0, 8), PushOutcome::Accepted);
+    let selected = core.next_video_frame(Instant::now()).unwrap();
+    assert!(approx(selected.pts, 1.0));
+    assert_eq!(core.video_counters().rejected, 2);
+}
+
+#[test]
+fn late_frames_are_dropped_by_media_time_window() {
+    let mut core = new_core(VideoQueueLimits::default());
+    report(&mut core, 0.02);
+    assert_eq!(push(&mut core, 0.0, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.009, 8), PushOutcome::Accepted);
     thread::sleep(Duration::from_millis(20));
     assert!(core.next_video_frame(Instant::now()).is_none());
     assert_eq!(core.video_queue_len(), 0);
     assert_eq!(core.video_queue_bytes(), 0);
+    assert_eq!(core.video_counters().late, 2);
+    assert_eq!(core.video_counters().selected, 0);
+}
+
+#[test]
+fn wall_drift_with_frozen_audio_keeps_future_and_due_frames() {
+    let mut core = new_core(VideoQueueLimits::default());
+    assert_eq!(push(&mut core, 0.05, 8), PushOutcome::Accepted);
+    thread::sleep(Duration::from_millis(50));
+    assert!(approx(core.media_time(), 0.0));
+    assert!(core.next_video_frame(Instant::now()).is_none());
+    assert_eq!(
+        core.video_queue_len(),
+        1,
+        "future frame must not be dropped"
+    );
+    assert_eq!(core.video_counters().late, 0);
+
+    // A frame at the frozen media time is due and must still be presented,
+    // even with wall time 50 ms past its deadline.
+    assert_eq!(push(&mut core, 0.0, 8), PushOutcome::Accepted);
+    thread::sleep(Duration::from_millis(50));
+    let selected = core.next_video_frame(Instant::now()).unwrap();
+    assert!(approx(selected.pts, 0.0));
+    assert_eq!(core.video_queue_len(), 1);
+    assert_eq!(core.video_counters().late, 0);
+}
+
+#[test]
+fn stalled_audio_cadence_does_not_drop_due_frames_each_cycle() {
+    let mut core = new_core(VideoQueueLimits::default());
+    let now = report(&mut core, 0.02);
+    assert_eq!(push(&mut core, 0.02, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.03, 8), PushOutcome::Accepted);
+    let first = core.next_video_frame(now).unwrap();
+    assert!(approx(first.pts, 0.02));
+
+    thread::sleep(Duration::from_millis(30));
+    assert!(core.next_video_frame(Instant::now()).is_none());
+    assert_eq!(
+        core.video_queue_len(),
+        1,
+        "stalled audio must not retire 0.03"
+    );
+    assert_eq!(core.video_counters().late, 0);
+
+    let later = report(&mut core, 0.03);
+    let selected = core.next_video_frame(later).unwrap();
+    assert!(approx(selected.pts, 0.03));
+    assert_eq!(core.video_queue_len(), 0);
+    assert_eq!(core.video_counters().late, 0);
+}
+
+#[test]
+fn audio_leapfrog_selects_newest_due_once_without_duplicates() {
+    let mut core = new_core(VideoQueueLimits::default());
+    let now = report(&mut core, 0.030);
+    assert_eq!(push(&mut core, 0.028, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.029, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.030, 8), PushOutcome::Accepted);
+
+    let selected = core.next_video_frame(now).unwrap();
+    assert!(approx(selected.pts, 0.030));
+    assert!(core.next_video_frame(now).is_none());
+    assert_eq!(core.video_queue_len(), 0);
+    let counters = core.video_counters();
+    assert_eq!(counters.selected, 1);
+    assert_eq!(counters.superseded, 2);
+    assert_eq!(counters.late, 0);
+}
+
+#[test]
+fn duplicate_pts_is_presented_only_once() {
+    let mut core = new_core(VideoQueueLimits::default());
+    let now = report(&mut core, 0.01);
+    assert_eq!(push(&mut core, 0.005, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.005, 16), PushOutcome::Accepted);
+
+    let selected = core.next_video_frame(now).unwrap();
+    assert!(approx(selected.pts, 0.005));
+    assert!(core.next_video_frame(now).is_none());
+    assert_eq!(core.video_queue_len(), 0);
+    assert_eq!(core.video_counters().selected, 1);
+    assert_eq!(core.video_counters().superseded, 1);
 }
 
 #[test]
 fn non_monotonic_pts_selects_newest_due_and_keeps_future() {
     let mut core = new_core(VideoQueueLimits::default());
     let now = report(&mut core, 0.010);
-    assert_eq!(
-        core.push_video_frame(frame(0.011, 8)),
-        PushOutcome::Accepted
-    );
-    assert_eq!(
-        core.push_video_frame(frame(0.005, 8)),
-        PushOutcome::Accepted
-    );
-    assert_eq!(
-        core.push_video_frame(frame(0.009, 8)),
-        PushOutcome::Accepted
-    );
+    assert_eq!(push(&mut core, 0.011, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.005, 8), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.009, 8), PushOutcome::Accepted);
 
     let selected = core.next_video_frame(now).unwrap();
     assert!(approx(selected.pts, 0.009));
@@ -185,10 +281,7 @@ fn non_monotonic_pts_selects_newest_due_and_keeps_future() {
 fn seek_and_live_completion_clear_video_and_advance_generation() {
     let mut core = new_core(VideoQueueLimits::default());
     report(&mut core, 0.01);
-    assert_eq!(
-        core.push_video_frame(frame(0.009, 8)),
-        PushOutcome::Accepted
-    );
+    assert_eq!(push(&mut core, 0.009, 8), PushOutcome::Accepted);
     let before = core.video_generation();
 
     let requested = core.command(PlaybackCommand::Seek(5.0));
@@ -199,7 +292,7 @@ fn seek_and_live_completion_clear_video_and_advance_generation() {
     assert!(core.next_video_frame(Instant::now()).is_none());
 
     // Frames decoded for the new position may be pushed while seeking.
-    assert_eq!(core.push_video_frame(frame(5.0, 8)), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 5.0, 8), PushOutcome::Accepted);
     assert!(core
         .command(PlaybackCommand::CompleteSeek(before))
         .is_empty());
@@ -214,7 +307,7 @@ fn seek_and_live_completion_clear_video_and_advance_generation() {
     assert_eq!(core.video_generation(), before + 2);
     assert_eq!(core.video_queue_len(), 0);
 
-    assert_eq!(core.push_video_frame(frame(5.0, 8)), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 5.0, 8), PushOutcome::Accepted);
     let selected = core.next_video_frame(Instant::now()).unwrap();
     assert!(approx(selected.pts, 5.0));
 }
@@ -223,17 +316,14 @@ fn seek_and_live_completion_clear_video_and_advance_generation() {
 fn paused_and_terminal_states_select_nothing() {
     let mut core = new_core(VideoQueueLimits::default());
     core.command(PlaybackCommand::Pause);
-    assert_eq!(core.push_video_frame(frame(0.0, 8)), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.0, 8), PushOutcome::Accepted);
     thread::sleep(Duration::from_millis(5));
     assert!(core.next_video_frame(Instant::now()).is_none());
     assert_eq!(core.video_queue_len(), 1);
 
     let mut finished = new_core(VideoQueueLimits::default());
     finished.command(PlaybackCommand::Finish);
-    assert_eq!(
-        finished.push_video_frame(frame(0.0, 8)),
-        PushOutcome::Accepted
-    );
+    assert_eq!(push(&mut finished, 0.0, 8), PushOutcome::Accepted);
     assert!(finished.next_video_frame(Instant::now()).is_none());
     assert_eq!(finished.video_queue_len(), 1);
 }
@@ -241,32 +331,32 @@ fn paused_and_terminal_states_select_nothing() {
 #[test]
 fn audio_master_time_not_wall_time_drives_selection() {
     let mut core = new_core(VideoQueueLimits::default());
-    assert_eq!(core.push_video_frame(frame(0.05, 8)), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.05, 8), PushOutcome::Accepted);
     thread::sleep(Duration::from_millis(80));
-    // Media time never left zero: wall time alone makes the frame late, not due.
     assert!(approx(core.media_time(), 0.0));
     assert!(core.next_video_frame(Instant::now()).is_none());
-    assert_eq!(core.video_queue_len(), 0);
+    assert_eq!(
+        core.video_queue_len(),
+        1,
+        "future frame kept under wall drift"
+    );
+    assert_eq!(core.video_counters().late, 0);
 
     let now = report(&mut core, 0.05);
-    assert_eq!(
-        core.push_video_frame(frame(0.045, 8)),
-        PushOutcome::Accepted
-    );
     let selected = core.next_video_frame(now).unwrap();
-    assert!(approx(selected.pts, 0.045));
+    assert!(approx(selected.pts, 0.05));
 }
 
 #[test]
 fn frame_at_eof_is_selectable_until_transport_ends() {
     let mut core = new_core(VideoQueueLimits::default());
     let now = report(&mut core, 0.1);
-    assert_eq!(core.push_video_frame(frame(0.1, 8)), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.1, 8), PushOutcome::Accepted);
     let selected = core.next_video_frame(now).unwrap();
     assert!(approx(selected.pts, 0.1));
 
     core.command(PlaybackCommand::Finish);
-    assert_eq!(core.push_video_frame(frame(0.11, 8)), PushOutcome::Accepted);
+    assert_eq!(push(&mut core, 0.11, 8), PushOutcome::Accepted);
     assert!(core.next_video_frame(Instant::now()).is_none());
 }
 
@@ -301,10 +391,57 @@ fn video_source_feeds_the_queue_without_copying() {
     let first = source.next_frame().unwrap().unwrap();
     assert_eq!(first.byte_len(), 16 * 16 + 2 * 8 * 8);
     let mut core = new_core(VideoQueueLimits::default());
-    assert_eq!(core.push_video_frame(first), PushOutcome::Accepted);
+    assert_eq!(push_frame(&mut core, first), PushOutcome::Accepted);
     source.seek(1.0);
     let seeked = source.next_frame().unwrap().unwrap();
     assert!(approx(seeked.pts, 1.0));
-    assert_eq!(core.push_video_frame(seeked), PushOutcome::Accepted);
+    assert_eq!(push_frame(&mut core, seeked), PushOutcome::Accepted);
     assert_eq!(core.video_queue_len(), 2);
+}
+
+#[test]
+fn realistic_24fps_schedule_selects_expected_counts_per_refresh() {
+    for (hz, expected) in [(60.0, 12u64), (180.0, 6), (240.0, 4)] {
+        std::env::set_var("NOVA_MUTE", "1");
+        let core = PlaybackCore::headless(Box::new(SineSource::new(48_000, 2, 440.0)), refresh(hz))
+            .unwrap();
+        let origin = core.clock().deadline(0.0).unwrap();
+        let skip = if hz >= 200.0 {
+            6
+        } else if hz >= 150.0 {
+            4
+        } else {
+            2
+        };
+        let mut source = SyntheticVideoSource::new(16, 16, 24.0).with_duration(1.0);
+        let mut core = core;
+        let mut pushed = 0u64;
+        while let Some(frame) = source.next_frame().unwrap() {
+            let pts = frame.pts;
+            let tick = origin
+                .checked_add(Duration::from_secs_f64(pts))
+                .expect("virtual tick fits Instant");
+            let generation = core.video_generation();
+            assert_eq!(
+                core.push_video_frame(frame, generation),
+                PushOutcome::Accepted
+            );
+            let samples = ((pts + 1.0 / 48_000.0) * 48_000.0).round() as u64;
+            assert!(core.report_played_samples(tick, samples, 48_000));
+            pushed += 1;
+            if pushed.is_multiple_of(skip) {
+                core.next_video_frame(tick);
+            }
+        }
+        let end = origin
+            .checked_add(Duration::from_secs(1))
+            .expect("virtual end fits Instant");
+        assert!(core.report_played_samples(end, 48_001, 48_000));
+        core.next_video_frame(end);
+        assert_eq!(
+            core.video_counters().selected,
+            expected,
+            "{hz} Hz selected count"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! Playback timeline: transport + audio-master clock over the audio feeder.
 
 use crate::source::AudioSource;
-use crate::video::{VideoFrame, VideoQueueLimits};
+use crate::video::{VideoCounters, VideoFrame, VideoQueueLimits};
 use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder, RingBuffer};
 use nova_engine::{
     Command as EngineCommand, Event as EngineEvent, FrameMeta, FrameQueue, PlaybackClock,
@@ -78,6 +78,7 @@ pub struct PlaybackCore {
     /// same order as the queue's metadata.
     video_queue: FrameQueue,
     video_frames: VecDeque<VideoFrame>,
+    video_counters: VideoCounters,
 }
 
 impl PlaybackCore {
@@ -152,6 +153,7 @@ impl PlaybackCore {
             headless,
             video_queue: FrameQueue::new(video_limits.max_frames, video_limits.max_bytes),
             video_frames: VecDeque::new(),
+            video_counters: VideoCounters::default(),
         })
     }
 
@@ -308,26 +310,44 @@ impl PlaybackCore {
         self.video_frames = kept;
     }
 
-    /// Admit one owned decoded frame to the bounded video queue.
-    pub fn push_video_frame(&mut self, frame: VideoFrame) -> PushOutcome {
+    /// Admit one owned decoded frame to the bounded video queue. `generation`
+    /// is the token the producer read when it started decoding: a frame from
+    /// before a seek must not be presented in the new media epoch.
+    pub fn push_video_frame(&mut self, frame: VideoFrame, generation: u64) -> PushOutcome {
+        self.video_counters.pushed = self.video_counters.pushed.saturating_add(1);
         if frame.validate().is_err() {
+            self.video_counters.rejected = self.video_counters.rejected.saturating_add(1);
             return PushOutcome::RejectedInvalid;
         }
         let meta = FrameMeta {
             pts: frame.pts,
             byte_len: frame.byte_len(),
-            generation: self.video_queue.generation(),
+            generation,
         };
         let outcome = self.video_queue.push(meta);
         if outcome == PushOutcome::Accepted {
             self.video_frames.push_back(frame);
+            self.video_counters.accepted = self.video_counters.accepted.saturating_add(1);
+        } else {
+            self.video_counters.rejected = self.video_counters.rejected.saturating_add(1);
         }
         outcome
     }
 
-    /// Select the newest frame due at the audio-master media time. Frames
-    /// past the presentation scheduler's late window are dropped; future
-    /// frames stay queued. Paused, seeking and terminal states select nothing.
+    /// Media-time lateness: wall time drifting ahead of a stalled audio clock
+    /// must not retire a frame whose media time has not passed.
+    fn is_video_late(&self, frame_pts: f64, media_time: f64) -> bool {
+        if !frame_pts.is_finite() || frame_pts > media_time {
+            return false;
+        }
+        let tolerance = self.presentation.late_drop().as_secs_f64() * self.clock.speed();
+        media_time - frame_pts > tolerance
+    }
+
+    /// Select the newest frame due at the audio-master media time. Lateness is
+    /// measured in media time, so wall/audio drift keeps future frames alive.
+    /// Equal-PTS frames are superseded with the selection; future frames stay
+    /// queued. Paused, seeking and terminal states select nothing.
     pub fn next_video_frame(&mut self, now: Instant) -> Option<VideoFrame> {
         if self.transport.state() != PlaybackState::Playing || self.clock.paused() {
             return None;
@@ -335,34 +355,44 @@ impl PlaybackCore {
         if self.video_frames.is_empty() {
             return None;
         }
-        let due = self.clock.at(now);
-        if !due.is_finite() {
+        let media_time = self.clock.at(now);
+        if !media_time.is_finite() {
             return None;
         }
 
         let late: Vec<bool> = self
             .video_frames
             .iter()
-            .map(|frame| self.present_decision(now, frame.pts) == PresentAction::Drop)
+            .map(|frame| self.is_video_late(frame.pts, media_time))
             .collect();
         if late.iter().any(|is_late| *is_late) {
+            let mut dropped = 0usize;
             let kept = std::mem::take(&mut self.video_frames)
                 .into_iter()
                 .zip(late)
-                .filter_map(|(frame, is_late)| (!is_late).then_some(frame))
+                .filter_map(|(frame, is_late)| {
+                    if is_late {
+                        dropped += 1;
+                        None
+                    } else {
+                        Some(frame)
+                    }
+                })
                 .collect();
             self.replace_video_frames(kept);
+            self.video_counters.late = self.video_counters.late.saturating_add(dropped as u64);
         }
 
         let mut best: Option<(usize, f64)> = None;
         for (index, frame) in self.video_frames.iter().enumerate() {
-            if frame.pts <= due && best.is_none_or(|(_, pts)| pts < frame.pts) {
+            if frame.pts <= media_time && best.is_none_or(|(_, pts)| pts < frame.pts) {
                 best = Some((index, frame.pts));
             }
         }
         let (selected_index, selected_pts) = best?;
 
         let mut selected = None;
+        let mut superseded = 0usize;
         let mut kept = VecDeque::with_capacity(self.video_frames.len().saturating_sub(1));
         for (index, frame) in std::mem::take(&mut self.video_frames)
             .into_iter()
@@ -370,13 +400,20 @@ impl PlaybackCore {
         {
             if index == selected_index {
                 selected = Some(frame);
-            } else if frame.pts >= selected_pts {
-                // Frames newer than the selection remain due later; older
-                // same-generation frames are superseded and freed.
+            } else if frame.pts <= selected_pts {
+                // Newer frames wait for their own media time; this selection
+                // and every duplicate/older frame is consumed exactly once.
+                superseded += 1;
+            } else {
                 kept.push_back(frame);
             }
         }
         self.replace_video_frames(kept);
+        self.video_counters.selected = self.video_counters.selected.saturating_add(1);
+        self.video_counters.superseded = self
+            .video_counters
+            .superseded
+            .saturating_add(superseded as u64);
         selected
     }
 
@@ -403,6 +440,10 @@ impl PlaybackCore {
             max_frames: self.video_queue.max_frames(),
             max_bytes: self.video_queue.max_bytes(),
         }
+    }
+
+    pub fn video_counters(&self) -> VideoCounters {
+        self.video_counters
     }
 
     /// The clock divides played samples by both rate and speed; because the

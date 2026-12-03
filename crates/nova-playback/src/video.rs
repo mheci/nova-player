@@ -129,6 +129,19 @@ pub trait VideoSource {
     fn seek(&mut self, _media_seconds: f64) {}
 }
 
+/// Cumulative queue/Present diagnostics. `superseded` counts frames replaced
+/// by a newer selection (including equal-PTS duplicates); `late` counts frames
+/// retired because their media time passed beyond the late window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoCounters {
+    pub pushed: u64,
+    pub accepted: u64,
+    pub selected: u64,
+    pub superseded: u64,
+    pub late: u64,
+    pub rejected: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoQueueLimits {
     pub max_frames: usize,

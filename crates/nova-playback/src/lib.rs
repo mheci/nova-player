@@ -16,4 +16,6 @@ pub use core::{AudioCounters, PlaybackCommand, PlaybackCore, PlaybackEvent, RunR
 pub use nova_audio::AudioError;
 pub use nova_engine::{PlaybackState, PresentAction, PresentationScheduler, PushOutcome};
 pub use source::{AudioSource, SineSource};
-pub use video::{SyntheticVideoSource, VideoFrame, VideoFrameError, VideoQueueLimits, VideoSource};
+pub use video::{
+    SyntheticVideoSource, VideoCounters, VideoFrame, VideoFrameError, VideoQueueLimits, VideoSource,
+};
