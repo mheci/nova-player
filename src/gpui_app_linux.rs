@@ -83,13 +83,7 @@ use crate::video_adjust::MpvAdjustments;
 use crate::watch_state_ui::{ListOptions, WatchEntry, DEFAULT_LIST_CAP};
 use crate::window_state::{DisplayState, Rect, WindowState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const PANEL: u32 = 0x262626;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const DANGER: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const HELP_TEXT: &str = "Space play/pause · ←/→ seek · ↑/↓ volume · O open · T source · L queue · A tracks · J bookmarks · C subtitles · Y sync · R collections · Shift+R smart rules · H continue · I library · E tools · S settings · D metadata · G SMB · U UPnP · V screenshot · F1 about · Ctrl+K provider keys · Ctrl+S save playlist · Ctrl+O load playlist · Ctrl+Shift+P commands · Alt+P PiP";
 
@@ -3749,7 +3743,7 @@ impl LinuxPlayer {
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Open a file, playlist, or magnet link to begin"),
             )
             .into_any_element()
@@ -3767,7 +3761,7 @@ impl LinuxPlayer {
             .h(px(28.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(PANEL))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
@@ -3776,7 +3770,7 @@ impl LinuxPlayer {
             .text_size(px(11.5))
             .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x333333)))
+            .hover(|style| style.bg(rgb(BORDER)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 action(this, cx);
                 cx.notify();
@@ -3823,7 +3817,7 @@ impl LinuxPlayer {
                                 "Resume this file?"
                             }),
                     )
-                    .child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(
+                    .child(div().text_size(px(11.5)).text_color(rgb(TEXT_DIM)).child(
                         if position > 5.0 {
                             format!("Saved position: {}s", position.round())
                         } else {
@@ -3916,7 +3910,7 @@ impl LinuxPlayer {
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format_time(position)),
             )
             .child(
@@ -3924,7 +3918,7 @@ impl LinuxPlayer {
                     .flex_1()
                     .h(px(6.0))
                     .rounded_full()
-                    .bg(rgb(0x3a3a3a))
+                    .bg(rgb(SURFACE_HOVER))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3948,7 +3942,7 @@ impl LinuxPlayer {
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format_time(duration)),
             )
             .child(self.button("tracks", "Tracks", cx, |this, cx| this.open_track_menu(cx)))
@@ -3958,7 +3952,7 @@ impl LinuxPlayer {
                     .h(px(28.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(PANEL))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
@@ -3967,7 +3961,7 @@ impl LinuxPlayer {
                     .text_size(px(11.5))
                     .text_color(rgb(TEXT))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x333333)))
+                    .hover(|style| style.bg(rgb(BORDER)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_pip(window, cx);
                         cx.notify();
@@ -4116,7 +4110,7 @@ impl Render for LinuxPlayer {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family(FONT)
             .text_size(px(13.0))
@@ -4162,7 +4156,7 @@ impl Render for LinuxPlayer {
                         .right(px(16.0))
                         .top(px(48.0))
                         .p(px(10.0))
-                        .bg(rgb(0x2a1518))
+                        .bg(rgb(SURFACE_ALT))
                         .border_1()
                         .border_color(rgb(DANGER))
                         .rounded_md()
@@ -4179,12 +4173,12 @@ impl Render for LinuxPlayer {
                         .right(px(16.0))
                         .bottom(px(56.0))
                         .p(px(8.0))
-                        .bg(rgb(PANEL))
+                        .bg(rgb(SURFACE_ALT))
                         .border_1()
                         .border_color(rgb(BORDER))
                         .rounded_md()
                         .text_size(px(11.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(notice),
                 )
             })

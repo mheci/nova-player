@@ -25,13 +25,7 @@ use gpui::{
 use crate::mini_player::{metadata_label, TransportState};
 use crate::player::format_time;
 
-const SURFACE: u32 = 0x1f1f1f;
-const PANEL: u32 = 0x262626;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const TRACK: u32 = 0x3a3a3a;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_PLAY: &str = "\u{e768}";
@@ -420,9 +414,9 @@ fn control(
         .justify_center()
         .font_family(ICON_FONT)
         .text_size(px(13.0))
-        .text_color(rgb(0xd4d4d4))
+        .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2c2c2c)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(icon)
         .on_click(on_click)
 }
@@ -443,7 +437,7 @@ impl Render for MiniView {
             .h(px(VIDEO_H))
             .rounded_md()
             .overflow_hidden()
-            .bg(rgb(PANEL))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
@@ -455,7 +449,7 @@ impl Render for MiniView {
                 div()
                     .px(px(8.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .truncate()
                     .child(artwork),
             ),
@@ -501,7 +495,7 @@ impl Render for MiniView {
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(if on_top { rgb(ACCENT) } else { rgb(MUTED) })
+                            .text_color(if on_top { rgb(ACCENT) } else { rgb(TEXT_DIM) })
                             .child(if on_top { "On top" } else { "" }),
                     ),
             )
@@ -528,7 +522,7 @@ impl Render for MiniView {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgb(TRACK))
+                                    .bg(rgb(SURFACE_HOVER))
                                     .child(
                                         div()
                                             .absolute()
@@ -546,7 +540,7 @@ impl Render for MiniView {
                             .w_full()
                             .text_center()
                             .text_size(px(10.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(time),
                     ),
             )
@@ -570,8 +564,8 @@ impl Render for MiniView {
                             .id("mini-play")
                             .size(px(PLAY_BTN))
                             .rounded_full()
-                            .bg(rgb(0xfafafa))
-                            .text_color(rgb(0x161616))
+                            .bg(rgb(TEXT))
+                            .text_color(rgb(BG))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -619,7 +613,7 @@ impl Render for MiniView {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgb(TRACK))
+                                    .bg(rgb(SURFACE_HOVER))
                                     .child(
                                         div()
                                             .absolute()
@@ -628,7 +622,7 @@ impl Render for MiniView {
                                             .h(px(4.0))
                                             .w(relative(volume))
                                             .rounded_full()
-                                            .bg(if muted { rgb(0x6f6f6f) } else { rgb(0xd4d4d4) }),
+                                            .bg(if muted { rgb(MUTED) } else { rgb(TEXT) }),
                                     ),
                             ),
                     )

@@ -12,17 +12,15 @@ use gpui::{div, px, relative, rgb, rgba, Context, FontWeight, IntoElement, Rende
 use crate::osd::{OsdKind, OsdMessage, OsdState, MAX_TEXT_LEN};
 
 const FONT: &str = "Geist";
-const TRACK: u32 = 0x3a3a3a;
-const ACCENT: u32 = 0xfafafa;
-const VOLUME: u32 = 0xd4d4d4;
+use crate::palette::*;
 
 /// `(background, border, text)` per kind. Backgrounds carry alpha, so the
 /// toast stays translucent over the video.
 pub fn kind_colors(kind: OsdKind) -> (u32, u32, u32) {
     match kind {
-        OsdKind::Info => (0x1c1c1ce8, 0x3a3a3a, 0xfafafa),
-        OsdKind::Warn => (0x2a2112e8, 0x6b5220, 0xffd479),
-        OsdKind::Error => (0x2a1316e8, 0x5a2228, 0xff9aa2),
+        OsdKind::Info => (BG | 0xE8000000, SURFACE_HOVER, TEXT),
+        OsdKind::Warn => (SURFACE_ALT | 0xE8000000, BORDER, SECONDARY),
+        OsdKind::Error => (BG | 0xE8000000, DANGER, DANGER),
     }
 }
 
@@ -227,7 +225,7 @@ impl Render for OsdView {
             card = card.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .truncate()
                     .child(subtitle),
             );
@@ -239,7 +237,7 @@ impl Render for OsdView {
                     .w_full()
                     .h(px(4.0))
                     .rounded_full()
-                    .bg(rgb(TRACK))
+                    .bg(rgb(SURFACE_HOVER))
                     .child(
                         div()
                             .absolute()
@@ -251,7 +249,7 @@ impl Render for OsdView {
                             .bg(rgb(if meter.kind == MeterKind::Seek {
                                 ACCENT
                             } else {
-                                VOLUME
+                                TEXT
                             })),
                     ),
             );
@@ -283,9 +281,30 @@ mod tests {
         let info = kind_colors(OsdKind::Info);
         let warn = kind_colors(OsdKind::Warn);
         let error = kind_colors(OsdKind::Error);
-        assert_eq!(info, (0x1c1c1ce8, 0x3a3a3a, 0xfafafa));
-        assert_eq!(warn, (0x2a2112e8, 0x6b5220, 0xffd479));
-        assert_eq!(error, (0x2a1316e8, 0x5a2228, 0xff9aa2));
+        assert_eq!(
+            info,
+            (
+                crate::palette::BG | 0xE8000000,
+                crate::palette::SURFACE_HOVER,
+                crate::palette::TEXT
+            )
+        );
+        assert_eq!(
+            warn,
+            (
+                crate::palette::SURFACE_ALT | 0xE8000000,
+                crate::palette::BORDER,
+                crate::palette::SECONDARY
+            )
+        );
+        assert_eq!(
+            error,
+            (
+                crate::palette::BG | 0xE8000000,
+                crate::palette::DANGER,
+                crate::palette::DANGER
+            )
+        );
         assert_ne!(info, warn);
         assert_ne!(warn, error);
         for color in [info, warn, error] {

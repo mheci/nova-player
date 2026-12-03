@@ -18,12 +18,7 @@ use crate::settings_ui::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xf0717d;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
 const ICON_CHEVRON: &str = "\u{e76c}";
@@ -575,7 +570,7 @@ impl SettingsView {
                     .pb(px(8.0))
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("SETTINGS"),
             );
         let dirty = self.state.dirty_rows_ref();
@@ -597,14 +592,14 @@ impl SettingsView {
                     .justify_between()
                     .gap(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xbdbdbd) })
+                    .text_color(if selected { rgb(TEXT) } else { rgb(TEXT_DIM) })
                     .bg(if selected {
-                        rgb(0x2e2e2e)
+                        rgb(SURFACE_HOVER)
                     } else {
                         rgb(SURFACE)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x2a2a2a)))
+                    .hover(|style| style.bg(rgb(SURFACE_ALT)))
                     .child(page.label())
                     .when(page_dirty, |this| {
                         this.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT)))
@@ -635,7 +630,7 @@ impl SettingsView {
             .m(px(12.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if self.searching {
                 rgb(ACCENT)
@@ -654,7 +649,7 @@ impl SettingsView {
                 div()
                     .font_family(ICON_FONT)
                     .text_size(px(13.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(ICON_SEARCH),
             )
             .child(
@@ -664,7 +659,7 @@ impl SettingsView {
                     .whitespace_nowrap()
                     .text_size(px(12.0))
                     .text_color(if text.is_empty() {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     } else {
                         rgb(TEXT)
                     })
@@ -694,15 +689,15 @@ impl SettingsView {
             .px(px(10.0))
             .py(px(8.0))
             .rounded_md()
-            .bg(rgb(0x2a2024))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
-            .border_color(rgb(0x5a2228))
+            .border_color(rgb(DANGER))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .text_size(px(11.0))
-            .text_color(rgb(0xf0a0a8))
+            .text_color(rgb(DANGER))
             .child("Unsaved changes. Press Esc again to close without applying.")
             .child(button(
                 "settings-close-discard".into(),
@@ -758,7 +753,7 @@ impl SettingsView {
                     div()
                         .py(px(24.0))
                         .text_size(px(12.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child("No matching settings"),
                 )
             })
@@ -821,7 +816,7 @@ impl SettingsView {
                         div()
                             .text_size(px(12.5))
                             .text_color(if snapshot.disabled.is_some() {
-                                rgb(MUTED)
+                                rgb(TEXT_DIM)
                             } else {
                                 rgb(TEXT)
                             })
@@ -835,14 +830,14 @@ impl SettingsView {
             label = label.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(message.clone()),
             );
         } else if let Some(reason) = &snapshot.disabled {
             label = label.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(rgb(0x6f6f6f))
+                    .text_color(rgb(MUTED))
                     .child(reason.clone()),
             );
         }
@@ -852,18 +847,18 @@ impl SettingsView {
             .px(px(8.0))
             .py(px(6.0))
             .border_b_1()
-            .border_color(rgb(0x2a2a2a))
+            .border_color(rgb(SURFACE_ALT))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .bg(if snapshot.focused {
-                rgb(0x272727)
+                rgb(SURFACE_ALT)
             } else {
                 rgb(SURFACE)
             })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x2a2a2a)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)))
             .on_click(weak_click(view, move |this, _| {
                 this.state.focus_row(&id);
             }))
@@ -886,15 +881,15 @@ impl SettingsView {
                     .w(px(36.0))
                     .h(px(20.0))
                     .rounded_full()
-                    .bg(if on { rgb(ACCENT) } else { rgb(0x3a3a3a) })
+                    .bg(if on { rgb(ACCENT) } else { rgb(SURFACE_HOVER) })
                     .p(px(2.0))
                     .flex()
                     .items_center()
                     .when(on, |this| this.justify_end())
                     .child(div().size(px(16.0)).rounded_full().bg(if on {
-                        rgb(0x141414)
+                        rgb(BG)
                     } else {
-                        rgb(0xfafafa)
+                        rgb(TEXT)
                     }))
                     .on_click(weak_click(view, move |this, _| {
                         this.activate_row(&id);
@@ -913,7 +908,7 @@ impl SettingsView {
                     .h(px(26.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x2a2a2a))
+                    .bg(rgb(SURFACE_ALT))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -923,7 +918,7 @@ impl SettingsView {
                         div()
                             .font_family(ICON_FONT)
                             .text_size(px(10.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(ICON_CHEVRON),
                     )
                     .on_click(weak_click(view, move |this, _| {
@@ -955,7 +950,7 @@ impl SettingsView {
                     .min_w(px(120.0))
                     .px(px(8.0))
                     .rounded_md()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
                     .flex()
@@ -966,7 +961,7 @@ impl SettingsView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(11.5))
-                            .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                            .text_color(rgb(TEXT))
                             .child(display),
                     )
                     .on_click(weak_click(view, move |this, _| {
@@ -1003,7 +998,11 @@ impl SettingsView {
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(if configured { rgb(ACCENT) } else { rgb(MUTED) })
+                            .text_color(if configured {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
                             .child(if configured { "Configured" } else { "Missing" }),
                     )
                     .child(button(
@@ -1062,7 +1061,7 @@ impl SettingsView {
                 div()
                     .text_size(px(11.0))
                     .text_color(if changes == 0 {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     } else {
                         rgb(ACCENT)
                     })
@@ -1109,7 +1108,7 @@ impl Render for SettingsView {
         div()
             .size_full()
             .flex()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.sidebar(cx))
@@ -1140,14 +1139,18 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
+        .bg(if accent {
+            rgb(ACCENT)
+        } else {
+            rgb(SURFACE_ALT)
+        })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
+        .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |this, cx| {

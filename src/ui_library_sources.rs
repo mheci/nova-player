@@ -15,12 +15,7 @@ use gpui::{div, px, rgb, ClickEvent, Context, ElementId, FontWeight, Keystroke, 
 use crate::library_sources::{ScanMode, SourceDraft, SourceEntry, SourceList};
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xf0717d;
+use crate::palette::*;
 const PAGE: isize = 6;
 const FIELD_COUNT: usize = 5;
 
@@ -574,7 +569,7 @@ impl SourceListView {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!(
                                 "{count} source{}",
                                 if count == 1 { "" } else { "s" }
@@ -610,11 +605,11 @@ impl SourceListView {
             .px(px(10.0))
             .py(px(8.0))
             .rounded_md()
-            .bg(rgb(0x2a2024))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
-            .border_color(rgb(0x5a2228))
+            .border_color(rgb(DANGER))
             .text_size(px(11.0))
-            .text_color(rgb(ERROR))
+            .text_color(rgb(DANGER))
             .child(self.error.clone().unwrap_or_default())
     }
 
@@ -633,7 +628,7 @@ impl SourceListView {
             panel = panel.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(message.clone()),
             );
         }
@@ -666,7 +661,7 @@ impl SourceListView {
                         div()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
+                            .text_color(if active { rgb(ACCENT) } else { rgb(TEXT_DIM) })
                             .child(label.to_string()),
                     )
                     .child(
@@ -677,10 +672,10 @@ impl SourceListView {
                             .h(px(28.0))
                             .px(px(8.0))
                             .rounded_md()
-                            .bg(rgb(0x262626))
+                            .bg(rgb(SURFACE_ALT))
                             .border_1()
                             .border_color(if active {
-                                rgb(if self.error.is_some() { ERROR } else { ACCENT })
+                                rgb(if self.error.is_some() { DANGER } else { ACCENT })
                             } else {
                                 rgb(BORDER)
                             })
@@ -715,7 +710,7 @@ impl SourceListView {
             div()
                 .pt(px(4.0))
                 .text_size(px(10.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child("Tab to change field  ·  Enter to save  ·  Esc to cancel"),
         );
         panel
@@ -735,7 +730,7 @@ impl SourceListView {
                     .py(px(28.0))
                     .text_align(gpui::TextAlign::Center)
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(Self::empty_text()),
             );
         }
@@ -753,18 +748,18 @@ impl SourceListView {
                     .py(px(7.0))
                     .rounded_md()
                     .bg(if focused == Some(id) {
-                        rgb(0x272727)
+                        rgb(SURFACE_ALT)
                     } else {
                         rgb(SURFACE)
                     })
                     .border_1()
                     .border_color(if focused == Some(id) {
-                        rgb(0x3a3a3a)
+                        rgb(SURFACE_HOVER)
                     } else {
                         rgb(BORDER)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x2a2a2a)))
+                    .hover(|style| style.bg(rgb(SURFACE_ALT)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.focus = index;
                         cx.notify();
@@ -788,7 +783,7 @@ impl SourceListView {
                                             .text_color(if enabled {
                                                 rgb(TEXT)
                                             } else {
-                                                rgb(MUTED)
+                                                rgb(TEXT_DIM)
                                             })
                                             .child(entry.name.clone()),
                                     )
@@ -797,16 +792,16 @@ impl SourceListView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_size(px(10.0))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(TEXT_DIM))
                                             .child(entry.path.to_string_lossy().into_owned()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(if entry.missing {
-                                                rgb(ERROR)
+                                                rgb(DANGER)
                                             } else {
-                                                rgb(MUTED)
+                                                rgb(TEXT_DIM)
                                             })
                                             .child(status),
                                     ),
@@ -864,7 +859,7 @@ impl SourceListView {
             .child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("↑↓ move  ·  Enter edit  ·  Space enable  ·  Del remove  ·  A add  ·  S scan  ·  Shift+S scan all"),
             )
             .child(button("sources-close".into(), "Close", false, cx, |this| {
@@ -879,7 +874,7 @@ impl Render for SourceListView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.header(cx));
@@ -904,16 +899,21 @@ fn toggle(id: i64, enabled: bool, cx: &Context<SourceListView>) -> gpui::Statefu
         .w(px(34.0))
         .h(px(19.0))
         .rounded_full()
-        .bg(if enabled { rgb(ACCENT) } else { rgb(0x3a3a3a) })
+        .bg(if enabled {
+            rgb(ACCENT)
+        } else {
+            rgb(SURFACE_HOVER)
+        })
         .p(px(2.0))
         .flex()
         .items_center()
         .when(enabled, |this| this.justify_end())
-        .child(div().size(px(15.0)).rounded_full().bg(if enabled {
-            rgb(0x141414)
-        } else {
-            rgb(0xfafafa)
-        }))
+        .child(
+            div()
+                .size(px(15.0))
+                .rounded_full()
+                .bg(if enabled { rgb(BG) } else { rgb(TEXT) }),
+        )
         .cursor_pointer()
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.set_enabled(id, !enabled);
@@ -933,14 +933,18 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
+        .bg(if accent {
+            rgb(ACCENT)
+        } else {
+            rgb(SURFACE_ALT)
+        })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
+        .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this);

@@ -18,12 +18,7 @@ use crate::text_edit::{self, KeyEdit, TextEditState};
 
 pub use crate::playlist_ui::SortMode;
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const DANGER: u32 = 0xff9aa2;
+use crate::palette::*;
 const FONT: &str = "Geist";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_QUEUE: &str = "\u{e8fd}";
@@ -440,7 +435,7 @@ impl PlaylistView {
                         div()
                             .font_family(ICON_FONT)
                             .text_size(px(13.0))
-                            .text_color(rgb(0xababab))
+                            .text_color(rgb(TEXT_DIM))
                             .child(ICON_QUEUE),
                     )
                     .child(
@@ -452,7 +447,7 @@ impl PlaylistView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!("{current} / {}", self.ui.len())),
                     ),
             )
@@ -505,7 +500,7 @@ impl PlaylistView {
             .mt(px(8.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if self.editing {
                 rgb(ACCENT)
@@ -524,7 +519,7 @@ impl PlaylistView {
                 div()
                     .font_family(ICON_FONT)
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(ICON_QUEUE),
             )
             .child(
@@ -534,7 +529,7 @@ impl PlaylistView {
                     .whitespace_nowrap()
                     .text_size(px(12.0))
                     .text_color(if text.is_empty() {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     } else {
                         rgb(TEXT)
                     })
@@ -545,7 +540,7 @@ impl PlaylistView {
                 div()
                     .id("playlist-filter-clear")
                     .text_size(px(14.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .cursor_pointer()
                     .child("×")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -583,7 +578,7 @@ impl PlaylistView {
                     div()
                         .max_w(px(280.0))
                         .text_size(px(11.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_DIM))
                         .child(if no_matches {
                             "Change the filter to see queued items."
                         } else {
@@ -641,9 +636,9 @@ impl PlaylistView {
             .items_center()
             .gap(px(8.0))
             .bg(if selected {
-                rgb(0x2a2a2a)
+                rgb(SURFACE_ALT)
             } else if current {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
                 rgb(SURFACE)
             })
@@ -651,22 +646,22 @@ impl PlaylistView {
             .cursor_pointer()
             .hover(|style| {
                 style.bg(if selected {
-                    rgb(0x333333)
+                    rgb(BORDER)
                 } else {
-                    rgb(0x262626)
+                    rgb(SURFACE_ALT)
                 })
             })
             .child(
                 div()
                     .w(px(18.0))
                     .text_size(px(9.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format!("{}", index + 1)),
             )
             .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(if current {
                 rgb(ACCENT)
             } else {
-                rgb(0x333333)
+                rgb(BORDER)
             }))
             .child(
                 div()
@@ -675,7 +670,7 @@ impl PlaylistView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_color(if current { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .text_color(rgb(TEXT))
                     .child(row.title.clone()),
             )
             .child(
@@ -685,14 +680,14 @@ impl PlaylistView {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(row.location.clone()),
             )
             .child(
                 div()
                     .w(px(42.0))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(row.duration_label.clone()),
             )
             .when(row.missing, |this| {
@@ -804,7 +799,7 @@ impl PlaylistView {
             .child(
                 div()
                     .text_size(px(8.5))
-                    .text_color(rgb(0x6f6f6f))
+                    .text_color(rgb(MUTED))
                     .child("↑↓ Nav · Ctrl+↑↓ Move · Enter Play · Del Remove · Esc Close"),
             )
     }
@@ -828,18 +823,18 @@ fn button(
         .justify_center()
         .text_size(px(9.5))
         .text_color(if !enabled {
-            rgb(0x6f6f6f)
+            rgb(MUTED)
         } else if active {
-            rgb(0x181818)
+            rgb(ON_ACCENT)
         } else {
-            rgb(0xd4d4d4)
+            rgb(TEXT)
         })
         .bg(if !enabled {
-            rgb(0x232323)
+            rgb(SURFACE_HOVER)
         } else if active {
             rgb(ACCENT)
         } else {
-            rgb(0x262626)
+            rgb(SURFACE_ALT)
         })
         .child(label.into());
     if enabled {
@@ -860,7 +855,7 @@ fn spacer(label: String) -> gpui::Div {
         .flex()
         .items_center()
         .text_size(px(9.5))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(TEXT_DIM))
         .child(label)
 }
 

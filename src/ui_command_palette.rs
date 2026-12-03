@@ -19,14 +19,7 @@ use crate::command_palette::{
 };
 use crate::text_edit::{self, KeyEdit};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ROW_ACTIVE: u32 = 0x2e2e2e;
-const ROW_HOVER: u32 = 0x2a2a2a;
-const DISABLED: u32 = 0x6f6f6f;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
 
@@ -355,14 +348,14 @@ impl CommandPaletteView {
                 div()
                     .font_family(ICON_FONT)
                     .text_size(px(13.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(ICON_SEARCH),
             )
             .child(
                 div()
                     .flex_1()
                     .text_size(px(14.0))
-                    .text_color(if empty { rgb(MUTED) } else { rgb(TEXT) })
+                    .text_color(if empty { rgb(TEXT_DIM) } else { rgb(TEXT) })
                     .child(label),
             )
             .when(self.query_focused, |this| {
@@ -386,7 +379,7 @@ impl CommandPaletteView {
                     .px(px(16.0))
                     .py(px(22.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("No matching commands"),
             );
         }
@@ -397,7 +390,7 @@ impl CommandPaletteView {
                     .py(px(6.0))
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(section.name()),
             );
             for (index, command) in rows {
@@ -418,8 +411,8 @@ impl CommandPaletteView {
                         .flex_col()
                         .gap(px(2.0))
                         .cursor_pointer()
-                        .when(selected, |this| this.bg(rgb(ROW_ACTIVE)))
-                        .hover(|style| style.bg(rgb(ROW_HOVER)))
+                        .when(selected, |this| this.bg(rgb(SURFACE_HOVER)))
+                        .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.activate(index);
@@ -432,13 +425,13 @@ impl CommandPaletteView {
                                 .justify_between()
                                 .gap(px(10.0))
                                 .text_size(px(12.5))
-                                .text_color(if enabled { rgb(TEXT) } else { rgb(DISABLED) })
+                                .text_color(if enabled { rgb(TEXT) } else { rgb(TEXT_DIM) })
                                 .child(label)
                                 .when(!shortcut.is_empty(), |this| {
                                     this.child(
                                         div()
                                             .text_size(px(10.5))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(TEXT_DIM))
                                             .child(shortcut.clone()),
                                     )
                                 }),
@@ -449,13 +442,13 @@ impl CommandPaletteView {
                                 .items_center()
                                 .gap(px(8.0))
                                 .text_size(px(10.5))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(TEXT_DIM))
                                 .child(description)
                                 .when(is_recent, |this| {
                                     this.child(div().text_color(rgb(ACCENT)).child("recent"))
                                 })
                                 .when(!enabled, |this| {
-                                    this.child(div().text_color(rgb(DISABLED)).child("unavailable"))
+                                    this.child(div().text_color(rgb(TEXT_DIM)).child("unavailable"))
                                 }),
                         ),
                 );
@@ -475,7 +468,7 @@ impl CommandPaletteView {
             .border_t_1()
             .border_color(rgb(BORDER))
             .text_size(px(10.5))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(TEXT_DIM))
             .child("Up/Down navigate · Home/End jump · Enter run · Esc close · Ctrl+F search")
             .child(format!("{} results", self.palette.results().len()))
     }

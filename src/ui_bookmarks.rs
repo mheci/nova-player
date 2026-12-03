@@ -14,12 +14,7 @@ use crate::text_edit::{self, KeyEdit, TextEditState};
 use gpui::prelude::*;
 use gpui::{div, px, rgb, ClickEvent, Context, ElementId, FontWeight, Keystroke, Render, Window};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xff9aa2;
+use crate::palette::*;
 
 /// Requests the host fulfils against its own bookmark store and playback.
 #[derive(Debug, Clone, PartialEq)]
@@ -443,7 +438,7 @@ impl Render for BookmarksView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(self.header(cx))
@@ -478,7 +473,7 @@ impl BookmarksView {
                 div()
                     .mr(px(6.0))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format!("{} saved", self.rows.len())),
             )
             .child(self.button("bookmarks-add", "Add", PanelAction::Add, true, cx))
@@ -518,21 +513,21 @@ impl BookmarksView {
             .border_1()
             .border_color(rgb(BORDER))
             .bg(if enabled {
-                rgb(0x2a2a2a)
+                rgb(SURFACE_HOVER)
             } else {
-                rgb(0x262626)
+                rgb(SURFACE_ALT)
             })
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if enabled { rgb(TEXT) } else { rgb(0x6f6f6f) })
+            .text_color(if enabled { rgb(TEXT) } else { rgb(MUTED) })
             .child(label);
         if enabled {
             button = button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x363636)))
+                .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.activate(action);
                     cx.notify();
@@ -548,7 +543,7 @@ impl BookmarksView {
             .border_b_1()
             .border_color(rgb(BORDER))
             .text_size(px(11.0))
-            .text_color(rgb(ERROR))
+            .text_color(rgb(DANGER))
             .child(self.error.clone().unwrap_or_default())
     }
 
@@ -599,7 +594,7 @@ impl BookmarksView {
             .border_1()
             .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
             .bg(if selected {
-                rgb(0x2e2e2e)
+                rgb(SURFACE_HOVER)
             } else {
                 rgb(SURFACE)
             })
@@ -607,7 +602,7 @@ impl BookmarksView {
             .items_center()
             .gap(px(12.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x2a2a2a)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)))
             .child(
                 div()
                     .w(px(68.0))
@@ -636,7 +631,7 @@ impl BookmarksView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(if row.chapter.is_empty() {
                         "No chapter".to_owned()
                     } else {
@@ -648,7 +643,7 @@ impl BookmarksView {
                     .w(px(86.0))
                     .flex_shrink_0()
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(row.created.clone()),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -668,7 +663,7 @@ impl BookmarksView {
             .items_center()
             .gap(px(14.0))
             .text_size(px(9.5))
-            .text_color(rgb(0x6f6f6f))
+            .text_color(rgb(MUTED))
             .child("Up/Down  Navigate")
             .child("Enter  Seek")
             .child("F2  Rename")
@@ -691,14 +686,14 @@ fn status_panel(title: &'static str, body: &'static str, error: bool) -> gpui::D
             div()
                 .text_size(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if error { rgb(ERROR) } else { rgb(TEXT) })
+                .text_color(if error { rgb(DANGER) } else { rgb(TEXT) })
                 .child(title),
         )
         .child(
             div()
                 .max_w(px(420.0))
                 .text_size(px(11.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(body),
         )
 }

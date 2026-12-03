@@ -16,12 +16,7 @@ use gpui::{
 use crate::keymap::{Action, Binding, KeyChord, Keymap, Modifiers};
 use crate::settings::Settings;
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xf0717d;
+use crate::palette::*;
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SEARCH: &str = "\u{e721}";
 
@@ -437,7 +432,7 @@ impl KeybindingsView {
                 .gap(px(12.0))
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(div().w(px(180.0)).child("ACTION"))
                 .child(div().flex_1().child("SHORTCUT")),
         );
@@ -448,7 +443,7 @@ impl KeybindingsView {
                     .py(px(24.0))
                     .px(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("No matching shortcuts"),
             );
         }
@@ -475,7 +470,7 @@ impl KeybindingsView {
             div()
                 .text_size(px(12.0))
                 .text_color(if row.conflict.is_some() {
-                    rgb(ERROR)
+                    rgb(DANGER)
                 } else {
                     rgb(TEXT)
                 })
@@ -485,7 +480,7 @@ impl KeybindingsView {
             detail = detail.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(conflict.clone()),
             );
         }
@@ -495,13 +490,17 @@ impl KeybindingsView {
             .min_h(px(40.0))
             .px(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x2a2a2a))
+            .border_color(rgb(SURFACE_ALT))
             .flex()
             .items_center()
             .gap(px(12.0))
-            .bg(if focused { rgb(0x272727) } else { rgb(SURFACE) })
+            .bg(if focused {
+                rgb(SURFACE_ALT)
+            } else {
+                rgb(SURFACE)
+            })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x2a2a2a)))
+            .hover(|style| style.bg(rgb(SURFACE_ALT)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.focus_action(action);
                 cx.notify();
@@ -513,7 +512,7 @@ impl KeybindingsView {
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .child(action.name().to_owned())
                     .when(row.changed, |this| {
                         this.child(div().size(px(5.0)).rounded_full().bg(rgb(ACCENT)))
@@ -550,7 +549,7 @@ impl Render for KeybindingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x141414))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .child(
@@ -574,7 +573,7 @@ impl Render for KeybindingsView {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child("Select an action, then Capture and press a key"),
                             ),
                     )
@@ -594,7 +593,7 @@ impl Render for KeybindingsView {
                     .mb(px(8.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(if self.searching {
                         rgb(ACCENT)
@@ -613,7 +612,7 @@ impl Render for KeybindingsView {
                         div()
                             .font_family(ICON_FONT)
                             .text_size(px(13.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(ICON_SEARCH),
                     )
                     .child(
@@ -623,7 +622,7 @@ impl Render for KeybindingsView {
                             .whitespace_nowrap()
                             .text_size(px(12.0))
                             .text_color(if self.query.is_empty() {
-                                rgb(MUTED)
+                                rgb(TEXT_DIM)
                             } else {
                                 rgb(TEXT)
                             })
@@ -642,7 +641,7 @@ impl Render for KeybindingsView {
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded_md()
-                        .bg(rgb(0x262626))
+                        .bg(rgb(SURFACE_ALT))
                         .border_1()
                         .border_color(rgb(ACCENT))
                         .text_size(px(11.0))
@@ -662,11 +661,11 @@ impl Render for KeybindingsView {
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded_md()
-                        .bg(rgb(0x2a2024))
+                        .bg(rgb(SURFACE_ALT))
                         .border_1()
-                        .border_color(rgb(0x5a2228))
+                        .border_color(rgb(DANGER))
                         .text_size(px(11.0))
-                        .text_color(rgb(ERROR))
+                        .text_color(rgb(DANGER))
                         .child(message),
                 )
             })
@@ -687,7 +686,7 @@ impl Render for KeybindingsView {
                             .text_color(if self.is_dirty() {
                                 rgb(ACCENT)
                             } else {
-                                rgb(MUTED)
+                                rgb(TEXT_DIM)
                             })
                             .child(summary),
                     )
@@ -736,14 +735,18 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
+        .bg(if accent {
+            rgb(ACCENT)
+        } else {
+            rgb(SURFACE_ALT)
+        })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
+        .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this, cx);

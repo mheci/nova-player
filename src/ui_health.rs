@@ -15,11 +15,7 @@ use gpui::{
 use crate::diagnostics_bundle::BundlePreview;
 use crate::health_check::{CheckResult, HealthReport, Severity, Status};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
+use crate::palette::*;
 const FONT: &str = "Geist";
 
 /// Bound on an error message supplied by the host.
@@ -57,10 +53,10 @@ impl DisplayStatus {
 
     fn color(self) -> u32 {
         match self {
-            Self::Pass => 0x6fd48b,
-            Self::Warn => 0xe8b84b,
-            Self::Fail => 0xff7079,
-            Self::Skip => MUTED,
+            Self::Pass => FOCUS,
+            Self::Warn => SECONDARY,
+            Self::Fail => DANGER,
+            Self::Skip => TEXT_DIM,
         }
     }
 }
@@ -558,7 +554,7 @@ impl Render for HealthView {
                 div()
                     .pt(px(12.0))
                     .text_size(px(11.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Running health checks…"),
             );
         }
@@ -567,7 +563,7 @@ impl Render for HealthView {
                 div()
                     .pt(px(12.0))
                     .text_size(px(11.5))
-                    .text_color(rgb(0xff7079))
+                    .text_color(rgb(DANGER))
                     .child(message.clone()),
             );
         }
@@ -577,7 +573,7 @@ impl Render for HealthView {
             body = body.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("No checks to show. Rerun to collect a fresh report."),
             );
         }
@@ -591,7 +587,7 @@ impl Render for HealthView {
             let mut check_row = div()
                 .py(px(4.0))
                 .border_b_1()
-                .border_color(rgb(0x262626))
+                .border_color(rgb(SURFACE_ALT))
                 .flex()
                 .gap(px(8.0))
                 .child(
@@ -613,7 +609,7 @@ impl Render for HealthView {
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(0xd4d4d4))
+                                .text_color(rgb(TEXT))
                                 .child(message),
                         ),
                 );
@@ -640,7 +636,7 @@ impl Render for HealthView {
                         .flex()
                         .justify_between()
                         .text_size(px(10.5))
-                        .text_color(rgb(0xd4d4d4))
+                        .text_color(rgb(TEXT))
                         .child(name)
                         .child(format!("{size} B")),
                 );
@@ -649,14 +645,14 @@ impl Render for HealthView {
                 div()
                     .pt(px(4.0))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(truncate(&bundle_preview, DIAG_PREVIEW_CHARS)),
             );
         } else {
             body = body.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("No diagnostics preview supplied."),
             );
         }
@@ -745,7 +741,7 @@ impl Render for HealthView {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("Tab to navigate · Enter to activate · Esc to close"),
             );
 
@@ -777,9 +773,9 @@ fn control_button(
         .px(px(9.0))
         .rounded_md()
         .bg(if focused {
-            rgb(0x2e2e2e)
+            rgb(SURFACE_HOVER)
         } else {
-            rgb(0x2a2a2a)
+            rgb(SURFACE_ALT)
         })
         .border_1()
         .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
@@ -787,13 +783,9 @@ fn control_button(
         .items_center()
         .justify_center()
         .text_size(px(10.5))
-        .text_color(if focused {
-            rgb(0xffffff)
-        } else {
-            rgb(0xd4d4d4)
-        })
+        .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(&mut this.state);
@@ -819,8 +811,8 @@ fn row(label: &'static str, value: String) -> gpui::AnyElement {
         .gap(px(8.0))
         .py(px(2.0))
         .text_size(px(11.5))
-        .child(div().w(px(96.0)).text_color(rgb(MUTED)).child(label))
-        .child(div().flex_1().text_color(rgb(0xd4d4d4)).child(value))
+        .child(div().w(px(96.0)).text_color(rgb(TEXT_DIM)).child(label))
+        .child(div().flex_1().text_color(rgb(TEXT)).child(value))
         .into_any_element()
 }
 

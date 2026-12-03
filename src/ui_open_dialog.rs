@@ -27,12 +27,7 @@ use crate::url_prompt::{
 };
 use crate::ytdlp::Quality;
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xff9aa2;
+use crate::palette::*;
 const MASK: char = '•';
 
 /// Which field receives typed keys. Tab cycles modes while only the source
@@ -742,7 +737,7 @@ impl Render for OpenDialogView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child("Tab  mode · Enter  open · Esc  cancel"),
                     ),
             )
@@ -790,12 +785,12 @@ impl OpenDialogView {
                     .text_size(px(11.5))
                     .cursor_pointer()
                     .bg(if selected {
-                        rgb(0x2e2e2e)
+                        rgb(SURFACE_HOVER)
                     } else {
-                        rgb(0x2a2a2a)
+                        rgb(SURFACE_ALT)
                     })
-                    .text_color(if selected { rgb(TEXT) } else { rgb(0xd4d4d4) })
-                    .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_mode(mode);
@@ -826,7 +821,7 @@ impl OpenDialogView {
                     .h(px(38.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(if self.focus == FieldFocus::Source {
                         rgb(ACCENT)
@@ -840,7 +835,7 @@ impl OpenDialogView {
                     .text_color(if self.has_text() {
                         rgb(TEXT)
                     } else {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     })
                     .child(self.display_text())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -853,14 +848,14 @@ impl OpenDialogView {
                 div()
                     .id("open-dialog-error")
                     .text_size(px(11.0))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(error.to_owned()),
             );
         } else if let Some(notice) = self.notice() {
             body = body.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(notice.to_owned()),
             );
         }
@@ -889,10 +884,14 @@ impl OpenDialogView {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(11.5))
-                    .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
-                    .text_color(if active { rgb(TEXT) } else { rgb(0xd4d4d4) })
+                    .bg(if active {
+                        rgb(SURFACE_HOVER)
+                    } else {
+                        rgb(SURFACE)
+                    })
+                    .text_color(rgb(TEXT))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x262626)))
+                    .hover(|style| style.bg(rgb(SURFACE_ALT)))
                     .child(div().w(px(14.0)).text_color(rgb(ACCENT)).child(if active {
                         "●"
                     } else {
@@ -937,14 +936,18 @@ impl OpenDialogView {
                             .flex_col()
                             .gap(px(2.0))
                             .text_size(px(11.5))
-                            .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                            .bg(if active {
+                                rgb(SURFACE_HOVER)
+                            } else {
+                                rgb(SURFACE)
+                            })
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x262626)))
+                            .hover(|style| style.bg(rgb(SURFACE_ALT)))
                             .child(label)
                             .child(
                                 div()
                                     .text_size(px(10.0))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child(location),
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -964,7 +967,7 @@ impl OpenDialogView {
             .child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child("F2  fetch device description"),
             );
         if let Some(error) = self.error_text() {
@@ -972,7 +975,7 @@ impl OpenDialogView {
                 div()
                     .id("open-dialog-error")
                     .text_size(px(11.0))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(error.to_owned()),
             );
         }
@@ -1008,14 +1011,18 @@ impl OpenDialogView {
                             .items_center()
                             .gap(px(8.0))
                             .text_size(px(11.5))
-                            .bg(if active { rgb(0x2e2e2e) } else { rgb(SURFACE) })
+                            .bg(if active {
+                                rgb(SURFACE_HOVER)
+                            } else {
+                                rgb(SURFACE)
+                            })
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x262626)))
+                            .hover(|style| style.bg(rgb(SURFACE_ALT)))
                             .child(
                                 div()
                                     .w(px(34.0))
                                     .text_size(px(9.5))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child(mode),
                             )
                             .child(
@@ -1040,7 +1047,7 @@ impl OpenDialogView {
                 div()
                     .id("open-dialog-error")
                     .text_size(px(11.0))
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(DANGER))
                     .child(error.to_owned()),
             );
         }
@@ -1065,7 +1072,7 @@ impl OpenDialogView {
             .py(px(10.0))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(0x181818))
+            .bg(rgb(ON_ACCENT))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1078,7 +1085,7 @@ impl OpenDialogView {
             .child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_DIM))
                     .child(format!("Realm: {realm} · {attempts} attempts remaining")),
             )
             .child(self.auth_field(
@@ -1121,7 +1128,7 @@ impl OpenDialogView {
                             .border_1()
                             .border_color(if remember { rgb(ACCENT) } else { rgb(BORDER) })
                             .bg(if remember { rgb(ACCENT) } else { rgb(SURFACE) })
-                            .text_color(if remember { rgb(0x141414) } else { rgb(TEXT) })
+                            .text_color(if remember { rgb(ON_ACCENT) } else { rgb(TEXT) })
                             .child(if remember { "✓" } else { "" }),
                     )
                     .child("Remember on this device")
@@ -1148,13 +1155,13 @@ impl OpenDialogView {
             .h(px(32.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
             .flex()
             .items_center()
             .text_size(px(11.5))
-            .text_color(if filled { rgb(TEXT) } else { rgb(MUTED) })
+            .text_color(if filled { rgb(TEXT) } else { rgb(TEXT_DIM) })
             .child(value.to_owned())
             .on_click(click)
     }
@@ -1176,9 +1183,9 @@ impl OpenDialogView {
                 div()
                     .text_size(px(11.0))
                     .text_color(if self.error_text().is_some() {
-                        rgb(ERROR)
+                        rgb(DANGER)
                     } else {
-                        rgb(MUTED)
+                        rgb(TEXT_DIM)
                     })
                     .child(self.status_text().to_owned()),
             )
@@ -1192,7 +1199,7 @@ impl OpenDialogView {
                             .h(px(30.0))
                             .px(px(12.0))
                             .rounded_md()
-                            .bg(rgb(0x333333))
+                            .bg(rgb(BORDER))
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -1210,7 +1217,7 @@ impl OpenDialogView {
                                 .h(px(30.0))
                                 .px(px(12.0))
                                 .rounded_md()
-                                .bg(rgb(0x333333))
+                                .bg(rgb(BORDER))
                                 .flex()
                                 .items_center()
                                 .text_size(px(11.5))
@@ -1228,8 +1235,16 @@ impl OpenDialogView {
                             .h(px(30.0))
                             .px(px(14.0))
                             .rounded_md()
-                            .bg(if can_open { rgb(ACCENT) } else { rgb(0x363636) })
-                            .text_color(if can_open { rgb(0x181818) } else { rgb(MUTED) })
+                            .bg(if can_open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(SURFACE_HOVER)
+                            })
+                            .text_color(if can_open {
+                                rgb(ON_ACCENT)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
@@ -1258,7 +1273,7 @@ fn section_label(text: &'static str) -> gpui::Div {
     div()
         .text_size(px(9.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x6f6f6f))
+        .text_color(rgb(MUTED))
         .child(text.to_ascii_uppercase())
 }
 

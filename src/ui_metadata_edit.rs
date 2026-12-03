@@ -24,12 +24,7 @@ use crate::metadata_edit::{
 };
 use crate::text_edit::{self, KeyEdit, TextEditState};
 
-const SURFACE: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xfafafa;
-const MUTED: u32 = 0x9a9a9a;
-const ACCENT: u32 = 0xfafafa;
-const ERROR: u32 = 0xf0717d;
+use crate::palette::*;
 const DRAFT_BYTES: usize = metadata_edit::MAX_OVERVIEW_BYTES;
 
 /// Everything the host must write when the user saves. The view never opens a
@@ -611,7 +606,7 @@ impl MetadataEditView {
         let mut column = div().flex().flex_col().gap(px(3.0)).child(
             div()
                 .text_size(px(11.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child(label),
         );
         if let Some(field) = nav.field() {
@@ -619,7 +614,7 @@ impl MetadataEditView {
                 column = column.child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(rgb(ERROR))
+                        .text_color(rgb(DANGER))
                         .child(error.clone()),
                 );
             }
@@ -630,7 +625,11 @@ impl MetadataEditView {
             .py(px(5.0))
             .px(px(4.0))
             .rounded_md()
-            .bg(if focused { rgb(0x272727) } else { rgb(SURFACE) })
+            .bg(if focused {
+                rgb(SURFACE_ALT)
+            } else {
+                rgb(SURFACE)
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.focus = nav.index();
@@ -660,7 +659,7 @@ impl MetadataEditView {
             .px(px(8.0))
             .py(px(if multiline { 6.0 } else { 4.0 }))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
             .cursor_text()
@@ -690,7 +689,7 @@ impl MetadataEditView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded_md()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
                     .text_size(px(12.0))
@@ -733,9 +732,9 @@ impl MetadataEditView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded_full()
-                    .bg(rgb(0x2c2c2c))
+                    .bg(rgb(SURFACE_HOVER))
                     .text_size(px(10.0))
-                    .text_color(rgb(0xd4d4d4))
+                    .text_color(rgb(TEXT))
                     .child(item.clone()),
             );
             if field == Field::Artwork {
@@ -772,12 +771,12 @@ impl MetadataEditView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded_md()
-                    .bg(rgb(0x262626))
+                    .bg(rgb(SURFACE_ALT))
                     .border_1()
                     .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
                     .cursor_text()
                     .text_size(px(11.0))
-                    .text_color(if focused { rgb(TEXT) } else { rgb(MUTED) })
+                    .text_color(if focused { rgb(TEXT) } else { rgb(TEXT_DIM) })
                     .child(display),
             )
             .into_any_element()
@@ -799,13 +798,13 @@ impl MetadataEditView {
             .px(px(8.0))
             .py(px(4.0))
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
             .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
             .cursor_text()
             .text_size(px(12.0))
             .text_color(if text.is_empty() {
-                rgb(MUTED)
+                rgb(TEXT_DIM)
             } else {
                 rgb(TEXT)
             })
@@ -818,7 +817,7 @@ impl MetadataEditView {
             return div()
                 .py(px(10.0))
                 .text_size(px(11.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_DIM))
                 .child("No matches. Search above to ask the host for candidates.")
                 .into_any_element();
         }
@@ -846,11 +845,11 @@ impl MetadataEditView {
                     .border_1()
                     .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
                     .bg(if selected {
-                        rgb(0x2e2e2e)
+                        rgb(SURFACE_HOVER)
                     } else if cursor {
-                        rgb(0x242424)
+                        rgb(SURFACE_ALT)
                     } else {
-                        rgb(0x1c1c1c)
+                        rgb(BG)
                     })
                     .flex()
                     .items_center()
@@ -879,7 +878,7 @@ impl MetadataEditView {
                             .child(
                                 div()
                                     .text_size(px(10.0))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_DIM))
                                     .child(format!("{} · {}", kind_label(candidate.kind), year)),
                             ),
                     )
@@ -889,7 +888,7 @@ impl MetadataEditView {
                             .text_color(if candidate.confidence >= 70 {
                                 rgb(ACCENT)
                             } else {
-                                rgb(MUTED)
+                                rgb(TEXT_DIM)
                             })
                             .child(format!("{}%", candidate.confidence)),
                     ),
@@ -927,7 +926,7 @@ impl MetadataEditView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT_DIM))
                             .child(format!("{subtitle} · rev {}", self.model.revision())),
                     ),
             )
@@ -944,15 +943,15 @@ impl MetadataEditView {
             .px(px(10.0))
             .py(px(8.0))
             .rounded_md()
-            .bg(rgb(0x2a2024))
+            .bg(rgb(SURFACE_ALT))
             .border_1()
-            .border_color(rgb(0x5a2228))
+            .border_color(rgb(DANGER))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .text_size(px(11.0))
-            .text_color(rgb(0xf0a0a8))
+            .text_color(rgb(DANGER))
             .child("Unsaved changes — press Esc again to close without saving.")
             .child(button(
                 "metadata-discard",
@@ -1006,7 +1005,7 @@ impl MetadataEditView {
                             .text_color(if self.is_dirty() {
                                 rgb(ACCENT)
                             } else {
-                                rgb(MUTED)
+                                rgb(TEXT_DIM)
                             })
                             .child(summary),
                     ),
@@ -1051,14 +1050,14 @@ impl MetadataEditView {
             .h(px(22.0))
             .px(px(6.0))
             .rounded_md()
-            .bg(rgb(0x2a2a2a))
+            .bg(rgb(SURFACE_ALT))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.0))
-            .text_color(rgb(0xd4d4d4))
+            .text_color(rgb(TEXT))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x343434)))
+            .hover(|style| style.bg(rgb(SURFACE_HOVER)))
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 action(this);
@@ -1110,14 +1109,18 @@ fn button(
         .h(px(24.0))
         .px(px(10.0))
         .rounded_md()
-        .bg(if accent { rgb(0xfafafa) } else { rgb(0x2a2a2a) })
+        .bg(if accent {
+            rgb(ACCENT)
+        } else {
+            rgb(SURFACE_ALT)
+        })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .text_color(if accent { rgb(0x141414) } else { rgb(0xd4d4d4) })
+        .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x343434)).text_color(rgb(0xffffff)))
+        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this, cx);
