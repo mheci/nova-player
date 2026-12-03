@@ -48,58 +48,10 @@ impl Resampler {
         self.dst_rate as f64 / self.src_rate as f64
     }
 
-    /// Feed input interleaved samples; returns resampled interleaved output.
-    pub fn push(&mut self, input: &[f32]) -> Result<Vec<f32>, AudioError> {
-        self.pending.extend_from_slice(input);
-        let mut out = Vec::new();
-        let frame_bytes = self.channels;
-        loop {
-            let need = self.inner.input_frames_next() * frame_bytes;
-            if self.pending.len() < need {
-                break;
-            }
-            // take chunk
-            let chunk: Vec<f32> = self.pending.drain(0..need).collect();
-            let frames_in = need / frame_bytes;
-            let out_cap_frames = self.inner.output_frames_max();
-            let mut out_buf = vec![0.0f32; out_cap_frames * frame_bytes];
-            let input_adapter = InterleavedSlice::new(&chunk, self.channels, frames_in)
-                .map_err(|e| AudioError::Resampler(e.to_string()))?;
-            let mut output_adapter =
-                InterleavedSlice::new_mut(&mut out_buf, self.channels, out_cap_frames)
-                    .map_err(|e| AudioError::Resampler(e.to_string()))?;
-            let (_in_read, frames_written) = self
-                .inner
-                .process_into_buffer(&input_adapter, &mut output_adapter, None)
-                .map_err(|e| AudioError::Resampler(e.to_string()))?;
-            out_buf.truncate(frames_written * frame_bytes);
-            out.extend_from_slice(&out_buf);
-        }
-        Ok(out)
-    }
-
-    /// Flush remaining buffered input. Pads the tail with silence to a full input
-    /// chunk, so the returned audio includes the resampler delay (at most one
-    /// chunk of extra output).
-    /// Flush remaining buffered input. Pads the tail with silence and drains the
-    /// resampler delay, so callers receive the final samples (plus at most a
-    /// chunk of trailing silence).
-    pub fn flush(&mut self) -> Result<Vec<f32>, AudioError> {
-        if self.pending.is_empty() {
-            return Ok(Vec::new());
-        }
-        let need = self.inner.input_frames_next() * self.channels;
-        let mut chunk = std::mem::take(&mut self.pending);
-        if chunk.len() < need {
-            chunk.resize(need, 0.0);
-        }
-        let chunk: Vec<f32> = chunk.into_iter().take(need).collect();
-        let mut out = Vec::new();
-        // Process the padded tail.
-        let frames_in = need / self.channels;
+    fn process_chunk(&mut self, chunk: &[f32], frames_in: usize) -> Result<Vec<f32>, AudioError> {
         let out_cap_frames = self.inner.output_frames_max();
         let mut out_buf = vec![0.0f32; out_cap_frames * self.channels];
-        let input_adapter = InterleavedSlice::new(&chunk, self.channels, frames_in)
+        let input_adapter = InterleavedSlice::new(chunk, self.channels, frames_in)
             .map_err(|e| AudioError::Resampler(e.to_string()))?;
         let mut output_adapter =
             InterleavedSlice::new_mut(&mut out_buf, self.channels, out_cap_frames)
@@ -109,26 +61,46 @@ impl Resampler {
             .process_into_buffer(&input_adapter, &mut output_adapter, None)
             .map_err(|e| AudioError::Resampler(e.to_string()))?;
         out_buf.truncate(frames_written * self.channels);
-        out.extend_from_slice(&out_buf);
+        Ok(out_buf)
+    }
 
-        // Drain resampler delay with silence.
-        for _ in 0..2 {
-            let zeros = vec![0.0f32; need];
-            let mut out_buf = vec![0.0f32; out_cap_frames * self.channels];
-            let input_adapter = InterleavedSlice::new(&zeros, self.channels, frames_in)
-                .map_err(|e| AudioError::Resampler(e.to_string()))?;
-            let mut output_adapter =
-                InterleavedSlice::new_mut(&mut out_buf, self.channels, out_cap_frames)
-                    .map_err(|e| AudioError::Resampler(e.to_string()))?;
-            let (_in_read, frames_written) = self
-                .inner
-                .process_into_buffer(&input_adapter, &mut output_adapter, None)
-                .map_err(|e| AudioError::Resampler(e.to_string()))?;
-            out_buf.truncate(frames_written * self.channels);
-            if out_buf.is_empty() {
-                break;
-            }
-            out.extend_from_slice(&out_buf);
+    /// Feed input interleaved samples; returns resampled interleaved output.
+    pub fn push(&mut self, input: &[f32]) -> Result<Vec<f32>, AudioError> {
+        self.pending.extend_from_slice(input);
+        let mut out = Vec::new();
+        let need = self.inner.input_frames_next() * self.channels;
+        while self.pending.len() >= need {
+            let chunk: Vec<f32> = self.pending.drain(..need).collect();
+            out.extend(self.process_chunk(&chunk, need / self.channels)?);
+        }
+        Ok(out)
+    }
+
+    /// Drain the final samples. A full input chunk may have been consumed by
+    /// `push` already, so flush always feeds silence to retire the FFT delay;
+    /// returning early on empty `pending` would drop that tail. The result may
+    /// include up to a couple of chunks of trailing silence.
+    pub fn flush(&mut self) -> Result<Vec<f32>, AudioError> {
+        let frames_in = self.inner.input_frames_next();
+        let need = frames_in * self.channels;
+        let mut out = Vec::new();
+
+        // Process any pending input, padding the final partial chunk.
+        let mut pending = std::mem::take(&mut self.pending);
+        while pending.len() >= need {
+            let chunk: Vec<f32> = pending.drain(..need).collect();
+            out.extend(self.process_chunk(&chunk, frames_in)?);
+        }
+        if !pending.is_empty() {
+            pending.resize(need, 0.0);
+            out.extend(self.process_chunk(&pending, frames_in)?);
+        }
+
+        // Retire the resampler delay even when `pending` was empty.
+        let zeros = vec![0.0f32; need];
+        for _ in 0..4 {
+            let produced = self.process_chunk(&zeros, frames_in)?;
+            out.extend(produced);
         }
         Ok(out)
     }
@@ -173,6 +145,31 @@ mod tests {
         let _ = r.push(&input).unwrap();
         let tail = r.flush().unwrap();
         assert!(!tail.is_empty());
+    }
+
+    #[test]
+    fn flush_drains_short_chunk() {
+        let mut r = Resampler::new(44100, 48000, 2, 256).unwrap();
+        let input: Vec<f32> = (0..100).map(|i| (i as f32 * 0.1).sin()).collect();
+        let out = r.push(&input).unwrap();
+        assert!(out.is_empty(), "short chunk is still buffered");
+        let tail = r.flush().unwrap();
+        assert!(!tail.is_empty(), "short chunk tail must be drained");
+        assert_eq!(tail.len() % 2, 0);
+    }
+
+    #[test]
+    fn flush_drains_full_chunk() {
+        let mut r = Resampler::new(44100, 48000, 2, 1024).unwrap();
+        let input: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.1).sin()).collect();
+        let out = r.push(&input).unwrap();
+        let tail = r.flush().unwrap();
+        assert!(
+            !tail.is_empty(),
+            "1024-frame chunk must drain (push produced {} samples)",
+            out.len()
+        );
+        assert_eq!(tail.len() % 2, 0);
     }
 
     #[test]

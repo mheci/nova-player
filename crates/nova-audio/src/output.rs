@@ -4,12 +4,43 @@ use crate::volume::Volume;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferPolicy {
-    /// Total ring capacity in milliseconds.
+    /// Total ring capacity in milliseconds (default 300 ms).
     pub capacity_ms: u32,
-    /// Prefill target in milliseconds.
+    /// Prefill target in milliseconds (default 120 ms).
     pub prefill_ms: u32,
+}
+
+impl BufferPolicy {
+    /// Space that must remain after prefill, so a full prefill cannot turn the
+    /// first live push into an immediate overflow.
+    pub const MARGIN_MS: u32 = 20;
+
+    pub fn validate(&self) -> Result<(), AudioError> {
+        if self.capacity_ms == 0 || self.prefill_ms == 0 {
+            return Err(AudioError::InvalidConfig(
+                "capacity_ms and prefill_ms must be > 0".into(),
+            ));
+        }
+        if self.prefill_ms > self.capacity_ms.saturating_sub(Self::MARGIN_MS) {
+            return Err(AudioError::InvalidConfig(format!(
+                "prefill {} ms exceeds capacity {} ms minus {} ms margin",
+                self.prefill_ms,
+                self.capacity_ms,
+                Self::MARGIN_MS
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn capacity_samples(&self, sample_rate: u32, channels: usize) -> usize {
+        (sample_rate as usize * channels * self.capacity_ms as usize / 1000).max(channels * 4)
+    }
+
+    pub fn prefill_samples(&self, sample_rate: u32, channels: usize) -> usize {
+        sample_rate as usize * channels * self.prefill_ms as usize / 1000
+    }
 }
 
 impl Default for BufferPolicy {
@@ -37,6 +68,7 @@ pub struct DeviceOutput {
 pub struct HeadlessOutput {
     pub sample_rate: u32,
     pub channels: u16,
+    pub buffer_policy: BufferPolicy,
     ring: Arc<RingBuffer>,
     volume: Volume,
 }
@@ -48,14 +80,15 @@ pub enum AudioOutput {
 
 impl AudioOutput {
     pub fn open() -> Result<Self, AudioError> {
-        if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
-            return Ok(AudioOutput::Headless(HeadlessOutput::new()));
-        }
-        DeviceOutput::open_with_policy(BufferPolicy::default()).map(AudioOutput::Device)
+        Self::open_with_policy(BufferPolicy::default())
     }
 
     pub fn open_headless() -> Self {
-        AudioOutput::Headless(HeadlessOutput::new())
+        Self::open_headless_with_policy(BufferPolicy::default())
+    }
+
+    pub fn open_headless_with_policy(policy: BufferPolicy) -> Self {
+        AudioOutput::Headless(HeadlessOutput::with_policy(policy))
     }
 
     pub fn open_device() -> Result<Self, AudioError> {
@@ -63,8 +96,9 @@ impl AudioOutput {
     }
 
     pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
+        policy.validate()?;
         if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
-            return Ok(AudioOutput::Headless(HeadlessOutput::new()));
+            return Ok(Self::open_headless_with_policy(policy));
         }
         DeviceOutput::open_with_policy(policy).map(AudioOutput::Device)
     }
@@ -129,7 +163,15 @@ impl AudioOutput {
         matches!(self, AudioOutput::Headless(_))
     }
 
+    /// Guarded start: the prefill target must already be in the ring, otherwise
+    /// a live device callback would drain an empty ring and underrun. `Feeder`
+    /// calls this only after prefill; callers cannot start early.
     pub fn start(&mut self) -> Result<(), AudioError> {
+        let policy = self.buffer_policy();
+        let prefill = policy.prefill_samples(self.sample_rate(), self.channels() as usize);
+        if self.ring().available() < prefill {
+            return Err(AudioError::NotPrefilled);
+        }
         match self {
             AudioOutput::Device(d) => d.start(),
             AudioOutput::Headless(_) => Ok(()),
@@ -155,7 +197,7 @@ impl AudioOutput {
     pub fn buffer_policy(&self) -> BufferPolicy {
         match self {
             AudioOutput::Device(d) => d.buffer_policy,
-            AudioOutput::Headless(_) => BufferPolicy::default(),
+            AudioOutput::Headless(h) => h.buffer_policy,
         }
     }
 
@@ -188,6 +230,7 @@ impl DeviceOutput {
     }
 
     pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
+        policy.validate()?;
         use cpal::traits::{DeviceTrait, HostTrait};
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
@@ -226,9 +269,7 @@ impl DeviceOutput {
         let sample_rate_u32 = config.sample_rate;
         let channels = config.channels;
 
-        let capacity = (sample_rate_u32 as usize * channels as usize * policy.capacity_ms as usize
-            / 1000)
-            .max(channels as usize * 4);
+        let capacity = policy.capacity_samples(sample_rate_u32, channels as usize);
         let ring = Arc::new(RingBuffer::with_channels(capacity, channels as usize));
         let volume = Volume::new();
         let lost = Arc::new(AtomicBool::new(false));
@@ -290,10 +331,20 @@ impl Default for HeadlessOutput {
 
 impl HeadlessOutput {
     pub fn new() -> Self {
+        Self::with_policy(BufferPolicy::default())
+    }
+
+    pub fn with_policy(policy: BufferPolicy) -> Self {
+        let sample_rate = 48000;
+        let channels = 2u16;
         Self {
-            sample_rate: 48000,
-            channels: 2,
-            ring: Arc::new(RingBuffer::with_channels(48000 * 2 * 2, 2)),
+            sample_rate,
+            channels,
+            buffer_policy: policy,
+            ring: Arc::new(RingBuffer::with_channels(
+                policy.capacity_samples(sample_rate, channels as usize),
+                channels as usize,
+            )),
             volume: Volume::new(),
         }
     }
@@ -355,5 +406,37 @@ mod tests {
     fn no_device_error_display() {
         let e = AudioError::NoDevice;
         assert!(e.to_string().contains("no output"));
+    }
+
+    #[test]
+    fn start_before_prefill_is_rejected() {
+        let mut out = AudioOutput::open_headless();
+        assert_eq!(out.start(), Err(AudioError::NotPrefilled));
+        let prefill = BufferPolicy::default().prefill_samples(out.sample_rate(), 2);
+        out.ring().push(&vec![0.0f32; prefill]);
+        assert!(out.start().is_ok());
+    }
+
+    #[test]
+    fn policy_validation_rejects_prefill_overflow() {
+        assert!(BufferPolicy::default().validate().is_ok());
+        // 960-sample ring at 48 kHz stereo is 10 ms; 11,520 samples is 120 ms.
+        let bad = BufferPolicy {
+            capacity_ms: 10,
+            prefill_ms: 120,
+        };
+        assert!(bad.validate().is_err());
+        assert!(AudioOutput::open_with_policy(bad).is_err());
+    }
+
+    #[test]
+    fn headless_ring_follows_policy() {
+        let policy = BufferPolicy {
+            capacity_ms: 300,
+            prefill_ms: 120,
+        };
+        let out = AudioOutput::open_headless_with_policy(policy);
+        assert_eq!(out.buffer_policy(), policy);
+        assert_eq!(out.ring().capacity(), policy.capacity_samples(48000, 2));
     }
 }

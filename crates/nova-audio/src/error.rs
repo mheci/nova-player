@@ -7,6 +7,8 @@ pub enum AudioError {
     Format(String),
     Resampler(String),
     InvalidConfig(String),
+    /// `AudioOutput::start()` was called before the prefill target was reached.
+    NotPrefilled,
     Headless,
 }
 
@@ -18,6 +20,9 @@ impl fmt::Display for AudioError {
             AudioError::Format(s) => write!(f, "unsupported audio format: {s}"),
             AudioError::Resampler(s) => write!(f, "resampler error: {s}"),
             AudioError::InvalidConfig(s) => write!(f, "invalid audio config: {s}"),
+            AudioError::NotPrefilled => {
+                write!(f, "output started before prefill target was reached")
+            }
             AudioError::Headless => write!(f, "headless mode: no device"),
         }
     }

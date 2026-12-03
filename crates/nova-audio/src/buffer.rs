@@ -1,6 +1,18 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Bounded single-producer/single-consumer ring buffer of interleaved f32 samples.
+///
+/// True SPSC ownership: only the producer writes `write`, only the consumer
+/// writes `read`. The producer snapshots `read` with Acquire and the consumer
+/// snapshots `write` with Acquire; sample slots are published by the producer's
+/// Release on `write` and retired by the consumer's Release on `read`.
+///
+/// Overflow policy is **drop-newest**: when the ring is full, only the frames
+/// that fit are written; the rest of that push is dropped and counted in
+/// `overruns`. There is no drop-oldest path, because that would require the
+/// producer to write `read`, which would race the consumer. Capacity is chosen
+/// from the 300 ms `BufferPolicy`, so overflow is a rare backpressure event,
+/// never the way the stream is paced.
 pub struct RingBuffer {
     buf: Vec<AtomicU32>,
     capacity: usize,
@@ -57,12 +69,12 @@ impl RingBuffer {
         self.capacity
     }
 
-    /// Push interleaved samples. Frame alignment is enforced: if `data.len()` is not
-    /// a multiple of `channels`, the push is rejected (returns 0).
+    /// Push interleaved samples, returning the number of samples actually
+    /// written. Frame alignment is enforced: a length that is not a multiple of
+    /// `channels` is rejected (returns 0) so L/R can never be swapped.
     ///
-    /// Overflow policy is drop-oldest: if the buffer is full, the oldest samples
-    /// are overwritten and counted as overruns, keeping the newest audio and
-    /// avoiding stale latency buildup.
+    /// Overflow is drop-newest: at most the free space is written, the tail is
+    /// discarded and counted in `overruns`. `read` is never written here.
     pub fn push(&self, data: &[f32]) -> usize {
         if self.channels > 1 && !data.len().is_multiple_of(self.channels) {
             return 0;
@@ -70,29 +82,39 @@ impl RingBuffer {
         if data.is_empty() {
             return 0;
         }
-        let w = self.write.load(Ordering::Acquire);
+        let w = self.write.load(Ordering::Relaxed);
         let r = self.read.load(Ordering::Acquire);
-        let used = w.wrapping_sub(r);
-        let total = used + data.len();
-        let overflow = total.saturating_sub(self.capacity);
-        let r_new = r.wrapping_add(overflow);
-        for i in 0..data.len() {
-            self.buf[(w + i) % self.capacity].store(data[i].to_bits(), Ordering::Relaxed);
+        let used = w.wrapping_sub(r).min(self.capacity);
+        let free = self.capacity - used;
+        let mut n = free.min(data.len());
+        n = (n / self.channels) * self.channels;
+        for (i, slot) in data[..n].iter().enumerate() {
+            self.buf[(w + i) % self.capacity].store(slot.to_bits(), Ordering::Relaxed);
         }
-        self.write
-            .store(w.wrapping_add(data.len()), Ordering::Release);
-        self.read.store(r_new, Ordering::Release);
-        self.pushed_samples
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.write.store(w.wrapping_add(n), Ordering::Release);
+        self.pushed_samples.fetch_add(n as u64, Ordering::Relaxed);
         self.push_calls.fetch_add(1, Ordering::Relaxed);
-        if overflow > 0 {
-            self.overruns.fetch_add(overflow as u64, Ordering::Relaxed);
+        let dropped = data.len() - n;
+        if dropped > 0 {
+            self.overruns.fetch_add(dropped as u64, Ordering::Relaxed);
         }
-        data.len()
+        n
     }
 
+    /// Pop into `out`. Non-frame-aligned requests are rejected (zeros written,
+    /// 0 returned) so a partial frame can never shift the L/R alignment of the
+    /// next callback. This `read` store is the only one in the ring.
     pub fn pop_into(&self, out: &mut [f32]) -> usize {
-        let r = self.read.load(Ordering::Acquire);
+        if self.channels > 1 && !out.len().is_multiple_of(self.channels) {
+            out.fill(0.0);
+            self.callbacks.fetch_add(1, Ordering::Relaxed);
+            self.requested_samples
+                .fetch_add(out.len() as u64, Ordering::Relaxed);
+            self.underruns
+                .fetch_add(out.len() as u64, Ordering::Relaxed);
+            return 0;
+        }
+        let r = self.read.load(Ordering::Relaxed);
         let w = self.write.load(Ordering::Acquire);
         let avail = w.wrapping_sub(r).min(self.capacity);
         let to_read = out.len().min(avail);
@@ -159,16 +181,18 @@ impl RingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::thread;
 
     #[test]
     fn bounded_no_growth() {
         let rb = RingBuffer::new(4);
-        assert_eq!(rb.push(&[1.0, 2.0, 3.0, 4.0, 5.0]), 5);
+        assert_eq!(rb.push(&[1.0, 2.0, 3.0, 4.0, 5.0]), 4);
         assert_eq!(rb.overruns(), 1);
         assert_eq!(rb.available(), 4);
         let mut out = [0.0; 4];
         rb.pop_into(&mut out);
-        assert_eq!(out, [2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
@@ -195,28 +219,45 @@ mod tests {
 
     #[test]
     fn delayed_prefill_zero_underruns() {
-        use std::thread;
-        use std::time::Duration;
-        let rb = RingBuffer::with_channels(192000, 2);
-        while rb.available() < 96000 {
-            rb.push(&vec![0.1f32; 8192]);
+        // The device callback is already live while the producer takes 200 ms
+        // to reach prefill. The consumer waits for a full prefill before it
+        // starts reading, mirroring AudioOutput::start() being guarded.
+        const PREFILL: usize = 11_520; // 120 ms, stereo @ 48 kHz
+        let rb = Arc::new(RingBuffer::with_channels(28_800, 2)); // 300 ms
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rb_c = rb.clone();
+        let ready_c = ready.clone();
+        let consumer = thread::spawn(move || {
+            while !ready_c.load(std::sync::atomic::Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut out = vec![0.0f32; 4096];
+            while rb_c.available() >= out.len() {
+                rb_c.pop_into(&mut out);
+            }
+        });
+        thread::sleep(std::time::Duration::from_millis(200));
+        while rb.available() < PREFILL {
+            let buf = vec![0.1f32; 8192];
+            rb.push(&buf);
         }
-        thread::sleep(Duration::from_millis(200));
-        let mut out = vec![0.0f32; 4096];
-        rb.pop_into(&mut out);
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        consumer.join().unwrap();
         assert_eq!(rb.underruns(), 0);
     }
 
     #[test]
-    fn overflow_drop_oldest_no_stale() {
+    fn overflow_drop_newest_no_stale() {
         let rb = RingBuffer::with_channels(8, 2); // 4 frames
         rb.push(&[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
-        // burst larger than capacity
-        rb.push(&[5.0, 5.0, 6.0, 6.0, 7.0, 7.0, 8.0, 8.0, 9.0, 9.0]);
-        assert!(rb.overruns() > 0);
+        // burst larger than capacity: the ring is already full, so the whole
+        // new burst is dropped and counted once (drop-newest).
+        let written = rb.push(&[5.0, 5.0, 6.0, 6.0, 7.0, 7.0, 8.0, 8.0, 9.0, 9.0]);
+        assert_eq!(written, 0);
+        assert_eq!(rb.overruns(), 10); // 10 dropped samples = 5 frames
         let mut out = vec![0.0f32; 8];
         rb.pop_into(&mut out);
-        assert_eq!(out, vec![6.0, 6.0, 7.0, 7.0, 8.0, 8.0, 9.0, 9.0]);
+        assert_eq!(out, vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
     }
 
     #[test]
@@ -224,6 +265,12 @@ mod tests {
         let rb = RingBuffer::with_channels(8, 2);
         assert_eq!(rb.push(&[1.0, 2.0, 3.0]), 0);
         assert_eq!(rb.push(&[1.0, 2.0]), 2);
+        let mut out = [0.0f32; 3];
+        assert_eq!(rb.pop_into(&mut out), 0);
+        assert_eq!(out, [0.0; 3]);
+        let mut aligned = [0.0f32; 2];
+        assert_eq!(rb.pop_into(&mut aligned), 2);
+        assert_eq!(aligned, [1.0, 2.0]); // L/R still in order
     }
 
     #[test]
@@ -232,22 +279,95 @@ mod tests {
         let cap = 960;
         let rb = RingBuffer::new(cap);
         let chunk = 96usize;
-        // Prefill half.
         while rb.available() < cap / 2 {
             let buf = vec![0.25f32; chunk];
             rb.push(&buf);
         }
-        // Run 3 seconds worth at 48k? Use chunk steps.
-        let steps = 100usize;
-        for _ in 0..steps {
-            // producer emits one chunk
-            let buf = vec![0.25f32; chunk];
-            rb.push(&buf);
-            // consumer consumes one chunk
+        for _ in 0..100 {
+            rb.push(&vec![0.25f32; chunk]);
             let mut out = vec![0.0f32; chunk];
             rb.pop_into(&mut out);
         }
         assert_eq!(rb.overruns(), 0);
         assert_eq!(rb.underruns(), 0);
+    }
+
+    /// Concurrent producer/consumer check: each frame encodes its index in L
+    /// and its negation in R. Any replay, reorder or L/R swap is detected.
+    /// Returns (frames read, mismatches, replays, overruns, underruns).
+    fn concurrent_ring(capacity: usize, total_frames: usize) -> (u64, u64, u64, u64, u64) {
+        use std::sync::atomic::AtomicBool;
+        let ring = Arc::new(RingBuffer::with_channels(capacity, 2));
+        let done = Arc::new(AtomicBool::new(false));
+        let prod_ring = ring.clone();
+        let prod_done = done.clone();
+        let producer = thread::spawn(move || {
+            let mut frame = 0usize;
+            while frame < total_frames {
+                let chunk = [512usize, 8192][(frame / 512) % 2].min(total_frames - frame);
+                let mut buf = Vec::with_capacity(chunk * 2);
+                for i in 0..chunk {
+                    let v = (frame + i) as f32;
+                    buf.push(v);
+                    buf.push(-v);
+                }
+                prod_ring.push(&buf);
+                frame += chunk;
+            }
+            prod_done.store(true, Ordering::Release);
+        });
+        let cons_ring = ring.clone();
+        let cons_done = done.clone();
+        let consumer = thread::spawn(move || {
+            let mut out = vec![0.0f32; 2 * 4096];
+            let mut expected = 0u64;
+            let mut mismatch = 0u64;
+            let mut replay = 0u64;
+            let mut frames = 0u64;
+            loop {
+                let n = cons_ring.pop_into(&mut out);
+                for pair in out[..n].as_chunks::<2>().0 {
+                    let l = pair[0];
+                    let r = pair[1];
+                    let idx = l as u64;
+                    if l != -r || idx as f32 != l {
+                        mismatch += 1;
+                    } else if idx < expected {
+                        replay += 1;
+                    } else {
+                        expected = idx + 1;
+                    }
+                    frames += 1;
+                }
+                if cons_done.load(Ordering::Acquire) && cons_ring.available() == 0 {
+                    break;
+                }
+                if n == 0 {
+                    thread::yield_now();
+                }
+            }
+            (frames, mismatch, replay)
+        });
+        producer.join().unwrap();
+        let (frames, mismatch, replay) = consumer.join().unwrap();
+        assert_eq!(mismatch, 0, "L/R mismatch or corrupted sample");
+        assert_eq!(replay, 0, "replay/reorder of frames");
+        (frames, mismatch, replay, ring.overruns(), ring.underruns())
+    }
+
+    #[test]
+    fn concurrent_one_million_samples_no_overflow() {
+        // 500k stereo frames = 1M samples, capacity much larger than the run.
+        let (frames, _, _, overruns, _) = concurrent_ring(2_000_000, 500_000);
+        assert_eq!(frames, 500_000, "no frames should be dropped");
+        assert_eq!(overruns, 0, "no overflow expected with a large ring");
+    }
+
+    #[test]
+    fn concurrent_one_million_samples_with_overflow() {
+        // Same stream through a small ring: drop-newest must stay ordered.
+        let (frames, _, _, overruns, _) = concurrent_ring(16_384, 500_000);
+        assert!(overruns > 0, "small ring must drop the newest frames");
+        assert!(frames > 0 && frames <= 500_000);
     }
 }

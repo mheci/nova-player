@@ -15,7 +15,7 @@ pub mod resampler;
 pub mod volume;
 
 pub use buffer::RingBuffer;
-pub use downmix::{downmix_frame, downmix_interleaved, ChannelLayout};
+pub use downmix::{downmix_frame, downmix_interleaved, to_output_channels, ChannelLayout};
 pub use error::AudioError;
 pub use feeder::{FeedReport, Feeder};
 pub use output::{AudioOutput, BufferPolicy, DeviceOutput, HeadlessOutput};
