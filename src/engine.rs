@@ -73,6 +73,12 @@ pub(crate) fn rust_backend_selected(path: &Path) -> bool {
     select_rust_backend(std::env::var("NOVA_ENGINE").ok().as_deref(), path)
 }
 
+/// Host-facing notices for features the Rust backend does not implement yet.
+pub const RUST_SPEED_NOTICE: &str =
+    "Playback speed is not supported on the Rust engine; keeping 1x.";
+pub const RUST_SMOOTH_MOTION_NOTICE: &str =
+    "Motion smoothing is not available on the Rust engine; using off.";
+
 fn select_rust_backend(engine: Option<&str>, path: &Path) -> bool {
     engine == Some("rust") && classify_source(path) == SourceProtocol::Local
 }
@@ -785,13 +791,19 @@ struct RustBackend {
     player: RustPlayer,
     position_bits: AtomicU64,
     ended: AtomicBool,
+    /// Incremented on every seek the host sends. Position events and frames
+    /// carrying an older value are stale and dropped.
+    seek_generation: AtomicU64,
     error: Mutex<Option<Arc<str>>>,
+    notice: Mutex<Option<Arc<str>>>,
 }
 
 impl RustBackend {
     fn open(
         source: &NormalizedSource,
         display_hz: Option<f64>,
+        video: bool,
+        audio: bool,
     ) -> Result<(Self, MediaInfo), EngineError> {
         let refresh_hz = display_hz
             .filter(|hz| hz.is_finite())
@@ -803,6 +815,8 @@ impl RustBackend {
                 refresh_hz,
                 frame_capacity: 3,
                 start_paused: false,
+                video,
+                audio,
             },
         )
         .map_err(|error| {
@@ -815,7 +829,9 @@ impl RustBackend {
             player,
             position_bits: AtomicU64::new(0.0f64.to_bits()),
             ended: AtomicBool::new(false),
+            seek_generation: AtomicU64::new(0),
             error: Mutex::new(None),
+            notice: Mutex::new(None),
         };
         let mut duration = 0.0;
         let mut tracks = Vec::new();
@@ -827,8 +843,16 @@ impl RustBackend {
                     }
                 }
                 RustEvent::Tracks(list) => tracks = list,
-                RustEvent::Position(seconds) => backend.store_position(seconds),
-                RustEvent::Ended => backend.ended.store(true, Ordering::Release),
+                RustEvent::Position(seconds, generation) => {
+                    if generation == 0 {
+                        backend.store_position(seconds);
+                    }
+                }
+                RustEvent::Ended(generation) => {
+                    if generation == 0 {
+                        backend.ended.store(true, Ordering::Release);
+                    }
+                }
                 RustEvent::Error(error) => backend.set_error(error.to_string()),
                 RustEvent::State(_) => {}
             }
@@ -837,14 +861,32 @@ impl RustBackend {
     }
 
     fn refresh(&self) {
+        let generation = self.seek_generation.load(Ordering::Acquire);
         while let Ok(event) = self.player.events().try_recv() {
             match event {
-                RustEvent::Position(seconds) => self.store_position(seconds),
-                RustEvent::Ended => self.ended.store(true, Ordering::Release),
+                RustEvent::Position(seconds, event_generation)
+                    if event_generation == generation =>
+                {
+                    self.store_position(seconds);
+                }
+                RustEvent::Ended(event_generation) if event_generation == generation => {
+                    self.ended.store(true, Ordering::Release);
+                }
                 RustEvent::Error(error) => self.set_error(error.to_string()),
-                RustEvent::State(_) | RustEvent::Duration(_) | RustEvent::Tracks(_) => {}
+                RustEvent::State(_)
+                | RustEvent::Duration(_)
+                | RustEvent::Tracks(_)
+                | RustEvent::Position(_, _)
+                | RustEvent::Ended(_) => {}
             }
         }
+    }
+
+    fn seek(&self, target: f64) {
+        self.ended.store(false, Ordering::Release);
+        self.seek_generation.fetch_add(1, Ordering::AcqRel);
+        self.store_position(target);
+        self.send(RustCommand::Seek(target));
     }
 
     fn store_position(&self, seconds: f64) {
@@ -871,6 +913,20 @@ impl RustBackend {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    fn notice(&self, message: impl Into<Arc<str>>) {
+        *self
+            .notice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(message.into());
+    }
+
+    fn take_notice(&self) -> Option<Arc<str>> {
+        self.notice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
     }
 
     fn position(&self, duration: f64) -> f64 {
@@ -1130,7 +1186,15 @@ impl Engine {
         display_hz: Option<f64>,
         smooth_motion: SmoothMotion,
     ) -> Result<Engine, EngineError> {
-        let (backend, info) = RustBackend::open(source, display_hz)?;
+        let (backend, mut info) = RustBackend::open(source, display_hz, cfg.video, cfg.audio)?;
+        if !cfg.video {
+            info.has_video = false;
+            info.width = 0;
+            info.height = 0;
+        }
+        if smooth_motion != SmoothMotion::Off {
+            backend.notice(RUST_SMOOTH_MOTION_NOTICE);
+        }
         let (frame_tx, frame_rx) = sync_channel::<VideoFrame>(2);
         let native_fps = if info.fps.is_finite() && info.fps > 1.0 {
             info.fps
@@ -1957,8 +2021,12 @@ impl Engine {
             } else {
                 to.max(0.0)
             };
-            rust.store_position(at);
-            rust.send(RustCommand::Seek(at));
+            rust.seek(at);
+            if !self.paused {
+                // FFmpeg restarts its pipelines and resumes; mirror that so a
+                // seek after natural EOF continues from the new position.
+                rust.send(RustCommand::Play);
+            }
             self.chapter = self.info.chapter_at(at).map(|(index, _)| index);
             return;
         }
@@ -2025,6 +2093,7 @@ impl Engine {
                 rust.set_error(format!(
                     "speed change rejected: the Rust engine keeps 1x playback; {speed:.2}x is not supported yet"
                 ));
+                rust.notice(RUST_SPEED_NOTICE);
             }
             self.speed = 1.0;
             return;
@@ -2289,12 +2358,19 @@ impl Engine {
     pub fn try_recv_frame(&self) -> Option<VideoFrame> {
         if let Some(rust) = &self.rust {
             rust.refresh();
+            let generation = rust.seek_generation.load(Ordering::Acquire);
             let frames = rust.player.frames();
-            let mut latest = frames.try_recv().ok()?;
+            let mut latest = None;
             while let Ok(frame) = frames.try_recv() {
-                frames.recycle(latest);
-                latest = frame; // keep only the newest frame; recycle stale ones
+                if frame.generation != generation {
+                    frames.recycle(frame);
+                    continue;
+                }
+                if let Some(previous) = latest.replace(frame) {
+                    frames.recycle(previous);
+                }
             }
+            let latest = latest?;
             return Some(VideoFrame {
                 width: latest.width,
                 height: latest.height,
@@ -2309,6 +2385,27 @@ impl Engine {
             latest = frame; // keep only the newest frame; drop stale ones
         }
         Some(latest)
+    }
+
+    /// Return a consumed Rust-backend frame buffer to its pool. FFmpeg frames
+    /// are not pooled, so this is a no-op there.
+    pub fn recycle_frame(&self, frame: VideoFrame) {
+        if let Some(rust) = &self.rust {
+            rust.player.frames().recycle_buffer(frame.bgra);
+        }
+    }
+
+    /// Frame pool accounting for the Rust backend, if selected.
+    pub fn frame_pool_stats(&self) -> Option<nova_app_engine::PoolStats> {
+        self.rust.as_ref().map(|rust| rust.player.pool_stats())
+    }
+
+    /// One-shot host notice from the Rust backend (unsupported speed, smoothing).
+    pub fn take_notice(&self) -> Option<String> {
+        self.rust
+            .as_ref()
+            .and_then(RustBackend::take_notice)
+            .map(|message| message.to_string())
     }
 
     /// Frames handed to the UI since this engine was opened.

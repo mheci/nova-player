@@ -434,7 +434,11 @@ impl LinuxPlayer {
                 .resume_positions
                 .get(&key)
                 .copied()
-                .filter(|position| *position > 5.0)
+                .filter(|position| {
+                    *position > 5.0
+                        && (!crate::engine::rust_backend_selected(path)
+                            || crate::playback::resume_allowed(path, *position))
+                })
         } else {
             None
         };
@@ -457,6 +461,22 @@ impl LinuxPlayer {
         self.notice = None;
         match Playback::open(path, &self.settings, None, start) {
             Ok(mut playback) => {
+                if playback.backend() == "Rust" {
+                    let mut changed = false;
+                    if (self.settings.speed - playback.speed()).abs() > 1e-6 {
+                        self.settings.speed = playback.speed();
+                        self.notice = Some(crate::engine::RUST_SPEED_NOTICE.into());
+                        changed = true;
+                    }
+                    if self.settings.smooth_motion != crate::display::SmoothMotion::Off {
+                        self.settings.smooth_motion = crate::display::SmoothMotion::Off;
+                        self.notice = Some(crate::engine::RUST_SMOOTH_MOTION_NOTICE.into());
+                        changed = true;
+                    }
+                    if changed {
+                        self.settings.save();
+                    }
+                }
                 if ask {
                     playback.set_paused(true);
                 }
@@ -1811,9 +1831,14 @@ impl LinuxPlayer {
 
     fn set_speed_value(&mut self, speed: f32) {
         let speed = speed.clamp(0.05, 16.0);
-        self.settings.speed = speed;
-        if let Some(playback) = &mut self.playback {
-            playback.set_speed(speed);
+        let notice = if let Some(playback) = self.playback.as_mut() {
+            crate::playback::apply_speed(playback, &mut self.settings, speed)
+        } else {
+            self.settings.speed = speed;
+            None
+        };
+        if let Some(notice) = notice {
+            self.notice = Some(notice.into());
         }
         self.remember_current();
     }
@@ -3596,7 +3621,7 @@ impl LinuxPlayer {
             && !self.settings.video_disabled();
         if let Some(frame) = self.playback.as_ref().and_then(Playback::try_recv_frame) {
             let size = (frame.width as f32, frame.height as f32);
-            if let Some(image) = frame_to_image(frame) {
+            if let Some(image) = frame_to_image(&frame) {
                 if let Some(old) = self.image.replace(image) {
                     // A new RenderImage gets a new id; without removing the old
                     // one, GPUI keeps its texture in the atlas forever.
@@ -3605,6 +3630,9 @@ impl LinuxPlayer {
             }
             self.video_size = Some(size);
             self.sync_pip_video(cx);
+            if let Some(playback) = &self.playback {
+                playback.recycle_frame(frame);
+            }
         }
         if self.playback.is_some() && !self.paused {
             if let Some(counter) = counter.filter(|_| has_video) {
@@ -3939,6 +3967,9 @@ impl Render for LinuxPlayer {
         if let Some(old) = self.retired_image.take() {
             cx.drop_image(old, Some(window));
         }
+        if let Some(notice) = self.playback.as_ref().and_then(Playback::take_notice) {
+            self.notice = Some(notice.into());
+        }
         if !self.focused_once {
             window.focus(&self.focus);
             self.focused_once = true;
@@ -4270,9 +4301,10 @@ fn entry_label(path: &Path) -> String {
         .to_owned()
 }
 
-fn frame_to_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
-    // The engine emits BGRA, which is exactly what GPUI uploads.
-    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+fn frame_to_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+    // RenderImage owns its pixels, so copy them and let the host recycle the
+    // engine allocation after the handoff.
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.clone())?;
     let frame = Frame::new(buffer);
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
 }

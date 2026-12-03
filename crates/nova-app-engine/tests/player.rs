@@ -6,8 +6,16 @@
 
 use nova_app_engine::{Command, Config, Event, RustPlayer};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
+
+/// Debug decode of 720p H.264 is CPU heavy; running these real-file tests in
+/// parallel makes their timing assertions race the decoder.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 fn mute() {
     static ONCE: Once = Once::new();
@@ -38,8 +46,8 @@ fn drain_events(player: &RustPlayer, out: &mut Events) {
     while let Ok(event) = player.events().try_recv() {
         match event {
             Event::Error(error) => out.errors.push(error.to_string()),
-            Event::Position(position) => out.positions.push(position),
-            Event::Ended => out.ended = true,
+            Event::Position(position, _) => out.positions.push(position),
+            Event::Ended(_) => out.ended = true,
             Event::Duration(seconds) => out.durations.push(seconds),
             Event::Tracks(tracks) => out.tracks = tracks.len(),
             Event::State(_) => {}
@@ -72,11 +80,13 @@ fn config(refresh_hz: u32) -> Config {
         refresh_hz,
         frame_capacity: 3,
         start_paused: false,
+        ..Config::default()
     }
 }
 
 #[test]
 fn wall_pacing_matches_3s_fixture_at_60_180_240_hz() {
+    let _serial = serial();
     for refresh in [60, 180, 240] {
         let player = open(&fixture("h264_aac_720p_3s.mp4"), config(refresh));
         let (wall, frames, events) = play_to_end(&player, Duration::from_secs(6));
@@ -106,6 +116,7 @@ fn wall_pacing_matches_3s_fixture_at_60_180_240_hz() {
 
 #[test]
 fn wall_pacing_matches_10s_fixture_at_60_180_240_hz() {
+    let _serial = serial();
     for refresh in [60, 180, 240] {
         let player = open(&fixture("h264_aac_720p_10s.mp4"), config(refresh));
         let (wall, frames, events) = play_to_end(&player, Duration::from_secs(15));
@@ -135,6 +146,7 @@ fn wall_pacing_matches_10s_fixture_at_60_180_240_hz() {
 
 #[test]
 fn pause_freezes_position_seek_rebases_speed_is_rejected_and_controls_apply() {
+    let _serial = serial();
     let player = open(&fixture("h264_aac_720p_3s.mp4"), config(60));
     let mut events = Events::default();
     std::thread::sleep(Duration::from_millis(150));
@@ -219,6 +231,7 @@ fn pause_freezes_position_seek_rebases_speed_is_rejected_and_controls_apply() {
 
 #[test]
 fn slow_consumer_drops_frames_instead_of_growing_the_queue() {
+    let _serial = serial();
     let player = open(&fixture("h264_aac_720p_3s.mp4"), config(60));
     std::thread::sleep(Duration::from_millis(900));
     let mut received = 0u64;
@@ -234,4 +247,111 @@ fn slow_consumer_drops_frames_instead_of_growing_the_queue() {
         stats.frames_sent,
         received
     );
+}
+
+#[test]
+fn recycled_frames_return_to_the_pool() {
+    let _serial = serial();
+    let player = open(&fixture("h264_aac_720p_3s.mp4"), config(60));
+    let mut received = 0u64;
+    while received < 24 {
+        let frame = player
+            .frames()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("frame");
+        assert_eq!(
+            frame.bgra.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        player.frames().recycle(frame);
+        received += 1;
+    }
+    let stats = player.pool_stats();
+    println!("pool after {received} recycled frames: {stats:?}");
+    assert!(stats.recycles >= 24, "{stats:?}");
+    assert!(
+        stats.allocations <= 16,
+        "pool allocated per frame instead of recycling: {stats:?}"
+    );
+}
+
+#[test]
+fn seek_after_end_clears_ended_and_returns_new_generation_frames() {
+    let _serial = serial();
+    let player = open(&fixture("h264_aac_720p_3s.mp4"), config(60));
+    let (_, frames, events) = play_to_end(&player, Duration::from_secs(6));
+    assert!(events.ended, "fixture did not reach EOF");
+    assert!(frames > 0, "no frames before EOF");
+
+    player.commands().send(Command::Seek(1.0)).unwrap();
+    player.commands().send(Command::Play).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut fresh_pts = None;
+    let mut position = None;
+    let mut ended_after = false;
+    while Instant::now() < deadline && fresh_pts.is_none() {
+        while let Ok(event) = player.events().try_recv() {
+            match event {
+                Event::Position(seconds, generation) if generation > 0 => {
+                    position = Some(seconds);
+                }
+                Event::Ended(generation) if generation > 0 => ended_after = true,
+                _ => {}
+            }
+        }
+        if let Ok(frame) = player.frames().recv_timeout(Duration::from_millis(20)) {
+            if frame.generation > 0 {
+                fresh_pts = Some(frame.pts);
+            }
+            player.frames().recycle(frame);
+        }
+    }
+    let pts = fresh_pts.expect("no frame from the new seek generation");
+    println!("post-seek pts {pts:.3}, position {position:?}");
+    assert!((pts - 1.0).abs() < 0.5, "stale pre-seek frame: {pts}");
+    assert!(
+        position.is_some_and(|seconds| (seconds - 1.0).abs() < 0.5),
+        "position did not rebase: {position:?}"
+    );
+    assert!(!ended_after, "pre-seek Ended event survived the seek");
+}
+
+#[test]
+fn audio_disabled_is_rejected_and_video_disabled_skips_frames() {
+    let _serial = serial();
+    mute();
+    let error = match RustPlayer::open(
+        fixture("h264_aac_720p_3s.mp4"),
+        Config {
+            audio: false,
+            ..Config::default()
+        },
+    ) {
+        Ok(_) => panic!("audio-disabled playback must not pretend to work"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("audio"), "{error}");
+
+    let player = open(
+        &fixture("h264_aac_720p_3s.mp4"),
+        Config {
+            video: false,
+            ..config(60)
+        },
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        player.stats().frames_sent,
+        0,
+        "video-disabled playback emitted frames"
+    );
+}
+
+#[test]
+fn probe_duration_reads_the_container_without_starting_playback() {
+    let _serial = serial();
+    let duration = nova_app_engine::probe_duration(fixture("h264_aac_720p_10s.mp4"))
+        .expect("probe")
+        .expect("duration");
+    assert!((duration - 10.0).abs() < 0.5, "duration {duration}");
 }

@@ -38,6 +38,28 @@ impl Playback {
         }
     }
 
+    /// One-shot host notice (unsupported speed or smoothing).
+    pub fn take_notice(&self) -> Option<String> {
+        match self {
+            Playback::Native(e) => e.take_notice(),
+        }
+    }
+
+    /// Return a consumed Rust frame buffer to the pool after the host has
+    /// copied or uploaded it. FFmpeg frames are not pooled.
+    pub fn recycle_frame(&self, frame: VideoFrame) {
+        match self {
+            Playback::Native(e) => e.recycle_frame(frame),
+        }
+    }
+
+    /// Pool accounting when the Rust backend is active.
+    pub fn frame_pool_stats(&self) -> Option<nova_app_engine::PoolStats> {
+        match self {
+            Playback::Native(e) => e.frame_pool_stats(),
+        }
+    }
+
     pub fn open(
         path: &Path,
         settings: &Settings,
@@ -262,13 +284,51 @@ pub fn local_subtitles_supported(path: &Path) -> bool {
 }
 
 /// Duration used by the UI to decide whether a saved watch position is still
-/// usable. `0` means unknown and lets the position through. The Rust backend
-/// reports duration from its own demuxer, so skip the FFmpeg probe there.
+/// usable. `0` means unknown. The Rust path reads the duration with its own
+/// demuxer instead of spawning ffprobe.
 pub fn probe_duration(path: &Path) -> f64 {
     if engine::rust_backend_selected(path) {
-        return 0.0;
+        return nova_app_engine::probe_duration(path)
+            .ok()
+            .flatten()
+            .unwrap_or(0.0);
     }
     crate::probe::probe(path).duration
+}
+
+/// Apply a speed request and return a host notice when the backend cannot
+/// honor it. The Rust path always leaves `settings.speed` at 1x.
+pub fn apply_speed(
+    playback: &mut Playback,
+    settings: &mut Settings,
+    requested: f32,
+) -> Option<&'static str> {
+    let speed = requested.clamp(0.05, 16.0);
+    if playback.backend() == "Rust" {
+        settings.speed = 1.0;
+        playback.set_speed(speed);
+        if (speed - 1.0).abs() > 1e-6 {
+            return Some(engine::RUST_SPEED_NOTICE);
+        }
+        return None;
+    }
+    settings.speed = speed;
+    playback.set_speed(speed);
+    None
+}
+
+/// Resume guard shared by both GPUI hosts. The Rust path requires a known
+/// duration so a stale position cannot seek past EOF.
+pub fn resume_allowed(path: &Path, position: f64) -> bool {
+    if position <= 5.0 {
+        return false;
+    }
+    let duration = probe_duration(path);
+    if engine::rust_backend_selected(path) {
+        duration > 0.0 && position < duration - 5.0
+    } else {
+        duration <= 0.0 || position < duration - 5.0
+    }
 }
 
 fn prepare_open(path: &Path, _settings: &Settings) -> Result<NormalizedSource, String> {

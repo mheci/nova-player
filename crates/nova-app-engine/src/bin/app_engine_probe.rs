@@ -48,6 +48,7 @@ fn main() {
             refresh_hz: refresh,
             frame_capacity: capacity,
             start_paused: false,
+            ..Config::default()
         },
     ) {
         Ok(player) => player,
@@ -72,14 +73,14 @@ fn main() {
     {
         while let Ok(event) = player.events().try_recv() {
             match event {
-                Event::Ended => {
+                Event::Ended(_) => {
                     ended = true;
                     if ended_at.is_none() {
                         ended_at = Some(started.elapsed());
                     }
                 }
                 Event::Error(error) => errors.push(error.to_string()),
-                Event::Position(seconds) => positions.push(seconds),
+                Event::Position(seconds, _) => positions.push(seconds),
                 Event::Duration(seconds) => duration_event = Some(seconds),
                 Event::Tracks(tracks) => track_count = tracks.len(),
                 Event::State(_) => {}

@@ -9,17 +9,25 @@ display and no `src/**` changes.
 
 - `RustPlayer::open(path, Config) -> Result<Self, Error>` probes the local file,
   creates the clock and spawns `nova-app-engine`. `Config` selects the explicit
-  refresh period (60/180/240 Hz) and the bounded frame capacity (default 3).
-- `Commands` (cloneable, non-blocking): `Play`, `Pause`, `Seek(seconds)`,
-  `SetSpeed`, `SetVolume`, `SetMute`, `Stop`. `SetSpeed` is accepted only at 1x:
-  `MediaAudioSource` has no tempo path, so other values emit an `Error` instead
-  of desynchronising audio and video.
-- `Event`: `State`, throttled `Position` (10 Hz), `Duration`, `Tracks`, `Ended`,
-  `Error`. The event queue is bounded and repeated worker errors are coalesced.
-- `frames()` yields `VideoFrame { bgra, width, height, pts }` (tight, top-down
-  BGRA). Call `FrameReceiver::recycle(frame)` after the texture upload so the
-  worker reuses the same allocation. A full frame channel drops the frame and
+  refresh period (60/180/240 Hz), the bounded frame capacity (default 3), and
+  whether video and audio are enabled. Audio is required by the master clock;
+  `audio = false` returns an error so the host can keep FFmpeg.
+- `Commands` (cloneable, blocking while the bounded queue is full): `Play`,
+  `Pause`, `Seek(seconds)`, `SetSpeed`, `SetVolume`, `SetMute`, `Stop`. A stop
+  flag makes sends fail immediately during shutdown. `SetSpeed` is accepted
+  only at 1x: `MediaAudioSource` has no tempo path, so other values emit an
+  `Error` instead of desynchronising audio and video.
+- `Event`: `State`, throttled `Position(seconds, generation)` (10 Hz),
+  `Duration`, `Tracks`, `Ended(generation)`, `Error`. Position and Ended carry
+  the seek generation so a host can drop events queued before a seek. The event
+  queue is bounded and repeated worker errors are coalesced.
+- `frames()` yields `VideoFrame { bgra, width, height, pts, generation }` (tight,
+  top-down BGRA). Call `FrameReceiver::recycle(frame)` or `recycle_buffer` after
+  the texture upload so the worker reuses the same allocation. `pool_stats()`
+  reports allocations and recycles. A full frame channel drops the frame and
   recycles its buffer; it never grows.
+- `probe_duration(path)` reads the container duration without starting the
+  worker, audio device or renderer, for the host resume guard.
 - `stats()` / `timing()` expose sent/dropped/error counters, end media time,
   adapter counts and decode+render p50/p99 for probes. `is_headless()` reports
   the actual audio output mode.
@@ -49,9 +57,9 @@ to create test data; the crate itself never invokes ffmpeg.
 [--seconds N] [--refresh N] [--capacity N]` prints frame count, FPS, sent and
 dropped frames, decode+render p50/p99, RSS, event errors and end-of-file state.
 
-## Not wired yet
+## Wiring
 
-`src/engine.rs` still uses the ffmpeg-sidecar engine. Wiring must replace the
-engine-side frame producer with this receiver, map the app commands onto
-`Commands`, route `Event` into the existing engine replies/UI state, and keep
-the existing playlist/resume/PiP policy in the app layer.
+`src/engine.rs` selects this player for local files when `NOVA_ENGINE=rust`.
+The host keeps FFmpeg for remote sources, the unset default and Rust open
+failures. Audio track switching, embedded subtitles, chapters and speed changes
+are still FFmpeg-only; the Rust path reports them as unsupported.
