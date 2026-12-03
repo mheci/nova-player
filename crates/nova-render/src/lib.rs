@@ -5,6 +5,7 @@
 //! [`synthetic`] is pure CPU math and runs headless in tests.
 
 pub mod gpu;
+pub mod offscreen;
 pub mod schedule;
 pub mod synthetic;
 

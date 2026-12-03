@@ -2,7 +2,7 @@
 
 Manual GPU probe for a Rust-owned Nova renderer. It opens a winit window, creates a wgpu surface, uploads two 1920x1080 YUV420p frames as R8 texture arrays, converts YUV to RGB in WGSL, blends the two frames with a wall-clock factor, and draws an egui overlay. There is no GPUI, mpv, FFmpeg, or C codec library.
 
-This is a spike crate. The probe binary is the GPU check. `schedule` and `synthetic` are pure CPU code with headless tests.
+This is a spike crate. The probe binary is the manual windowed GPU check. `schedule` and `synthetic` are pure CPU code with headless tests; `offscreen` is a headless YUV-to-RGBA bridge that never opens a window or surface.
 
 ## Status
 
@@ -36,7 +36,29 @@ Prior runs reported Fifo holding the 240 Hz cadence; this was not re-verified he
 - YUV420p planes are uploaded once as two-layer R8 textures and converted in WGSL. There is no per-frame CPU pixel conversion.
 - Two frames blend in the fragment shader from a uniform written each frame.
 - egui 0.38 renders over the video in the same frame.
-- The headless suite has 22 tests: 16 for scheduling and synthetic frames, plus renderer tests for occlusion/backoff, lost/outdated recovery, resize geometry and odd dimensions.
+- The headless suite has 27 tests: 22 for scheduling, synthetic frames and renderer state/geometry, plus five offscreen tests (known colors, top-down orientation, odd/stride handling, invalid inputs and 1920x1080 readback).
+
+## Offscreen bridge
+
+`src/offscreen.rs` exposes `OffscreenRenderer::new()` (or `new_with_adapter`) and
+`render_yuv(width, height, y, u, v, y_stride, uv_stride, ColorSpace::Bt709Limited)`.
+It creates a device from `InstanceDescriptor::new_without_display_handle()`, uploads
+the three YUV420p planes (respecting byte strides and row padding), runs the shared
+shader into an offscreen `Rgba8Unorm` texture, and returns tightly packed RGBA8
+(4 bytes per pixel, no row padding). Odd dimensions use `div_ceil(2)` chroma;
+malformed planes return `RenderError` instead of panicking, and frames over 16 M
+luma samples are rejected. `nova-render` does not depend on `nova-playback`.
+
+**Orientation contract:** input luma/chroma row 0 is the top row, and output RGBA
+row 0 is the top row. `vs_main_offscreen` in `src/video.wgsl` flips V for this path
+only; the windowed probe keeps `vs_main`, so `render_probe` semantics are unchanged.
+A 5x4 row-gradient regression test pins this contract.
+
+**Timing caveat:** debug runs measured 146.53 ms and 153.21 ms for 1920x1080
+submit+readback on this machine; the verifier measured 23–26 ms on another.
+Neither is a steady-state playback figure: the bridge allocates textures, a bind
+group and a readback buffer per call, and the number depends on backend and
+adapter. No window, surface, event loop or display setting is involved.
 
 ## What is not proven
 
@@ -84,5 +106,6 @@ cargo check --all-targets
 - `src/schedule.rs`: 24 fps source position, blend factor, percentiles, late and dropped frame math.
 - `src/synthetic.rs`: two BT.709 limited-range YUV420p test frames.
 - `src/gpu.rs`: wgpu surface, YUV texture arrays, WGSL pipeline, egui overlay.
-- `src/video.wgsl`: YUV to RGB and two-frame blend.
+- `src/offscreen.rs`: headless device, YUV plane upload, offscreen render and RGBA readback.
+- `src/video.wgsl`: YUV to RGB, two-frame blend, and the V-flipping offscreen vertex entry.
 - `src/bin/render_probe.rs`: winit application, present loop, 10-second statistics.

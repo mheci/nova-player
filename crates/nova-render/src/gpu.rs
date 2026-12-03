@@ -58,6 +58,10 @@ pub enum RenderError {
     UnsupportedPresentMode,
     /// The surface reported no supported formats.
     NoFormats,
+    /// No GPU adapter was available for a surface-free device.
+    NoAdapter,
+    /// Plane sizes, strides or dimensions are invalid for offscreen rendering.
+    InvalidPlane(String),
     /// A backend error that does not have a dedicated variant.
     Other(String),
 }
@@ -73,6 +77,8 @@ impl std::fmt::Display for RenderError {
             Self::Validation => write!(f, "surface acquisition failed validation"),
             Self::UnsupportedPresentMode => write!(f, "unsupported present mode"),
             Self::NoFormats => write!(f, "surface reports no supported formats"),
+            Self::NoAdapter => write!(f, "no GPU adapter is available"),
+            Self::InvalidPlane(message) => write!(f, "invalid YUV plane: {message}"),
             Self::Other(message) => write!(f, "{message}"),
         }
     }
@@ -669,7 +675,7 @@ fn skipped_frame(acquire: Duration) -> FrameTiming {
     }
 }
 
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
