@@ -124,26 +124,18 @@ fn slope(samples: &[(f64, f64)]) -> f64 {
     (last.1 - first.1) / wall
 }
 
-fn round_seconds() -> f64 {
-    std::env::var("NOVA_DEVICE_SECONDS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(ROUND_SECONDS)
-}
-
-fn run_round(rate: u32, channels: usize) -> Round {
-    let seconds = round_seconds();
-    let (source, produced) = ToneSource::new(rate, channels, seconds);
+fn run_round(rate: u32, channels: usize) -> Option<Round> {
+    let (source, produced) = ToneSource::new(rate, channels, ROUND_SECONDS);
     let mut core = PlaybackCore::new_with_video_limits(
         Box::new(source),
         period(),
         VideoQueueLimits::default(),
     )
-    .expect("open audio device");
-    assert!(
-        !core.is_headless(),
-        "NOVA_AUDIO_DEVICE_TEST requires a device; unset NOVA_MUTE"
-    );
+    .expect("open audio output");
+    if core.is_headless() {
+        eprintln!("no device available; skipping real-device A/V run (NOVA_MUTE?)");
+        return None;
+    }
     core.set_late_drop(Duration::from_millis(50));
 
     let mut round = Round {
@@ -156,8 +148,8 @@ fn run_round(rate: u32, channels: usize) -> Round {
         ),
         ..Round::default()
     };
-    let mut video =
-        nova_playback::SyntheticVideoSource::new(64, 36, VIDEO_FPS).with_duration(seconds + 2.0);
+    let mut video = nova_playback::SyntheticVideoSource::new(64, 36, VIDEO_FPS)
+        .with_duration(ROUND_SECONDS + 2.0);
     let mut pending: Option<VideoFrame> = None;
     let mut av: Vec<f64> = Vec::new();
     let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -173,7 +165,7 @@ fn run_round(rate: u32, channels: usize) -> Round {
     // Skip each phase's startup offset (prefill, device buffer, seek pause).
     let mut collect_after = 1.0f64;
 
-    while wall() < seconds {
+    while wall() < ROUND_SECONDS {
         let report = core.run_for(period()).expect("run");
         let now = Instant::now();
         let wall_now = wall();
@@ -204,7 +196,7 @@ fn run_round(rate: u32, channels: usize) -> Round {
             round.selected += 1;
         }
 
-        if !pause_done && wall_now >= seconds / 3.0 {
+        if !pause_done && wall_now >= ROUND_SECONDS / 3.0 {
             segments.push(std::mem::take(&mut segment));
             core.command(PlaybackCommand::Pause);
             let before = core.media_time();
@@ -216,7 +208,7 @@ fn run_round(rate: u32, channels: usize) -> Round {
             collect_after = wall() + 1.0;
             continue;
         }
-        if pause_done && !seek_done && wall_now >= seconds * 2.0 / 3.0 {
+        if pause_done && !seek_done && wall_now >= ROUND_SECONDS * 2.0 / 3.0 {
             segments.push(std::mem::take(&mut segment));
             let events = core.command(PlaybackCommand::Seek(5.0));
             let generation = events
@@ -271,7 +263,7 @@ fn run_round(rate: u32, channels: usize) -> Round {
     round.av_p99_ms = percentile(&av, 0.99);
     round.av_max_ms = av.iter().fold(0.0f64, |max, offset| max.max(offset.abs()));
     core.command(PlaybackCommand::Finish);
-    round
+    Some(round)
 }
 
 #[test]
@@ -281,7 +273,9 @@ fn device_30s_av_sync_and_underruns() {
         return;
     }
     for (rate, channels) in [(44_100, 6), (48_000, 2)] {
-        let round = run_round(rate, channels);
+        let Some(round) = run_round(rate, channels) else {
+            return;
+        };
         println!(
             "{}: wall {:.3}s end_media {:.3}s drift {:+.1} ppm underruns {} overruns {} \
              source_lead {:+.3}s selected {} A/V p50 {:.1}ms p99 {:.1}ms max {:.1}ms \
@@ -334,13 +328,12 @@ fn device_30s_av_sync_and_underruns() {
         );
         // Pause and the seek rebase remove some playable seconds, and a loaded
         // machine selects fewer frames than the 24 fps source; assert progress.
-        let min_selected = (round_seconds() * VIDEO_FPS * 0.2) as u64;
+        let min_selected = (ROUND_SECONDS * VIDEO_FPS * 0.2) as u64;
         assert!(
             round.selected > min_selected,
-            "{}: only {} frames selected in {:.0}s",
+            "{}: only {} frames selected in {ROUND_SECONDS:.0}s",
             round.label,
-            round.selected,
-            round_seconds()
+            round.selected
         );
     }
 }
