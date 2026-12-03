@@ -4,7 +4,8 @@
 //! * SRT: cue times, multi-line text, optional indexes, overlap lookup.
 //! * ASS/SSA: script info, style table, dialogue events, common inline tags.
 //! * Layout: cosmic-text with system fonts discovered by fontdb.
-//! * Raster: swash glyph masks composited into an RGBA bitmap.
+//! * Raster: swash glyph masks composited into an RGBA bitmap, or packed into
+//!   a GPU-ready RGBA atlas with per-glyph UVs and tint colours.
 //! * PNG: the pure-Rust `png` crate.
 //!
 //! ```no_run
@@ -19,6 +20,7 @@
 //! ```
 
 mod ass;
+mod atlas;
 mod bitmap;
 mod model;
 mod render;
@@ -26,6 +28,9 @@ mod srt;
 mod tags;
 
 pub use ass::parse_ass;
+pub use atlas::{
+    AtlasDecoration, AtlasFrame, AtlasGlyph, AtlasKey, GlyphAtlas, GlyphRect, DEFAULT_ATLAS_SIZE,
+};
 pub use bitmap::Bitmap;
 pub use model::{
     Alignment, Event, HorizontalAlignment, ParseError, Rgba, Style, SubtitleFormat, Track,

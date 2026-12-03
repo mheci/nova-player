@@ -87,6 +87,30 @@ fn inline_tags_and_line_breaks() {
 }
 
 #[test]
+fn ass_style_captures_decorations_colours_and_geometry() {
+    let track = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Deco,Arial,54,&H0000FF00,&H000000FF,&H00FF0000,&H80000000,-1,1,1,1,100,100,0,0,1,4,2,7,10,20,30,1\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Deco,,0,0,0,,Text\n",
+    )
+    .unwrap();
+    let style = track.style("Deco").unwrap();
+    assert_eq!(track.play_res(), (1280.0, 720.0));
+    assert_eq!(style.primary_colour, Rgba::rgb(0, 255, 0));
+    assert_eq!(style.outline_colour, Rgba::rgb(0, 0, 255));
+    assert_eq!(style.back_colour, Rgba::with_alpha(0, 0, 0, 127));
+    assert_eq!((style.outline, style.shadow), (4.0, 2.0));
+    assert_eq!(style.alignment.numpad(), 7);
+    assert_eq!(
+        (style.margin_l, style.margin_r, style.margin_v),
+        (10.0, 20.0, 30.0)
+    );
+    assert!(style.bold && style.italic && style.underline && style.strikeout);
+}
+
+#[test]
 fn reports_parse_errors_with_lines() {
     let srt = parse_srt("1\nnot a timestamp\nHi\n").unwrap_err();
     assert_eq!(srt.line(), 2);
