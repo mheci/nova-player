@@ -1,0 +1,25 @@
+[package]
+name = "nova-media"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Pure-Rust media demux + decode spike for Nova: symphonia containers, rusty_h264/rusty_h265 video, rusty_aac audio"
+license = "MIT"
+
+[lib]
+name = "nova_media"
+path = "src/lib.rs"
+
+[[bin]]
+name = "media_probe"
+path = "src/bin/media_probe.rs"
+
+[dependencies]
+symphonia = { version = "0.6.1", features = ["all"] }
+rusty_h264-decoder = "0.17.4"
+rusty_h264-common = "0.17.4"
+rusty_h265 = "0.8.0"
+rusty_aac = "2.3.0"
+
+[lints.rust]
+unsafe_code = "forbid"
