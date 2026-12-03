@@ -10,16 +10,18 @@
 use crate::gpu::{plane_dimensions, validate_dimensions, PlaneDimensions, RenderError};
 use crate::offscreen::MAX_PIXELS;
 
-/// One YUV420p frame with row strides in bytes. Row 0 is the top row.
+/// One YUV420p frame with per-plane row strides in bytes. Row 0 is the top row.
 ///
-/// U and V are separate planes; [`GpuVideoSurface::upload`] interleaves them
+/// Each stride is the distance between consecutive rows in that plane, so U and
+/// V may use different strides. [`GpuVideoSurface::upload`] interleaves U and V
 /// into the surface's single `Rg8Unorm` chroma texture.
 pub struct Yuv420pPlanes<'a> {
     pub y: &'a [u8],
     pub u: &'a [u8],
     pub v: &'a [u8],
     pub y_stride: usize,
-    pub uv_stride: usize,
+    pub u_stride: usize,
+    pub v_stride: usize,
 }
 
 /// Resource counters for a [`GpuVideoSurface`].
@@ -52,7 +54,8 @@ struct PlaneTextures {
 ///
 /// `target_format` must match the view passed to [`Self::render`] (for example
 /// the surface's `Bgra8Unorm` format). The shader writes gamma-encoded BT.709
-/// values, so pass a non-sRGB format, as the windowed probe does.
+/// values, so sRGB formats are rejected with
+/// [`RenderError::UnsupportedTargetFormat`].
 pub struct GpuVideoSurface {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -63,6 +66,7 @@ pub struct GpuVideoSurface {
     planes: PlaneTextures,
     dims: PlaneDimensions,
     uv: Vec<u8>,
+    has_upload: bool,
     stats: PoolStats,
 }
 
@@ -75,6 +79,7 @@ impl GpuVideoSurface {
         height: u32,
         target_format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
+        validate_target_format(target_format)?;
         validate_size(device, width, height)?;
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -154,6 +159,7 @@ impl GpuVideoSurface {
             planes,
             dims,
             uv,
+            has_upload: false,
             stats,
         })
     }
@@ -200,6 +206,7 @@ impl GpuVideoSurface {
         self.bind_group = bind_group;
         self.uv = uv;
         self.dims = dims;
+        self.has_upload = false;
         self.stats.plane_rebuilds += 1;
         self.stats.plane_texture_bytes = plane_bytes(dims);
         self.stats.uv_buffer_bytes = self.uv.len() as u64;
@@ -211,8 +218,8 @@ impl GpuVideoSurface {
     pub fn upload(&mut self, frame: Yuv420pPlanes<'_>) -> Result<(), RenderError> {
         let dims = self.dims;
         validate_plane(frame.y, dims.y_width, dims.y_height, frame.y_stride, "luma")?;
-        validate_plane(frame.u, dims.uv_width, dims.uv_height, frame.uv_stride, "U")?;
-        validate_plane(frame.v, dims.uv_width, dims.uv_height, frame.uv_stride, "V")?;
+        validate_plane(frame.u, dims.uv_width, dims.uv_height, frame.u_stride, "U")?;
+        validate_plane(frame.v, dims.uv_width, dims.uv_height, frame.v_stride, "V")?;
 
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -237,10 +244,11 @@ impl GpuVideoSurface {
         let uv_width = dims.uv_width as usize;
         let uv_height = dims.uv_height as usize;
         for row in 0..uv_height {
-            let src = row * frame.uv_stride;
+            let u_src = row * frame.u_stride;
+            let v_src = row * frame.v_stride;
             let dst = row * uv_width * 2;
-            let u_row = &frame.u[src..src + uv_width];
-            let v_row = &frame.v[src..src + uv_width];
+            let u_row = &frame.u[u_src..u_src + uv_width];
+            let v_row = &frame.v[v_src..v_src + uv_width];
             for (out, (&u, &v)) in self.uv[dst..dst + uv_width * 2]
                 .as_chunks_mut::<2>()
                 .0
@@ -270,15 +278,18 @@ impl GpuVideoSurface {
             },
         );
 
+        self.has_upload = true;
         self.stats.frames_uploaded += 1;
         Ok(())
     }
 
     /// Draw the uploaded frame into `target`, clearing it to black first.
     ///
-    /// Any target size works: a different size is scaled by the linear sampler
-    /// on the GPU. For a sub-rect or a pass that must not clear, use
-    /// [`Self::pipeline`] and [`Self::bind_group`] in your own render pass.
+    /// Before the first upload after construction or a resize, the pass only
+    /// clears; uninitialized plane textures are never sampled. Any target size
+    /// works: a different size is scaled by the linear sampler on the GPU. For
+    /// a sub-rect or a pass that must not clear, use [`Self::pipeline`] and
+    /// [`Self::bind_group`] in your own render pass.
     pub fn render(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gpu-video-surface"),
@@ -296,9 +307,20 @@ impl GpuVideoSurface {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        if self.has_upload {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+fn validate_target_format(target_format: wgpu::TextureFormat) -> Result<(), RenderError> {
+    match target_format {
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            Err(RenderError::UnsupportedTargetFormat(target_format))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -333,8 +355,11 @@ fn validate_plane(
             "{name} stride {stride} exceeds u32"
         )));
     }
-    let needed = stride
-        .checked_mul(height as usize)
+    // The final row may be tight: only rows before it carry the full stride.
+    let needed = (height as usize)
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(stride))
+        .and_then(|prefix| prefix.checked_add(width as usize))
         .ok_or_else(|| RenderError::InvalidPlane(format!("{name} plane size overflows usize")))?;
     if data.len() < needed {
         return Err(RenderError::InvalidPlane(format!(
@@ -438,38 +463,13 @@ fn plane_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offscreen::{readback_buffer, ColorSpace, OffscreenRenderer};
+    use crate::offscreen::{readback_buffer, ColorSpace};
     use crate::schedule::{duration_stats, DurationStats};
     use crate::synthetic::rgb_to_yuv709;
+    use crate::test_support::{require_device, require_offscreen};
     use std::time::{Duration, Instant};
 
     const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-
-    fn device_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })) {
-                Ok(adapter) => adapter,
-                Err(_) => {
-                    eprintln!("SKIP: no GPU adapter available for gpu-video-surface tests");
-                    return None;
-                }
-            };
-        let (device, queue) =
-            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("gpu-video-surface-tests"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                ..Default::default()
-            })) {
-                Ok(pair) => pair,
-                Err(error) => panic!("gpu-video-surface device creation failed: {error}"),
-            };
-        Some((device, queue))
-    }
 
     fn solid_planes(
         rgb: [u8; 3],
@@ -574,10 +574,43 @@ mod tests {
     }
 
     #[test]
+    fn render_before_first_upload_is_black() {
+        let (device, queue) = require_device();
+        let mut surface = GpuVideoSurface::new(&device, &queue, 4, 4, TARGET_FORMAT).unwrap();
+        let rgba = render_readback(&device, &queue, &surface, 4, 4);
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        for pixel in 0..16 {
+            assert_pixel(&rgba, pixel, [0, 0, 0]);
+        }
+
+        // A resize builds fresh, uninitialized planes; they must not be sampled
+        // until the next upload either.
+        surface.resize(6, 2).unwrap();
+        let rgba = render_readback(&device, &queue, &surface, 6, 2);
+        assert_eq!(rgba.len(), 6 * 2 * 4);
+        for pixel in 0..12 {
+            assert_pixel(&rgba, pixel, [0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn srgb_targets_are_rejected() {
+        for format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            assert_eq!(
+                validate_target_format(format),
+                Err(RenderError::UnsupportedTargetFormat(format))
+            );
+        }
+        assert!(validate_target_format(wgpu::TextureFormat::Rgba8Unorm).is_ok());
+        assert!(validate_target_format(wgpu::TextureFormat::Bgra8Unorm).is_ok());
+    }
+
+    #[test]
     fn known_bt709_colors_render_to_caller_target() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 4, TARGET_FORMAT).unwrap();
         for rgb in [
             [0, 0, 0],
@@ -593,7 +626,8 @@ mod tests {
                     u: &u,
                     v: &v,
                     y_stride: 6,
-                    uv_stride: 3,
+                    u_stride: 3,
+                    v_stride: 3,
                 })
                 .unwrap();
             let rgba = render_readback(&device, &queue, &surface, 4, 4);
@@ -606,9 +640,7 @@ mod tests {
 
     #[test]
     fn row_gradient_is_top_down() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let (width, height) = (5u32, 4u32);
         let greys = [0u8, 80, 160, 240];
         let mut y = vec![0u8; (width * height) as usize];
@@ -627,7 +659,8 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: width as usize,
-                uv_stride: width.div_ceil(2) as usize,
+                u_stride: width.div_ceil(2) as usize,
+                v_stride: width.div_ceil(2) as usize,
             })
             .unwrap();
         let rgba = render_readback(&device, &queue, &surface, width, height);
@@ -640,9 +673,7 @@ mod tests {
 
     #[test]
     fn odd_dimensions_and_stride_padding() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let (y, u, v) = solid_planes([0, 0, 255], 5, 3, 7, 4);
         let mut surface = GpuVideoSurface::new(&device, &queue, 5, 3, TARGET_FORMAT).unwrap();
         surface
@@ -651,7 +682,8 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: 7,
-                uv_stride: 4,
+                u_stride: 4,
+                v_stride: 4,
             })
             .unwrap();
         let rgba = render_readback(&device, &queue, &surface, 5, 3);
@@ -662,10 +694,76 @@ mod tests {
     }
 
     #[test]
+    fn different_uv_strides_are_accepted() {
+        let (device, queue) = require_device();
+        let (width, height) = (4u32, 4u32);
+        let yuv = rgb_to_yuv709([0, 0, 255]);
+        let chroma_width = width.div_ceil(2) as usize;
+        let chroma_height = height.div_ceil(2) as usize;
+        let y = vec![yuv[0]; (width * height) as usize];
+        let mut u = vec![0xAA; 3 * chroma_height];
+        let mut v = vec![0x55; 5 * chroma_height];
+        for row in 0..chroma_height {
+            u[row * 3..row * 3 + chroma_width].fill(yuv[1]);
+            v[row * 5..row * 5 + chroma_width].fill(yuv[2]);
+        }
+        let mut surface =
+            GpuVideoSurface::new(&device, &queue, width, height, TARGET_FORMAT).unwrap();
+        surface
+            .upload(Yuv420pPlanes {
+                y: &y,
+                u: &u,
+                v: &v,
+                y_stride: width as usize,
+                u_stride: 3,
+                v_stride: 5,
+            })
+            .unwrap();
+        let rgba = render_readback(&device, &queue, &surface, width, height);
+        for pixel in 0..16 {
+            assert_pixel(&rgba, pixel, [0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn tight_final_row_is_accepted() {
+        let (device, queue) = require_device();
+        let (y, u, v) = solid_planes([255, 255, 255], 4, 3, 8, 4);
+        // Drop the padding after the last row in each plane.
+        let y = &y[..(2 * 8 + 4)];
+        let u = &u[..(4 + 2)];
+        let v = &v[..(4 + 2)];
+        let mut surface = GpuVideoSurface::new(&device, &queue, 4, 3, TARGET_FORMAT).unwrap();
+        assert!(surface
+            .upload(Yuv420pPlanes {
+                y: &y[..19],
+                u,
+                v,
+                y_stride: 8,
+                u_stride: 4,
+                v_stride: 4,
+            })
+            .is_err());
+        surface
+            .upload(Yuv420pPlanes {
+                y,
+                u,
+                v,
+                y_stride: 8,
+                u_stride: 4,
+                v_stride: 4,
+            })
+            .unwrap();
+        let rgba = render_readback(&device, &queue, &surface, 4, 3);
+        assert_eq!(rgba.len(), 4 * 3 * 4);
+        for pixel in 0..12 {
+            assert_pixel(&rgba, pixel, [255, 255, 255]);
+        }
+    }
+
+    #[test]
     fn resize_rebuilds_planes_only_on_dimension_change() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 2, TARGET_FORMAT).unwrap();
         assert_eq!(surface.stats().plane_rebuilds, 1);
         let (y, u, v) = solid_planes([255, 0, 0], 4, 2, 4, 2);
@@ -676,7 +774,8 @@ mod tests {
                     u: &u,
                     v: &v,
                     y_stride: 4,
-                    uv_stride: 2,
+                    u_stride: 2,
+                    v_stride: 2,
                 })
                 .unwrap();
         }
@@ -692,7 +791,8 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: 6,
-                uv_stride: 3,
+                u_stride: 3,
+                v_stride: 3,
             })
             .unwrap();
         let rgba = render_readback(&device, &queue, &surface, 6, 3);
@@ -706,9 +806,7 @@ mod tests {
 
     #[test]
     fn steady_state_pool_does_not_grow() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let (width, height) = (64u32, 48u32);
         let mut surface =
             GpuVideoSurface::new(&device, &queue, width, height, TARGET_FORMAT).unwrap();
@@ -735,7 +833,8 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: 64,
-                uv_stride: 32,
+                u_stride: 32,
+                v_stride: 32,
             })
             .unwrap();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -753,7 +852,8 @@ mod tests {
                     u: &u,
                     v: &v,
                     y_stride: 64,
-                    uv_stride: 32,
+                    u_stride: 32,
+                    v_stride: 32,
                 })
                 .unwrap();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -773,9 +873,7 @@ mod tests {
 
     #[test]
     fn invalid_planes_and_sizes_are_rejected() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         assert_eq!(
             GpuVideoSurface::new(&device, &queue, 0, 4, TARGET_FORMAT).err(),
             Some(RenderError::ZeroSize {
@@ -793,42 +891,48 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: 3,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             },
             Yuv420pPlanes {
                 y: &y,
                 u: &u,
                 v: &v,
                 y_stride: 4,
-                uv_stride: 1,
+                u_stride: 1,
+                v_stride: 2,
             },
             Yuv420pPlanes {
                 y: &y[..15],
                 u: &u,
                 v: &v,
                 y_stride: 4,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             },
             Yuv420pPlanes {
                 y: &y,
                 u: &u[..1],
                 v: &v,
                 y_stride: 4,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             },
             Yuv420pPlanes {
                 y: &y,
                 u: &u,
                 v: &v[..1],
                 y_stride: 4,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             },
             Yuv420pPlanes {
                 y: &y,
                 u: &u,
                 v: &v,
                 y_stride: usize::MAX,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             },
         ] {
             assert!(surface.upload(planes).is_err());
@@ -840,16 +944,15 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: 4,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             })
             .unwrap();
     }
 
     #[test]
     fn scales_gpu_side_to_target_size() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 4, TARGET_FORMAT).unwrap();
         let (y, u, v) = solid_planes([0, 0, 255], 4, 4, 4, 2);
         surface
@@ -858,7 +961,8 @@ mod tests {
                 u: &u,
                 v: &v,
                 y_stride: 4,
-                uv_stride: 2,
+                u_stride: 2,
+                v_stride: 2,
             })
             .unwrap();
         let rgba = render_readback(&device, &queue, &surface, 9, 5);
@@ -935,7 +1039,8 @@ mod tests {
                     u: &frame.u,
                     v: &frame.v,
                     y_stride: width as usize,
-                    uv_stride,
+                    u_stride: uv_stride,
+                    v_stride: uv_stride,
                 })
                 .unwrap();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -955,15 +1060,8 @@ mod tests {
         duration_stats(&samples)
     }
 
-    fn bench_offscreen(width: u32, height: u32, frames: usize) -> Option<DurationStats> {
-        let renderer = match OffscreenRenderer::new() {
-            Ok(renderer) => renderer,
-            Err(RenderError::NoAdapter) => {
-                eprintln!("SKIP: no GPU adapter for the offscreen baseline");
-                return None;
-            }
-            Err(error) => panic!("offscreen baseline device failed: {error}"),
-        };
+    fn bench_offscreen(width: u32, height: u32, frames: usize) -> DurationStats {
+        let renderer = require_offscreen();
         let even = bench_frame(width, height, 16, 100, 140);
         let odd = bench_frame(width, height, 235, 140, 100);
         let uv_stride = width.div_ceil(2) as usize;
@@ -1000,14 +1098,12 @@ mod tests {
             1,
             ColorSpace::Bt709Limited,
         );
-        Some(duration_stats(&samples))
+        duration_stats(&samples)
     }
 
     #[test]
     fn upload_and_render_timing_1080p_4k() {
-        let Some((device, queue)) = device_or_skip() else {
-            return;
-        };
+        let (device, queue) = require_device();
         let frames: usize = std::env::var("NOVA_BENCH_FRAMES")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -1023,14 +1119,9 @@ mod tests {
             let old = bench_offscreen(width, height, frames);
             eprintln!("timing {width}x{height} ({frames} frames, upload+render+submit):");
             eprintln!("  gpu-surface {}", stats_line(new));
-            match old {
-                Some(stats) => eprintln!("  offscreen   {}", stats_line(stats)),
-                None => eprintln!("  offscreen   skipped"),
-            }
+            eprintln!("  offscreen   {}", stats_line(old));
             assert!(new.p50 > Duration::ZERO);
-            if let Some(stats) = old {
-                assert!(stats.p50 > Duration::ZERO);
-            }
+            assert!(old.p50 > Duration::ZERO);
         }
     }
 }

@@ -36,7 +36,7 @@ Prior runs reported Fifo holding the 240 Hz cadence; this was not re-verified he
 - YUV420p planes are uploaded once as two-layer R8 textures and converted in WGSL. There is no per-frame CPU pixel conversion.
 - Two frames blend in the fragment shader from a uniform written each frame.
 - egui 0.38 renders over the video in the same frame.
-- The headless suite has 37 tests: scheduling, synthetic frames, renderer state/geometry, five offscreen tests (known colors, top-down orientation, odd/stride handling, invalid inputs and 1920x1080 readback) and eight persistent-surface tests (known colors, orientation, odd/stride, resize, steady-state pool, invalid inputs, GPU scaling and 1080p/4K timing).
+- The headless suite has 41 tests: scheduling, synthetic frames, renderer state/geometry, seven offscreen tests (known colors, top-down orientation, odd/stride handling, invalid inputs, reused output and 1920x1080 readback) and twelve persistent-surface tests (known colors, orientation, odd/stride, differing U/V strides, tight final rows, resize, steady-state pool, invalid inputs, sRGB rejection, pre-upload black, GPU scaling and 1080p/4K timing).
 
 ## Offscreen bridge
 
@@ -69,7 +69,7 @@ readback:
 
 ```rust
 let mut video = GpuVideoSurface::new(&device, &queue, width, height, surface_format)?;
-video.upload(Yuv420pPlanes { y, u, v, y_stride, uv_stride })?;
+video.upload(Yuv420pPlanes { y, u, v, y_stride, u_stride, v_stride })?;
 video.render(&mut encoder, &swapchain_view);
 // On a source-resolution change only:
 video.resize(new_width, new_height)?;
@@ -79,19 +79,22 @@ Luma is one `R8Unorm` texture and chroma is one interleaved `Rg8Unorm` texture.
 The plane textures, bind group, pipeline, sampler and fixed chroma interleave
 buffer are created once and rebuilt only when the dimensions change; a
 same-size `resize` is a no-op. Uploads call `Queue::write_texture` directly from
-the caller's stride and never allocate a per-frame `Vec`. `render` draws into a
-caller-provided view, clears it to black first, and scales to any target size
-with the linear sampler. `bind_group()`, `bind_group_layout()` and `pipeline()`
-are exposed for a caller-owned pass or viewport. `PoolStats` reports rebuilds,
-frames and persistent bytes.
+the caller's per-plane strides and never allocate a per-frame `Vec`; the last
+row may be tight. `render` draws into a caller-provided view, clears it to black
+first, and scales to any target size with the linear sampler. Until the first
+upload after construction or a resize, the pass only clears, so uninitialized
+planes are never sampled. sRGB target formats are rejected because the shader
+already writes gamma-encoded BT.709 values. `bind_group()`, `bind_group_layout()`
+and `pipeline()` are exposed for a caller-owned pass or viewport. `PoolStats`
+reports rebuilds, frames and persistent bytes.
 
 Release timing on this machine (RTX 4060, 300 frames, render-thread
 upload+render+submit, no GPU wait):
 
 | Size | `GpuVideoSurface` p50 / p99 | Cached offscreen path p50 / p99 |
 |---|---:|---:|
-| 1920x1080 | 0.84 / 1.01 ms | 1.87 / 2.25 ms |
-| 3840x2160 | 3.16 / 3.36 ms | 6.99 / 7.87 ms |
+| 1920x1080 | 0.80 / 0.99 ms | 1.78 / 2.13 ms |
+| 3840x2160 | 3.05 / 3.49 ms | 6.74 / 7.22 ms |
 
 p50 stayed within a few percent across runs; p99 was environment-sensitive and
 spiked into the hundreds of milliseconds on a busy desktop for both paths.
