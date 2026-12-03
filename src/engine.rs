@@ -30,6 +30,7 @@ use ffmpeg_sidecar::command::FfmpegCommand;
 use nova_app_engine::{
     ChapterInfo as RustChapterInfo, Command as RustCommand, Config as RustConfig,
     Event as RustEvent, RustPlayer, TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
+    MAX_SPEED, MIN_SPEED,
 };
 
 use crate::clock::{
@@ -64,6 +65,16 @@ fn headless_muted() -> bool {
     std::env::var_os("NOVA_MUTE").is_some()
 }
 
+/// The Rust audio path supports WSOLA tempo in this range; the FFmpeg path
+/// keeps its wider 0.05x-16x atempo support.
+fn clamp_rust_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(MIN_SPEED as f32, MAX_SPEED as f32)
+    } else {
+        1.0
+    }
+}
+
 /// `NOVA_ENGINE=ffmpeg`/`0` forces FFmpeg, `rust` forces Rust for local files,
 /// and `auto` allows the FFmpeg fallback when Rust cannot open. Unset means the
 /// Rust backend for supported local files.
@@ -90,12 +101,8 @@ fn engine_preference(engine: Option<&str>) -> EnginePreference {
 
 /// Local sessions still served by FFmpeg until the Rust path reaches parity.
 /// Remove an entry only when nova-app-engine supports it end to end.
-pub const FFMPEG_GAPS: &[&str] = &[
-    "tempo change (speed other than 1x)",
-    "audio-disabled playback",
-];
-const GAP_SPEED: &str = FFMPEG_GAPS[0];
-const GAP_AUDIO_DISABLED: &str = FFMPEG_GAPS[1];
+pub const FFMPEG_GAPS: &[&str] = &["audio-disabled playback"];
+const GAP_AUDIO_DISABLED: &str = FFMPEG_GAPS[0];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BackendChoice {
@@ -109,7 +116,7 @@ impl BackendChoice {
     }
 }
 
-fn select_backend(engine: Option<&str>, path: &Path, speed: f32, audio: bool) -> BackendChoice {
+fn select_backend(engine: Option<&str>, path: &Path, audio: bool) -> BackendChoice {
     if classify_source(path) != SourceProtocol::Local {
         return BackendChoice::Ffmpeg { gap: None };
     }
@@ -117,16 +124,12 @@ fn select_backend(engine: Option<&str>, path: &Path, speed: f32, audio: bool) ->
         EnginePreference::Ffmpeg => BackendChoice::Ffmpeg { gap: None },
         EnginePreference::Rust => BackendChoice::Rust,
         EnginePreference::Default | EnginePreference::RustWithFallback => {
-            let gap = if !audio {
-                Some(GAP_AUDIO_DISABLED)
-            } else if (speed - 1.0).abs() > 1e-6 {
-                Some(GAP_SPEED)
+            if !audio {
+                BackendChoice::Ffmpeg {
+                    gap: Some(GAP_AUDIO_DISABLED),
+                }
             } else {
-                None
-            };
-            match gap {
-                Some(gap) => BackendChoice::Ffmpeg { gap: Some(gap) },
-                None => BackendChoice::Rust,
+                BackendChoice::Rust
             }
         }
     }
@@ -138,15 +141,9 @@ fn ffmpeg_fallback_allowed(engine: Option<&str>) -> bool {
     engine_preference(engine) == EnginePreference::RustWithFallback
 }
 
-/// Effective decision for a session, including the speed and audio gaps.
-pub(crate) fn rust_backend_selected_for(path: &Path, speed: f32, audio: bool) -> bool {
-    select_backend(
-        std::env::var("NOVA_ENGINE").ok().as_deref(),
-        path,
-        speed,
-        audio,
-    )
-    .is_rust()
+/// Effective decision for a session, including the audio gap.
+pub(crate) fn rust_backend_selected_for(path: &Path, audio: bool) -> bool {
+    select_backend(std::env::var("NOVA_ENGINE").ok().as_deref(), path, audio).is_rust()
 }
 
 pub(crate) fn local_backend_label(engine: Option<&str>) -> &'static str {
@@ -163,9 +160,9 @@ pub(crate) fn rust_local_available(engine: Option<&str>) -> bool {
     engine_preference(engine) != EnginePreference::Ffmpeg
 }
 
-/// Host-facing notices for features the Rust backend does not implement yet.
+/// Host-facing notices for features the Rust backend cannot do yet.
 pub const RUST_SPEED_NOTICE: &str =
-    "Playback speed is not supported on the Rust engine; keeping 1x.";
+    "Playback speed on the Rust engine is limited to 0.5x-2x; using the nearest supported speed.";
 pub const RUST_SMOOTH_MOTION_NOTICE: &str =
     "Motion smoothing is not available on the Rust engine; using off.";
 const MAX_SUBTITLE_ASSET_BYTES: u64 = 20 * 1024 * 1024;
@@ -1165,9 +1162,9 @@ impl Engine {
         speed: f32,
     ) -> Result<Engine, EngineError> {
         let env_engine = std::env::var("NOVA_ENGINE").ok();
-        let backend = select_backend(env_engine.as_deref(), &source.path, speed, cfg.audio);
+        let backend = select_backend(env_engine.as_deref(), &source.path, cfg.audio);
         if backend.is_rust() {
-            match Self::open_rust(&source, cfg, display_hz, smooth_motion) {
+            match Self::open_rust(&source, cfg, display_hz, smooth_motion, speed) {
                 Ok(engine) => {
                     crate::diag::info("playback backend: Rust (local file, no FFmpeg process)");
                     return Ok(engine);
@@ -1304,8 +1301,13 @@ impl Engine {
         cfg: EngineConfig,
         display_hz: Option<f64>,
         smooth_motion: SmoothMotion,
+        requested_speed: f32,
     ) -> Result<Engine, EngineError> {
         let (backend, mut info) = RustBackend::open(source, display_hz, cfg.video, cfg.audio)?;
+        let speed = clamp_rust_speed(requested_speed);
+        if (speed - 1.0).abs() > 1e-6 {
+            backend.send(RustCommand::SetSpeed(f64::from(speed)));
+        }
         if !cfg.video {
             info.has_video = false;
             info.width = 0;
@@ -1349,7 +1351,7 @@ impl Engine {
             started_at: Instant::now(),
             paused_accum: 0.0,
             position_base: 0.0,
-            speed: 1.0,
+            speed,
             volume: initial_volume,
             muted: false,
             paused: false,
@@ -2214,13 +2216,14 @@ impl Engine {
                 rust.set_error("speed change ignored: speed must be a finite number");
                 return;
             }
-            if (speed - 1.0).abs() > 1e-6 {
-                rust.set_error(format!(
-                    "speed change rejected: the Rust engine keeps 1x playback; {speed:.2}x is not supported yet"
-                ));
-                rust.notice(RUST_SPEED_NOTICE);
+            let speed = clamp_rust_speed(speed);
+            // Settings re-applies speed after open; skip a redundant command
+            // so the tempo stage is not rebuilt for the same rate.
+            if (speed - self.speed).abs() <= 1e-6 {
+                return;
             }
-            self.speed = 1.0;
+            rust.send(RustCommand::SetSpeed(f64::from(speed)));
+            self.speed = speed;
             return;
         }
         if !speed.is_finite() {
@@ -3877,7 +3880,7 @@ mod tests {
         EngineCommand, EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity,
         EngineReply, EngineRequest, MediaInfo, NormalizedSource, Pipeline, RustTrackInfo,
         RustTrackKind, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo,
-        TrackSelection, VideoFormat, FFMPEG_GAPS, GAP_AUDIO_DISABLED, GAP_SPEED,
+        TrackSelection, VideoFormat, FFMPEG_GAPS, GAP_AUDIO_DISABLED,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3955,53 +3958,48 @@ mod tests {
     fn rust_backend_is_the_default_for_supported_local_files() {
         let local = Path::new("movie.mkv");
         let remote = Path::new("https://example.test/movie.mkv");
-        assert_eq!(select_backend(None, local, 1.0, true), BackendChoice::Rust);
+        assert_eq!(select_backend(None, local, true), BackendChoice::Rust);
         assert_eq!(
-            select_backend(Some("rust"), local, 1.0, true),
+            select_backend(Some("rust"), local, true),
             BackendChoice::Rust
         );
         assert_eq!(
-            select_backend(Some("ffmpeg"), local, 1.0, true),
+            select_backend(Some("ffmpeg"), local, true),
             BackendChoice::Ffmpeg { gap: None }
         );
         assert_eq!(
-            select_backend(Some("0"), local, 1.0, true),
+            select_backend(Some("0"), local, true),
             BackendChoice::Ffmpeg { gap: None }
         );
         assert_eq!(
-            select_backend(None, remote, 1.0, true),
+            select_backend(None, remote, true),
             BackendChoice::Ffmpeg { gap: None },
             "remote sources stay on FFmpeg"
         );
     }
 
     #[test]
-    fn ffmpeg_serves_the_named_rust_gaps() {
+    fn ffmpeg_serves_only_the_audio_disabled_rust_gap() {
         let local = Path::new("movie.mkv");
+        // Speed is no longer a backend choice: the Rust engine handles it and
+        // the FFmpeg atempo restart gap is gone for local files.
+        assert_eq!(select_backend(None, local, true), BackendChoice::Rust);
         assert_eq!(
-            select_backend(None, local, 2.0, true),
-            BackendChoice::Ffmpeg {
-                gap: Some(GAP_SPEED)
-            }
+            select_backend(Some("auto"), local, true),
+            BackendChoice::Rust
         );
         assert_eq!(
-            select_backend(Some("auto"), local, 0.5, true),
-            BackendChoice::Ffmpeg {
-                gap: Some(GAP_SPEED)
-            }
-        );
-        assert_eq!(
-            select_backend(None, local, 1.0, false),
+            select_backend(None, local, false),
             BackendChoice::Ffmpeg {
                 gap: Some(GAP_AUDIO_DISABLED)
             }
         );
         assert_eq!(
-            select_backend(Some("rust"), local, 2.0, true),
+            select_backend(Some("rust"), local, false),
             BackendChoice::Rust,
             "an explicit Rust force keeps the existing reject-with-notice path"
         );
-        assert_eq!(FFMPEG_GAPS.len(), 2);
+        assert_eq!(FFMPEG_GAPS.len(), 1);
     }
 
     #[test]

@@ -15,6 +15,7 @@ under ignored `vendor/`; they are not committed to the repository.
 | `image` (0.25), `smallvec` (1) | Decoded frames handed to GPUI as `RenderImage` |
 | `ffmpeg-sidecar` (2.7) | Locating and spawning FFmpeg/ffprobe subprocesses |
 | `rodio` (0.23) | Audio output for the native backend |
+| `wsola` (0.3, MIT) | Pure-Rust pitch-preserving tempo for Rust playback (0.5x-2x) |
 | `serde`, `serde_json` | Settings persistence, JSON IPC and torrent metadata |
 | `rfd` (0.18) | Native open-file dialogs (portal on Linux) |
 | `windows` (0.62) | Native HWND discovery, geometry, DWM attributes and clipboard |

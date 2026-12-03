@@ -1,7 +1,7 @@
 //! Release probe for the app-facing engine. No window, display or audio device:
 //! `NOVA_MUTE=1` is set before opening the player.
 
-use nova_app_engine::{Config, Event, RustPlayer};
+use nova_app_engine::{Command, Config, Event, RustPlayer};
 use std::env;
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
@@ -9,13 +9,17 @@ use std::time::{Duration, Instant};
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: app_engine_probe <file> [--seconds N] [--refresh N] [--capacity N]");
+        eprintln!(
+            "usage: app_engine_probe <file> [--seconds N] [--refresh N] [--capacity N] [--speed N] [--paused]"
+        );
         std::process::exit(2);
     }
     let path = args[1].clone();
     let mut seconds = 3.0f64;
     let mut refresh = 60u32;
     let mut capacity = 3usize;
+    let mut speed = 1.0f64;
+    let mut start_paused = false;
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
@@ -31,6 +35,11 @@ fn main() {
                 index += 1;
                 capacity = args[index].parse().expect("bad --capacity");
             }
+            "--speed" => {
+                index += 1;
+                speed = args[index].parse().expect("bad --speed");
+            }
+            "--paused" => start_paused = true,
             other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);
@@ -47,7 +56,7 @@ fn main() {
         Config {
             refresh_hz: refresh,
             frame_capacity: capacity,
-            start_paused: false,
+            start_paused,
             ..Config::default()
         },
     ) {
@@ -57,7 +66,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if (speed - 1.0).abs() > 1e-9 {
+        player.commands().send(Command::SetSpeed(speed)).unwrap();
+    }
     let started = Instant::now();
+    if start_paused {
+        player.commands().send(Command::Play).unwrap();
+    }
     let deadline = Duration::from_secs_f64(seconds.max(0.0));
     let mut frames = 0u64;
     let mut bad_lengths = 0u64;
@@ -80,7 +95,7 @@ fn main() {
                     }
                 }
                 Event::Error(error) => errors.push(error.to_string()),
-                Event::Position(seconds, _) => positions.push(seconds),
+                Event::Position(seconds, _) => positions.push((started.elapsed(), seconds)),
                 Event::Duration(seconds) => duration_event = Some(seconds),
                 Event::Tracks(tracks) => track_count = tracks.len(),
                 Event::Chapters(_) => {}
@@ -107,7 +122,7 @@ fn main() {
     };
     println!("file: {path}");
     println!(
-        "run: wall {:.3}s  refresh {refresh}Hz  capacity {capacity}  headless {}  tracks {track_count}  duration {:?}",
+        "run: wall {:.3}s  speed {speed}x  refresh {refresh}Hz  capacity {capacity}  headless {}  tracks {track_count}  duration {:?}",
         elapsed.as_secs_f64(),
         player.is_headless(),
         duration_event
@@ -145,8 +160,12 @@ fn main() {
     println!(
         "events: errors {}  first_position {:?}  last_position {:?}",
         errors.len(),
-        positions.first(),
-        positions.last()
+        positions
+            .first()
+            .map(|(at, position)| (at.as_secs_f64(), *position)),
+        positions
+            .last()
+            .map(|(at, position)| (at.as_secs_f64(), *position))
     );
     for error in errors {
         eprintln!("error: {error}");

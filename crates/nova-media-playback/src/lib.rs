@@ -33,7 +33,9 @@ use nova_playback::{
 };
 use std::collections::VecDeque;
 use std::fmt;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::{Arc, Mutex, MutexGuard};
+use wsola::TimeStretch;
 
 /// Backpressure caps for the two hand-off queues. A consumer that stops
 /// pulling must not let the producer decode the whole file into memory.
@@ -45,6 +47,9 @@ pub const MAX_VIDEO_PENDING_BYTES: usize = 64 * 1024 * 1024;
 /// often reports `ch=None`, so the first audio block is authoritative.
 const MAX_CONFIG_PROBE_OUTPUTS: usize = 64;
 const MAX_DEMUX_ERRORS: u64 = 64;
+/// Media frames pulled per tempo refill. Bounds the decode/shortest-path
+/// buffer; WSOLA also compacts its own input ring.
+const TEMPO_REFILL_FRAMES: usize = 4096;
 
 /// Errors the adapter can report. `VideoSource::next_frame` is constrained to
 /// `VideoFrameError`, so use `MediaVideoSource::next_frame_checked` and
@@ -413,6 +418,8 @@ impl MediaSource {
     pub fn audio(&self) -> MediaAudioSource {
         MediaAudioSource {
             shared: Arc::clone(&self.shared),
+            speed: 1.0,
+            tempo: None,
         }
     }
 
@@ -501,8 +508,15 @@ impl MediaSource {
 /// Interleaved f32 audio from the first audio track. The channel count and
 /// sample rate are those of the first decoded block (container metadata when
 /// present), and the `Feeder` downmixes/resamples to the device.
+///
+/// Speed changes run through a pure-Rust WSOLA stage (`wsola` 0.3, MIT) so the
+/// pitch stays put while the media position advances at `speed`. At exactly
+/// 1x the stage is bypassed: decoded frames go straight through, bit for bit.
 pub struct MediaAudioSource {
     shared: Arc<Mutex<Shared>>,
+    speed: f64,
+    /// Present only while a non-1x speed (or a retiring 1x handoff) is active.
+    tempo: Option<TempoStage>,
 }
 
 impl AudioSource for MediaAudioSource {
@@ -514,54 +528,274 @@ impl AudioSource for MediaAudioSource {
         lock(&self.shared).sample_rate
     }
 
+    fn speed_range(&self) -> std::ops::RangeInclusive<f64> {
+        f64::from(wsola::MIN_TEMPO)..=f64::from(wsola::MAX_TEMPO)
+    }
+
     fn produce(&mut self, out: &mut [f32]) -> usize {
-        let mut shared = lock(&self.shared);
-        if shared.no_audio {
-            return 0;
+        let tempo = self.tempo.is_some();
+        // Clone the Arc so the guard's borrow is local; `produce_tempo` also
+        // mutates `self.tempo`.
+        let shared = Arc::clone(&self.shared);
+        let mut shared = lock(&shared);
+        if tempo {
+            self.produce_tempo(&mut shared, out)
+        } else {
+            fill_audio(&mut shared, out)
         }
-        let channels = shared.channels;
-        let capacity = out.len() / channels;
-        let mut written = 0usize;
-        while written < capacity {
-            if !shared.audio_pending.is_empty() {
-                let offset = shared.audio_offset;
-                let block = &shared.audio_pending[0];
-                let remaining = block.samples.len().saturating_sub(offset);
-                if remaining == 0 {
-                    shared.audio_pending_bytes = shared
-                        .audio_pending_bytes
-                        .saturating_sub(block.samples.len() * std::mem::size_of::<f32>());
-                    shared.audio_pending.pop_front();
-                    shared.audio_offset = 0;
-                    continue;
-                }
-                let frames = (capacity - written).min(remaining / channels);
-                if frames == 0 {
-                    break;
-                }
-                let end = offset + frames * channels;
-                out[written * channels..(written + frames) * channels]
-                    .copy_from_slice(&block.samples[offset..end]);
-                shared.audio_offset = end;
-                written += frames;
-                continue;
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() || speed <= 0.0 {
+            return;
+        }
+        let speed = speed.clamp(f64::from(wsola::MIN_TEMPO), f64::from(wsola::MAX_TEMPO));
+        self.speed = speed;
+        if (speed - 1.0).abs() <= 1e-9 {
+            // Keep draining what WSOLA already read so the content position
+            // does not jump; the stage is dropped once its tail is flushed.
+            if let Some(stage) = self.tempo.as_mut() {
+                stage.retiring = true;
+                stage.stretch.set_tempo(1.0);
             }
-            let Some(output) = shared.pump() else {
-                break;
-            };
-            shared.route(output);
+            return;
         }
-        written
+        match self.tempo.as_mut() {
+            Some(stage) => stage.retarget(speed),
+            None => {
+                let shared = lock(&self.shared);
+                self.tempo = TempoStage::new(shared.sample_rate, shared.channels, speed);
+            }
+        }
     }
 
     fn seek(&mut self, media_seconds: f64) {
-        lock(&self.shared).seek(media_seconds);
+        let mut shared = lock(&self.shared);
+        shared.seek(media_seconds);
+        if self.speed == 1.0 {
+            // A retiring stage holds pre-seek input; direct playback resumes
+            // from the new demux position.
+            self.tempo = None;
+        } else if let Some(stage) = self.tempo.as_mut() {
+            stage.reset();
+        }
     }
 
     fn is_eof(&self) -> bool {
         let shared = lock(&self.shared);
-        shared.no_audio || (shared.eof && shared.audio_pending.is_empty())
+        let upstream = shared.no_audio || (shared.eof && shared.audio_pending.is_empty());
+        upstream && self.tempo.as_ref().is_none_or(|stage| stage.is_finished())
     }
+
+    fn speed(&self) -> f64 {
+        self.speed
+    }
+}
+
+impl MediaAudioSource {
+    /// Serve tempo output from WSOLA's hop-sized pulls, refilling from the
+    /// shared demuxer only when the stretcher cannot make another hop.
+    fn produce_tempo(&mut self, shared: &mut Shared, out: &mut [f32]) -> usize {
+        let channels = shared.channels.max(1);
+        let capacity = out.len() / channels;
+        let mut written = 0usize;
+        while written < capacity {
+            let mut drop_stage = false;
+            {
+                let Some(stage) = self.tempo.as_mut() else {
+                    written += fill_audio(shared, &mut out[written * channels..]);
+                    break;
+                };
+                written += stage.copy_output(&mut out[written * channels..capacity * channels]);
+                if written >= capacity {
+                    break;
+                }
+                if stage.is_finished() {
+                    if stage.retiring {
+                        drop_stage = true;
+                    } else {
+                        break;
+                    }
+                } else if stage.pull_hop() {
+                    // Hop queued; drain it into `out` on the next pass.
+                } else if stage.is_draining() {
+                    stage.mark_drained();
+                } else if stage.retiring {
+                    // No more input will be fed at 1x; flush what WSOLA holds.
+                    stage.start_drain();
+                } else {
+                    let pushed = stage.refill(shared);
+                    if pushed > 0 {
+                        stage.feed(pushed);
+                    } else if shared.no_audio || (shared.eof && shared.audio_pending.is_empty()) {
+                        stage.start_drain();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if drop_stage {
+                self.tempo = None;
+            }
+        }
+        written
+    }
+}
+
+/// One WSOLA stage. The crate emits fixed synthesis hops, so a small output
+/// FIFO absorbs the difference between its hop and the feeder's 512-frame
+/// chunks. Input is pulled only when a hop cannot be made, keeping both the
+/// FIFO and the crate's input ring bounded.
+struct TempoStage {
+    stretch: TimeStretch,
+    channels: usize,
+    /// Interleaved stretched audio not yet returned to the caller.
+    out: VecDeque<f32>,
+    /// One hop, exactly `TimeStretch::min_output_buff_size()` samples.
+    pull_buf: Vec<f32>,
+    /// Interleaved refill scratch; never larger than `TEMPO_REFILL_FRAMES`.
+    input_buf: Vec<f32>,
+    draining: bool,
+    drained: bool,
+    /// Set when the transport returned to 1x: drain, then use the direct path.
+    retiring: bool,
+}
+
+impl TempoStage {
+    fn new(sample_rate: u32, channels: usize, speed: f64) -> Option<Self> {
+        let rate = NonZeroU32::new(sample_rate)?;
+        let channels = u16::try_from(channels).ok()?;
+        let channels = NonZeroU16::new(channels)?;
+        let mut stretch = TimeStretch::new(rate, channels).ok()?;
+        stretch.set_tempo(speed as f32);
+        let hop = stretch.min_output_buff_size();
+        Some(Self {
+            stretch,
+            channels: channels.get() as usize,
+            out: VecDeque::with_capacity(hop * 2),
+            pull_buf: vec![0.0; hop],
+            input_buf: vec![0.0; TEMPO_REFILL_FRAMES * channels.get() as usize],
+            draining: false,
+            drained: false,
+            retiring: false,
+        })
+    }
+
+    fn copy_output(&mut self, out: &mut [f32]) -> usize {
+        let frames = (out.len() / self.channels).min(self.out.len() / self.channels);
+        let samples = frames * self.channels;
+        for (dst, src) in out[..samples].iter_mut().zip(self.out.drain(..samples)) {
+            *dst = src;
+        }
+        frames
+    }
+
+    /// Pull at most one synthesis hop. `false` means the crate needs more input
+    /// (or has finished draining).
+    fn pull_hop(&mut self) -> bool {
+        match self.stretch.pull(&mut self.pull_buf) {
+            Ok(0) => false,
+            Ok(written) => {
+                self.out.extend(self.pull_buf[..written].iter().copied());
+                true
+            }
+            Err(wsola::Error::NotEnoughInput) => false,
+            // The buffer is exactly `min_output_buff_size`, so alignment or
+            // size errors are impossible; stop rather than loop forever.
+            Err(_) => {
+                self.drained = true;
+                false
+            }
+        }
+    }
+
+    fn refill(&mut self, shared: &mut Shared) -> usize {
+        fill_audio(shared, &mut self.input_buf)
+    }
+
+    fn feed(&mut self, frames: usize) {
+        self.stretch.push(&self.input_buf[..frames * self.channels]);
+    }
+
+    fn start_drain(&mut self) {
+        if !self.draining {
+            self.stretch.set_draining();
+            self.draining = true;
+        }
+    }
+
+    /// Apply a live tempo change. WSOLA's draining mode is terminal (the crate
+    /// resets itself after flushing), so a change while the 1x retire handoff
+    /// is draining or finished must rebuild the stage. The demux cursor is
+    /// already past the buffered lookahead that reset discards.
+    fn retarget(&mut self, speed: f64) {
+        self.retiring = false;
+        if self.draining || self.drained {
+            self.reset();
+        }
+        self.stretch.set_tempo(speed as f32);
+    }
+
+    fn mark_drained(&mut self) {
+        self.drained = true;
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining
+    }
+
+    fn is_finished(&self) -> bool {
+        self.drained && self.out.is_empty()
+    }
+
+    fn reset(&mut self) {
+        self.stretch.reset();
+        self.out.clear();
+        self.draining = false;
+        self.drained = false;
+        self.retiring = false;
+    }
+}
+
+/// Copy decoded frames from the shared queue into `out`, pulling the demuxer
+/// until the buffer is full or audio reaches EOF. Returns frames written.
+fn fill_audio(shared: &mut Shared, out: &mut [f32]) -> usize {
+    if shared.no_audio {
+        return 0;
+    }
+    let channels = shared.channels;
+    let capacity = out.len() / channels;
+    let mut written = 0usize;
+    while written < capacity {
+        if !shared.audio_pending.is_empty() {
+            let offset = shared.audio_offset;
+            let block = &shared.audio_pending[0];
+            let remaining = block.samples.len().saturating_sub(offset);
+            if remaining == 0 {
+                shared.audio_pending_bytes = shared
+                    .audio_pending_bytes
+                    .saturating_sub(block.samples.len() * std::mem::size_of::<f32>());
+                shared.audio_pending.pop_front();
+                shared.audio_offset = 0;
+                continue;
+            }
+            let frames = (capacity - written).min(remaining / channels);
+            if frames == 0 {
+                break;
+            }
+            let end = offset + frames * channels;
+            out[written * channels..(written + frames) * channels]
+                .copy_from_slice(&block.samples[offset..end]);
+            shared.audio_offset = end;
+            written += frames;
+            continue;
+        }
+        let Some(output) = shared.pump() else {
+            break;
+        };
+        shared.route(output);
+    }
+    written
 }
 
 /// Decoded video in display order, already in seconds. Frames carry no
@@ -862,5 +1096,184 @@ mod tests {
         // The trait cannot carry this reason; it never returns Err, so the
         // checked API and stats are the way to see it.
         let _ = video.next_frame().unwrap();
+    }
+
+    fn sine(frames: usize, channels: usize, rate: u32, frequency: f64) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            let value = (frame as f64 / f64::from(rate) * frequency * std::f64::consts::TAU).sin()
+                as f32
+                * 0.25;
+            out.extend(std::iter::repeat_n(value, channels));
+        }
+        out
+    }
+
+    /// Drive a `TempoStage` the same way `MediaAudioSource` does: 512-frame
+    /// pulls, refills only when WSOLA cannot make a hop.
+    fn drive_tempo(input: &[f32], channels: usize, rate: u32, speed: f64) -> (Vec<f32>, usize) {
+        let mut stage = TempoStage::new(rate, channels, speed).expect("tempo stage");
+        let total_frames = input.len() / channels;
+        let mut cursor = 0usize;
+        let mut out = Vec::new();
+        let mut chunk = vec![0.0f32; 512 * channels];
+        let mut max_fifo = 0usize;
+        loop {
+            // One 512-frame produce() request, as the feeder issues.
+            let mut filled = 0usize;
+            while filled < 512 {
+                let frames = stage.copy_output(&mut chunk[filled * channels..]);
+                if frames == 0 {
+                    break;
+                }
+                filled += frames;
+            }
+            out.extend_from_slice(&chunk[..filled * channels]);
+            max_fifo = max_fifo.max(stage.out.len());
+            if stage.is_finished() {
+                break;
+            }
+            if filled == 512 {
+                continue;
+            }
+            if stage.pull_hop() {
+                continue;
+            }
+            if stage.is_draining() {
+                stage.mark_drained();
+                continue;
+            }
+            if cursor < total_frames {
+                let take = (stage.input_buf.len() / channels).min(total_frames - cursor);
+                stage.input_buf[..take * channels]
+                    .copy_from_slice(&input[cursor * channels..(cursor + take) * channels]);
+                stage.feed(take);
+                cursor += take;
+            } else {
+                stage.start_drain();
+            }
+        }
+        (out, max_fifo)
+    }
+
+    #[test]
+    fn tempo_stage_output_length_matches_speed_and_stays_bounded() {
+        let channels = 2;
+        let rate = 48_000;
+        let input = sine(rate as usize * 2, channels, rate, 440.0);
+        for (speed, expected_seconds) in [(2.0, 1.0), (0.5, 4.0)] {
+            let (out, max_fifo) = drive_tempo(&input, channels, rate, speed);
+            let output_frames = out.len() / channels;
+            let hop_frames = 720; // 15 ms synthesis hop at 48 kHz.
+            assert!(
+                (output_frames as f64 - expected_seconds * f64::from(rate)).abs()
+                    <= (2 * hop_frames) as f64,
+                "{speed}x produced {output_frames} frames, expected ~{}",
+                expected_seconds * f64::from(rate)
+            );
+            assert!(
+                max_fifo <= (hop_frames + 512) * channels,
+                "{speed}x output FIFO grew to {max_fifo} samples"
+            );
+            assert!(out.iter().all(|sample| sample.is_finite()));
+        }
+    }
+
+    /// Rising zero crossings of the middle window, after the WSOLA priming
+    /// transient, estimate the frequency of the original sine.
+    fn measured_frequency(out: &[f32], channels: usize, rate: u32) -> f64 {
+        let frames = out.len() / channels;
+        let window = (rate as usize).min(frames / 2);
+        assert!(window >= rate as usize / 4, "not enough tempo output");
+        let start = (frames - window) / 2;
+        let mut crossings = 0usize;
+        let mut previous = out[start * channels];
+        for frame in start + 1..start + window {
+            let sample = out[frame * channels];
+            if previous <= 0.0 && sample > 0.0 {
+                crossings += 1;
+            }
+            previous = sample;
+        }
+        crossings as f64 * f64::from(rate) / window as f64
+    }
+
+    #[test]
+    fn tempo_stage_preserves_pitch_at_half_and_double_speed() {
+        let channels = 2;
+        let rate = 48_000;
+        let input = sine(rate as usize * 2, channels, rate, 440.0);
+        for speed in [0.5, 1.5, 2.0] {
+            let (out, _) = drive_tempo(&input, channels, rate, speed);
+            let measured = measured_frequency(&out, channels, rate);
+            println!("{speed}x pitch: {measured:.1} Hz (source 440.0 Hz)");
+            assert!(
+                (measured - 440.0).abs() <= 4.0,
+                "{speed}x shifted pitch to {measured:.1} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn media_source_retargets_out_of_a_retire_drain() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/nova_stall.m4a");
+        let media = MediaSource::open(path.to_str().unwrap()).expect("open media");
+        let channels = media.channels();
+        let mut source = media.audio();
+        let mut out = vec![0.0f32; 512 * channels];
+        source.set_speed(2.0);
+        let mut trace = Vec::new();
+        for _ in 0..4 {
+            let frames = source.produce(&mut out);
+            assert!(frames > 0, "2x priming stalled");
+            trace.push(frames);
+        }
+        // Put the stage in the exact state the 1x retire handoff reaches just
+        // before its tail is drained. A later non-1x speed must rebuild it,
+        // not leave it finished with is_eof=false.
+        {
+            let stage = source.tempo.as_mut().expect("tempo stage");
+            stage.retiring = true;
+            stage.stretch.set_tempo(1.0);
+            stage.start_drain();
+            stage.mark_drained();
+            stage.out.clear();
+        }
+        source.set_speed(1.5);
+        let resumed = source.produce(&mut out);
+        trace.push(resumed);
+        println!(
+            "2x -> 1x (drain) -> 1.5x: frames={trace:?} eof={}",
+            source.is_eof()
+        );
+        assert!(
+            resumed > 0,
+            "output stalled after 2x -> 1x -> 1.5x: {trace:?}"
+        );
+        assert!(
+            !source.is_eof(),
+            "source reported EOF after 2x -> 1x -> 1.5x"
+        );
+    }
+
+    #[test]
+    fn tempo_stage_reset_drops_buffered_input_and_output() {
+        let mut stage = TempoStage::new(48_000, 2, 2.0).expect("tempo stage");
+        let input = sine(48_000, 2, 48_000, 440.0);
+        let samples = stage.input_buf.len();
+        stage.input_buf.copy_from_slice(&input[..samples]);
+        let frames = samples / 2;
+        stage.feed(frames);
+        while stage.pull_hop() {}
+        assert!(!stage.out.is_empty(), "stage buffered no output");
+        stage.reset();
+        assert!(stage.out.is_empty());
+        assert_eq!(stage.stretch.buffered(), 0);
+        assert!(!stage.is_finished(), "reset must not report EOF");
+        // New input at the new position produces fresh output.
+        stage.input_buf[..2048 * 2].copy_from_slice(&input[..2048 * 2]);
+        stage.feed(2048);
+        assert!(stage.pull_hop());
+        assert!(stage.out.iter().all(|sample| sample.is_finite()));
     }
 }

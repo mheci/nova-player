@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use crate::platform::NativeWindow;
+use nova_app_engine::{MAX_SPEED, MIN_SPEED};
 
 use crate::engine::{self, Engine, EngineConfig, VideoFrame};
 use crate::probe::{normalize_source, MediaInfo, NormalizedSource};
@@ -289,7 +290,7 @@ pub fn local_subtitles_supported(path: &Path) -> bool {
 /// usable. `0` means unknown. The effective backend decides whether the Rust
 /// demuxer or ffprobe supplies it.
 pub fn probe_duration(path: &Path, settings: &Settings) -> f64 {
-    if engine::rust_backend_selected_for(path, settings.speed, !settings.audio_disabled()) {
+    if engine::rust_backend_selected_for(path, !settings.audio_disabled()) {
         return nova_app_engine::probe_duration(path)
             .ok()
             .flatten()
@@ -299,23 +300,25 @@ pub fn probe_duration(path: &Path, settings: &Settings) -> f64 {
 }
 
 /// Apply a speed request and return a host notice when the backend cannot
-/// honor it. The Rust path always leaves `settings.speed` at 1x.
+/// honor the requested value exactly.
 pub fn apply_speed(
     playback: &mut Playback,
     settings: &mut Settings,
     requested: f32,
 ) -> Option<&'static str> {
-    let speed = requested.clamp(0.05, 16.0);
+    let requested = if requested.is_finite() {
+        requested.clamp(0.05, 16.0)
+    } else {
+        playback.speed()
+    };
     if playback.backend() == "Rust" {
-        settings.speed = 1.0;
+        let speed = requested.clamp(MIN_SPEED as f32, MAX_SPEED as f32);
+        settings.speed = speed;
         playback.set_speed(speed);
-        if (speed - 1.0).abs() > 1e-6 {
-            return Some(engine::RUST_SPEED_NOTICE);
-        }
-        return None;
+        return ((speed - requested).abs() > 1e-6).then_some(engine::RUST_SPEED_NOTICE);
     }
-    settings.speed = speed;
-    playback.set_speed(speed);
+    settings.speed = requested;
+    playback.set_speed(requested);
     None
 }
 
@@ -326,7 +329,7 @@ pub fn resume_allowed(path: &Path, position: f64, settings: &Settings) -> bool {
         return false;
     }
     let duration = probe_duration(path, settings);
-    if engine::rust_backend_selected_for(path, settings.speed, !settings.audio_disabled()) {
+    if engine::rust_backend_selected_for(path, !settings.audio_disabled()) {
         duration > 0.0 && position < duration - 5.0
     } else {
         duration <= 0.0 || position < duration - 5.0

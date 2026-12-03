@@ -1,4 +1,5 @@
 use std::f64::consts::TAU;
+use std::ops::RangeInclusive;
 
 /// A producer of interleaved f32 frames. `Send` lets a media-backed source be
 /// moved with the playback core onto a decode worker thread.
@@ -12,6 +13,13 @@ pub trait AudioSource: Send {
     /// atempo: advance the source by `speed` frames per produced frame. The
     /// default ignores it, which is correct for a source already time-stretched.
     fn set_speed(&mut self, _speed: f64) {}
+
+    /// Speeds this source can render with pitch preserved. The playback core
+    /// clamps transport changes to this range so the clock and the rendered
+    /// tempo cannot disagree. The default matches the transport clamp.
+    fn speed_range(&self) -> RangeInclusive<f64> {
+        0.05..=16.0
+    }
 
     /// Restart at a media position. The default restarts at the beginning;
     /// future demuxer-backed sources override this with a real seek.

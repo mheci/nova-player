@@ -258,6 +258,15 @@ impl PlaybackCore {
                 }
             }
             PlaybackCommand::SetSpeed(speed) => {
+                // A time-stretching source may support a narrower range than
+                // the transport. Clamp here so the clock and the rendered
+                // tempo always advance at the same rate.
+                let range = self.source.speed_range();
+                let speed = if speed.is_finite() && speed > 0.0 {
+                    speed.clamp(*range.start(), *range.end())
+                } else {
+                    self.transport.speed()
+                };
                 for event in self.transport.handle(EngineCommand::SetSpeed(speed)) {
                     self.translate(event, &mut out);
                 }

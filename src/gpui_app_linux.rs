@@ -438,7 +438,6 @@ impl LinuxPlayer {
                     *position > 5.0
                         && (!crate::engine::rust_backend_selected_for(
                             path,
-                            self.settings.speed,
                             !self.settings.audio_disabled(),
                         ) || crate::playback::resume_allowed(path, *position, &self.settings))
                 })
