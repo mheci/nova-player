@@ -1,5 +1,9 @@
 use crate::error::MediaError;
 
+#[cfg(test)]
+#[path = "../../../tools/fuzz_harness.rs"]
+mod harness;
+
 pub type AvccInfo = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>);
 pub type HvccInfo = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
@@ -189,7 +193,10 @@ pub fn is_keyframe_packet(data: &[u8], format: BitstreamFormat, syntax: NalSynta
             {
                 pos += 1;
             }
-            let header = annexb[start];
+            // A trailing start code has no NAL header; skip it.
+            let Some(&header) = annexb.get(start) else {
+                continue;
+            };
             let ty = match syntax {
                 NalSyntax::H265 => (header >> 1) & 0x3f,
                 NalSyntax::H264 | NalSyntax::Any => header & 0x1f,
@@ -511,5 +518,58 @@ mod tests {
         let (ls, vps, _sps, _pps) = parse_hvcc(&d).unwrap();
         assert_eq!(ls, 4);
         assert_eq!(vps, vec![vec![10, 20, 30]]);
+    }
+
+    // Regression seed: a trailing Annex B start code has no NAL header to read.
+    // `validate_annexb` accepts it, so keyframe detection must tolerate it too.
+    #[test]
+    fn trailing_start_code_is_not_a_panic() {
+        for data in [&b"\x00\x00\x01"[..], &b"\x00\x00\x00\x01"[..]] {
+            for syntax in [NalSyntax::H264, NalSyntax::H265, NalSyntax::Any] {
+                assert!(!is_keyframe_packet(data, BitstreamFormat::AnnexB, syntax));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_packets_never_panic_or_oversize() {
+        for &seed in harness::SEEDS {
+            for &len in harness::LENGTHS {
+                for input in [harness::bytes(seed, len), harness::raw(seed, len)] {
+                    for format in [
+                        BitstreamFormat::LengthPrefixed(NalLengthSize::One),
+                        BitstreamFormat::LengthPrefixed(NalLengthSize::Two),
+                        BitstreamFormat::LengthPrefixed(NalLengthSize::Four),
+                        BitstreamFormat::AnnexB,
+                    ] {
+                        for syntax in [NalSyntax::H264, NalSyntax::H265, NalSyntax::Any] {
+                            if let Ok(out) = to_annexb_with_format(&input, format, syntax) {
+                                // One start code per NAL, at least one NAL byte each.
+                                assert!(out.len() <= input.len().saturating_mul(5) + 16);
+                            }
+                            let _ = is_keyframe_packet(&input, format, syntax);
+                        }
+                    }
+                    for length_size in [1, 2, 4] {
+                        if let Ok(out) = to_annexb(&input, length_size) {
+                            assert!(out.len() <= input.len().saturating_mul(5) + 16);
+                        }
+                    }
+                    if let Ok((_, sps, pps)) = parse_avcc(&input) {
+                        let copied: usize = sps.iter().chain(&pps).map(Vec::len).sum();
+                        assert!(copied <= input.len());
+                    }
+                    if let Ok((_, vps, sps, pps)) = parse_hvcc(&input) {
+                        let copied: usize = vps.iter().chain(&sps).chain(&pps).map(Vec::len).sum();
+                        assert!(copied <= input.len());
+                    }
+                    for out in [avcc_param_sets(&input), hvcc_param_sets(&input)] {
+                        if let Ok(out) = out {
+                            assert!(out.len() <= input.len().saturating_mul(2) + 16);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

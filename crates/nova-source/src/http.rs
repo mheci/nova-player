@@ -15,6 +15,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
+#[cfg(test)]
+#[path = "../../../tools/fuzz_harness.rs"]
+mod harness;
+
 type HttpResponse = ureq::http::Response<ureq::Body>;
 
 #[derive(Clone, Copy)]
@@ -636,7 +640,10 @@ fn build_agent(config: &HttpConfig) -> ureq::Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_content_range, parse_unsatisfied_total, parse_url, resolve_redirect};
+    use super::{
+        harness, has_control_or_whitespace, parse_content_range, parse_unsatisfied_total,
+        parse_url, resolve_redirect,
+    };
     use crate::error::SourceError;
     use url::Url;
 
@@ -743,5 +750,43 @@ mod tests {
             control,
             SourceError::RedirectRejected("control characters")
         ));
+    }
+
+    fn assert_safe(url: &Url, base: Option<&Url>) {
+        assert!(matches!(url.scheme(), "http" | "https"));
+        assert!(url.host_str().is_some());
+        assert!(url.fragment().is_none());
+        assert!(!url.authority().contains('@'));
+        assert!(url.username().is_empty() && url.password().is_none());
+        assert!(!has_control_or_whitespace(url.as_str()));
+        if let Some(base) = base {
+            assert!(base.scheme() != "https" || url.scheme() != "http");
+        }
+    }
+
+    #[test]
+    fn malformed_range_and_url_inputs_never_panic_or_leak_unsafe_urls() {
+        let bases = [
+            Url::parse("http://example.com/video").unwrap(),
+            Url::parse("https://example.com/video").unwrap(),
+        ];
+        for &seed in harness::SEEDS {
+            for &len in harness::LENGTHS {
+                let input = harness::text(seed, len);
+                if let Some(range) = parse_content_range(&input) {
+                    assert!(range.start <= range.end);
+                    assert!(range.total.is_none_or(|total| range.end < total));
+                }
+                let _ = parse_unsatisfied_total(&input);
+                if let Ok(url) = parse_url(&input) {
+                    assert_safe(&url, None);
+                }
+                for base in &bases {
+                    if let Ok(url) = resolve_redirect(base, &input) {
+                        assert_safe(&url, Some(base));
+                    }
+                }
+            }
+        }
     }
 }
