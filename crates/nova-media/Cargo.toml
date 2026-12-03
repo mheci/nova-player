@@ -15,6 +15,7 @@ name = "media_probe"
 path = "src/bin/media_probe.rs"
 
 [dependencies]
+nova-subtitle = { path = "../nova-subtitle" }
 symphonia = { version = "0.6.1", features = ["all"] }
 rusty_h264-decoder = "0.17.4"
 rusty_h264-common = "0.17.4"

@@ -99,14 +99,24 @@ impl MediaDecoders {
         Ok(Self { video, audio })
     }
 
-    pub fn reset_all(&mut self) -> Result<(), MediaError> {
-        for decoder in self.video.values_mut() {
-            decoder.reset()?;
-        }
+    pub fn has_audio(&self, track_id: u32) -> bool {
+        self.audio.contains_key(&track_id)
+    }
+
+    /// Reset only audio state. Switching audio tracks must not drop video DPB
+    /// or reorder state.
+    pub fn reset_audio(&mut self) -> Result<(), MediaError> {
         for decoder in self.audio.values_mut() {
             decoder.reset()?;
         }
         Ok(())
+    }
+
+    pub fn reset_all(&mut self) -> Result<(), MediaError> {
+        for decoder in self.video.values_mut() {
+            decoder.reset()?;
+        }
+        self.reset_audio()
     }
 
     pub fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<MediaOutput>, MediaError> {

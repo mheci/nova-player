@@ -51,10 +51,11 @@ fn main() {
     );
     for t in media.tracks() {
         println!(
-            "track {} {:?} codec={} {}x{} sr={:?} ch={:?} tb={:?} format={:?}",
+            "track {} {:?} codec={} lang={:?} {}x{} sr={:?} ch={:?} tb={:?} format={:?}",
             t.id,
             t.kind,
             t.codec,
+            t.language,
             t.width.unwrap_or(0),
             t.height.unwrap_or(0),
             t.sample_rate,

@@ -156,16 +156,8 @@ impl Shared {
             .iter()
             .find(|t| matches!(t.kind, TrackKind::Audio))
             .map(|t| t.id);
-        let tick = |id: u32| {
-            media
-                .tracks()
-                .iter()
-                .find(|t| t.id == id)
-                .and_then(|t| t.time_base)
-                .map_or(0.0, |(n, d)| if d == 0 { 0.0 } else { n as f64 / d as f64 })
-        };
-        let video_tick = video_track.map_or(0.0, tick);
-        let audio_tick = audio_track.map_or(0.0, tick);
+        let video_tick = video_track.map_or(0.0, |id| track_tick(&media, id));
+        let audio_tick = audio_track.map_or(0.0, |id| track_tick(&media, id));
         let declared_channels = audio_track.and_then(|id| {
             media
                 .tracks()
@@ -206,22 +198,27 @@ impl Shared {
             last_error: None,
             stats: MediaStats::default(),
         };
-        shared.probe_audio_config()?;
+        shared.probe_audio_config(true)?;
         Ok(shared)
     }
 
     /// Read the decoder's real audio config before `PlaybackCore::new` builds
-    /// the feeder. A declared channel count that disagrees is rejected rather
-    /// than silently reinterpreting the interleaved stream.
-    fn probe_audio_config(&mut self) -> Result<(), MediaError> {
+    /// the feeder. At open, a declared channel count that disagrees is rejected
+    /// rather than silently reinterpreting the interleaved stream; after a
+    /// switch the freshly decoded block is authoritative instead.
+    fn probe_audio_config(&mut self, strict: bool) -> Result<(), MediaError> {
         let Some(track) = self.audio_track else {
             return Ok(());
         };
         for _ in 0..MAX_CONFIG_PROBE_OUTPUTS {
             match self.pump() {
                 Some(MediaOutput::Audio(block)) if block.track_id == track => {
-                    self.channels = resolve_channels(self.declared_channels, block.channels)
-                        .map_err(|error| MediaError::Unsupported(error.to_string()))?;
+                    self.channels = if strict {
+                        resolve_channels(self.declared_channels, block.channels)
+                            .map_err(|error| MediaError::Unsupported(error.to_string()))?
+                    } else {
+                        block.channels.max(1) as usize
+                    };
                     if self.declared_rate.is_none() && block.sample_rate > 0 {
                         self.sample_rate = block.sample_rate;
                     }
@@ -235,6 +232,26 @@ impl Shared {
         // No block in the probe window: keep the declared (or documented
         // stereo/48 kHz) fallback. The audio source reports EOF if there is
         // no audio track at all.
+        Ok(())
+    }
+
+    /// Switch the audio track without touching video queues, seek bookkeeping
+    /// or the demuxer's read position beyond the normal probe. Buffered audio
+    /// from the old track is dropped so no pre-switch samples are heard.
+    fn select_audio_track(&mut self, id: u32) -> Result<(), MediaError> {
+        self.media.select_audio_track(id)?;
+        self.audio_track = Some(id);
+        self.audio_tick = track_tick(&self.media, id);
+        let track = self.media.tracks().iter().find(|t| t.id == id);
+        self.declared_channels = track.and_then(|t| t.channels);
+        self.declared_rate = track.and_then(|t| t.sample_rate);
+        self.channels = self.declared_channels.unwrap_or(2).max(1) as usize;
+        self.sample_rate = self.declared_rate.unwrap_or(48_000).max(1);
+        self.audio_pending.clear();
+        self.audio_pending_bytes = 0;
+        self.audio_offset = 0;
+        self.no_audio = false;
+        self.probe_audio_config(false)?;
         Ok(())
     }
 
@@ -389,6 +406,15 @@ fn resolve_channels(declared: Option<u16>, decoded: u16) -> Result<usize, Adapte
     }
 }
 
+fn track_tick(media: &MediaFile, id: u32) -> f64 {
+    media
+        .tracks()
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.time_base)
+        .map_or(0.0, |(n, d)| if d == 0 { 0.0 } else { n as f64 / d as f64 })
+}
+
 /// Lock the shared demuxer. A poisoned mutex means a worker panicked mid-demux;
 /// reuse the state instead of cascading that panic into the caller.
 fn lock(shared: &Arc<Mutex<Shared>>) -> MutexGuard<'_, Shared> {
@@ -436,6 +462,17 @@ impl MediaSource {
     /// Container track metadata, copied so callers can move it to a worker.
     pub fn tracks(&self) -> Vec<Track> {
         lock(&self.shared).media.tracks().to_vec()
+    }
+
+    /// Audio tracks with language, channel and sample-rate metadata.
+    pub fn audio_tracks(&self) -> Vec<Track> {
+        lock(&self.shared).media.audio_tracks()
+    }
+
+    /// Select which audio track feeds `MediaAudioSource`. Video and seek
+    /// state are unaffected; queued audio from the old track is discarded.
+    pub fn select_audio_track(&self, id: u32) -> Result<(), MediaError> {
+        lock(&self.shared).select_audio_track(id)
     }
 
     /// Container chapter metadata, copied for the app engine event stream.

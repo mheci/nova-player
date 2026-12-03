@@ -34,6 +34,14 @@ Pure-Rust media demux + decode spike for Nova Player.
   duplicated GOP/IDR, and on a 1000-frame slice of the real 720p file. No whole
   GOP or whole file is retained.
 - AAC decode including 5.1, with audio frame counts reported by the probe.
+- Multiple audio tracks: `MediaFile::audio_tracks()` exposes language/channels/
+  rate and `select_audio_track(id)` switches which track is decoded. The audio
+  decoder is reset and buffered audio from the old track is dropped; video and
+  seek state are untouched.
+- Embedded text subtitles: `extract_subtitles(path)` returns per-track cues as
+  `nova_subtitle::Event`s from MP4 mov_text and Matroska SRT/ASS/UTF-8 packets.
+  Bitmap subtitle tracks are rejected with `MediaError::Unsupported`. Symphonia
+  0.6.1's isomp4 reader does not surface MP4 language tags; Matroska does.
 - Per-frame timing: `VideoFrame { pts, duration, width, height, picture }` and
   `AudioBlock { pts, frames, channels, sample_rate, samples }` carry the packet
   PTS through the decoder/reorder path. `MediaFile::next_output()` returns them
