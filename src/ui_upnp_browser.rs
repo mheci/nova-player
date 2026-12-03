@@ -1043,7 +1043,7 @@ impl UpnpBrowserView {
                             .w(px(18.0))
                             .font_family("Segoe Fluent Icons")
                             .text_size(px(13.0))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_TEXT))
                             .child(icon),
                     )
                     .child(

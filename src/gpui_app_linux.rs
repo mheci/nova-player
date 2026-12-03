@@ -3859,7 +3859,7 @@ impl LinuxPlayer {
                 this.child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(ACCENT_TEXT))
                         .child(self.torrent_status.clone().unwrap_or_default()),
                 )
             })

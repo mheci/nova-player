@@ -661,7 +661,7 @@ impl Render for SubtitleSyncView {
                     .border_color(rgb(BORDER))
                     .text_size(px(10.5))
                     .text_color(if self.is_dirty() {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     } else {
                         rgb(TEXT_DIM)
                     })

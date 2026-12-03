@@ -768,7 +768,7 @@ impl SmbBrowserView {
                             .w(px(18.0))
                             .font_family(ICON_FONT)
                             .text_size(px(13.0))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_TEXT))
                             .child(icon),
                     )
                     .child(div().flex_1().overflow_hidden().text_ellipsis().child(name))

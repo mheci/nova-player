@@ -830,7 +830,7 @@ fn button(
             rgb(TEXT)
         })
         .bg(if !enabled {
-            rgb(SURFACE_HOVER)
+            rgb(SURFACE_DISABLED)
         } else if active {
             rgb(ACCENT)
         } else {

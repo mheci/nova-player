@@ -881,7 +881,11 @@ impl SettingsView {
                     .w(px(36.0))
                     .h(px(20.0))
                     .rounded_full()
-                    .bg(if on { rgb(ACCENT) } else { rgb(SURFACE_HOVER) })
+                    .bg(if on {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(SURFACE_DISABLED)
+                    })
                     .p(px(2.0))
                     .flex()
                     .items_center()
@@ -999,7 +1003,7 @@ impl SettingsView {
                         div()
                             .text_size(px(11.0))
                             .text_color(if configured {
-                                rgb(ACCENT)
+                                rgb(ACCENT_TEXT)
                             } else {
                                 rgb(TEXT_DIM)
                             })
@@ -1063,7 +1067,7 @@ impl SettingsView {
                     .text_color(if changes == 0 {
                         rgb(TEXT_DIM)
                     } else {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     })
                     .child(summary),
             )
@@ -1150,7 +1154,15 @@ fn button(
         .text_size(px(11.0))
         .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+        .hover(|style| {
+            style
+                .bg(if accent {
+                    rgb(ACCENT_HOVER)
+                } else {
+                    rgb(SURFACE_HOVER)
+                })
+                .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+        })
         .child(label)
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |this, cx| {

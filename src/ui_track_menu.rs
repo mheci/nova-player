@@ -690,7 +690,7 @@ impl TrackMenuView {
                     .font_family(ICON_FONT)
                     .text_size(px(11.0))
                     .text_color(if row.selected {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     } else {
                         rgb(TEXT_DIM)
                     })

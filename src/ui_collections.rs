@@ -806,7 +806,7 @@ impl CollectionsView {
             row = row.child(
                 div()
                     .text_size(px(9.0))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(ACCENT_TEXT))
                     .child("smart"),
             );
         }

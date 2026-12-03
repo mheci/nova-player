@@ -749,11 +749,13 @@ fn tool_button(
         });
     if enabled {
         button = button.cursor_pointer().hover(|style| {
-            style.bg(if active {
-                rgb(ACCENT)
-            } else {
-                rgb(SURFACE_HOVER)
-            })
+            style
+                .bg(if active {
+                    rgb(ACCENT_HOVER)
+                } else {
+                    rgb(SURFACE_HOVER)
+                })
+                .text_color(if active { rgb(ON_ACCENT) } else { rgb(TEXT) })
         });
     } else {
         button = button.text_color(rgb(TEXT_DIM));
@@ -883,7 +885,7 @@ fn toggle_row(
                 .bg(if value {
                     rgb(ACCENT)
                 } else {
-                    rgb(SURFACE_HOVER)
+                    rgb(SURFACE_DISABLED)
                 })
                 .p(px(2.0))
                 .flex()

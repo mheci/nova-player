@@ -661,7 +661,11 @@ impl SourceListView {
                         div()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if active { rgb(ACCENT) } else { rgb(TEXT_DIM) })
+                            .text_color(if active {
+                                rgb(ACCENT_TEXT)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
                             .child(label.to_string()),
                     )
                     .child(
@@ -902,7 +906,7 @@ fn toggle(id: i64, enabled: bool, cx: &Context<SourceListView>) -> gpui::Statefu
         .bg(if enabled {
             rgb(ACCENT)
         } else {
-            rgb(SURFACE_HOVER)
+            rgb(SURFACE_DISABLED)
         })
         .p(px(2.0))
         .flex()
@@ -944,7 +948,15 @@ fn button(
         .text_size(px(11.0))
         .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+        .hover(|style| {
+            style
+                .bg(if accent {
+                    rgb(ACCENT_HOVER)
+                } else {
+                    rgb(SURFACE_HOVER)
+                })
+                .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+        })
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this);

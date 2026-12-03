@@ -600,7 +600,11 @@ impl MagnetView {
                     .child(
                         div()
                             .w(px(12.0))
-                            .text_color(if selected { rgb(ACCENT) } else { rgb(TEXT_DIM) })
+                            .text_color(if selected {
+                                rgb(ACCENT_TEXT)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
                             .child(if selected { "✓" } else { "·" }),
                     )
                     .child(div().flex_1().child(file.name.clone()))

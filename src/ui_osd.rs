@@ -14,13 +14,18 @@ use crate::osd::{OsdKind, OsdMessage, OsdState, MAX_TEXT_LEN};
 const FONT: &str = "Geist";
 use crate::palette::*;
 
+/// GPUI `rgba` packs alpha in the low byte (`0xRRGGBBAA`).
+fn translucent(color: u32) -> u32 {
+    (color << 8) | 0xE8
+}
+
 /// `(background, border, text)` per kind. Backgrounds carry alpha, so the
 /// toast stays translucent over the video.
 pub fn kind_colors(kind: OsdKind) -> (u32, u32, u32) {
     match kind {
-        OsdKind::Info => (BG | 0xE8000000, SURFACE_HOVER, TEXT),
-        OsdKind::Warn => (SURFACE_ALT | 0xE8000000, BORDER, SECONDARY),
-        OsdKind::Error => (BG | 0xE8000000, DANGER, DANGER),
+        OsdKind::Info => (translucent(BG), SURFACE_HOVER, TEXT),
+        OsdKind::Warn => (translucent(SURFACE_ALT), BORDER, SECONDARY),
+        OsdKind::Error => (translucent(BG), DANGER, DANGER),
     }
 }
 
@@ -281,35 +286,17 @@ mod tests {
         let info = kind_colors(OsdKind::Info);
         let warn = kind_colors(OsdKind::Warn);
         let error = kind_colors(OsdKind::Error);
-        assert_eq!(
-            info,
-            (
-                crate::palette::BG | 0xE8000000,
-                crate::palette::SURFACE_HOVER,
-                crate::palette::TEXT
-            )
-        );
-        assert_eq!(
-            warn,
-            (
-                crate::palette::SURFACE_ALT | 0xE8000000,
-                crate::palette::BORDER,
-                crate::palette::SECONDARY
-            )
-        );
-        assert_eq!(
-            error,
-            (
-                crate::palette::BG | 0xE8000000,
-                crate::palette::DANGER,
-                crate::palette::DANGER
-            )
-        );
+        assert_eq!(info, (0x0B0F18E8, SURFACE_HOVER, TEXT));
+        assert_eq!(warn, (0x1B2331E8, BORDER, SECONDARY));
+        assert_eq!(error, (0x0B0F18E8, DANGER, DANGER));
         assert_ne!(info, warn);
         assert_ne!(warn, error);
-        for color in [info, warn, error] {
-            assert!(color.0.to_be_bytes()[3] < 255);
+        for (background, _, _) in [info, warn, error] {
+            assert_eq!(background & 0xFF, 0xE8, "alpha must be the low byte");
         }
+        assert_eq!(info.0 >> 8, crate::palette::BG);
+        assert_eq!(warn.0 >> 8, crate::palette::SURFACE_ALT);
+        assert_eq!(error.0 >> 8, crate::palette::BG);
     }
 
     #[test]

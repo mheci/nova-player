@@ -892,11 +892,12 @@ impl OpenDialogView {
                     .text_color(rgb(TEXT))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(SURFACE_ALT)))
-                    .child(div().w(px(14.0)).text_color(rgb(ACCENT)).child(if active {
-                        "●"
-                    } else {
-                        ""
-                    }))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .text_color(rgb(ACCENT_TEXT))
+                            .child(if active { "●" } else { "" }),
+                    )
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.select_quality(quality);
@@ -1073,6 +1074,7 @@ impl OpenDialogView {
             .border_t_1()
             .border_color(rgb(BORDER))
             .bg(rgb(ON_ACCENT))
+            .text_color(rgb(ON_LIGHT))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1085,7 +1087,7 @@ impl OpenDialogView {
             .child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(ON_LIGHT_DIM))
                     .child(format!("Realm: {realm} · {attempts} attempts remaining")),
             )
             .child(self.auth_field(
@@ -1238,7 +1240,7 @@ impl OpenDialogView {
                             .bg(if can_open {
                                 rgb(ACCENT)
                             } else {
-                                rgb(SURFACE_HOVER)
+                                rgb(SURFACE_DISABLED)
                             })
                             .text_color(if can_open {
                                 rgb(ON_ACCENT)

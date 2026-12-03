@@ -7337,7 +7337,7 @@ impl GpuiPlayer {
                         div()
                             .font_family(ICON_FONT)
                             .text_size(px(16.0))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_TEXT))
                             .child(ICON_DOWNLOAD),
                     )
                     .child(div().text_size(px(12.5)).child(status)),

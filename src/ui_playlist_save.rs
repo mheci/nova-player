@@ -652,7 +652,7 @@ impl PlaylistSaveView {
                             .px(px(10.0))
                             .rounded_md()
                             .bg(rgb(DANGER))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(ON_DANGER))
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
@@ -722,7 +722,7 @@ impl PlaylistSaveView {
             body = body.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(ACCENT_TEXT))
                     .child(format!(
                         "Imported {} entries · {} duplicates skipped",
                         summary.entries, summary.duplicates

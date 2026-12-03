@@ -433,7 +433,7 @@ impl ContinueWatchingView {
                     .flex()
                     .items_center()
                     .text_size(px(10.5))
-                    .text_color(if active { rgb(ACCENT) } else { rgb(TEXT) })
+                    .text_color(if active { rgb(ACCENT_TEXT) } else { rgb(TEXT) })
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(SURFACE_HOVER)))
                     .child(label)
@@ -523,7 +523,7 @@ impl ContinueWatchingView {
                     .items_center()
                     .text_size(px(10.5))
                     .text_color(if self.filter.hide_finished {
-                        rgb(ACCENT)
+                        rgb(ACCENT_TEXT)
                     } else {
                         rgb(TEXT_DIM)
                     })
@@ -865,7 +865,15 @@ impl ContinueWatchingView {
             .text_size(px(10.0))
             .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(SURFACE_HOVER)))
+            .hover(|style| {
+                style
+                    .bg(if accent {
+                        rgb(ACCENT_HOVER)
+                    } else {
+                        rgb(SURFACE_HOVER)
+                    })
+                    .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+            })
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 on_click(this);

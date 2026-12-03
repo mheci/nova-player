@@ -886,7 +886,7 @@ impl MetadataEditView {
                         div()
                             .text_size(px(10.5))
                             .text_color(if candidate.confidence >= 70 {
-                                rgb(ACCENT)
+                                rgb(ACCENT_TEXT)
                             } else {
                                 rgb(TEXT_DIM)
                             })
@@ -1003,7 +1003,7 @@ impl MetadataEditView {
                         div()
                             .text_size(px(11.0))
                             .text_color(if self.is_dirty() {
-                                rgb(ACCENT)
+                                rgb(ACCENT_TEXT)
                             } else {
                                 rgb(TEXT_DIM)
                             })
@@ -1120,7 +1120,15 @@ fn button(
         .text_size(px(11.0))
         .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+        .hover(|style| {
+            style
+                .bg(if accent {
+                    rgb(ACCENT_HOVER)
+                } else {
+                    rgb(SURFACE_HOVER)
+                })
+                .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+        })
         .child(label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_click(this, cx);

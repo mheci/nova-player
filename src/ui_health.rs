@@ -800,7 +800,7 @@ fn section(label: &'static str) -> gpui::AnyElement {
         .pb(px(4.0))
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(ACCENT_TEXT))
         .child(label)
         .into_any_element()
 }

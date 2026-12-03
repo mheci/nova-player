@@ -495,7 +495,11 @@ impl Render for MiniView {
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(if on_top { rgb(ACCENT) } else { rgb(TEXT_DIM) })
+                            .text_color(if on_top {
+                                rgb(ACCENT_TEXT)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
                             .child(if on_top { "On top" } else { "" }),
                     ),
             )

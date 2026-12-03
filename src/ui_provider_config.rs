@@ -501,7 +501,11 @@ impl ProviderConfigView {
                 .w(px(36.0))
                 .h(px(20.0))
                 .rounded_full()
-                .bg(if on { rgb(ACCENT) } else { rgb(SURFACE_HOVER) })
+                .bg(if on {
+                    rgb(ACCENT)
+                } else {
+                    rgb(SURFACE_DISABLED)
+                })
                 .p(px(2.0))
                 .flex()
                 .items_center()
@@ -547,7 +551,7 @@ impl ProviderConfigView {
                     div()
                         .text_size(px(11.0))
                         .text_color(if configured {
-                            rgb(ACCENT)
+                            rgb(ACCENT_TEXT)
                         } else if presence == KeyPresence::InvalidFormat {
                             rgb(DANGER)
                         } else {
@@ -607,7 +611,7 @@ impl ProviderConfigView {
                         .text_color(if failed {
                             rgb(DANGER)
                         } else if self.test_phase(provider) == TestPhase::Ok {
-                            rgb(ACCENT)
+                            rgb(ACCENT_TEXT)
                         } else {
                             rgb(TEXT_DIM)
                         })
@@ -811,7 +815,9 @@ impl ProviderConfigView {
             .h(px(24.0))
             .px(px(10.0))
             .rounded_md()
-            .bg(if accent {
+            .bg(if !enabled {
+                rgb(SURFACE_DISABLED)
+            } else if accent {
                 rgb(ACCENT)
             } else {
                 rgb(SURFACE_ALT)
@@ -831,7 +837,15 @@ impl ProviderConfigView {
         if enabled {
             button
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+                .hover(|style| {
+                    style
+                        .bg(if accent {
+                            rgb(ACCENT_HOVER)
+                        } else {
+                            rgb(SURFACE_HOVER)
+                        })
+                        .text_color(if accent { rgb(ON_ACCENT) } else { rgb(TEXT) })
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_click(this, cx);
                     cx.notify();

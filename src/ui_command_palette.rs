@@ -445,7 +445,7 @@ impl CommandPaletteView {
                                 .text_color(rgb(TEXT_DIM))
                                 .child(description)
                                 .when(is_recent, |this| {
-                                    this.child(div().text_color(rgb(ACCENT)).child("recent"))
+                                    this.child(div().text_color(rgb(ACCENT_TEXT)).child("recent"))
                                 })
                                 .when(!enabled, |this| {
                                     this.child(div().text_color(rgb(TEXT_DIM)).child("unavailable"))

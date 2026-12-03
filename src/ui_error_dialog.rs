@@ -185,7 +185,7 @@ impl ErrorDialogState {
             },
             Content::Notice { kind, .. } => match kind {
                 NoticeKind::Success => FOCUS,
-                NoticeKind::Info => ACCENT,
+                NoticeKind::Info => ACCENT_TEXT,
             },
         }
     }

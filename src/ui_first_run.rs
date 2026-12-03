@@ -754,7 +754,7 @@ impl Render for FirstRunView {
                     .bg(if index < step_number {
                         rgb(ACCENT)
                     } else {
-                        rgb(SURFACE_HOVER)
+                        rgb(SURFACE_DISABLED)
                     }),
             );
         }
@@ -817,7 +817,7 @@ impl Render for FirstRunView {
                         div()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_TEXT))
                             .child(step.title().to_owned()),
                     )
                     .child(
