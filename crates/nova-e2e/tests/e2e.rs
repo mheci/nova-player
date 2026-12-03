@@ -1,7 +1,9 @@
-use nova_e2e::{first_frame_rgba, run_probe, ProbeError, ProbeOptions, ProbeReport};
+use nova_e2e::{first_frame_rgba, run_probe, ProbeError, ProbeOptions, ProbeReport, RenderedFrame};
 use nova_render::gpu::RenderError;
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
+
+static PROBE_LOCK: Mutex<()> = Mutex::new(());
 
 fn mute() {
     static ONCE: Once = Once::new();
@@ -14,13 +16,42 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn gpu_required() -> bool {
+    std::env::var("NOVA_E2E_REQUIRE_GPU").as_deref() == Ok("1")
+}
+
+fn skip_no_gpu(name: &str) {
+    eprintln!(
+        "SKIP: {name}: no GPU adapter; set NOVA_E2E_REQUIRE_GPU=1 to fail instead of skipping"
+    );
+    assert!(
+        !gpu_required(),
+        "{name}: NOVA_E2E_REQUIRE_GPU=1 and no GPU adapter is available"
+    );
+}
+
 fn probe_or_skip(name: &str, options: &ProbeOptions) -> Option<ProbeReport> {
     mute();
+    let _guard = PROBE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let path = fixture(name);
     match run_probe(path.to_str().expect("fixture path is UTF-8"), options) {
         Ok(report) => Some(report),
         Err(ProbeError::Render(RenderError::NoAdapter)) => {
-            eprintln!("SKIP: no GPU adapter available for {name}");
+            skip_no_gpu(name);
+            None
+        }
+        Err(error) => panic!("{name}: {error}"),
+    }
+}
+
+fn first_frame_or_skip(name: &str) -> Option<RenderedFrame> {
+    mute();
+    let _guard = PROBE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let path = fixture(name);
+    match first_frame_rgba(path.to_str().expect("fixture path is UTF-8")) {
+        Ok(frame) => Some(frame),
+        Err(ProbeError::Render(RenderError::NoAdapter)) => {
+            skip_no_gpu(name);
             None
         }
         Err(error) => panic!("{name}: {error}"),
@@ -43,6 +74,7 @@ fn assert_clean(name: &str, report: &ProbeReport) {
         "{name}: decision count differs"
     );
     assert_eq!(report.decision_drops, 0, "{name}: selected frame dropped");
+    assert!(report.readbacks > 0, "{name}: no pixel-check readback");
     assert!(report.video_frames > 0, "{name}: no video decoded");
     assert!(report.audio_blocks > 0, "{name}: no audio decoded");
     assert!(report.selected_frames > 0, "{name}: no frame selected");
@@ -50,6 +82,7 @@ fn assert_clean(name: &str, report: &ProbeReport) {
         report.media_time > 0.0,
         "{name}: media time did not advance"
     );
+    assert_eq!(report.audio_gap_frames, 0, "{name}: audio feed gap");
     assert_eq!(
         report.rgba_len,
         report.width as usize * report.height as usize * 4,
@@ -69,13 +102,13 @@ fn assert_clean(name: &str, report: &ProbeReport) {
     );
     assert_eq!(report.video.rejected, 0, "{name}: rejected frames");
     println!(
-        "{name}: media_time={:.3}s wall={:.3}s video={} audio_blocks={} selected={} rendered={} late={} superseded={} p50={:.1}ms p99={:.1}ms rgba={}x{}x{}",
-        report.media_time,
+        "{name}: wall={:.3}s media={:.3}s drift={:+.1}ms selected={} rendered={} readbacks={} late={} superseded={} p50={:.1}ms p99={:.1}ms rgba={}x{}x{}",
         report.loop_wall,
-        report.video_frames,
-        report.audio_blocks,
+        report.media_time,
+        report.drift_ms,
         report.selected_frames,
         report.rendered_frames,
+        report.readbacks,
         report.video.late,
         report.video.superseded,
         report.p50_ms,
@@ -86,39 +119,92 @@ fn assert_clean(name: &str, report: &ProbeReport) {
     );
 }
 
-#[test]
-fn real_h264_three_seconds_decodes_plays_and_renders() {
-    let options = ProbeOptions::default();
-    let Some(report) = probe_or_skip("h264_32s.mp4", &options) else {
+fn assert_pacing(name: &str, report: &ProbeReport, seconds: f64) {
+    assert_clean(name, report);
+    let min_selected = if seconds >= 10.0 { 220 } else { 60 };
+    assert!(
+        report.selected_frames >= min_selected,
+        "{name}: selected {} < {min_selected}",
+        report.selected_frames
+    );
+    assert!(
+        report.p50_ms <= 50.0,
+        "{name}: p50 {:.1}ms > 50ms",
+        report.p50_ms
+    );
+    let late_limit = (report.video_frames as f64 * 0.10).max(1.0);
+    assert!(
+        (report.video.late as f64) <= late_limit,
+        "{name}: late {} exceeds 10% of {} decoded",
+        report.video.late,
+        report.video_frames
+    );
+    let drift_limit = seconds * 1000.0 * 0.01;
+    assert!(
+        report.drift_ms.abs() < drift_limit,
+        "{name}: drift {:+.1}ms exceeds 1% of {seconds}s",
+        report.drift_ms
+    );
+    println!(
+        "{name}: pacing ok (selected {}, p50 {:.1}ms, drift {:+.1}ms, late {})",
+        report.selected_frames, report.p50_ms, report.drift_ms, report.video.late
+    );
+}
+
+fn run_pacing(name: &str, file: &str, seconds: f64, refresh_hz: f64) {
+    let options = ProbeOptions {
+        seconds,
+        refresh_hz,
+        seeks: Vec::new(),
+    };
+    let Some(report) = probe_or_skip(file, &options) else {
         return;
     };
-    assert_clean("h264", &report);
+    assert_pacing(
+        &format!("{name} {seconds:.0}s @ {refresh_hz:.0}Hz"),
+        &report,
+        seconds,
+    );
 }
 
 #[test]
-fn real_hevc_three_seconds_decodes_plays_and_renders() {
-    let options = ProbeOptions::default();
-    let Some(report) = probe_or_skip("hevc_32s.mp4", &options) else {
-        return;
-    };
-    assert_clean("hevc", &report);
+fn h264_three_seconds_240_hz_meets_pacing() {
+    run_pacing("h264", "h264_32s.mp4", 3.0, 240.0);
+}
+
+#[test]
+fn h264_three_seconds_180_hz_meets_pacing() {
+    run_pacing("h264", "h264_32s.mp4", 3.0, 180.0);
+}
+
+#[test]
+fn hevc_three_seconds_240_hz_meets_pacing() {
+    run_pacing("hevc", "hevc_32s.mp4", 3.0, 240.0);
+}
+
+#[test]
+fn hevc_three_seconds_180_hz_meets_pacing() {
+    run_pacing("hevc", "hevc_32s.mp4", 3.0, 180.0);
+}
+
+#[test]
+fn h264_ten_seconds_240_hz_meets_pacing() {
+    run_pacing("h264", "h264_32s.mp4", 10.0, 240.0);
+}
+
+#[test]
+fn hevc_ten_seconds_240_hz_meets_pacing() {
+    run_pacing("hevc", "hevc_32s.mp4", 10.0, 240.0);
 }
 
 #[test]
 fn fixture_first_frames_have_expected_pixels() {
-    mute();
     for (name, expected) in [
         ("h264_32s.mp4", [0u8, 0, 255]),
         ("hevc_32s.mp4", [5, 0, 252]),
     ] {
-        let path = fixture(name);
-        let frame = match first_frame_rgba(path.to_str().expect("fixture path is UTF-8")) {
-            Ok(frame) => frame,
-            Err(ProbeError::Render(RenderError::NoAdapter)) => {
-                eprintln!("SKIP: no GPU adapter available for {name}");
-                return;
-            }
-            Err(error) => panic!("{name}: {error}"),
+        let Some(frame) = first_frame_or_skip(name) else {
+            return;
         };
         assert!(frame.pts.abs() < 1e-6, "{name}: first pts {}", frame.pts);
         assert_eq!(frame.width, 320, "{name}: width");

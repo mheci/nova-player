@@ -4,6 +4,7 @@
 //! device is created from a plain adapter, the shader renders into an offscreen
 //! texture and the result is copied into a mapped buffer.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -32,6 +33,23 @@ pub struct OffscreenRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
+    frame: RefCell<Option<CachedFrame>>,
+}
+
+/// One reusable set of planes, bind group, target and readback buffer for a
+/// given frame size. The probe renders many frames at one resolution, so this
+/// removes per-frame GPU allocation.
+struct CachedFrame {
+    width: u32,
+    height: u32,
+    planes: [wgpu::Texture; 3],
+    bind_group: wgpu::BindGroup,
+    target: wgpu::Texture,
+    target_view: wgpu::TextureView,
+    readback: wgpu::Buffer,
+    row_bytes: u32,
+    padded_bytes: u32,
+    packed: [Vec<u8>; 3],
 }
 
 impl OffscreenRenderer {
@@ -142,12 +160,12 @@ impl OffscreenRenderer {
             bind_group_layout,
             sampler,
             uniform,
+            frame: RefCell::new(None),
         })
     }
 
     /// Convert one YUV420p frame into tightly packed RGBA8 (4 bytes per pixel,
-    /// no row padding). Chroma dimensions use `div_ceil(2)`, so odd widths and
-    /// heights are accepted. Strides are in bytes and may include row padding.
+    /// no row padding) and synchronously read it back.
     #[allow(clippy::too_many_arguments)] // fixed bridge signature: dims, three planes, two strides, color
     pub fn render_yuv(
         &self,
@@ -158,8 +176,44 @@ impl OffscreenRenderer {
         v: &[u8],
         y_stride: usize,
         uv_stride: usize,
-        _color: ColorSpace,
+        color: ColorSpace,
     ) -> Result<Vec<u8>, RenderError> {
+        self.render(width, height, y, u, v, y_stride, uv_stride, color, true)?
+            .ok_or_else(|| RenderError::Other("offscreen readback missing".into()))
+    }
+
+    /// Render one YUV420p frame into the cached offscreen target without a
+    /// synchronous readback. Use [`Self::render_yuv`] on the pixel-check
+    /// subset.
+    #[allow(clippy::too_many_arguments)] // same fixed bridge signature
+    pub fn render_yuv_no_readback(
+        &self,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        y_stride: usize,
+        uv_stride: usize,
+        color: ColorSpace,
+    ) -> Result<(), RenderError> {
+        self.render(width, height, y, u, v, y_stride, uv_stride, color, false)
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        &self,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        y_stride: usize,
+        uv_stride: usize,
+        _color: ColorSpace,
+        readback: bool,
+    ) -> Result<Option<Vec<u8>>, RenderError> {
         validate_dimensions(width, height)?;
         let limit = self.device.limits().max_texture_dimension_2d;
         if width > limit
@@ -171,76 +225,54 @@ impl OffscreenRenderer {
             ));
         }
         let dims = plane_dimensions(width, height);
-        let tight_y = packed_plane(y, width as usize, height as usize, y_stride)?;
-        let tight_u = packed_plane(
+        self.ensure_frame(width, height);
+        let mut cache = self.frame.borrow_mut();
+        let frame = cache
+            .as_mut()
+            .ok_or_else(|| RenderError::Other("offscreen cache missing".into()))?;
+        packed_plane(
+            y,
+            width as usize,
+            height as usize,
+            y_stride,
+            &mut frame.packed[0],
+        )?;
+        packed_plane(
             u,
             dims.uv_width as usize,
             dims.uv_height as usize,
             uv_stride,
+            &mut frame.packed[1],
         )?;
-        let tight_v = packed_plane(
+        packed_plane(
             v,
             dims.uv_width as usize,
             dims.uv_height as usize,
             uv_stride,
+            &mut frame.packed[2],
         )?;
+        upload_plane(
+            &self.queue,
+            &frame.planes[0],
+            &frame.packed[0],
+            width,
+            height,
+        );
+        upload_plane(
+            &self.queue,
+            &frame.planes[1],
+            &frame.packed[1],
+            dims.uv_width,
+            dims.uv_height,
+        );
+        upload_plane(
+            &self.queue,
+            &frame.planes[2],
+            &frame.packed[2],
+            dims.uv_width,
+            dims.uv_height,
+        );
 
-        let planes = [
-            self.upload_plane("y", &tight_y, width, height),
-            self.upload_plane("u", &tight_u, dims.uv_width, dims.uv_height),
-            self.upload_plane("v", &tight_v, dims.uv_width, dims.uv_height),
-        ];
-        let views: Vec<_> = planes
-            .iter()
-            .map(|texture| {
-                texture.create_view(&wgpu::TextureViewDescriptor {
-                    dimension: Some(wgpu::TextureViewDimension::D2Array),
-                    ..Default::default()
-                })
-            })
-            .collect();
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuv-offscreen-bind-group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&views[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&views[1]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&views[2]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.uniform.as_entire_binding(),
-                },
-            ],
-        });
-
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("yuv-offscreen-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -250,7 +282,7 @@ impl OffscreenRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("yuv-offscreen-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
+                    view: &frame.target_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -264,86 +296,25 @@ impl OffscreenRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &frame.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        let row_bytes = width * 4;
-        let padded_bytes = row_bytes.div_ceil(COPY_ALIGNMENT) * COPY_ALIGNMENT;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuv-offscreen-readback"),
-            size: u64::from(padded_bytes) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-        self.readback(
-            &buffer,
-            height as usize,
-            row_bytes as usize,
-            padded_bytes as usize,
-        )
-    }
-
-    fn upload_plane(
-        &self,
-        label: &'static str,
-        data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> wgpu::Texture {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 2,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for layer in 0..2 {
-            self.queue.write_texture(
+        if readback {
+            encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture: &frame.target,
                     mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
-                    },
+                    origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width),
-                    rows_per_image: Some(height),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &frame.readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(frame.padded_bytes),
+                        rows_per_image: Some(height),
+                    },
                 },
                 wgpu::Extent3d {
                     width,
@@ -352,64 +323,238 @@ impl OffscreenRenderer {
                 },
             );
         }
-        texture
+        self.queue.submit(Some(encoder.finish()));
+
+        if readback {
+            readback_buffer(
+                &self.device,
+                &frame.readback,
+                height as usize,
+                frame.row_bytes as usize,
+                frame.padded_bytes as usize,
+            )
+            .map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
-    fn readback(
-        &self,
-        buffer: &wgpu::Buffer,
-        height: usize,
-        row_bytes: usize,
-        padded_bytes: usize,
-    ) -> Result<Vec<u8>, RenderError> {
-        let ready = Arc::new(AtomicBool::new(false));
-        let flag = ready.clone();
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            if result.is_ok() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        });
-        for _ in 0..4 {
-            // Bounded wait: a wedged device must not hang the readback call.
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(30)),
-            });
-            if ready.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::yield_now();
+    /// Rebuild the cached planes/target only when the frame size changes.
+    fn ensure_frame(&self, width: u32, height: u32) {
+        let mut cache = self.frame.borrow_mut();
+        if cache
+            .as_ref()
+            .is_some_and(|frame| frame.width == width && frame.height == height)
+        {
+            return;
         }
-        if !ready.load(Ordering::SeqCst) {
-            return Err(RenderError::Other(
-                "offscreen readback did not complete".into(),
-            ));
-        }
-        let view = buffer
-            .get_mapped_range(..)
-            .map_err(|error| RenderError::Other(error.to_string()))?;
-        let mut rgba = Vec::with_capacity(row_bytes * height);
-        for row in 0..height {
-            let start = row * padded_bytes;
-            let bytes = view.get(start..start + row_bytes).ok_or_else(|| {
-                RenderError::Other("offscreen readback is shorter than expected".into())
-            })?;
-            rgba.extend_from_slice(bytes);
-        }
-        drop(view);
-        buffer.unmap();
-        Ok(rgba)
+        *cache = Some(build_frame(
+            &self.device,
+            &self.bind_group_layout,
+            &self.sampler,
+            &self.uniform,
+            width,
+            height,
+        ));
     }
 }
 
-/// Copy each row out of a possibly padded plane, without trusting the caller's
-/// lengths beyond checked arithmetic.
+fn plane_texture(
+    device: &wgpu::Device,
+    label: &'static str,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn build_frame(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    uniform: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+) -> CachedFrame {
+    let dims = plane_dimensions(width, height);
+    let planes = [
+        plane_texture(device, "yuv-offscreen-y", width, height),
+        plane_texture(device, "yuv-offscreen-u", dims.uv_width, dims.uv_height),
+        plane_texture(device, "yuv-offscreen-v", dims.uv_width, dims.uv_height),
+    ];
+    let views: Vec<_> = planes
+        .iter()
+        .map(|texture| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("yuv-offscreen-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&views[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&views[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&views[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: uniform.as_entire_binding(),
+            },
+        ],
+    });
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("yuv-offscreen-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let row_bytes = width * 4;
+    let padded_bytes = row_bytes.div_ceil(COPY_ALIGNMENT) * COPY_ALIGNMENT;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("yuv-offscreen-readback"),
+        size: u64::from(padded_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    CachedFrame {
+        width,
+        height,
+        planes,
+        bind_group,
+        target,
+        target_view,
+        readback,
+        row_bytes,
+        padded_bytes,
+        packed: [Vec::new(), Vec::new(), Vec::new()],
+    }
+}
+
+fn upload_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    width: u32,
+    height: u32,
+) {
+    for layer in 0..2 {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+fn readback_buffer(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    height: usize,
+    row_bytes: usize,
+    padded_bytes: usize,
+) -> Result<Vec<u8>, RenderError> {
+    let ready = Arc::new(AtomicBool::new(false));
+    let flag = ready.clone();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        if result.is_ok() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    for _ in 0..4 {
+        // Bounded wait: a wedged device must not hang the readback call.
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        });
+        if ready.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if !ready.load(Ordering::SeqCst) {
+        return Err(RenderError::Other(
+            "offscreen readback did not complete".into(),
+        ));
+    }
+    let view = buffer
+        .get_mapped_range(..)
+        .map_err(|error| RenderError::Other(error.to_string()))?;
+    let mut rgba = Vec::with_capacity(row_bytes * height);
+    for row in 0..height {
+        let start = row * padded_bytes;
+        let bytes = view.get(start..start + row_bytes).ok_or_else(|| {
+            RenderError::Other("offscreen readback is shorter than expected".into())
+        })?;
+        rgba.extend_from_slice(bytes);
+    }
+    drop(view);
+    buffer.unmap();
+    Ok(rgba)
+}
+
+/// Copy each row out of a possibly padded plane into a reusable tight buffer.
 fn packed_plane(
     data: &[u8],
     width: usize,
     height: usize,
     stride: usize,
-) -> Result<Vec<u8>, RenderError> {
+    packed: &mut Vec<u8>,
+) -> Result<(), RenderError> {
     if stride < width {
         return Err(RenderError::InvalidPlane(
             "stride is smaller than the plane width".into(),
@@ -424,7 +569,11 @@ fn packed_plane(
             data.len()
         )));
     }
-    let mut packed = Vec::with_capacity(width * height);
+    let total = width
+        .checked_mul(height)
+        .ok_or_else(|| RenderError::InvalidPlane("plane size overflows usize".into()))?;
+    packed.clear();
+    packed.reserve(total);
     for row in 0..height {
         let start = row * stride;
         let bytes = data
@@ -432,7 +581,7 @@ fn packed_plane(
             .ok_or_else(|| RenderError::InvalidPlane("row exceeds plane length".into()))?;
         packed.extend_from_slice(bytes);
     }
-    Ok(packed)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -625,5 +774,24 @@ mod tests {
         assert_eq!(out.len(), (width * height * 4) as usize);
         assert_pixel(&out, 0, [255, 255, 255]);
         assert_pixel(&out, (width * height - 1) as usize, [255, 255, 255]);
+    }
+
+    #[test]
+    fn no_readback_reuses_the_cached_target() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let (y, u, v) = solid_planes([0, 0, 255], 4, 4);
+        for _ in 0..2 {
+            renderer
+                .render_yuv_no_readback(4, 4, &y, &u, &v, 4, 2, ColorSpace::Bt709Limited)
+                .unwrap();
+        }
+        let out = renderer
+            .render_yuv(4, 4, &y, &u, &v, 4, 2, ColorSpace::Bt709Limited)
+            .unwrap();
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert_pixel(&out, 0, [0, 0, 255]);
+        assert_pixel(&out, 15, [0, 0, 255]);
     }
 }

@@ -93,9 +93,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.queued_bytes
     );
     println!(
-        "render: selected={} rendered={} present={} wait={} drop={} frame={}x{} rgba_len={}",
+        "render: selected={} rendered={} readbacks={} present={} wait={} drop={} frame={}x{} rgba_len={}",
         report.selected_frames,
         report.rendered_frames,
+        report.readbacks,
         report.present,
         report.wait,
         report.decision_drops,
@@ -104,8 +105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.rgba_len
     );
     println!(
-        "pacing: selected interval p50={:.1}ms p99={:.1}ms",
-        report.p50_ms, report.p99_ms
+        "pacing: selected interval p50={:.1}ms p99={:.1}ms  audio_gap_frames={}",
+        report.p50_ms, report.p99_ms, report.audio_gap_frames
     );
     println!(
         "media errors: demux={} fatal={} seek={} queue_full={} dropped_video={} dropped_audio={} last={:?}",

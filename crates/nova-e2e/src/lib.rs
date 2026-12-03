@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 //! Headless end-to-end playback probe.
 //!
-//! Opens a local file through [`nova_media_playback`], drives
-//! [`nova_playback`] on its headless audio path, and converts every selected
+//! Opens a local file through [`nova_media_playback`], drives the
+//! [`nova_playback`] clock one refresh at a time, and converts every selected
 //! frame to RGBA with the surface-free [`nova_render::offscreen`] path. No
 //! window, surface, audio device or display setting is touched.
 
-use nova_media_playback::{MediaSource, MediaStats, MediaVideoSource};
+use nova_media_playback::{MediaAudioSource, MediaSource, MediaStats, MediaVideoSource};
 use nova_playback::{
-    AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PresentAction, VideoCounters,
-    VideoFrame,
+    AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PresentAction, SineSource,
+    VideoCounters, VideoFrame,
 };
 use nova_render::gpu::RenderError;
 use nova_render::offscreen::{ColorSpace, OffscreenRenderer};
+use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -20,13 +21,16 @@ use std::time::{Duration, Instant};
 pub const REFRESH_HZ: f64 = 240.0;
 /// Playback window after each seek.
 pub const POST_SEEK_SECONDS: f64 = 1.0;
-/// Audio pump slice cap. The feeder produces whole 512-frame chunks
-/// (~10.7 ms at 48 kHz), so finer slicing only pushes the clock ahead.
-const AUDIO_SLICE: Duration = Duration::from_millis(50);
-/// Admission lead for decoded video, matching the playback probe.
+/// Admission lead for decoded video.
 const VIDEO_LEAD: f64 = 0.05;
 /// One frame at 24 fps, with a little room for demux/decoder ordering.
 const SEEK_TOLERANCE: f64 = 0.1;
+/// Pixel-check cadence: first selected frame, then every 24 (about one second
+/// at 24 fps); all other selected frames render on GPU without a readback.
+const READBACK_EVERY: u64 = 24;
+/// Spin the last fraction of a millisecond so refresh deadlines are not lost
+/// to the platform sleep granularity.
+const SPIN_WINDOW: Duration = Duration::from_micros(750);
 
 #[derive(Debug, Clone)]
 pub struct ProbeOptions {
@@ -108,8 +112,10 @@ pub struct ProbeReport {
     pub video_frames: u64,
     pub audio_blocks: u64,
     pub audio_frames: u64,
+    pub audio_gap_frames: u64,
     pub selected_frames: u64,
     pub rendered_frames: u64,
+    pub readbacks: u64,
     pub present: u64,
     pub wait: u64,
     pub decision_drops: u64,
@@ -181,24 +187,44 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
     }
 
     let media = MediaSource::open(path).map_err(|error| ProbeError::Open(error.to_string()))?;
-    let mut core = PlaybackCore::headless(
-        Box::new(media.audio()) as Box<dyn AudioSource>,
+    let channels = media.channels();
+    let sample_rate = media.sample_rate();
+    if channels == 0 || sample_rate == 0 {
+        return Err(ProbeError::Playback(
+            "media has no audio configuration".into(),
+        ));
+    }
+    let audio = media.audio();
+    let video = media.video();
+    // The core's own source is never run: the probe feeds media audio itself
+    // and reports the exact played frames through the audio-master hook.
+    let core = PlaybackCore::headless(
+        Box::new(SineSource::new(sample_rate, channels, 440.0)),
         Duration::from_secs_f64(1.0 / options.refresh_hz),
     )
     .map_err(|error| ProbeError::Playback(error.to_string()))?;
-    let video = media.video();
     let renderer = OffscreenRenderer::new().map_err(ProbeError::Render)?;
+    warm_renderer(&renderer)?;
     let mut probe = Probe {
         media,
-        core: &mut core,
+        core,
+        audio,
         video,
         renderer,
         refresh_hz: options.refresh_hz,
+        channels,
+        sample_rate,
+        audio_buffer: Vec::new(),
+        clock_samples: 0,
+        sample_carry: 0.0,
         selected: 0,
         rendered: 0,
+        readbacks: 0,
         present: 0,
         wait: 0,
         decision_drops: 0,
+        pending: VecDeque::new(),
+        audio_gap_frames: 0,
         width: 0,
         height: 0,
         rgba_len: 0,
@@ -240,6 +266,9 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
     if probe.rendered != probe.selected {
         errors = errors.saturating_add(1);
     }
+    if probe.readbacks == 0 && probe.selected > 0 {
+        errors = errors.saturating_add(1);
+    }
 
     Ok(ProbeReport {
         media_time: probe.core.media_time(),
@@ -248,8 +277,10 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
         video_frames: media.video_frames,
         audio_blocks: media.audio_blocks,
         audio_frames: media.audio_frames,
+        audio_gap_frames: probe.audio_gap_frames,
         selected_frames: probe.selected,
         rendered_frames: probe.rendered,
+        readbacks: probe.readbacks,
         present: probe.present,
         wait: probe.wait,
         decision_drops: probe.decision_drops,
@@ -269,6 +300,11 @@ pub fn run_probe(path: &str, options: &ProbeOptions) -> Result<ProbeReport, Prob
     })
 }
 
+struct PendingFrame {
+    frame: VideoFrame,
+    present_at: Instant,
+}
+
 struct Window {
     wall: f64,
     media_start: f64,
@@ -281,17 +317,28 @@ struct Window {
     p99_ms: f64,
 }
 
-struct Probe<'a> {
+struct Probe {
     media: MediaSource,
-    core: &'a mut PlaybackCore,
+    core: PlaybackCore,
+    audio: MediaAudioSource,
     video: MediaVideoSource,
     renderer: OffscreenRenderer,
     refresh_hz: f64,
+    channels: usize,
+    sample_rate: u32,
+    audio_buffer: Vec<f32>,
+    /// Frames reported to the core since the last seek epoch.
+    clock_samples: u64,
+    /// Fractional frames carried between refresh ticks.
+    sample_carry: f64,
     selected: u64,
     rendered: u64,
+    readbacks: u64,
     present: u64,
     wait: u64,
     decision_drops: u64,
+    pending: VecDeque<PendingFrame>,
+    audio_gap_frames: u64,
     width: u32,
     height: u32,
     rgba_len: usize,
@@ -299,9 +346,10 @@ struct Probe<'a> {
     eof: bool,
 }
 
-impl Probe<'_> {
+impl Probe {
     fn play_for(&mut self, seconds: f64) -> Result<Window, ProbeError> {
         let tick = Duration::from_secs_f64(1.0 / self.refresh_hz);
+        let tick_secs = tick.as_secs_f64();
         let started = Instant::now();
         let media_start = self.core.media_time();
         let deadline = started + Duration::from_secs_f64(seconds.max(0.0));
@@ -310,58 +358,92 @@ impl Probe<'_> {
         let mut rendered = 0u64;
         let mut intervals = Vec::new();
         let mut last_selected = None;
+        let mut last_tick = started;
+        let mut next_tick = started + tick;
+        let mut tick_remaining = tick_secs;
+        let mut pending_wall = 0.0f64;
 
         while Instant::now() < deadline {
-            // Keep the audio-master clock close to wall time. Pumping a fixed
-            // refresh slice would feed whole chunks and run the clock ahead.
-            let played = self.core.media_time() - media_start;
-            let lag = started.elapsed().as_secs_f64() - played;
-            if !self.eof && lag > 0.001 {
-                let slice = Duration::from_secs_f64(lag.min(AUDIO_SLICE.as_secs_f64()));
-                match self.core.run_for(slice) {
-                    Ok(report) => self.eof = report.eof,
-                    Err(error) => {
-                        eprintln!("audio pump error: {error}");
-                        self.run_errors = self.run_errors.saturating_add(1);
-                        break;
-                    }
-                }
+            // Wake for the refresh, or earlier for a deferred presentation
+            // deadline, never for a media advance larger than one refresh.
+            let wake = if pending_wall > 1e-6 {
+                Instant::now()
+            } else {
+                self.pending
+                    .front()
+                    .map_or(next_tick, |pending| pending.present_at.min(next_tick))
+                    .min(deadline)
+            };
+            sleep_until(wake);
+            let now = Instant::now();
+            if now >= deadline {
+                break;
             }
+            pending_wall += now.duration_since(last_tick).as_secs_f64();
+            last_tick = now;
+            // Spend wall time into the current refresh budget. A slow
+            // readback leaves a remainder that the next iterations repay,
+            // one refresh at a time.
+            let advance = pending_wall.min(tick_remaining);
+            pending_wall -= advance;
+            tick_remaining -= advance;
+            self.advance_audio(now, advance);
             let max_pts = self.core.media_time() + VIDEO_LEAD;
-            self.video.push_until(self.core, max_pts);
+            self.video.push_until(&mut self.core, max_pts);
+
             let now = Instant::now();
             while let Some(frame) = self.core.next_video_frame(now) {
                 self.selected = self.selected.saturating_add(1);
                 selected = selected.saturating_add(1);
                 match self.core.video_present_decision(now, &frame) {
-                    PresentAction::Present => self.present = self.present.saturating_add(1),
-                    PresentAction::WaitUntil(_) => self.wait = self.wait.saturating_add(1),
+                    PresentAction::Present => {
+                        self.present = self.present.saturating_add(1);
+                        self.pending.push_back(PendingFrame {
+                            frame,
+                            present_at: now,
+                        });
+                    }
+                    PresentAction::WaitUntil(present_at) => {
+                        self.wait = self.wait.saturating_add(1);
+                        self.pending.push_back(PendingFrame { frame, present_at });
+                    }
                     PresentAction::Drop => {
                         self.decision_drops = self.decision_drops.saturating_add(1);
                         self.run_errors = self.run_errors.saturating_add(1);
                     }
                 }
-                self.render_frame(&frame)?;
-                self.rendered = self.rendered.saturating_add(1);
-                rendered = rendered.saturating_add(1);
                 if let Some(previous) = last_selected {
                     intervals.push(now.duration_since(previous).as_secs_f64() * 1000.0);
                 }
                 last_selected = Some(now);
             }
+            self.drain_pending(Instant::now(), false, &mut rendered)?;
             if self.eof {
                 break;
             }
-            if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                std::thread::sleep(tick.min(remaining));
+
+            if tick_remaining <= 1e-6 {
+                tick_remaining = tick_secs;
+                next_tick += tick;
+                let after = Instant::now();
+                if next_tick <= after {
+                    // Recover without adding a full refresh: the next
+                    // iterations spend one refresh each until caught up.
+                    next_tick = after;
+                }
             }
         }
+        // The pacing window ends here; flushing presentation-deadline frames
+        // after the deadline must not be counted as media-time drift.
+        let wall = started.elapsed().as_secs_f64();
+        let media_end = self.core.media_time();
+        self.drain_pending(Instant::now(), true, &mut rendered)?;
 
         let counters_after = self.core.video_counters();
         Ok(Window {
-            wall: started.elapsed().as_secs_f64(),
+            wall,
             media_start,
-            media_end: self.core.media_time(),
+            media_end,
             selected,
             rendered,
             late: counters_after.late.saturating_sub(counters_before.late),
@@ -371,6 +453,60 @@ impl Probe<'_> {
             p50_ms: percentile(&mut intervals, 0.50),
             p99_ms: percentile(&mut intervals, 0.99),
         })
+    }
+
+    fn drain_pending(
+        &mut self,
+        now: Instant,
+        flush: bool,
+        rendered: &mut u64,
+    ) -> Result<(), ProbeError> {
+        while let Some(front) = self.pending.front() {
+            if !flush && front.present_at > now {
+                break;
+            }
+            let pending = self
+                .pending
+                .pop_front()
+                .expect("front checked immediately above");
+            let readback = self.rendered.is_multiple_of(READBACK_EVERY);
+            self.render_frame(&pending.frame, readback)?;
+            self.rendered = self.rendered.saturating_add(1);
+            *rendered = rendered.saturating_add(1);
+        }
+        Ok(())
+    }
+    /// Feed exactly the frames that elapsed during one refresh and report them
+    /// to the core clock. The feeder's 512-frame chunks are bypassed so media
+    /// time cannot jump several refreshes in one iteration.
+    fn advance_audio(&mut self, now: Instant, elapsed: f64) {
+        if self.eof || elapsed <= 0.0 {
+            return;
+        }
+        let exact = elapsed * f64::from(self.sample_rate) + self.sample_carry;
+        let frames = exact.floor() as usize;
+        self.sample_carry = exact - frames as f64;
+        if frames == 0 {
+            return;
+        }
+        let len = frames.saturating_mul(self.channels);
+        if self.audio_buffer.len() != len {
+            self.audio_buffer.resize(len, 0.0);
+        }
+        let got = self.audio.produce(&mut self.audio_buffer);
+        if got < frames {
+            self.audio_gap_frames = self.audio_gap_frames.saturating_add((frames - got) as u64);
+        }
+        self.clock_samples = self.clock_samples.saturating_add(got as u64);
+        if !self
+            .core
+            .report_played_samples(now, self.clock_samples, self.sample_rate)
+        {
+            self.run_errors = self.run_errors.saturating_add(1);
+        }
+        if got == 0 && self.audio.is_eof() {
+            self.eof = true;
+        }
     }
 
     fn seek(&mut self, target: f64) -> Result<SeekReport, ProbeError> {
@@ -387,6 +523,12 @@ impl Probe<'_> {
         if !completed.contains(&PlaybackEvent::SeekCompleted) {
             return Err(ProbeError::Playback(format!("seek {target} not completed")));
         }
+
+        // `PlaybackCore` seeks its own (unused) source; the real shared demuxer
+        // is seeked here, after the core has rebased its clock and generation.
+        self.media.seek(target);
+        self.clock_samples = 0;
+        self.sample_carry = 0.0;
 
         let outcome = self
             .media
@@ -447,21 +589,37 @@ impl Probe<'_> {
         })
     }
 
-    fn render_frame(&mut self, frame: &VideoFrame) -> Result<(), ProbeError> {
-        let rgba = self
-            .renderer
-            .render_yuv(
-                frame.width as u32,
-                frame.height as u32,
-                &frame.y,
-                &frame.u,
-                &frame.v,
-                frame.stride,
-                frame.width / 2,
-                ColorSpace::Bt709Limited,
-            )
-            .map_err(ProbeError::Render)?;
-        self.check_rgba(&rgba, frame.width, frame.height);
+    fn render_frame(&mut self, frame: &VideoFrame, readback: bool) -> Result<(), ProbeError> {
+        if readback {
+            let rgba = self
+                .renderer
+                .render_yuv(
+                    frame.width as u32,
+                    frame.height as u32,
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.stride,
+                    frame.width / 2,
+                    ColorSpace::Bt709Limited,
+                )
+                .map_err(ProbeError::Render)?;
+            self.readbacks = self.readbacks.saturating_add(1);
+            self.check_rgba(&rgba, frame.width, frame.height);
+        } else {
+            self.renderer
+                .render_yuv_no_readback(
+                    frame.width as u32,
+                    frame.height as u32,
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.stride,
+                    frame.width / 2,
+                    ColorSpace::Bt709Limited,
+                )
+                .map_err(ProbeError::Render)?;
+        }
         Ok(())
     }
 
@@ -482,6 +640,35 @@ impl Probe<'_> {
                 return;
             }
         }
+    }
+}
+
+/// Compile the pipeline and warm the readback path before the pacing clock
+/// starts, so first-frame shader setup is not charged as media drift.
+fn warm_renderer(renderer: &OffscreenRenderer) -> Result<(), ProbeError> {
+    let y = [16u8; 4];
+    let u = [128u8; 1];
+    let v = [128u8; 1];
+    renderer
+        .render_yuv(2, 2, &y, &u, &v, 2, 1, ColorSpace::Bt709Limited)
+        .map(|_| ())
+        .map_err(ProbeError::Render)
+}
+
+/// Sleep until `deadline`, spinning the last `SPIN_WINDOW` so the refresh
+/// cadence is not quantized by the platform timer.
+fn sleep_until(deadline: Instant) {
+    let now = Instant::now();
+    if deadline <= now {
+        return;
+    }
+    if let Some(wake) = deadline.checked_sub(SPIN_WINDOW) {
+        if wake > now {
+            std::thread::sleep(wake - now);
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
     }
 }
 
