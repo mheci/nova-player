@@ -1,11 +1,13 @@
 //! Playback timeline: transport + audio-master clock over the audio feeder.
 
 use crate::source::AudioSource;
+use crate::video::{VideoFrame, VideoQueueLimits};
 use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder, RingBuffer};
 use nova_engine::{
-    Command as EngineCommand, Event as EngineEvent, PlaybackClock, PlaybackState, PresentAction,
-    PresentationScheduler, Transport,
+    Command as EngineCommand, Event as EngineEvent, FrameMeta, FrameQueue, PlaybackClock,
+    PlaybackState, PresentAction, PresentationScheduler, PushOutcome, Transport,
 };
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -72,6 +74,10 @@ pub struct PlaybackCore {
     /// Media frames played since the current seek epoch (atempo included).
     played_media_frames: f64,
     headless: bool,
+    /// Byte-accounted video admission; payloads live in `video_frames` in the
+    /// same order as the queue's metadata.
+    video_queue: FrameQueue,
+    video_frames: VecDeque<VideoFrame>,
 }
 
 impl PlaybackCore {
@@ -79,8 +85,17 @@ impl PlaybackCore {
     /// `refresh_period` is required: the integrated path must supply the
     /// renderer's measured period rather than inherit a silent default.
     pub fn new(source: Box<dyn AudioSource>, refresh_period: Duration) -> Result<Self, AudioError> {
+        Self::new_with_video_limits(source, refresh_period, VideoQueueLimits::default())
+    }
+
+    /// Device path with explicit video queue caps.
+    pub fn new_with_video_limits(
+        source: Box<dyn AudioSource>,
+        refresh_period: Duration,
+        video_limits: VideoQueueLimits,
+    ) -> Result<Self, AudioError> {
         let output = AudioOutput::open()?;
-        Self::with_output(source, output, refresh_period)
+        Self::with_output(source, output, refresh_period, video_limits)
     }
 
     /// Explicit headless construction; never touches an audio device.
@@ -88,10 +103,20 @@ impl PlaybackCore {
         source: Box<dyn AudioSource>,
         refresh_period: Duration,
     ) -> Result<Self, AudioError> {
+        Self::headless_with_video_limits(source, refresh_period, VideoQueueLimits::default())
+    }
+
+    /// Headless construction with explicit video queue caps.
+    pub fn headless_with_video_limits(
+        source: Box<dyn AudioSource>,
+        refresh_period: Duration,
+        video_limits: VideoQueueLimits,
+    ) -> Result<Self, AudioError> {
         Self::with_output(
             source,
             AudioOutput::open_headless_with_policy(BufferPolicy::default()),
             refresh_period,
+            video_limits,
         )
     }
 
@@ -99,6 +124,7 @@ impl PlaybackCore {
         source: Box<dyn AudioSource>,
         output: AudioOutput,
         refresh_period: Duration,
+        video_limits: VideoQueueLimits,
     ) -> Result<Self, AudioError> {
         let src_rate = source.sample_rate();
         let src_channels = source.channels();
@@ -124,6 +150,8 @@ impl PlaybackCore {
             speed: 1.0,
             played_media_frames: 0.0,
             headless,
+            video_queue: FrameQueue::new(video_limits.max_frames, video_limits.max_bytes),
+            video_frames: VecDeque::new(),
         })
     }
 
@@ -167,6 +195,9 @@ impl PlaybackCore {
                 // Stop audible pre-seek audio while the worker seeks. The
                 // ring is cleared only when a live generation completes.
                 self.feeder.output.pause();
+                // No pre-seek frame may be presented, and frames decoded for
+                // the old position are stale even if a worker pushes them late.
+                self.advance_video_generation();
             }
             PlaybackCommand::CompleteSeek(generation) => {
                 let target = self.transport.seek_target();
@@ -180,6 +211,7 @@ impl PlaybackCore {
                 // audio epoch and clear the queued pre-seek audio.
                 if completed {
                     self.apply_seek(target.unwrap_or(0.0), &mut out);
+                    self.advance_video_generation();
                 }
                 for event in events {
                     self.translate(event, &mut out);
@@ -249,6 +281,127 @@ impl PlaybackCore {
         self.clock.reset_audio_epoch();
         if self.transport.state() == PlaybackState::Playing {
             let _ = self.feeder.output.resume();
+        }
+    }
+
+    fn advance_video_generation(&mut self) {
+        self.video_queue.advance_generation();
+        self.video_frames.clear();
+    }
+
+    /// Rebuild the accounting from the payloads that survived a selection.
+    /// Frames move between containers; presenting never clones a frame.
+    fn replace_video_frames(&mut self, frames: VecDeque<VideoFrame>) {
+        let generation = self.video_queue.generation();
+        self.video_queue.clear();
+        let mut kept = VecDeque::with_capacity(frames.len());
+        for frame in frames {
+            let meta = FrameMeta {
+                pts: frame.pts,
+                byte_len: frame.byte_len(),
+                generation,
+            };
+            if self.video_queue.push(meta) == PushOutcome::Accepted {
+                kept.push_back(frame);
+            }
+        }
+        self.video_frames = kept;
+    }
+
+    /// Admit one owned decoded frame to the bounded video queue.
+    pub fn push_video_frame(&mut self, frame: VideoFrame) -> PushOutcome {
+        if frame.validate().is_err() {
+            return PushOutcome::RejectedInvalid;
+        }
+        let meta = FrameMeta {
+            pts: frame.pts,
+            byte_len: frame.byte_len(),
+            generation: self.video_queue.generation(),
+        };
+        let outcome = self.video_queue.push(meta);
+        if outcome == PushOutcome::Accepted {
+            self.video_frames.push_back(frame);
+        }
+        outcome
+    }
+
+    /// Select the newest frame due at the audio-master media time. Frames
+    /// past the presentation scheduler's late window are dropped; future
+    /// frames stay queued. Paused, seeking and terminal states select nothing.
+    pub fn next_video_frame(&mut self, now: Instant) -> Option<VideoFrame> {
+        if self.transport.state() != PlaybackState::Playing || self.clock.paused() {
+            return None;
+        }
+        if self.video_frames.is_empty() {
+            return None;
+        }
+        let due = self.clock.at(now);
+        if !due.is_finite() {
+            return None;
+        }
+
+        let late: Vec<bool> = self
+            .video_frames
+            .iter()
+            .map(|frame| self.present_decision(now, frame.pts) == PresentAction::Drop)
+            .collect();
+        if late.iter().any(|is_late| *is_late) {
+            let kept = std::mem::take(&mut self.video_frames)
+                .into_iter()
+                .zip(late)
+                .filter_map(|(frame, is_late)| (!is_late).then_some(frame))
+                .collect();
+            self.replace_video_frames(kept);
+        }
+
+        let mut best: Option<(usize, f64)> = None;
+        for (index, frame) in self.video_frames.iter().enumerate() {
+            if frame.pts <= due && best.is_none_or(|(_, pts)| pts < frame.pts) {
+                best = Some((index, frame.pts));
+            }
+        }
+        let (selected_index, selected_pts) = best?;
+
+        let mut selected = None;
+        let mut kept = VecDeque::with_capacity(self.video_frames.len().saturating_sub(1));
+        for (index, frame) in std::mem::take(&mut self.video_frames)
+            .into_iter()
+            .enumerate()
+        {
+            if index == selected_index {
+                selected = Some(frame);
+            } else if frame.pts >= selected_pts {
+                // Frames newer than the selection remain due later; older
+                // same-generation frames are superseded and freed.
+                kept.push_back(frame);
+            }
+        }
+        self.replace_video_frames(kept);
+        selected
+    }
+
+    /// Advance the audio-master clock from played samples. This is the hook a
+    /// media adapter uses when it knows the played sample count directly.
+    pub fn report_played_samples(&mut self, now: Instant, samples: u64, rate: u32) -> bool {
+        self.clock.set_played_samples(now, samples, rate)
+    }
+
+    pub fn video_generation(&self) -> u64 {
+        self.video_queue.generation()
+    }
+
+    pub fn video_queue_len(&self) -> usize {
+        self.video_frames.len()
+    }
+
+    pub fn video_queue_bytes(&self) -> usize {
+        self.video_queue.bytes()
+    }
+
+    pub fn video_queue_limits(&self) -> VideoQueueLimits {
+        VideoQueueLimits {
+            max_frames: self.video_queue.max_frames(),
+            max_bytes: self.video_queue.max_bytes(),
         }
     }
 

@@ -1,13 +1,83 @@
-use nova_playback::{AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, SineSource};
+use nova_playback::{
+    AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PushOutcome, SineSource,
+    SyntheticVideoSource, VideoSource,
+};
 use std::env;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn secs(name: &str, default: u64) -> u64 {
     env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+/// Synthetic 24 fps YUV420p run against the audio-master clock. No window,
+/// no display mode change: only queue admission and present decisions.
+fn probe_video(refresh_hz: f64) {
+    let period = Duration::from_secs_f64(1.0 / refresh_hz);
+    let mut core = match PlaybackCore::headless(Box::new(SineSource::new(48_000, 2, 440.0)), period)
+    {
+        Ok(core) => core,
+        Err(error) => {
+            eprintln!("video headless failed: {error}");
+            return;
+        }
+    };
+    let mut source = SyntheticVideoSource::new(160, 90, 24.0).with_duration(1.0);
+    let skip = if refresh_hz >= 200.0 {
+        6
+    } else if refresh_hz >= 150.0 {
+        4
+    } else {
+        2
+    };
+    let (mut pushed, mut selected, mut rejected, mut late) = (0u64, 0u64, 0u64, 0u64);
+
+    while let Some(frame) = source.next_frame().unwrap() {
+        let pts = frame.pts;
+        pushed += 1;
+        if core.push_video_frame(frame) != PushOutcome::Accepted {
+            rejected += 1;
+        }
+        let now = Instant::now();
+        core.report_played_samples(now, (pts * 48_000.0).round() as u64, 48_000);
+        if pushed % skip == 0 {
+            let before = core.video_queue_len();
+            let presented = core.next_video_frame(Instant::now()).is_some();
+            let after = core.video_queue_len();
+            if presented {
+                selected += 1;
+            } else {
+                late += before.saturating_sub(after) as u64;
+            }
+        }
+    }
+
+    // One last call past the frame's deadline exercises the late window and
+    // frees whatever the simulated presenter skipped.
+    let now = Instant::now();
+    core.report_played_samples(now, 48_000, 48_000);
+    let before = core.video_queue_len();
+    if core.next_video_frame(now).is_some() {
+        selected += 1;
+    } else {
+        late += before.saturating_sub(core.video_queue_len()) as u64;
+    }
+    let accepted = pushed - rejected;
+    let queued = core.video_queue_len() as u64;
+    println!(
+        "video: refresh: {} Hz  fps: 24  pushed: {}  accepted: {}  selected: {}  dropped: {}  late: {}  queued: {}  bytes: {}",
+        refresh_hz,
+        pushed,
+        accepted,
+        selected,
+        accepted.saturating_sub(selected).saturating_sub(queued),
+        late,
+        queued,
+        core.video_queue_bytes(),
+    );
 }
 
 fn main() {
@@ -150,4 +220,8 @@ fn main() {
         "post-seek run: media: {:.3}s -> {:.3}s  underruns/overruns: {:?}",
         after_seek, post_seek.media_time, post_seek.counters,
     );
+
+    for hz in [60.0, 180.0, 240.0] {
+        probe_video(hz);
+    }
 }
