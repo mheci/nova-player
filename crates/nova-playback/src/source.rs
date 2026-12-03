@@ -1,0 +1,129 @@
+use std::f64::consts::TAU;
+
+/// A producer of interleaved f32 frames.
+pub trait AudioSource {
+    fn channels(&self) -> usize;
+    fn sample_rate(&self) -> u32;
+
+    /// Write interleaved frames into `out`; return frames written.
+    fn produce(&mut self, out: &mut [f32]) -> usize;
+
+    /// atempo: advance the source by `speed` frames per produced frame. The
+    /// default ignores it, which is correct for a source already time-stretched.
+    fn set_speed(&mut self, _speed: f64) {}
+
+    /// Restart at a media position. The default restarts at the beginning;
+    /// future demuxer-backed sources override this with a real seek.
+    fn seek(&mut self, _media_seconds: f64) {}
+}
+
+/// Deterministic interleaved sine, used by the probe and the headless tests.
+#[derive(Debug, Clone)]
+pub struct SineSource {
+    sample_rate: u32,
+    channels: usize,
+    frequency: f64,
+    duration: Option<f64>,
+    /// Source frames in media time (already includes atempo speed).
+    position: u64,
+    speed: f64,
+}
+
+impl SineSource {
+    pub fn new(sample_rate: u32, channels: usize, frequency: f64) -> Self {
+        Self {
+            sample_rate,
+            channels: channels.max(1),
+            frequency,
+            duration: None,
+            position: 0,
+            speed: 1.0,
+        }
+    }
+
+    pub fn with_duration(mut self, seconds: f64) -> Self {
+        self.duration = Some(seconds.max(0.0));
+        self
+    }
+
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+}
+
+impl AudioSource for SineSource {
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn produce(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels;
+        let mut frames = out.len() / ch;
+        if let Some(duration) = self.duration {
+            let total = (duration * f64::from(self.sample_rate)).ceil() as u64;
+            frames = frames.min(total.saturating_sub(self.position) as usize);
+        }
+        for f in 0..frames {
+            let t = (self.position + f as u64) as f64 / f64::from(self.sample_rate);
+            let value = (t * self.frequency * TAU).sin() as f32 * 0.2;
+            for sample in &mut out[f * ch..(f + 1) * ch] {
+                *sample = value;
+            }
+        }
+        // atempo: each produced frame advances media by `speed` source frames.
+        self.position += (frames as f64 * self.speed) as u64;
+        frames
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        if speed.is_finite() && speed > 0.0 {
+            self.speed = speed.clamp(0.05, 16.0);
+        }
+    }
+
+    fn seek(&mut self, media_seconds: f64) {
+        let position = if media_seconds.is_finite() {
+            media_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        self.position = (position * f64::from(self.sample_rate)).round() as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sine_is_interleaved_and_seekable() {
+        let mut s = SineSource::new(48_000, 2, 440.0);
+        let mut buf = [0.0f32; 8];
+        assert_eq!(s.produce(&mut buf), 4);
+        assert_eq!(buf[0], buf[1]);
+        assert_eq!(buf[2], buf[3]);
+        s.seek(1.0);
+        assert_eq!(s.position(), 48_000);
+    }
+
+    #[test]
+    fn atempo_advances_position_twice_as_fast() {
+        let mut s = SineSource::new(48_000, 2, 440.0);
+        s.set_speed(2.0);
+        let mut buf = vec![0.0f32; 512 * 2];
+        assert_eq!(s.produce(&mut buf), 512);
+        assert_eq!(s.position(), 1024);
+    }
+
+    #[test]
+    fn duration_caps_frames() {
+        let mut s = SineSource::new(48_000, 1, 440.0).with_duration(0.01);
+        let mut buf = vec![0.0f32; 1024];
+        assert_eq!(s.produce(&mut buf), 480);
+        assert_eq!(s.produce(&mut buf), 0);
+    }
+}

@@ -1,0 +1,343 @@
+//! Playback timeline: transport + audio-master clock over the audio feeder.
+
+use crate::source::AudioSource;
+use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder};
+use nova_engine::{
+    Command as EngineCommand, Event as EngineEvent, PlaybackClock, PlaybackState, PresentAction,
+    PresentationScheduler, Transport,
+};
+use std::time::{Duration, Instant};
+
+const CHUNK_FRAMES: usize = 512;
+// shortcut: fixed 60 Hz phase until the renderer supplies a display mode;
+// upgrade when the winit present loop owns a real refresh period.
+const REFRESH: Duration = Duration::from_millis(16);
+const LEAD: Duration = Duration::from_millis(2);
+const LATE_DROP: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlaybackCommand {
+    Play,
+    Pause,
+    Seek(f64),
+    /// Async completion token from `SeekRequested`. Stale generations are ignored.
+    CompleteSeek(u64),
+    SetSpeed(f64),
+    SetVolume(f64),
+    SetMute(bool),
+    /// EOF from the next media unit.
+    Finish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlaybackEvent {
+    State(PlaybackState),
+    SeekRequested(f64, u64),
+    SeekCompleted,
+    Ended,
+    Failed(i32),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioCounters {
+    pub underruns: u64,
+    pub overruns: u64,
+    pub resyncs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    pub media_time: f64,
+    pub played_frames: u64,
+    pub resyncs: u64,
+    /// `None` in headless mode: with no device consumer, under/overruns do not apply.
+    pub counters: Option<AudioCounters>,
+    pub events: Vec<PlaybackEvent>,
+}
+
+/// Owns the playback timeline end to end for a synthetic/PCM source.
+pub struct PlaybackCore {
+    transport: Transport,
+    clock: PlaybackClock,
+    presentation: PresentationScheduler,
+    feeder: Feeder,
+    source: Box<dyn AudioSource>,
+    src_rate: u32,
+    src_channels: usize,
+    speed: f64,
+    /// Media frames played since the current seek epoch (atempo included).
+    played_media_frames: f64,
+    headless: bool,
+}
+
+impl PlaybackCore {
+    /// Open the platform device, or the headless path when `NOVA_MUTE=1`.
+    pub fn new(source: Box<dyn AudioSource>) -> Result<Self, AudioError> {
+        let output = AudioOutput::open()?;
+        Self::with_output(source, output)
+    }
+
+    /// Explicit headless construction; never touches an audio device.
+    pub fn headless(source: Box<dyn AudioSource>) -> Result<Self, AudioError> {
+        Self::with_output(
+            source,
+            AudioOutput::open_headless_with_policy(BufferPolicy::default()),
+        )
+    }
+
+    fn with_output(source: Box<dyn AudioSource>, output: AudioOutput) -> Result<Self, AudioError> {
+        let src_rate = source.sample_rate();
+        let src_channels = source.channels();
+        if src_rate == 0 || src_channels == 0 {
+            return Err(AudioError::InvalidConfig(
+                "audio source needs channels and sample_rate > 0".into(),
+            ));
+        }
+        let policy = output.buffer_policy();
+        let headless = output.is_headless();
+        let feeder = Feeder::new(output, src_rate, src_channels, CHUNK_FRAMES, policy)?;
+        let now = Instant::now();
+        let mut transport = Transport::new();
+        transport.handle(EngineCommand::Play);
+        Ok(Self {
+            transport,
+            clock: PlaybackClock::new(now, 0.0, 1.0, true),
+            presentation: PresentationScheduler::new(REFRESH, LEAD, LATE_DROP),
+            feeder,
+            source,
+            src_rate,
+            src_channels,
+            speed: 1.0,
+            played_media_frames: 0.0,
+            headless,
+        })
+    }
+
+    /// Apply a transport command. Events are returned to the caller verbatim.
+    pub fn command(&mut self, cmd: PlaybackCommand) -> Vec<PlaybackEvent> {
+        let mut out = Vec::new();
+        match cmd {
+            PlaybackCommand::Play => {
+                for event in self.transport.handle(EngineCommand::Play) {
+                    self.translate(event, &mut out);
+                }
+                let now = Instant::now();
+                self.clock.set_paused(now, self.media_time(), false);
+            }
+            PlaybackCommand::Pause => {
+                for event in self.transport.handle(EngineCommand::Pause) {
+                    self.translate(event, &mut out);
+                }
+                let now = Instant::now();
+                self.clock.set_paused(now, self.media_time(), true);
+            }
+            PlaybackCommand::Seek(position) => {
+                let mut requested = None;
+                for event in self.transport.handle(EngineCommand::Seek {
+                    position_seconds: position,
+                }) {
+                    if let EngineEvent::SeekRequested(pos, generation) = event {
+                        requested = Some((pos, generation));
+                    } else {
+                        self.translate(event, &mut out);
+                    }
+                }
+                if let Some((position, generation)) = requested {
+                    self.apply_seek(position);
+                    for event in self
+                        .transport
+                        .handle(EngineCommand::MarkSeeked { generation })
+                    {
+                        self.translate(event, &mut out);
+                    }
+                }
+            }
+            PlaybackCommand::CompleteSeek(generation) => {
+                let target = self.transport.seek_target();
+                let events = self
+                    .transport
+                    .handle(EngineCommand::MarkSeeked { generation });
+                let completed = events
+                    .iter()
+                    .any(|event| matches!(event, EngineEvent::SeekCompleted));
+                // Only a live completion may rebase the clock or reset the
+                // audio epoch. Stale tokens leave both untouched.
+                if completed {
+                    self.apply_seek(target.unwrap_or(0.0));
+                }
+                for event in events {
+                    self.translate(event, &mut out);
+                }
+            }
+            PlaybackCommand::SetSpeed(speed) => {
+                for event in self.transport.handle(EngineCommand::SetSpeed(speed)) {
+                    self.translate(event, &mut out);
+                }
+                let speed = self.transport.speed();
+                self.clock.set_speed(Instant::now(), speed);
+                self.source.set_speed(speed);
+                self.speed = speed;
+            }
+            PlaybackCommand::SetVolume(volume) => {
+                for event in self.transport.handle(EngineCommand::SetVolume(volume)) {
+                    self.translate(event, &mut out);
+                }
+                self.feeder.output.set_volume(volume as f32);
+            }
+            PlaybackCommand::SetMute(mute) => self.feeder.output.set_mute(mute),
+            PlaybackCommand::Finish => {
+                for event in self.transport.handle(EngineCommand::MarkEnded) {
+                    self.translate(event, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn translate(&self, event: EngineEvent, out: &mut Vec<PlaybackEvent>) {
+        let event = match event {
+            EngineEvent::StateChanged(state) => PlaybackEvent::State(state),
+            EngineEvent::SeekRequested(position, generation) => {
+                PlaybackEvent::SeekRequested(position, generation)
+            }
+            EngineEvent::SeekCompleted => PlaybackEvent::SeekCompleted,
+            EngineEvent::Ended => PlaybackEvent::Ended,
+            EngineEvent::Failed { code } => PlaybackEvent::Failed(code),
+            EngineEvent::Loaded | EngineEvent::SpeedChanged(_) | EngineEvent::VolumeChanged(_) => {
+                return;
+            }
+        };
+        out.push(event);
+    }
+
+    fn apply_seek(&mut self, position: f64) {
+        self.played_media_frames = 0.0;
+        self.source.seek(position);
+        let now = Instant::now();
+        self.clock.rebase(now, position, self.speed, true);
+        // The first report of the new epoch is a counter reset (0 < baseline).
+        let _ = self.clock.set_played_samples(now, 0, self.clock_rate());
+    }
+
+    /// The clock divides played samples by both rate and speed; because the
+    /// source counter already advances at `speed`, hand it the atempo-adjusted
+    /// rate so media time advances at the transport speed.
+    fn clock_rate(&self) -> u32 {
+        (f64::from(self.src_rate) / self.speed).round().max(1.0) as u32
+    }
+
+    /// Feed audio for `duration`. Pause/seek/terminal states stop feeding;
+    /// media time freezes with them. Commands take effect between calls.
+    pub fn run_for(&mut self, duration: Duration) -> Result<RunReport, AudioError> {
+        let mut events = Vec::new();
+        if self.transport.state() != PlaybackState::Playing || self.feeder.output.is_lost() {
+            self.mark_lost(&mut events);
+            return Ok(self.report(0, events));
+        }
+
+        let mut buffer = vec![0.0f32; CHUNK_FRAMES * self.src_channels];
+        let channels = self.src_channels;
+        let speed = self.speed;
+        let source = &mut self.source;
+        let played = &mut self.played_media_frames;
+        let feed = self.feeder.run(duration, || {
+            let frames = source.produce(&mut buffer);
+            *played += frames as f64 * speed;
+            buffer[..frames * channels].to_vec()
+        })?;
+        let _ = self.clock.set_played_samples(
+            Instant::now(),
+            self.played_media_frames.round() as u64,
+            self.clock_rate(),
+        );
+        self.mark_lost(&mut events);
+        Ok(self.report(feed.resyncs, events))
+    }
+
+    fn mark_lost(&mut self, events: &mut Vec<PlaybackEvent>) {
+        if self.feeder.output.is_lost() {
+            for event in self
+                .transport
+                .handle(EngineCommand::MarkFailed { code: -1 })
+            {
+                self.translate(event, events);
+            }
+        }
+    }
+
+    fn report(&self, resyncs: u64, events: Vec<PlaybackEvent>) -> RunReport {
+        let counters = if self.headless {
+            None
+        } else {
+            Some(AudioCounters {
+                underruns: self.feeder.output.underruns(),
+                overruns: self.feeder.output.overruns(),
+                resyncs,
+            })
+        };
+        RunReport {
+            media_time: self.media_time(),
+            played_frames: self.played_media_frames.round() as u64,
+            resyncs,
+            counters,
+            events,
+        }
+    }
+
+    pub fn media_time(&self) -> f64 {
+        self.clock.at(Instant::now())
+    }
+
+    pub fn state(&self) -> PlaybackState {
+        self.transport.state()
+    }
+
+    pub fn seek_generation(&self) -> u64 {
+        self.transport.seek_generation()
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.headless
+    }
+
+    pub fn device_name(&self) -> String {
+        self.feeder.output.device_name()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.feeder.output.sample_rate()
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.feeder.output.channels()
+    }
+
+    pub fn clock(&self) -> &PlaybackClock {
+        &self.clock
+    }
+
+    pub fn presentation(&self) -> &PresentationScheduler {
+        &self.presentation
+    }
+
+    pub fn ring_capacity(&self) -> usize {
+        self.feeder.output.ring().capacity()
+    }
+
+    pub fn ring_available(&self) -> usize {
+        self.feeder.output.ring().available()
+    }
+
+    /// Wall deadline for a media PTS, or `None` for an invalid/out-of-range PTS.
+    pub fn frame_deadline(&self, pts: f64) -> Option<Instant> {
+        self.clock.deadline(pts)
+    }
+
+    /// Present decision for a frame carrying `pts` at `now`.
+    pub fn present_decision(&self, now: Instant, pts: f64) -> PresentAction {
+        match self.frame_deadline(pts) {
+            Some(deadline) => self.presentation.present_decision(now, deadline),
+            None => PresentAction::Drop,
+        }
+    }
+}
