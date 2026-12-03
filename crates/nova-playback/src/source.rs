@@ -15,6 +15,17 @@ pub trait AudioSource {
     /// Restart at a media position. The default restarts at the beginning;
     /// future demuxer-backed sources override this with a real seek.
     fn seek(&mut self, _media_seconds: f64) {}
+
+    /// True once the source has no more frames, so the feeder can stop at EOF
+    /// instead of waiting for a prefill that will never arrive.
+    fn is_eof(&self) -> bool {
+        false
+    }
+
+    /// Effective atempo speed, exposed for diagnostics and tests.
+    fn speed(&self) -> f64 {
+        1.0
+    }
 }
 
 /// Deterministic interleaved sine, used by the probe and the headless tests.
@@ -92,6 +103,16 @@ impl AudioSource for SineSource {
             0.0
         };
         self.position = (position * f64::from(self.sample_rate)).round() as u64;
+    }
+
+    fn is_eof(&self) -> bool {
+        self.duration.is_some_and(|seconds| {
+            self.position >= (seconds * f64::from(self.sample_rate)).ceil() as u64
+        })
+    }
+
+    fn speed(&self) -> f64 {
+        self.speed
     }
 }
 

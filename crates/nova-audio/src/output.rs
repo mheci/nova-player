@@ -60,7 +60,9 @@ pub struct DeviceOutput {
     ring: Arc<RingBuffer>,
     volume: Volume,
     stream: Option<cpal::Stream>,
+    /// Prefill was reached at least once; the stream may be paused now.
     started: bool,
+    playing: bool,
     lost: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
 }
@@ -71,6 +73,7 @@ pub struct HeadlessOutput {
     pub buffer_policy: BufferPolicy,
     ring: Arc<RingBuffer>,
     volume: Volume,
+    playing: bool,
 }
 
 pub enum AudioOutput {
@@ -172,9 +175,55 @@ impl AudioOutput {
         if self.ring().available() < prefill {
             return Err(AudioError::NotPrefilled);
         }
+        self.play()
+    }
+
+    /// Start with whatever the ring holds. At EOF a short source can never
+    /// reach the prefill target; the device may report underruns, which is
+    /// expected for a clip shorter than the buffer policy.
+    pub fn start_partial(&mut self) -> Result<(), AudioError> {
+        self.play()
+    }
+
+    fn play(&mut self) -> Result<(), AudioError> {
         match self {
-            AudioOutput::Device(d) => d.start(),
-            AudioOutput::Headless(_) => Ok(()),
+            AudioOutput::Device(device) => device.play(),
+            AudioOutput::Headless(headless) => {
+                headless.playing = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Stop the device callback so queued samples are not audible while paused.
+    pub fn pause(&mut self) {
+        match self {
+            AudioOutput::Device(device) => device.pause(),
+            AudioOutput::Headless(headless) => headless.playing = false,
+        }
+    }
+
+    /// Resume an already started stream. A stream that never started is a
+    /// no-op: `Feeder` will still prefill and call `start()` first.
+    pub fn resume(&mut self) -> Result<(), AudioError> {
+        match self {
+            AudioOutput::Device(device) => {
+                if device.started {
+                    device.play()?;
+                }
+                Ok(())
+            }
+            AudioOutput::Headless(headless) => {
+                headless.playing = true;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        match self {
+            AudioOutput::Device(device) => device.playing,
+            AudioOutput::Headless(headless) => headless.playing,
         }
     }
 
@@ -317,6 +366,7 @@ impl DeviceOutput {
             volume,
             stream: Some(stream),
             started: false,
+            playing: false,
             lost,
             error,
         })
@@ -346,14 +396,16 @@ impl HeadlessOutput {
                 channels as usize,
             )),
             volume: Volume::new(),
+            playing: false,
         }
     }
 }
 
 impl DeviceOutput {
-    pub fn start(&mut self) -> Result<(), AudioError> {
+    /// Start (or restart after pause) the device callback.
+    pub fn play(&mut self) -> Result<(), AudioError> {
         use cpal::traits::StreamTrait;
-        if self.started {
+        if self.playing {
             return Ok(());
         }
         if let Some(stream) = &self.stream {
@@ -362,7 +414,18 @@ impl DeviceOutput {
                 .map_err(|e| AudioError::Device(e.to_string()))?;
         }
         self.started = true;
+        self.playing = true;
         Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        use cpal::traits::StreamTrait;
+        if self.playing {
+            if let Some(stream) = &self.stream {
+                let _ = stream.pause();
+            }
+            self.playing = false;
+        }
     }
 
     pub fn clear_lost(&self) {
@@ -427,6 +490,28 @@ mod tests {
         };
         assert!(bad.validate().is_err());
         assert!(AudioOutput::open_with_policy(bad).is_err());
+    }
+
+    #[test]
+    fn headless_pause_resume_keeps_stream_state() {
+        let mut out = AudioOutput::open_headless();
+        assert!(!out.is_playing());
+        let prefill = BufferPolicy::default().prefill_samples(out.sample_rate(), 2);
+        out.ring().push(&vec![0.0f32; prefill]);
+        out.start().unwrap();
+        assert!(out.is_playing());
+        out.pause();
+        assert!(!out.is_playing());
+        out.resume().unwrap();
+        assert!(out.is_playing());
+    }
+
+    #[test]
+    fn start_partial_allows_short_source() {
+        let mut out = AudioOutput::open_headless();
+        assert_eq!(out.start(), Err(AudioError::NotPrefilled));
+        out.start_partial().unwrap();
+        assert!(out.is_playing());
     }
 
     #[test]

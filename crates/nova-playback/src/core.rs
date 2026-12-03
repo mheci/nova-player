@@ -1,17 +1,15 @@
 //! Playback timeline: transport + audio-master clock over the audio feeder.
 
 use crate::source::AudioSource;
-use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder};
+use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder, RingBuffer};
 use nova_engine::{
     Command as EngineCommand, Event as EngineEvent, PlaybackClock, PlaybackState, PresentAction,
     PresentationScheduler, Transport,
 };
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CHUNK_FRAMES: usize = 512;
-// shortcut: fixed 60 Hz phase until the renderer supplies a display mode;
-// upgrade when the winit present loop owns a real refresh period.
-const REFRESH: Duration = Duration::from_millis(16);
 const LEAD: Duration = Duration::from_millis(2);
 const LATE_DROP: Duration = Duration::from_millis(10);
 
@@ -48,8 +46,14 @@ pub struct AudioCounters {
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub media_time: f64,
+    /// Media frames accounted to the clock including atempo.
     pub played_frames: u64,
+    /// Frames queued before the device started; never part of a normal run.
+    pub prefill_frames: u64,
+    /// Frames the device actually popped during this run (0 when headless).
+    pub written_frames: u64,
     pub resyncs: u64,
+    pub eof: bool,
     /// `None` in headless mode: with no device consumer, under/overruns do not apply.
     pub counters: Option<AudioCounters>,
     pub events: Vec<PlaybackEvent>,
@@ -72,20 +76,30 @@ pub struct PlaybackCore {
 
 impl PlaybackCore {
     /// Open the platform device, or the headless path when `NOVA_MUTE=1`.
-    pub fn new(source: Box<dyn AudioSource>) -> Result<Self, AudioError> {
+    /// `refresh_period` is required: the integrated path must supply the
+    /// renderer's measured period rather than inherit a silent default.
+    pub fn new(source: Box<dyn AudioSource>, refresh_period: Duration) -> Result<Self, AudioError> {
         let output = AudioOutput::open()?;
-        Self::with_output(source, output)
+        Self::with_output(source, output, refresh_period)
     }
 
     /// Explicit headless construction; never touches an audio device.
-    pub fn headless(source: Box<dyn AudioSource>) -> Result<Self, AudioError> {
+    pub fn headless(
+        source: Box<dyn AudioSource>,
+        refresh_period: Duration,
+    ) -> Result<Self, AudioError> {
         Self::with_output(
             source,
             AudioOutput::open_headless_with_policy(BufferPolicy::default()),
+            refresh_period,
         )
     }
 
-    fn with_output(source: Box<dyn AudioSource>, output: AudioOutput) -> Result<Self, AudioError> {
+    fn with_output(
+        source: Box<dyn AudioSource>,
+        output: AudioOutput,
+        refresh_period: Duration,
+    ) -> Result<Self, AudioError> {
         let src_rate = source.sample_rate();
         let src_channels = source.channels();
         if src_rate == 0 || src_channels == 0 {
@@ -102,7 +116,7 @@ impl PlaybackCore {
         Ok(Self {
             transport,
             clock: PlaybackClock::new(now, 0.0, 1.0, true),
-            presentation: PresentationScheduler::new(REFRESH, LEAD, LATE_DROP),
+            presentation: PresentationScheduler::new(refresh_period, LEAD, LATE_DROP),
             feeder,
             source,
             src_rate,
@@ -113,6 +127,17 @@ impl PlaybackCore {
         })
     }
 
+    /// Replace the presentation phase with the renderer's measured period.
+    pub fn set_refresh_period(&mut self, refresh_period: Duration) {
+        let origin = self.presentation.origin();
+        self.presentation = PresentationScheduler::with_origin(
+            origin,
+            refresh_period,
+            self.presentation.pre_present_lead(),
+            self.presentation.late_drop(),
+        );
+    }
+
     /// Apply a transport command. Events are returned to the caller verbatim.
     pub fn command(&mut self, cmd: PlaybackCommand) -> Vec<PlaybackEvent> {
         let mut out = Vec::new();
@@ -121,36 +146,27 @@ impl PlaybackCore {
                 for event in self.transport.handle(EngineCommand::Play) {
                     self.translate(event, &mut out);
                 }
-                let now = Instant::now();
-                self.clock.set_paused(now, self.media_time(), false);
+                self.clock
+                    .set_paused(Instant::now(), self.media_time(), false);
+                let _ = self.feeder.output.resume();
             }
             PlaybackCommand::Pause => {
                 for event in self.transport.handle(EngineCommand::Pause) {
                     self.translate(event, &mut out);
                 }
-                let now = Instant::now();
-                self.clock.set_paused(now, self.media_time(), true);
+                self.clock
+                    .set_paused(Instant::now(), self.media_time(), true);
+                self.feeder.output.pause();
             }
             PlaybackCommand::Seek(position) => {
-                let mut requested = None;
                 for event in self.transport.handle(EngineCommand::Seek {
                     position_seconds: position,
                 }) {
-                    if let EngineEvent::SeekRequested(pos, generation) = event {
-                        requested = Some((pos, generation));
-                    } else {
-                        self.translate(event, &mut out);
-                    }
+                    self.translate(event, &mut out);
                 }
-                if let Some((position, generation)) = requested {
-                    self.apply_seek(position);
-                    for event in self
-                        .transport
-                        .handle(EngineCommand::MarkSeeked { generation })
-                    {
-                        self.translate(event, &mut out);
-                    }
-                }
+                // Stop audible pre-seek audio while the worker seeks. The
+                // ring is cleared only when a live generation completes.
+                self.feeder.output.pause();
             }
             PlaybackCommand::CompleteSeek(generation) => {
                 let target = self.transport.seek_target();
@@ -160,10 +176,10 @@ impl PlaybackCore {
                 let completed = events
                     .iter()
                     .any(|event| matches!(event, EngineEvent::SeekCompleted));
-                // Only a live completion may rebase the clock or reset the
-                // audio epoch. Stale tokens leave both untouched.
+                // Only a live completion may rebase the clock, reset the
+                // audio epoch and clear the queued pre-seek audio.
                 if completed {
-                    self.apply_seek(target.unwrap_or(0.0));
+                    self.apply_seek(target.unwrap_or(0.0), &mut out);
                 }
                 for event in events {
                     self.translate(event, &mut out);
@@ -189,6 +205,7 @@ impl PlaybackCore {
                 for event in self.transport.handle(EngineCommand::MarkEnded) {
                     self.translate(event, &mut out);
                 }
+                self.feeder.output.pause();
             }
         }
         out
@@ -210,13 +227,27 @@ impl PlaybackCore {
         out.push(event);
     }
 
-    fn apply_seek(&mut self, position: f64) {
+    fn apply_seek(&mut self, position: f64, out: &mut Vec<PlaybackEvent>) {
+        // The callback must be stopped before the ring is reset.
+        self.feeder.output.pause();
+        if self.feeder.clear().is_err() {
+            for event in self
+                .transport
+                .handle(EngineCommand::MarkFailed { code: -2 })
+            {
+                self.translate(event, out);
+            }
+            return;
+        }
         self.played_media_frames = 0.0;
         self.source.seek(position);
         let now = Instant::now();
         self.clock.rebase(now, position, self.speed, true);
         // The first report of the new epoch is a counter reset (0 < baseline).
         let _ = self.clock.set_played_samples(now, 0, self.clock_rate());
+        if self.transport.state() == PlaybackState::Playing {
+            let _ = self.feeder.output.resume();
+        }
     }
 
     /// The clock divides played samples by both rate and speed; because the
@@ -232,26 +263,52 @@ impl PlaybackCore {
         let mut events = Vec::new();
         if self.transport.state() != PlaybackState::Playing || self.feeder.output.is_lost() {
             self.mark_lost(&mut events);
-            return Ok(self.report(0, events));
+            return Ok(self.report(0, 0, 0, false, events));
         }
 
         let mut buffer = vec![0.0f32; CHUNK_FRAMES * self.src_channels];
         let channels = self.src_channels;
         let speed = self.speed;
         let source = &mut self.source;
-        let played = &mut self.played_media_frames;
-        let feed = self.feeder.run(duration, || {
+        let feed = self.feeder.run_eof(duration, || {
+            if source.is_eof() {
+                return None;
+            }
             let frames = source.produce(&mut buffer);
-            *played += frames as f64 * speed;
-            buffer[..frames * channels].to_vec()
+            Some(buffer[..frames * channels].to_vec())
         })?;
+
+        // Prefill is queued, not played, so it never enters the clock on a
+        // normal run. At EOF all queued frames will be played and no more
+        // arrive, so they count. A device reports frames it actually popped;
+        // headless has no consumer and uses frames fed after prefill.
+        let frames = if feed.eof {
+            feed.prefill_frames + feed.played_frames
+        } else if self.headless {
+            feed.played_frames
+        } else {
+            feed.written_frames
+        };
+        self.played_media_frames += frames as f64 * speed;
         let _ = self.clock.set_played_samples(
             Instant::now(),
             self.played_media_frames.round() as u64,
             self.clock_rate(),
         );
+        if feed.eof {
+            for event in self.transport.handle(EngineCommand::MarkEnded) {
+                self.translate(event, &mut events);
+            }
+            self.feeder.output.pause();
+        }
         self.mark_lost(&mut events);
-        Ok(self.report(feed.resyncs, events))
+        Ok(self.report(
+            feed.resyncs,
+            feed.prefill_frames,
+            feed.written_frames,
+            feed.eof,
+            events,
+        ))
     }
 
     fn mark_lost(&mut self, events: &mut Vec<PlaybackEvent>) {
@@ -265,7 +322,14 @@ impl PlaybackCore {
         }
     }
 
-    fn report(&self, resyncs: u64, events: Vec<PlaybackEvent>) -> RunReport {
+    fn report(
+        &self,
+        resyncs: u64,
+        prefill_frames: u64,
+        written_frames: u64,
+        eof: bool,
+        events: Vec<PlaybackEvent>,
+    ) -> RunReport {
         let counters = if self.headless {
             None
         } else {
@@ -278,7 +342,10 @@ impl PlaybackCore {
         RunReport {
             media_time: self.media_time(),
             played_frames: self.played_media_frames.round() as u64,
+            prefill_frames,
+            written_frames,
             resyncs,
+            eof,
             counters,
             events,
         }
@@ -312,6 +379,18 @@ impl PlaybackCore {
         self.feeder.output.channels()
     }
 
+    pub fn volume(&self) -> f32 {
+        self.feeder.output.volume()
+    }
+
+    pub fn is_mute(&self) -> bool {
+        self.feeder.output.is_mute()
+    }
+
+    pub fn source_speed(&self) -> f64 {
+        self.source.speed()
+    }
+
     pub fn clock(&self) -> &PlaybackClock {
         &self.clock
     }
@@ -320,12 +399,20 @@ impl PlaybackCore {
         &self.presentation
     }
 
+    pub fn ring(&self) -> Arc<RingBuffer> {
+        self.feeder.output.ring()
+    }
+
     pub fn ring_capacity(&self) -> usize {
-        self.feeder.output.ring().capacity()
+        self.ring().capacity()
     }
 
     pub fn ring_available(&self) -> usize {
-        self.feeder.output.ring().available()
+        self.ring().available()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.feeder.output.is_playing()
     }
 
     /// Wall deadline for a media PTS, or `None` for an invalid/out-of-range PTS.
