@@ -114,7 +114,7 @@ impl OffscreenRenderer {
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some("vs_main_offscreen"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -493,6 +493,39 @@ mod tests {
             assert_eq!(out.len(), 16, "tight RGBA for 2x2");
             assert_pixel(&out, 0, rgb);
             assert_pixel(&out, 3, rgb);
+        }
+    }
+
+    #[test]
+    fn row_gradient_is_top_down() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let (width, height) = (5u32, 4u32);
+        let greys = [0u8, 80, 160, 240];
+        let mut y = vec![0u8; (width * height) as usize];
+        let chroma = width.div_ceil(2) as usize * height.div_ceil(2) as usize;
+        for (row, grey) in greys.iter().enumerate() {
+            let luma = rgb_to_yuv709([*grey, *grey, *grey])[0];
+            y[row * width as usize..(row + 1) * width as usize].fill(luma);
+        }
+        let out = renderer
+            .render_yuv(
+                width,
+                height,
+                &y,
+                &vec![128; chroma],
+                &vec![128; chroma],
+                width as usize,
+                width.div_ceil(2) as usize,
+                ColorSpace::Bt709Limited,
+            )
+            .unwrap();
+        assert_eq!(out.len(), (width * height * 4) as usize);
+        for (row, grey) in greys.iter().enumerate() {
+            for col in 0..width as usize {
+                assert_pixel(&out, row * width as usize + col, [*grey, *grey, *grey]);
+            }
         }
     }
 

@@ -9,17 +9,33 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
 };
 
-@vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
+fn fullscreen_corner(index: u32) -> vec2<f32> {
     var corners = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0),
     );
-    let corner = corners[index];
+    return corners[index];
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
+    let corner = fullscreen_corner(index);
     var out: VsOut;
     out.position = vec4<f32>(corner, 0.0, 1.0);
     out.uv = corner * 0.5 + vec2<f32>(0.5, 0.5);
+    return out;
+}
+
+// Offscreen readback only: NDC y grows upward, so vs_main maps texture row 0
+// to the bottom of the target. Flipping V here keeps the readback top-down.
+// The windowed probe still uses vs_main, whose math is unchanged.
+@vertex
+fn vs_main_offscreen(@builtin(vertex_index) index: u32) -> VsOut {
+    let corner = fullscreen_corner(index);
+    var out: VsOut;
+    out.position = vec4<f32>(corner, 0.0, 1.0);
+    out.uv = vec2<f32>(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
     return out;
 }
 
