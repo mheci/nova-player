@@ -359,6 +359,7 @@ fn seventy_one_mp4_keeps_eight_channels_and_the_clock() {
     assert_eq!(media.declared_channels(), None);
     assert_eq!(media.channels(), 8);
 
+    let core_started = Instant::now();
     let mut core = PlaybackCore::headless(
         Box::new(media.audio()) as Box<dyn AudioSource>,
         Duration::from_millis(16),
@@ -373,40 +374,65 @@ fn seventy_one_mp4_keeps_eight_channels_and_the_clock() {
     let mut prefill = 0u64;
     let mut written = 0u64;
     let mut ticks = 0u32;
+    let mut charged_calls = 0.0f64;
+    let mut source_frames_at_prefill = None;
     while core.media_time() < 0.5 && Instant::now() < deadline {
+        let before = core.media_time();
+        let call_started = Instant::now();
         let report = core.run_for(Duration::from_millis(16)).unwrap();
+        // The core charges the wall time of the feeder call, not just its
+        // requested duration; measure the same quantity for the upper bound.
+        charged_calls += call_started.elapsed().as_secs_f64();
+        let after = core.media_time();
+        assert!(
+            after >= before - EPS,
+            "headless clock went backwards: {before:.3}s -> {after:.3}s"
+        );
         // played_frames is cumulative in headless mode; the other two are
         // per-run deltas.
         played = report.played_frames;
         prefill += report.prefill_frames;
         written += report.written_frames;
+        if source_frames_at_prefill.is_none() {
+            source_frames_at_prefill = Some(media.stats().audio_frames);
+        }
         ticks += 1;
     }
     let clock = core.media_time();
     let wall = started.elapsed().as_secs_f64();
+    let core_elapsed = core_started.elapsed().as_secs_f64();
+    // The core charges each call's wall interval plus the feeder call itself,
+    // so the clock may legitimately lead the loop's own stopwatch. Its epoch
+    // starts at construction: wall since then plus the measured call durations
+    // bounds the charge. The 0.1 s slack covers scheduling jitter.
+    let charged_limit = core_elapsed + charged_calls + 0.1;
     let stats = media.stats();
     println!(
-        "7.1 mp4: channels={} clock={clock:.3}s wall={wall:.3}s ticks={ticks} played_frames={played} written_frames={written} prefill_frames={prefill} audio_frames={} video_frames={}",
+        "7.1 mp4: channels={} clock={clock:.3}s wall={wall:.3}s core_elapsed={core_elapsed:.3} charged={charged_calls:.3} limit={charged_limit:.3} ticks={ticks} played_frames={played} written_frames={written} prefill_frames={prefill} audio_frames={} video_frames={}",
         media.channels(),
         stats.audio_frames,
         stats.video_frames,
     );
     assert!(
-        clock >= 0.45 && clock <= wall + 0.05,
-        "clock {clock:.3}s after {wall:.3}s wall / {ticks} refreshes; played={played} prefill={prefill} audio_frames={}",
+        clock >= 0.45 && clock <= charged_limit,
+        "clock {clock:.3}s outside [0.450, {charged_limit:.3}] after {wall:.3}s loop wall / {core_elapsed:.3}s core wall / {ticks} refreshes; played={played} prefill={prefill} audio_frames={}",
         stats.audio_frames
     );
     assert!(prefill > 0 && stats.audio_frames > 0, "no audio progress");
-    // Prefill is decoded but not played yet; the probe's first block is too.
-    // At 8 channels, one source frame is one clock frame. Misreading the stream
-    // as stereo would decode a quarter of these frames for the same clock.
-    // Compare source frames with the frames the clock accounted for, not with
-    // wall time: a loaded CI decoder cannot feed 48 kHz frames in real time.
-    let clock_frames = (played + prefill) as f64;
+    // The 8-channel guard: prefill reads whole source frames until the ring is
+    // full. At 8 channels one source frame is one feeder frame; reading the
+    // interleaved stream as stereo would need four times as many source frames
+    // for the same ring fill. Reconcile at prefill, not against `played_frames`:
+    // headless `played_frames` is a clock-derived diagnostic (clock * rate), so
+    // a loaded decoder cannot make it track decoded frames.
+    let source_at_prefill = source_frames_at_prefill.expect("no refresh ran");
     assert!(
-        (stats.audio_frames as f64 - clock_frames).abs() <= 2_048.0,
-        "source frames={} vs clock frames={clock_frames:.0} (8 ch expected)",
-        stats.audio_frames
+        (source_at_prefill as f64 - prefill as f64).abs() <= 2_048.0,
+        "prefill source frames={source_at_prefill} vs feeder prefill={prefill} (8 ch expected)"
+    );
+    assert!(
+        stats.audio_frames >= source_at_prefill,
+        "audio decoder went backwards"
     );
     assert!(stats.video_frames > 0);
     assert_eq!(stats.demux_errors, 0);
