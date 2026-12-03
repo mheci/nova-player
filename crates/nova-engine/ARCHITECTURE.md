@@ -43,7 +43,7 @@ Invariants:
 ```rust
 pub struct PresentationScheduler {
     origin: Instant,
-    refresh_period: Duration,   // > 0
+    refresh_period: Duration,   // clamped to (0, 1s]
     pre_present_lead: Duration,
     late_drop: Duration,
 }
@@ -57,7 +57,7 @@ Methods:
 Invariants:
 - No thread sleeps; `release_decision(now, deadline)` is pure given inputs.
 - `nearest_refresh` snaps to the injected phase origin.
-- Drop occurs when `now > deadline + late_drop`.
+- Drop occurs when `now > present_at(deadline) + late_drop`.
 - Wait occurs when `now < release_at(deadline)`.
 - Otherwise Release.
 - A frame is not presentable before `present_at(deadline)`.
@@ -97,9 +97,10 @@ State transition table:
 - Paused --Seek--> Seeking (seek_paused=true)
 - Seeking --Pause--> Paused (seek_paused=true)
 - Seeking --Play--> Playing (clears seek_target)
-- Seeking/Paused --MarkSeeked--> Playing or Paused per seek_paused, clears target
-- Any --MarkEnded--> Ended (clears target)
-- Any --MarkFailed--> Failed (clears target)
+- Seeking/Paused --MarkSeeked { generation }--> Playing or Paused per seek_paused, clears target (only matching generation)
+- Playing/Seeking/Paused --MarkEnded--> Ended (clears target)
+- Playing/Seeking/Paused --MarkFailed--> Failed (clears target)
+- Failed rejects all commands except Load
 - Failed --Load--> Loading
 - Load resets seek_target and seek_paused.
 

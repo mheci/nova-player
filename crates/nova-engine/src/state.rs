@@ -19,7 +19,7 @@ pub enum Command {
     SetSpeed(f64),
     SetVolume(f64),
     MarkLoaded,
-    MarkSeeked,
+    MarkSeeked { generation: u64 },
     MarkEnded,
     MarkFailed { code: i32 },
 }
@@ -43,6 +43,8 @@ pub struct Transport {
     volume: f64,
     seek_target: Option<f64>,
     seek_paused: bool,
+    seek_generation: u64,
+    load_pending: bool,
 }
 
 impl Transport {
@@ -53,6 +55,8 @@ impl Transport {
             volume: 1.0,
             seek_target: None,
             seek_paused: false,
+            seek_generation: 0,
+            load_pending: true,
         }
     }
 
@@ -72,6 +76,14 @@ impl Transport {
         self.seek_target
     }
 
+    pub fn seek_generation(&self) -> u64 {
+        self.seek_generation
+    }
+
+    pub fn load_pending(&self) -> bool {
+        self.load_pending
+    }
+
     /// Apply a command without blocking. Returns events emitted.
     pub fn handle(&mut self, cmd: Command) -> Vec<Event> {
         let mut events = Vec::new();
@@ -84,6 +96,8 @@ impl Transport {
                 self.state = PlaybackState::Loading;
                 self.seek_target = None;
                 self.seek_paused = false;
+                self.seek_generation = 0;
+                self.load_pending = true;
                 events.push(Event::StateChanged(PlaybackState::Loading));
             }
             Command::Play => {
@@ -108,6 +122,7 @@ impl Transport {
                     0.0
                 };
                 self.seek_paused = self.seek_paused || self.state == PlaybackState::Paused;
+                self.seek_generation = self.seek_generation.saturating_add(1);
                 self.seek_target = Some(pos);
                 self.state = PlaybackState::Seeking;
                 events.push(Event::StateChanged(PlaybackState::Seeking));
@@ -132,14 +147,18 @@ impl Transport {
                 events.push(Event::VolumeChanged(v));
             }
             Command::MarkLoaded => {
-                if self.state == PlaybackState::Loading {
-                    self.state = PlaybackState::Playing;
-                    events.push(Event::StateChanged(PlaybackState::Playing));
+                if self.load_pending {
+                    if self.state == PlaybackState::Loading {
+                        self.state = PlaybackState::Playing;
+                        events.push(Event::StateChanged(PlaybackState::Playing));
+                    }
+                    events.push(Event::Loaded);
+                    self.load_pending = false;
                 }
-                events.push(Event::Loaded);
             }
-            Command::MarkSeeked => {
-                if self.seek_target.is_some()
+            Command::MarkSeeked { generation } => {
+                if generation == self.seek_generation
+                    && self.seek_target.is_some()
                     && (self.state == PlaybackState::Seeking || self.state == PlaybackState::Paused)
                 {
                     let paused = self.seek_paused;
@@ -158,6 +177,7 @@ impl Transport {
             Command::MarkEnded => {
                 self.seek_target = None;
                 self.seek_paused = false;
+                self.seek_generation = self.seek_generation.saturating_add(1);
                 self.state = PlaybackState::Ended;
                 events.push(Event::StateChanged(PlaybackState::Ended));
                 events.push(Event::Ended);
@@ -165,6 +185,8 @@ impl Transport {
             Command::MarkFailed { code } => {
                 self.seek_target = None;
                 self.seek_paused = false;
+                self.seek_generation = self.seek_generation.saturating_add(1);
+                self.load_pending = false;
                 self.state = PlaybackState::Failed;
                 events.push(Event::StateChanged(PlaybackState::Failed));
                 events.push(Event::Failed { code });
@@ -265,7 +287,9 @@ mod tests {
         t.handle(Command::Seek {
             position_seconds: 5.0,
         });
-        let ev = t.handle(Command::MarkSeeked);
+        let ev = t.handle(Command::MarkSeeked {
+            generation: t.seek_generation(),
+        });
         assert_eq!(t.state(), PlaybackState::Playing);
         assert_eq!(t.seek_target(), None);
         assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
@@ -281,7 +305,9 @@ mod tests {
             position_seconds: 2.0,
         });
         assert_eq!(t.state(), PlaybackState::Seeking);
-        t.handle(Command::MarkSeeked);
+        t.handle(Command::MarkSeeked {
+            generation: t.seek_generation(),
+        });
         assert_eq!(t.state(), PlaybackState::Playing);
         t.handle(Command::Pause);
         assert_eq!(t.state(), PlaybackState::Paused);
@@ -297,7 +323,9 @@ mod tests {
         t.handle(Command::Seek {
             position_seconds: 2.0,
         });
-        let ev = t.handle(Command::MarkSeeked);
+        let ev = t.handle(Command::MarkSeeked {
+            generation: t.seek_generation(),
+        });
         assert_eq!(t.state(), PlaybackState::Paused);
         assert_eq!(t.seek_target(), None);
         assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
@@ -313,7 +341,9 @@ mod tests {
             position_seconds: 2.0,
         });
         t.handle(Command::Pause);
-        let ev = t.handle(Command::MarkSeeked);
+        let ev = t.handle(Command::MarkSeeked {
+            generation: t.seek_generation(),
+        });
         assert_eq!(t.state(), PlaybackState::Paused);
         assert_eq!(t.seek_target(), None);
         assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
@@ -334,7 +364,9 @@ mod tests {
         t.handle(Command::Seek {
             position_seconds: 3.0,
         });
-        let ev = t.handle(Command::MarkSeeked);
+        let ev = t.handle(Command::MarkSeeked {
+            generation: t.seek_generation(),
+        });
         assert_eq!(t.state(), PlaybackState::Playing);
         assert!(ev.iter().any(|e| matches!(e, Event::SeekCompleted)));
     }

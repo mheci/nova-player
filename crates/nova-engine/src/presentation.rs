@@ -37,6 +37,8 @@ impl PresentationScheduler {
     ) -> Self {
         let refresh_period = if refresh_period.is_zero() {
             Duration::from_nanos(1)
+        } else if refresh_period > Duration::from_secs(1) {
+            Duration::from_secs(1)
         } else {
             refresh_period
         };
