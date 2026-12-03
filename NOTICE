@@ -27,3 +27,7 @@ not copied. mpv itself is a separate external program.
 Segoe Fluent Icons is provided by Windows and is never redistributed. The UI
 typeface is Geist (SIL OFL 1.1), embedded from assets\fonts together with its
 license; see assets\fonts\OFL.txt and THIRD-PARTY.md.
+
+Rust engine dependency licenses (nova-* crates and transitive dependencies)
+are audited in docs\rust-engine-license-report.md. Review that report before
+redistributing binaries that include the Rust engine.
