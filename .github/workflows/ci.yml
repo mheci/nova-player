@@ -145,6 +145,17 @@ jobs:
         shell: pwsh
         run: cargo fmt --all -- --check
 
+      - name: Rust engine license report up to date
+        shell: pwsh
+        run: |
+          python tools/generate-rust-engine-license-report.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- docs/rust-engine-license-report.md
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::docs/rust-engine-license-report.md is stale. Run: python tools/generate-rust-engine-license-report.py"
+            exit 1
+          }
+
       - name: cargo check
         shell: pwsh
         run: cargo check --locked --all-targets

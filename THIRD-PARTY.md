@@ -25,7 +25,7 @@ and FFmpeg/mpv status) is in `docs/rust-engine-license-report.md`.
 | --- | --- | --- |
 | `gpui` (0.2.2) | Native window, GPU rendering and UI layout | Apache-2.0 (verify exact crate license in Cargo.lock/metadata) |
 | `image` (0.25), `smallvec` (1) | Decoded frames handed to GPUI as `RenderImage` | MIT OR Apache-2.0 (typical; verify exact versions) |
-| `ffmpeg-sidecar` (2.7) | Locating and spawning FFmpeg/ffprobe subprocesses | MIT OR Apache-2.0 (verify exact version) |
+| `ffmpeg-sidecar` (2.7.1) | Locating and spawning FFmpeg/ffprobe subprocesses | MIT |
 | `rodio` (0.23) | Audio output for the native backend | MIT OR Apache-2.0 (verify exact version) |
 | `serde`, `serde_json` | Settings persistence, JSON IPC and torrent metadata | MIT OR Apache-2.0 |
 | `rfd` (0.18) | Native open-file dialogs (portal on Linux) | MIT (verify exact version) |

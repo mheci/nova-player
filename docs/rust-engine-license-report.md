@@ -28,6 +28,7 @@ Totals: 11 workspace nova crates, 958 external transitive dependencies (958 norm
 - License fields: `cargo metadata` package `license` and `license_file` metadata; registry manifests in Cargo cache inspected for flagged packages.
 - crates.io verification (as of 2026-12-03): checked current version/license records via `https://crates.io/api/v1/crates/<name>` for key flagged packages: `self_cell`, `webpki-roots`, `mpris-server`. All matched lockfile versions and reported license metadata.
 - Copyleft/conflict review: scanned all external dependency license expressions for GPL/AGPL/LGPL/MPL and other notable terms; manually reviewed reverse dependency chains for flagged packages.
+- Reproducible regeneration: `python tools/generate-rust-engine-license-report.py` (or pass a cargo metadata JSON path). CI should fail if this report differs from regenerated output for the same `Cargo.lock`.
 - This report is an engineering audit, not legal advice. GPL/LGPL/installer distribution obligations require counsel review before release.
 
 ## Project license
@@ -113,7 +114,7 @@ No third-party font binaries were found in `crates/`. The root app bundles Geist
 
 ## FFmpeg / mpv status
 
-- **FFmpeg/ffprobe**: External runtime tools, not Rust crate dependencies of nova-* crates. `ffmpeg-sidecar` (MIT OR Apache-2.0) is a Rust helper crate used by the app for locating/spawning FFmpeg/ffprobe subprocesses; it does not bundle FFmpeg binaries. The Windows installer can bundle Gyan FFmpeg release-full builds (GPL-3.0-or-later) under `tools/`; see NOTICE/THIRD-PARTY and installer `licenses/` manifest. GPL distribution/source-offer obligations require legal review before publication.
+- **FFmpeg/ffprobe**: External runtime tools, not Rust crate dependencies of nova-* crates. `ffmpeg-sidecar` (2.7.1, MIT) is a Rust helper crate used by the app for locating/spawning FFmpeg/ffprobe subprocesses; it does not bundle FFmpeg binaries. The Windows installer can bundle Gyan FFmpeg release-full builds (GPL-3.0-or-later) under `tools/`; see NOTICE/THIRD-PARTY and installer `licenses/` manifest. GPL distribution/source-offer obligations require legal review before publication.
 - **mpv**: External optional player/runtime integration. No mpv source/binary is bundled by nova-* crates. `src/mpv_options.rs` contains factual option names/forms/tokens derived from public mpv docs; manual prose is not copied. mpv remains a separate program with its own license obligations when distributed.
 - **rusty_ffmpeg / libav bindings**: Not present in resolved nova-* dependency graph.
 
