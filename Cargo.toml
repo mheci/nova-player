@@ -78,10 +78,6 @@ tar = "0.4"
 stacksafe-macro = { path = "third_party/stacksafe-macro" }
 xattr = { path = "third_party/xattr" }
 
-[workspace]
-members = ["crates/*"]
-resolver = "2"
-
 [profile.release]
 opt-level = 3
 lto = true

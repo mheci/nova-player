@@ -129,14 +129,18 @@ pub enum Event { StateChanged(PlaybackState), Loaded, SeekRequested(f64, u64), S
 ```
 
 `SeekRequested(position, generation)` gives an event-only worker the token it
-must echo in `MarkSeeked { generation }`. The generation is monotonic for the
-life of the `Transport`: each Seek, Load (new media epoch), MarkEnded and
-MarkFailed advances it by one; it is never reset to zero. A completion with a
-stale generation is ignored, including one from before a Load.
+must echo in `MarkSeeked { generation }`. The generation is monotonically
+non-decreasing for the life of the `Transport`: it is never reset to zero. A
+Seek, a Load (new media epoch), or a MarkEnded/MarkFailed from a non-terminal
+state advances it by one via `saturating_add`; at `u64::MAX` it stays there, so
+it cannot wrap. A duplicate terminal command returns before the bump and leaves
+the generation unchanged. A completion with a stale generation is ignored,
+including one from before a Load.
 
 State transition table:
 - Loading --MarkLoaded--> Playing (emits Loaded once)
-- Loading/Seeking --MarkLoaded--> emits Loaded once; only Loading changes state
+- Loading/Seeking/Paused --MarkLoaded--> emits Loaded once while
+  load_pending is set; only Loading changes state (Seeking/Paused stay put)
 - Playing --Seek--> Seeking (seek_paused=false)
 - Paused --Seek--> Seeking (seek_paused=true)
 - Seeking --Pause--> Paused (seek_paused=true)
@@ -145,7 +149,10 @@ State transition table:
 - Seeking/Paused --MarkSeeked { generation }--> Playing or Paused per seek_paused, clears target (only matching generation)
 - Playing/Seeking/Paused --MarkEnded--> Ended (clears target, load_pending and invalidates seeks)
 - Playing/Seeking/Paused --MarkFailed--> Failed (clears target, load_pending and invalidates seeks)
-- Failed rejects all commands except Load
+- Ended --MarkEnded--> ignored: no events, no state change, no generation bump
+- Ended --MarkFailed--> ignored (terminal state is sticky)
+- Failed --MarkFailed--> ignored: duplicate is silent, no events or generation bump
+- Failed --MarkEnded--> ignored; Failed rejects all commands except Load
 - Failed --Load--> Loading
 - Load clears seek_target and seek_paused, and advances the seek generation.
 
