@@ -4341,10 +4341,10 @@ version = "0.1.0"
 name = "nova-gpu-player"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "nova-media",
  "nova-media-playback",
  "nova-playback",
+ "nova-render",
  "pollster 1.0.3",
  "wgpu",
  "winit",
