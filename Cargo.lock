@@ -4313,6 +4313,7 @@ dependencies = [
  "nova-media",
  "nova-media-playback",
  "nova-playback",
+ "wide",
 ]
 
 [[package]]

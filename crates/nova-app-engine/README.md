@@ -28,9 +28,10 @@ Rust. No FFmpeg/mpv binary, no window, no display and no second wgpu device.
   reports allocations and recycles. A full frame channel drops the frame and
   recycles its buffer; it never grows.
 - `yuv420p_to_bgra(frame, out)` and `convert_yuv420p_bgra(...)` convert YUV420p
-  planes to tight top-down BGRA in safe Rust (BT.709 limited range, fixed point,
-  odd dimensions and padded strides supported). No wgpu device or readback is
-  created by the player.
+  planes to tight top-down BGRA in safe Rust (BT.709 limited range, 1/32 fixed
+  point in 16-lane SIMD via `wide`, bilinear chroma matching the old shader,
+  odd dimensions and padded strides). Frames above 16 M pixels are rejected
+  before allocation. No wgpu device or readback is created by the player.
 - `probe_duration(path)` reads the container duration without starting the
   worker, audio device or renderer, for the host resume guard.
 - `stats()` / `timing()` expose sent/dropped/error counters, end media time,
