@@ -44,7 +44,8 @@ impl Encoded {
     }
 }
 
-/// Quantize non-linear R'G'B' to limited-range 10-bit YCbCr.
+/// Quantize non-linear R'G'B' to limited-range 10-bit YCbCr: Y 64..940,
+/// Cb/Cr 64..960 centered at 512 (ITU-T H Suppl. 15 / BT.709).
 fn ycbcr10(signal: [f32; 3], matrix: Matrix) -> [u16; 3] {
     let (kr, kb) = match matrix {
         Matrix::Bt709 => (0.2126, 0.0722),
@@ -57,8 +58,8 @@ fn ycbcr10(signal: [f32; 3], matrix: Matrix) -> [u16; 3] {
     let cr = (r - y) / (2.0 * (1.0 - kr));
     [
         quantize(64.0 + 876.0 * y),
-        quantize(512.0 + 448.0 * cb),
-        quantize(512.0 + 448.0 * cr),
+        quantize(512.0 + 896.0 * cb),
+        quantize(512.0 + 896.0 * cr),
     ]
 }
 
@@ -384,6 +385,55 @@ fn padded_strides_are_honored() {
     let pixels = render_pixels(&renderer, &frame);
     for index in 0..(width * height) as usize {
         assert_pixel(&pixels, index, [255, 255, 255], 1);
+    }
+}
+
+#[test]
+fn bt709_10bit_bars_match_reference() {
+    let Some(renderer) = renderer_or_skip() else {
+        return;
+    };
+    // 100% BT.709 bars in 10-bit narrow range: the 8-bit codes
+    // (white 235/128/128, yellow 219/16/169, ...) scaled by four, because
+    // 10-bit narrow range is exactly four times the 8-bit code scale.
+    // Expected RGB is decoded independently with Y/876, CbCr/896, the
+    // BT.709 EOTF and sRGB output encoding.
+    const BARS: [([u16; 3], [u8; 3]); 7] = [
+        ([940, 512, 512], [255, 255, 255]),
+        ([876, 64, 676], [255, 240, 0]),
+        ([752, 648, 104], [33, 248, 255]),
+        ([692, 168, 104], [0, 255, 3]),
+        ([312, 856, 960], [255, 0, 254]),
+        ([252, 408, 960], [255, 2, 0]),
+        ([128, 960, 472], [2, 0, 255]),
+    ];
+    let (width, height) = (14u32, 2u32);
+    let mut y = Vec::with_capacity(width as usize * height as usize * 2);
+    for _row in 0..height {
+        for (codes, _) in BARS {
+            for _ in 0..2 {
+                y.extend_from_slice(&codes[0].to_le_bytes());
+            }
+        }
+    }
+    let u: Vec<u8> = BARS
+        .iter()
+        .flat_map(|(codes, _)| codes[1].to_le_bytes())
+        .collect();
+    let v: Vec<u8> = BARS
+        .iter()
+        .flat_map(|(codes, _)| codes[2].to_le_bytes())
+        .collect();
+    let planes = Encoded { y, u, v };
+    let frame = planes.frame(width, height, Transfer::Sdr, Matrix::Bt709);
+    let pixels = render_pixels(&renderer, &frame);
+    for (bar, (_, expected)) in BARS.iter().enumerate() {
+        for row in 0..height as usize {
+            for col in 0..2 {
+                let index = row * width as usize + bar * 2 + col;
+                assert_pixel(&pixels, index, *expected, 4);
+            }
+        }
     }
 }
 

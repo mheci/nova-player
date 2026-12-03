@@ -11,6 +11,10 @@ renders a tone-mapped SDR texture that the player can bind or blit.
    - `Planar10` = `yuv420p10le`: three `R16Uint` planes, 10 bits in the low bits.
    - `P010`: one `R16Uint` luma plane and one interleaved `Rg16Uint` UV plane,
      10 bits in the high bits, low 6 zero.
+   - Narrow range for 10-bit is Y 64..940 and Cb/Cr 64..960, so luma divides
+     by 876 and chroma by 896. The 8-bit ranges are Y 16..235 and Cb/Cr
+     16..240, dividing by 219 and 224. Using 448 for 10-bit chroma doubles the
+     signal and oversaturates real decoder output.
 2. Expand limited-range BT.709 or BT.2020 YCbCr to non-linear R'G'B'.
 3. Decode the transfer function:
    - SDR: BT.709 OETF inverse to display-linear RGB. No tone mapping.
@@ -60,10 +64,11 @@ cargo check --all-targets
 ```
 
 GPU tests skip with a printed note when no adapter is available. The offscreen
-suite covers SDR black/white/primaries, PQ black/white/reference white and
-primaries, HLG black/75%/white, P010 versus planar equivalence, the tone curve
-at nine luminance points, odd-dimension chroma, invalid strides and frames, and
-1080p plus 4K rendering.
+suite covers SDR black/white/primaries, BT.709 10-bit 100% bars against
+hard-coded reference RGB, PQ black/white/reference white and primaries, HLG
+black/75%/white, P010 versus planar equivalence, the tone curve at nine
+luminance points, odd-dimension chroma, padded strides, invalid frames, row
+order, and 1080p plus 4K rendering.
 
 ## Not covered
 

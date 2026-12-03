@@ -159,6 +159,7 @@ struct CachedFrame {
     planes: Vec<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
     target: wgpu::Texture,
+    target_view: wgpu::TextureView,
 }
 
 impl HdrRenderer {
@@ -283,9 +284,7 @@ impl HdrRenderer {
             }
         }
 
-        let view = cached
-            .target
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = &cached.target_view;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -295,7 +294,7 @@ impl HdrRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -312,6 +311,8 @@ impl HdrRenderer {
             pass.set_bind_group(0, &cached.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        // No copy_texture_to_buffer or map_async here: the player samples the
+        // returned texture directly, and only tests read pixels back.
         self.queue.submit(Some(encoder.finish()));
         Ok(cached.target.clone())
     }
@@ -438,6 +439,7 @@ impl HdrRenderer {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         *cache = Some(CachedFrame {
             width,
             height,
@@ -445,6 +447,7 @@ impl HdrRenderer {
             planes,
             bind_group,
             target,
+            target_view,
         });
     }
 }

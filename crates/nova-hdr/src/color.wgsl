@@ -24,10 +24,12 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
 }
 
 // Limited-range 10-bit YCbCr to non-linear R'G'B' (BT.2020 NCL coefficients).
+// 10-bit narrow range is Y 64..940 (876 codes) and Cb/Cr 64..960 (896 codes,
+// +/-0.5 around 512), per ITU-T H Suppl. 15 / BT.709 quantization.
 fn yuv_to_rgb(yuv: vec3<f32>, matrix: u32) -> vec3<f32> {
     let y = (yuv.x - 64.0) / 876.0;
-    let cb = (yuv.y - 512.0) / 448.0;
-    let cr = (yuv.z - 512.0) / 448.0;
+    let cb = (yuv.y - 512.0) / 896.0;
+    let cr = (yuv.z - 512.0) / 896.0;
     if matrix == 1u {
         return vec3<f32>(
             y + 1.4746 * cr,

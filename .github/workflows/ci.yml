@@ -104,6 +104,7 @@ jobs:
           cargo test --locked --lib ui_ass::
           cargo test --locked --lib ass_layout::
           cargo test --locked --lib ass_service::
+          cargo test --locked -p nova-hdr
 
       - name: release build (Wayland host)
         run: cargo build --locked --release --bin nova-player
@@ -161,6 +162,14 @@ jobs:
           cargo test --locked -p nova-e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p nova-e2e --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: HDR tests (nova-hdr)
+        shell: pwsh
+        run: |
+          cargo test --locked -p nova-hdr
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p nova-hdr --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: cargo test
