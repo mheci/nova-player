@@ -259,6 +259,9 @@ jobs:
           if ($null -eq $portable) { throw 'No portable EXE was produced.' }
           Write-Host "Setup    : $($setup.FullName) ($($setup.Length) bytes)"
           Write-Host "Portable : $($portable.FullName) ($($portable.Length) bytes)"
+          $gpu = Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Gpu-*.exe' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($null -ne $gpu) { Write-Host "GPU      : $($gpu.FullName) ($($gpu.Length) bytes)" }
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -267,6 +270,15 @@ jobs:
           path: |
             dist/NovaPlayer-Setup-*.exe
             dist/NovaPlayer-Portable-*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload optional GPU release artifact
+        if: hashFiles('dist/NovaPlayer-Gpu-*.exe') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-player-gpu-${{ steps.identity.outputs.tag }}
+          path: dist/NovaPlayer-Gpu-*.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -379,6 +391,13 @@ jobs:
           name: nova-player-linux-${{ needs.build.outputs.tag }}
           path: dist
 
+      - name: Download optional GPU release artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-player-gpu-${{ needs.build.outputs.tag }}
+          path: dist
+
       - name: Download distro packages
         uses: actions/download-artifact@v4
         with:
@@ -467,15 +486,17 @@ jobs:
           }
           $setup = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Setup-*.exe')
           $portable = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Portable-*.exe')
+          $gpu = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Gpu-*.exe' -ErrorAction SilentlyContinue)
           $linux = @(Get-ChildItem -LiteralPath 'dist' -Filter 'NovaPlayer-Linux-*.tar.gz')
           $debs = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-*-amd64.deb')
           $rpms = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-Fedora-*.rpm')
           $arch = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-Arch-*.pkg.tar.zst')
           if ($setup.Count -ne 1 -or $portable.Count -ne 1 -or $linux.Count -ne 1 -or
-              $debs.Count -ne 2 -or $rpms.Count -ne 1 -or $arch.Count -ne 1) {
+              $debs.Count -ne 2 -or $rpms.Count -ne 1 -or $arch.Count -ne 1 -or $gpu.Count -gt 1) {
             throw 'Downloaded release assets are incomplete.'
           }
           $assets = @($setup[0].FullName, $portable[0].FullName, $linux[0].FullName)
+          if ($gpu.Count -eq 1) { $assets += $gpu[0].FullName }
           $assets += $debs.FullName + $rpms.FullName + $arch.FullName
           # Self-update verifies every asset against this file before installing.
           $sumsPath = Join-Path 'dist' 'SHA256SUMS.txt'
@@ -492,7 +513,7 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
-            $notes = 'Unsigned Windows x64 and Linux packages. The Windows portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. Linux ships a generic tarball plus Ubuntu/Debian .deb, Fedora .rpm and Arch .pkg.tar.zst packages; all need FFmpeg/ffprobe on PATH. The Nix flake is in flake.nix. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
+            $notes = 'Unsigned Windows x64 and Linux packages built on the Rust/GPU engine (no mpv). FFmpeg remains required for remote and unsupported media paths. The Windows portable EXE needs FFmpeg on PATH; the Setup bundles the playback tools. Linux ships a generic tarball plus Ubuntu/Debian .deb, Fedora .rpm and Arch .pkg.tar.zst packages; all need FFmpeg/ffprobe on PATH. The Nix flake is in flake.nix. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
               '--target', $env:RELEASE_TARGET,

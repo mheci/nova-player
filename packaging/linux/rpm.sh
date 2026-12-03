@@ -19,7 +19,7 @@ cat > "$topdir/SPECS/nova-player.spec" <<EOF
 Name:           nova-player
 Version:        $version
 Release:        1%{?dist}
-Summary:        Native video player with magnet streaming and picture-in-picture
+Summary:        Native Rust/GPU video player with magnet streaming and picture-in-picture
 License:        MIT
 URL:            https://github.com/mheci/nova-player
 Source0:        nova-player
@@ -33,9 +33,10 @@ Recommends:     xdg-desktop-portal
 Recommends:     yt-dlp
 
 %description
-Nova Player plays local and network media with a native FFmpeg engine. It
-supports magnet links with per-file selection, resume
-prompts, a queue, subtitles and a separate picture-in-picture window.
+Nova Player plays local and network media with a Rust/GPU engine; FFmpeg
+handles remote and unsupported paths. It supports magnet links with per-file
+selection, resume prompts, a queue, subtitles and a separate
+picture-in-picture window.
 
 %install
 rm -rf %{buildroot}

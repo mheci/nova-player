@@ -18,7 +18,7 @@ cat > "$work/PKGBUILD" <<EOF
 pkgname=nova-player
 pkgver=$version
 pkgrel=1
-pkgdesc="Native video player with magnet streaming and picture-in-picture"
+pkgdesc="Native Rust/GPU video player with magnet streaming and picture-in-picture"
 arch=('x86_64')
 url="https://github.com/mheci/nova-player"
 license=('MIT')
