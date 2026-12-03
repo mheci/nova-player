@@ -31,6 +31,13 @@ impl Playback {
         }
     }
 
+    /// Decode backend serving this playback ("Rust" or "FFmpeg").
+    pub fn backend(&self) -> &'static str {
+        match self {
+            Playback::Native(e) => e.backend_label(),
+        }
+    }
+
     pub fn open(
         path: &Path,
         settings: &Settings,
@@ -255,8 +262,12 @@ pub fn local_subtitles_supported(path: &Path) -> bool {
 }
 
 /// Duration used by the UI to decide whether a saved watch position is still
-/// usable. `0` means unknown and lets the position through.
+/// usable. `0` means unknown and lets the position through. The Rust backend
+/// reports duration from its own demuxer, so skip the FFmpeg probe there.
 pub fn probe_duration(path: &Path) -> f64 {
+    if engine::rust_backend_selected(path) {
+        return 0.0;
+    }
     crate::probe::probe(path).duration
 }
 
@@ -274,7 +285,11 @@ fn resume_start(source: &NormalizedSource, start_at: Option<f64>) -> Option<f64>
 
 /// Human-readable backend label for host UI and diagnostics.
 pub fn backend_label() -> &'static str {
-    "native (FFmpeg)"
+    if engine::rust_requested() {
+        "native (Rust for local files, FFmpeg fallback)"
+    } else {
+        "native (FFmpeg)"
+    }
 }
 
 /// Verify the ffmpeg-based native engine is usable.

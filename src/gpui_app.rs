@@ -4185,7 +4185,12 @@ impl GpuiPlayer {
         self.network_status = Some("Opening media...".into());
         std::thread::spawn(move || {
             // One probe supplies the resume guard without probing the URL twice.
-            let info = crate::probe::probe(&source);
+            // The Rust backend probes with its own demuxer, so skip FFmpeg here.
+            let info = if crate::engine::rust_backend_selected(&source) {
+                Default::default()
+            } else {
+                crate::probe::probe(&source)
+            };
             let at = start_at.filter(|pos| info.duration <= 0.0 || *pos < info.duration - 5.0);
             let mut worker_settings = settings;
             worker_settings.speed = speed;

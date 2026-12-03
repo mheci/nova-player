@@ -295,7 +295,7 @@ pub struct Timing {
 
 #[derive(Default)]
 struct Counters {
-    frames_sent: AtomicU64,
+    frames_sent: Arc<AtomicU64>,
     frames_dropped: AtomicU64,
     errors: AtomicU64,
     video_pushed: AtomicU64,
@@ -474,6 +474,12 @@ impl RustPlayer {
 
     pub fn timing(&self) -> Timing {
         self.counters.timing()
+    }
+
+    /// Shared counter bumped by the worker whenever a frame is offered. Hosts
+    /// use it to redraw on decoded frames instead of every compositor tick.
+    pub fn frame_counter(&self) -> Arc<AtomicU64> {
+        self.counters.frames_sent.clone()
     }
 
     /// Request shutdown off the UI thread and join the worker.
