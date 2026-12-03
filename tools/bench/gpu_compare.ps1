@@ -294,6 +294,7 @@ function Send-MpvCommand {
 function Get-MpvStats {
   param([string]$PipeName)
   $props = @(
+    @{k='TimePos'; n='time-pos'},
     @{k='EstimatedVfFps'; n='estimated-vf-fps'},
     @{k='FrameDropCount'; n='frame-drop-count'},
     @{k='MistimedFrameCount'; n='mistimed-frame-count'},
@@ -422,6 +423,7 @@ function Invoke-BenchRun {
     [string]$Exe,
     [string[]]$ArgList,
     [string]$MpvPipeName = $null,
+    [string]$MpvFile = $null,
     [string]$StdoutLog,
     [string]$StderrLog,
     [string]$MetricsSource,
@@ -457,10 +459,45 @@ function Invoke-BenchRun {
     $prevT = $null
     $lastMpvStats = $null
     $deadlineSec = [double]$DurationSeconds
+    $playbackStarted = $false
+    $playbackStartWall = $null
+
+    # For mpv: load file via IPC and anchor sampling to playback start
+    if ($MpvPipeName -and $MpvFile) {
+      $loadOk = $false
+      for ($tryI = 0; $tryI -lt 50 -and -not $loadOk; $tryI++) {
+        $lr = Send-MpvCommand -PipeName $MpvPipeName -Command @{ command = @('loadfile', $MpvFile, 'replace') }
+        if ($lr -and $lr.error -eq 'success') { $loadOk = $true } else { Start-Sleep -Milliseconds 200 }
+      }
+      if (-not $loadOk) { $note += '; mpv loadfile via IPC failed' }
+      else { $note += '; mpv loadfile issued via IPC' }
+
+      $waitDeadline = [DateTime]::UtcNow.AddSeconds(30)
+      while ([DateTime]::UtcNow -lt $waitDeadline) {
+        if ($p.HasExited) { $note += '; mpv exited before playback start'; break }
+        $tp = Send-MpvCommand -PipeName $MpvPipeName -Command @{ command = @('get_property', 'time-pos') }
+        $idle = Send-MpvCommand -PipeName $MpvPipeName -Command @{ command = @('get_property', 'core-idle') }
+        $tpVal = if ($tp -and $tp.error -eq 'success') { Parse-NumberOrNull $tp.data } else { $null }
+        $idleVal = if ($idle -and $idle.error -eq 'success') { [bool]$idle.data } else { $null }
+        if ($null -ne $tpVal -and $tpVal -gt 0.5 -and $idleVal -eq $false) {
+          $playbackStarted = $true
+          $playbackStartWall = $sw.Elapsed.TotalSeconds
+          $note += "; playback-anchor time-pos=$tpVal core-idle=$idleVal wall=$([math]::Round($playbackStartWall,3))s"
+          break
+        }
+        Start-Sleep -Milliseconds 200
+      }
+      if (-not $playbackStarted -and -not $p.HasExited) { $note += '; playback anchor timeout (time-pos>0.5 && core-idle=false not reached)' }
+    } else {
+      $playbackStarted = $true
+      $playbackStartWall = $sw.Elapsed.TotalSeconds
+    }
+
     # baseline CPU sample (prime counters/cache)
-    $baseM = Sample-ProcessMetrics -RootPid $rootPid
-    $prevCpu = $baseM.CpuSeconds
-    $sampleStart = $sw.Elapsed.TotalSeconds
+    $baseM = $null
+    if (-not $p.HasExited) { $baseM = Sample-ProcessMetrics -RootPid $rootPid }
+    $prevCpu = if ($baseM) { $baseM.CpuSeconds } else { $null }
+    $sampleStart = if ($playbackStartWall) { [double]$playbackStartWall } else { $sw.Elapsed.TotalSeconds }
     $prevT = $sampleStart
     $nextTick = $sampleStart + ([double]$SampleIntervalMs / 1000.0)
     $sampleDeadline = $sampleStart + $deadlineSec
@@ -483,26 +520,36 @@ function Invoke-BenchRun {
       if ($procAlive -and $m) { $prevCpu = $m.CpuSeconds; $prevT = $now } else { $prevCpu = $null; $prevT = $now }
       if ($MpvPipeName -and $procAlive) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
       $nv = Get-NvidiaSmiSample
-      $samples.Add([pscustomobject]@{
-        t = [math]::Round(($now - $sampleStart),3)
-        alive = $procAlive
-        cpu_pct = $cpuPct
-        ws_mb = if ($procAlive -and $m) { $m.WorkingSetBytes / 1MB } else { $null }
-        priv_mb = if ($procAlive -and $m) { $m.PrivateBytes / 1MB } else { $null }
-        gpu_ded_mb = if ($procAlive -and $m) { $m.GpuDedicatedBytes / 1MB } else { $null }
-        gpu_com_mb = if ($procAlive -and $m) { $m.GpuCommittedBytes / 1MB } else { $null }
-        gpu3d_pct = if ($procAlive -and $m) { $m.GpuEngine3DPct } else { $null }
-        gpu_total_pct = if ($procAlive -and $m) { $m.GpuEngineTotalPct } else { $null }
-        gpu_avail = if ($procAlive -and $m) { [bool]$m.GpuCountersAvailable } else { $false }
-        nv_util_pct = $nv.util_pct
-        nv_mem_used_mb = $nv.mem_used_mb
-        pids = if ($procAlive -and $m) { ($m.Pids -join ',') } else { '' }
-      }) | Out-Null
+      # Never count post-exit samples
+      if ($procAlive) {
+        $samples.Add([pscustomobject]@{
+          t = [math]::Round(($now - $sampleStart),3)
+          alive = $true
+          cpu_pct = $cpuPct
+          ws_mb = if ($m) { $m.WorkingSetBytes / 1MB } else { $null }
+          priv_mb = if ($m) { $m.PrivateBytes / 1MB } else { $null }
+          gpu_ded_mb = if ($m) { $m.GpuDedicatedBytes / 1MB } else { $null }
+          gpu_com_mb = if ($m) { $m.GpuCommittedBytes / 1MB } else { $null }
+          gpu3d_pct = if ($m) { $m.GpuEngine3DPct } else { $null }
+          gpu_total_pct = if ($m) { $m.GpuEngineTotalPct } else { $null }
+          gpu_avail = if ($m) { [bool]$m.GpuCountersAvailable } else { $false }
+          nv_util_pct = $nv.util_pct
+          nv_mem_used_mb = $nv.mem_used_mb
+          pids = if ($m) { ($m.Pids -join ',') } else { '' }
+        }) | Out-Null
+      } else {
+        $note += "; process exited during sampling at t=$([math]::Round(($now-$sampleStart),3))s"
+        break
+      }
       $nextTick += ([double]$SampleIntervalMs / 1000.0)
       if ($samples.Count -ge [int]([math]::Ceiling($deadlineSec * 1000.0 / $SampleIntervalMs))) { break }
     }
     $exitedEarly = $p.HasExited
     if ($MpvPipeName -and -not $p.HasExited) { $lastMpvStats = Get-MpvStats -PipeName $MpvPipeName }
+    if ($MpvPipeName -and -not $p.HasExited) {
+      try { Send-MpvCommand -PipeName $MpvPipeName -Command @{ command = @('quit') } | Out-Null } catch {}
+      try { $p.WaitForExit(5000) | Out-Null } catch {}
+    }
     if ($exitedEarly) { $note += "; process exited before deadline (wall=$([math]::Round($sw.Elapsed.TotalSeconds,3))s)" }
 
     if (-not $p.HasExited) {
@@ -520,9 +567,10 @@ function Invoke-BenchRun {
     $gCom = @($samples | Where-Object { $_.alive -and $_.gpu_avail -and $null -ne $_.gpu_com_mb } | ForEach-Object { [double]$_.gpu_com_mb })
     $g3d = @($samples | Where-Object { $_.alive -and $_.gpu_avail -and $null -ne $_.gpu3d_pct } | ForEach-Object { [double]$_.gpu3d_pct })
 
-    $presentedFps = $null; $dropped = $null; $late = $null
+    $timePos = $null; $presentedFps = $null; $dropped = $null; $late = $null
     $mpvMetricNote = ''
     if ($lastMpvStats) {
+      $timePos = Parse-NumberOrNull $lastMpvStats.TimePos
       $presentedFps = Parse-NumberOrNull $lastMpvStats.EstimatedVfFps
       $dropped = Parse-NumberOrNull $lastMpvStats.FrameDropCount
       $late = Parse-NumberOrNull $lastMpvStats.MistimedFrameCount
@@ -530,6 +578,7 @@ function Invoke-BenchRun {
       $decoderDrop = Parse-NumberOrNull $lastMpvStats.DecoderFrameDropCount
       $voDelayed = Parse-NumberOrNull $lastMpvStats.VoDelayedFrameCount
       $parts = @()
+      $parts += "time-pos=$(if($null -ne $timePos){$timePos}else{$lastMpvStats.TimePosError})"
       $parts += "estimated-vf-fps=$(if($null -ne $presentedFps){$presentedFps}else{$lastMpvStats.EstimatedVfFpsError})"
       $parts += "frame-drop-count=$(if($null -ne $dropped){$dropped}else{$lastMpvStats.FrameDropCountError})"
       $parts += "mistimed-frame-count=$(if($null -ne $late){$late}else{$lastMpvStats.MistimedFrameCountError})"
@@ -541,17 +590,27 @@ function Invoke-BenchRun {
       $mpvMetricNote = 'mpv-metrics: IPC unavailable (no stats captured)'
     }
 
-    # Fallback: parse mpv logs if IPC unavailable
-    if ($Player -eq 'mpv' -and $null -eq $dropped -and (Test-Path $StderrLog)) {
-      $log = Get-Content $StderrLog -Raw -ErrorAction SilentlyContinue
-      if ($log -match 'Dropped:\s*(\d+)') { $dropped = [double]$Matches[1]; $mpvMetricNote += '; stderr parsed Dropped' }
-    }
-    if ($Player -eq 'mpv' -and $null -eq $presentedFps -and (Test-Path $StdoutLog)) {
-      $slog = Get-Content $StdoutLog -Raw -ErrorAction SilentlyContinue
-      if ($slog -match 'fps=([0-9.]+)') { $presentedFps = [double]$Matches[1]; $mpvMetricNote += '; stdout parsed fps' }
+    # Fallback: parse mpv logs/status if IPC unavailable
+    $statusLog = ''
+    if (Test-Path $StdoutLog) { $statusLog += Get-Content $StdoutLog -Raw -ErrorAction SilentlyContinue }
+    if (Test-Path $StderrLog) { $statusLog += "`n" + (Get-Content $StderrLog -Raw -ErrorAction SilentlyContinue) }
+    if ($Player -eq 'mpv' -and $statusLog) {
+      $statusLines = @([regex]::Matches($statusLog, 'STATUS[^
+
+]*') | ForEach-Object { $_.Value })
+      $lastStatus = if ($statusLines.Count -gt 0) { $statusLines[-1] } else { '' }
+      if ($lastStatus) {
+        if ($null -eq $timePos -and $lastStatus -match 't=([0-9.]+)') { $timePos = [double]$Matches[1]; $mpvMetricNote += '; status parsed time-pos' }
+        if ($null -eq $presentedFps -and $lastStatus -match 'fps=([0-9.]+)') { $presentedFps = [double]$Matches[1]; $mpvMetricNote += '; status parsed fps' }
+        if ($null -eq $dropped -and $lastStatus -match 'drop=([0-9]+)') { $dropped = [double]$Matches[1]; $mpvMetricNote += '; status parsed drop' }
+        if ($null -eq $late -and $lastStatus -match 'mistimed=([0-9]+)') { $late = [double]$Matches[1]; $mpvMetricNote += '; status parsed mistimed' }
+        if ($null -eq $voDrop -and $lastStatus -match 'vodrop=([0-9]+)') { $mpvMetricNote += "; status parsed vodrop=$($Matches[1])" }
+      }
+      if ($null -eq $dropped -and $statusLog -match 'Dropped:\s*(\d+)') { $dropped = [double]$Matches[1]; $mpvMetricNote += '; stderr parsed Dropped' }
     }
     if ($mpvMetricNote) { $note += '; ' + $mpvMetricNote }
     if ($Player -eq 'mpv') {
+      if ($null -eq $timePos) { $note += '; time-pos unavailable: no IPC/log value' }
       if ($null -eq $presentedFps) { $note += '; presented_fps unavailable: no IPC/log value' }
       if ($null -eq $dropped) { $note += '; dropped_frames unavailable: no IPC/log value' }
       if ($null -eq $late) { $note += '; late_frames(mistimed-frame-count) unavailable: no IPC/log value' }
@@ -619,21 +678,20 @@ if (-not $SkipMpv) {
     '--interpolation',
     '--no-osc',
     '--quiet',
-    '--start=0',
-    "--end=$DurationSeconds",
-    '--force-window=immediate',
-    '--keep-open=no',
+    '--idle=yes',
+    '--force-window=yes',
+    '--keep-open=yes',
     '--pause=no',
     "--input-ipc-server=\\.\pipe\$pipeName",
     '--osd-level=0',
-    "--geometry=${WindowWidth}x${WindowHeight}",
-    $File
+    '--term-status-msg=STATUS t=${time-pos} fps=${estimated-vf-fps} drop=${frame-drop-count} mistimed=${mistimed-frame-count} vodrop=${vo-drop-frame-count}',
+    "--geometry=${WindowWidth}x${WindowHeight}"
   )
   $stdout = Join-Path $OutDir "gpu-compare-$timestamp-mpv.stdout.log"
   $stderr = Join-Path $OutDir "gpu-compare-$timestamp-mpv.stderr.log"
   Write-Host "Running mpv baseline: $mpv"
-  Write-Host "  args: $($mpvArgs -join ' ')"
-  $row = Invoke-BenchRun -Player 'mpv' -Exe $mpv -ArgList $mpvArgs -MpvPipeName $pipeName -StdoutLog $stdout -StderrLog $stderr -MetricsSource 'Get-Process/Win32_Process + GPU Performance Counters + mpv IPC (estimated-vf-fps,frame-drop-count,mistimed-frame-count,vo-drop-frame-count)' -Screen $screen
+  Write-Host "  args: $($mpvArgs -join ' ') (file loaded via IPC after start)"
+  $row = Invoke-BenchRun -Player 'mpv' -Exe $mpv -ArgList $mpvArgs -MpvPipeName $pipeName -MpvFile $File -StdoutLog $stdout -StderrLog $stderr -MetricsSource 'Get-Process/Win32_Process + nvidia-smi per-tick + GPU perf counters snapshot + mpv IPC (time-pos,estimated-vf-fps,frame-drop-count,mistimed-frame-count,vo-drop-frame-count)' -Screen $screen
   $rows.Add($row) | Out-Null
   Write-Host "mpv done: status=$($row.status) wall=$($row.wall_duration_s)s cpu_avg=$($row.cpu_avg_pct)% ws_avg=$($row.working_set_avg_mb)MB samples=$($row.samples)"
 }
