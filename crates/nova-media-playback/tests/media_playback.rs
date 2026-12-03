@@ -6,8 +6,8 @@ use nova_playback::{
     VideoQueueLimits, VideoSource,
 };
 use std::path::PathBuf;
-use std::sync::Once;
-use std::time::Duration;
+use std::sync::{Arc, Barrier, Once};
+use std::time::{Duration, Instant};
 
 const EPS: f64 = 1e-4;
 
@@ -438,6 +438,86 @@ fn video_consumer_stall_is_bounded_and_reported() {
         !media.is_stalled(),
         "draining one frame did not resume decoding"
     );
+}
+
+#[test]
+fn handles_move_to_a_decode_worker_and_seek() {
+    mute();
+    let path = data_path("nova_71.mp4");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let media = MediaSource::open(path.to_str().unwrap()).unwrap();
+        let mut audio = media.audio();
+        let mut video = media.video();
+        let mut out = vec![0.0f32; 512 * audio.channels()];
+        let mut pts = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            while let Some(frame) = video.next_frame_checked().unwrap() {
+                pts.push(frame.pts);
+            }
+            if audio.is_eof() {
+                break;
+            }
+            audio.produce(&mut out);
+        }
+        assert_monotonic(&pts);
+
+        // Seek through the audio handle: this is the path PlaybackCore uses.
+        audio.seek(0.4);
+        let first = video
+            .next_frame_checked()
+            .unwrap()
+            .expect("no post-seek frame");
+        assert!(
+            first.pts >= 0.4 - 1.0 / 24.0 - EPS,
+            "pre-seek PTS {}",
+            first.pts
+        );
+        tx.send((media.stats(), pts.len(), first.pts)).unwrap();
+    });
+    let (stats, frames, first) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("decode worker deadlocked");
+    worker.join().expect("decode worker panicked");
+    assert_eq!(stats.demux_errors, 0);
+    assert_eq!(stats.seek_errors, 0);
+    assert!(stats.last_seek.is_some());
+    assert!(frames > 0);
+    println!(
+        "worker: frames={frames} first_after_seek={first:.3} video={} audio={}",
+        stats.video_frames, stats.audio_frames
+    );
+}
+
+#[test]
+fn concurrent_pulls_are_safe_but_order_is_unspecified() {
+    // Documented in lib.rs: one worker per source. Two threads may pull at
+    // once without a data race or deadlock, but demux/route order is arbitrary.
+    mute();
+    let media = Arc::new(MediaSource::open(data_path("nova_71.mp4").to_str().unwrap()).unwrap());
+    let barrier = Arc::new(Barrier::new(2));
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let media = Arc::clone(&media);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut audio = media.audio();
+                let mut video = media.video();
+                let mut out = vec![0.0f32; 512 * audio.channels()];
+                for _ in 0..200 {
+                    audio.produce(&mut out);
+                    let _ = video.next_frame_checked().unwrap();
+                }
+                media.stats()
+            })
+        })
+        .collect();
+    for worker in workers {
+        let stats = worker.join().expect("concurrent pull panicked");
+        assert_eq!(stats.demux_errors, 0);
+    }
 }
 
 #[test]

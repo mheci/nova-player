@@ -4,6 +4,23 @@
 //! handle pulls decoded output; frames produced by an audio pull wait in a
 //! bounded queue and vice versa. The `Feeder` still owns channel downmix and
 //! resampling, so decoded multichannel audio is passed through unchanged.
+//!
+//! # Threading contract
+//!
+//! `MediaSource` and both handles are `Send`: open on one thread, then move
+//! them to a dedicated decode worker. Use **one** worker per source; that
+//! worker owns the source and its handles and drives audio/video pulls
+//! sequentially. The source remains the shared owner of the demuxer, so any
+//! pull can advance the demuxer and refill either hand-off queue.
+//!
+//! All shared state sits behind one short-lived mutex guard. The guard covers
+//! `MediaFile::next_output()` (demux plus decode of the shared decoder state,
+//! which cannot be split out without changing `nova-media`) and the matching
+//! queue/stat bookkeeping. It is dropped before returning to the caller; no
+//! lock is held between pulls. Concurrent pulls from two threads are memory
+//! safe but unsupported: they would interleave demux steps and scramble output
+//! order. Keep checks (`stats`, `pending`, `last_error`) on the worker or after
+//! it has stopped pulling.
 
 #![forbid(unsafe_code)]
 
@@ -14,10 +31,9 @@ use nova_media::{
 use nova_playback::{
     AudioSource, PlaybackCore, PushOutcome, VideoFrame, VideoFrameError, VideoSource,
 };
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Backpressure caps for the two hand-off queues. A consumer that stops
 /// pulling must not let the producer decode the whole file into memory.
@@ -373,52 +389,60 @@ fn resolve_channels(declared: Option<u16>, decoded: u16) -> Result<usize, Adapte
     }
 }
 
+/// Lock the shared demuxer. A poisoned mutex means a worker panicked mid-demux;
+/// reuse the state instead of cascading that panic into the caller.
+fn lock(shared: &Arc<Mutex<Shared>>) -> MutexGuard<'_, Shared> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Open a local file and split it into playback handles.
 pub struct MediaSource {
-    shared: Rc<RefCell<Shared>>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl MediaSource {
     pub fn open(path: &str) -> Result<Self, MediaError> {
         Ok(Self {
-            shared: Rc::new(RefCell::new(Shared::open(path)?)),
+            shared: Arc::new(Mutex::new(Shared::open(path)?)),
         })
     }
 
     /// The `AudioSource` half. Its `seek` performs the real demux seek.
     pub fn audio(&self) -> MediaAudioSource {
         MediaAudioSource {
-            shared: Rc::clone(&self.shared),
+            shared: Arc::clone(&self.shared),
         }
     }
 
     /// The `VideoSource` half.
     pub fn video(&self) -> MediaVideoSource {
         MediaVideoSource {
-            shared: Rc::clone(&self.shared),
+            shared: Arc::clone(&self.shared),
         }
     }
 
     /// Explicit worker seek. Prefer driving it through `AudioSource::seek`
     /// (called by `PlaybackCore` on `CompleteSeek`) so both halves reset together.
     pub fn seek(&self, position: f64) {
-        self.shared.borrow_mut().seek(position);
+        lock(&self.shared).seek(position);
     }
 
     pub fn stats(&self) -> MediaStats {
-        self.shared.borrow().stats
+        lock(&self.shared).stats
     }
 
     /// Last error seen by the adapter, including dropped frames and backpressure.
     pub fn last_error(&self) -> Option<AdapterError> {
-        self.shared.borrow().last_error.clone()
+        lock(&self.shared).last_error.clone()
     }
 
     /// True when a pending queue is at a cap. Further outputs of that kind are
     /// dropped (and counted) until a consumer drains the queue. Not the same as
     /// EOF: the other half keeps decoding.
     pub fn is_stalled(&self) -> bool {
-        let shared = self.shared.borrow();
+        let shared = lock(&self.shared);
         shared.audio_pending.len() >= MAX_AUDIO_PENDING_BLOCKS
             || shared.audio_pending_bytes >= MAX_AUDIO_PENDING_BYTES
             || shared.video_pending.len() >= MAX_VIDEO_PENDING_FRAMES
@@ -427,7 +451,7 @@ impl MediaSource {
 
     /// Current pending queue sizes, for backpressure diagnostics.
     pub fn pending(&self) -> (usize, usize, usize, usize) {
-        let shared = self.shared.borrow();
+        let shared = lock(&self.shared);
         (
             shared.audio_pending.len(),
             shared.audio_pending_bytes,
@@ -438,29 +462,29 @@ impl MediaSource {
 
     /// Effective audio config resolved from the first decoded block.
     pub fn channels(&self) -> usize {
-        self.shared.borrow().channels
+        lock(&self.shared).channels
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.shared.borrow().sample_rate
+        lock(&self.shared).sample_rate
     }
 
     /// Channel count declared by the container, if any.
     pub fn declared_channels(&self) -> Option<u16> {
-        self.shared.borrow().declared_channels
+        lock(&self.shared).declared_channels
     }
 
     pub fn duration_seconds(&self) -> Option<f64> {
-        self.shared.borrow().media.duration_seconds()
+        lock(&self.shared).media.duration_seconds()
     }
 
     /// Seconds per PTS tick for the selected video/audio tracks.
     pub fn video_tick(&self) -> f64 {
-        self.shared.borrow().video_tick
+        lock(&self.shared).video_tick
     }
 
     pub fn audio_tick(&self) -> f64 {
-        self.shared.borrow().audio_tick
+        lock(&self.shared).audio_tick
     }
 }
 
@@ -468,20 +492,20 @@ impl MediaSource {
 /// sample rate are those of the first decoded block (container metadata when
 /// present), and the `Feeder` downmixes/resamples to the device.
 pub struct MediaAudioSource {
-    shared: Rc<RefCell<Shared>>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl AudioSource for MediaAudioSource {
     fn channels(&self) -> usize {
-        self.shared.borrow().channels
+        lock(&self.shared).channels
     }
 
     fn sample_rate(&self) -> u32 {
-        self.shared.borrow().sample_rate
+        lock(&self.shared).sample_rate
     }
 
     fn produce(&mut self, out: &mut [f32]) -> usize {
-        let mut shared = self.shared.borrow_mut();
+        let mut shared = lock(&self.shared);
         if shared.no_audio {
             return 0;
         }
@@ -521,11 +545,11 @@ impl AudioSource for MediaAudioSource {
     }
 
     fn seek(&mut self, media_seconds: f64) {
-        self.shared.borrow_mut().seek(media_seconds);
+        lock(&self.shared).seek(media_seconds);
     }
 
     fn is_eof(&self) -> bool {
-        let shared = self.shared.borrow();
+        let shared = lock(&self.shared);
         shared.no_audio || (shared.eof && shared.audio_pending.is_empty())
     }
 }
@@ -534,7 +558,7 @@ impl AudioSource for MediaAudioSource {
 /// generation themselves: stamp them with `PlaybackCore::video_generation()`
 /// captured at decode start (see `MediaVideoSource::push_next`).
 pub struct MediaVideoSource {
-    shared: Rc<RefCell<Shared>>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl MediaVideoSource {
@@ -552,9 +576,7 @@ impl MediaVideoSource {
     pub fn push_until(&mut self, core: &mut PlaybackCore, max_pts: f64) -> usize {
         let mut pushed = 0usize;
         loop {
-            if self
-                .shared
-                .borrow()
+            if lock(&self.shared)
                 .video_pending
                 .front()
                 .is_some_and(|frame| frame.pts > max_pts)
@@ -566,7 +588,7 @@ impl MediaVideoSource {
                 break;
             };
             if frame.pts > max_pts {
-                let mut shared = self.shared.borrow_mut();
+                let mut shared = lock(&self.shared);
                 shared.video_pending_bytes += frame.byte_len();
                 shared.video_pending.push_front(frame);
                 break;
@@ -581,7 +603,7 @@ impl MediaVideoSource {
     /// frame was dropped (unsupported format, bad geometry or full queue).
     /// The dropped-frame count and last error are also in `MediaSource::stats`.
     pub fn next_frame_checked(&mut self) -> Result<Option<VideoFrame>, AdapterError> {
-        let mut shared = self.shared.borrow_mut();
+        let mut shared = lock(&self.shared);
         while shared.video_pending.is_empty() && !shared.eof {
             let Some(output) = shared.pump() else {
                 break;
@@ -610,7 +632,7 @@ impl VideoSource for MediaVideoSource {
     }
 
     fn seek(&mut self, media_seconds: f64) {
-        self.shared.borrow_mut().seek(media_seconds);
+        lock(&self.shared).seek(media_seconds);
     }
 }
 
@@ -760,6 +782,14 @@ mod tests {
     }
 
     #[test]
+    fn source_and_handles_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<MediaSource>();
+        assert_send::<MediaAudioSource>();
+        assert_send::<MediaVideoSource>();
+    }
+
+    #[test]
     fn decoder_channels_are_authoritative_and_mismatch_rejected() {
         // MP4/AAC often reports ch=None; the decoder's block count wins.
         assert_eq!(resolve_channels(None, 1).unwrap(), 1);
@@ -811,7 +841,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nova-media/tests/data/small_b.mp4");
         let media = MediaSource::open(path.to_str().unwrap()).unwrap();
-        media.shared.borrow_mut().video_error = Some(AdapterError::UnsupportedVideo(
+        lock(&media.shared).video_error = Some(AdapterError::UnsupportedVideo(
             "4:2:2 has no YUV420p mapping".into(),
         ));
         let mut video = media.video();

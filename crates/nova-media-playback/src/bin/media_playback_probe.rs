@@ -1,17 +1,24 @@
 use nova_media_playback::{
-    MediaSource, MediaStats, MAX_AUDIO_PENDING_BLOCKS, MAX_AUDIO_PENDING_BYTES,
-    MAX_VIDEO_PENDING_BYTES, MAX_VIDEO_PENDING_FRAMES,
+    MediaAudioSource, MediaSource, MediaStats, MediaVideoSource, MAX_AUDIO_PENDING_BLOCKS,
+    MAX_AUDIO_PENDING_BYTES, MAX_VIDEO_PENDING_BYTES, MAX_VIDEO_PENDING_FRAMES,
 };
 use nova_playback::{AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, VideoQueueLimits};
 use std::env;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// The whole set of `Send` handles moved to the worker by `--worker`.
+struct ProbeHandles {
+    media: MediaSource,
+    audio: MediaAudioSource,
+    video: MediaVideoSource,
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: media_playback_probe <file> [--seconds N] [--seek N]... [--slice-ms N] [--device]"
+            "usage: media_playback_probe <file> [--seconds N] [--seek N]... [--slice-ms N] [--device] [--worker]"
         );
         std::process::exit(2);
     }
@@ -20,6 +27,7 @@ fn main() {
     let mut slice_ms = 100u64;
     let mut seeks = Vec::new();
     let mut device = false;
+    let mut worker = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -36,6 +44,7 @@ fn main() {
                 seeks.push(parse(&args[i], "seek"));
             }
             "--device" => device = true,
+            "--worker" => worker = true,
             other if path.is_none() => path = Some(other.to_owned()),
             other => {
                 eprintln!("unknown argument: {other}");
@@ -48,13 +57,43 @@ fn main() {
     let name = Path::new(&path)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("<file>");
+        .unwrap_or("<file>")
+        .to_owned();
 
     let Ok(media) = MediaSource::open(&path) else {
         eprintln!("open failed for {name}");
         std::process::exit(1);
     };
-    let audio = Box::new(media.audio()) as Box<dyn AudioSource>;
+    // All three handles are `Send`: create them here, then move the whole set
+    // to a single decode worker with `--worker`.
+    let handles = ProbeHandles {
+        audio: media.audio(),
+        video: media.video(),
+        media,
+    };
+    if worker {
+        std::thread::spawn(move || run(handles, &name, seconds, seeks, slice_ms, device))
+            .join()
+            .expect("decode worker panicked");
+    } else {
+        run(handles, &name, seconds, seeks, slice_ms, device);
+    }
+}
+
+fn run(
+    handles: ProbeHandles,
+    name: &str,
+    seconds: f64,
+    seeks: Vec<f64>,
+    slice_ms: u64,
+    device: bool,
+) {
+    let ProbeHandles {
+        media,
+        audio: source_audio,
+        video: source_video,
+    } = handles;
+    let audio = Box::new(source_audio) as Box<dyn AudioSource>;
     let channels = audio.channels();
     let rate = audio.sample_rate();
     let period = Duration::from_millis(16);
@@ -88,7 +127,7 @@ fn main() {
         MAX_VIDEO_PENDING_BYTES
     );
 
-    let mut video = media.video();
+    let mut video = source_video;
     let slice = Duration::from_millis(slice_ms.max(1));
     let started = Instant::now();
     let mut run_errors = 0usize;
