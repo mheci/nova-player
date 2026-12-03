@@ -1,0 +1,25 @@
+[package]
+name = "nova-ytdlp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "yt-dlp provider bridge: resolve page URLs to direct HTTP(S) streams and tracks for Nova's pure-Rust playback"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nova_ytdlp"
+path = "src/lib.rs"
+
+# A deterministic stand-in used by the integration tests. It never ships in the
+# player package (publish = false) and is not used by the library.
+[[bin]]
+name = "mock_ytdlp"
+path = "src/bin/mock_ytdlp.rs"
+
+[dependencies]
+serde_json = "1"
+url = "2.5.9"
+
+[lints.rust]
+unsafe_code = "forbid"
