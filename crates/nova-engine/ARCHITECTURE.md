@@ -26,17 +26,43 @@ pub struct PlaybackClock {
     speed: f64,          // clamped [0.05, 16.0]
     audio_master: bool,
     paused: bool,
+    audio_media_base: f64,          // media seconds at the start of the audio epoch
+    audio_sample_baseline: u64,     // last accepted played-sample count
+    audio_played_samples: u64,
+    audio_sample_rate: u32,
+    audio_epoch: u64,               // bumped on every media-base change
+    audio_epoch_has_report: bool,   // first report of the epoch seen?
 }
 ```
 
 Invariants:
-- `at(now)` is monotonic in `now` while unpaused.
-- `rebase` preserves paused flag.
-- `set_speed` preserves media time at `now`.
+- `at(now)` is monotonic in `now` while unpaused, between media-base changes.
+  A `rebase` to a different media base is an intentional jump (seek/load).
+- `rebase` preserves paused flag and starts a new audio epoch.
+- `set_speed` preserves media time at `now` and does not start an epoch.
 - `set_paused(true)` freezes media time; wall time no longer advances it.
-- `deadline(pts)` returns `None` for non-finite or out-of-range deltas.
+- `deadline(pts)` returns `None` for non-finite or out-of-range deltas, including
+  deltas that overflow `Instant` on the host.
 - Audio master: `at()` does not advance by wall time; media time comes from played samples via `set_played_samples`. A clock with no played samples stays at its origin media time.
 - Audio master advances from played samples only, never appended samples.
+
+Audio epoch rule:
+- A media-base change (`rebase`) bumps `audio_epoch` and clears
+  `audio_epoch_has_report`. The baseline stays at the last count so a
+  *continuing* counter is measured from it (48k before rebase, 96k after it,
+  means 48k of new samples).
+- The **first** `set_played_samples` of a new epoch may legitimately restart the
+  counter at 0 (a real seek resets the audio pipeline). Such a decrease is
+  accepted as a counter reset and contributes zero media time.
+- Once an epoch has a report, any further decrease is a real rewind and is
+  rejected; the clock state is unchanged.
+- Internal continuous rebases (`set_speed`, `set_paused`,
+  `set_played_samples`) snapshot the current count as the baseline and do not
+  bump the epoch.
+
+`samples_to_media(samples, rate, speed)` rejects `rate == 0` by returning NaN.
+Callers must validate the rate; `PlaybackClock::set_played_samples` rejects
+rate 0 before using the helper. Speed is clamped to `[0.05, 16.0]`.
 
 ### PresentationScheduler
 
@@ -56,10 +82,16 @@ Methods:
 
 Invariants:
 - No thread sleeps; `release_decision(now, deadline)` is pure given inputs.
-- `nearest_refresh` snaps to the injected phase origin.
-- Drop occurs when `now > present_at(deadline) + late_drop`.
-- Wait occurs when `now < release_at(deadline)`.
-- Otherwise Release.
+- `nearest_refresh` snaps to the injected phase origin. `refresh_period` is
+  clamped to `(0, 1s]`, so a requested period above 1s behaves as 1s. Snapping
+  is computed in i128 nanoseconds and converted via checked `Duration`
+  construction, so inputs beyond u64 nanoseconds still land on a boundary.
+  If a boundary is outside the representable `Duration`/`Instant` range,
+  `nearest_refresh` returns the input unchanged (documented fallback).
+- Drop is checked first: when `now > present_at(deadline) + late_drop` the frame
+  is dropped, even if `now < release_at(deadline)`.
+- Otherwise WaitUntil(release_at(deadline)) when `now < release_at(deadline)`,
+  else Release. `present_decision` mirrors this with `present_at(deadline)`.
 - A frame is not presentable before `present_at(deadline)`.
 
 ### FrameQueue
@@ -85,29 +117,37 @@ Invariants:
 
 ```rust
 pub enum PlaybackState { Loading, Playing, Paused, Seeking, Ended, Failed }
-pub enum Command { Load{uri}, Play, Pause, Seek{position_seconds}, SetSpeed(f64), SetVolume(f64), MarkLoaded, MarkSeeked, MarkEnded, MarkFailed{code} }
-pub enum Event { StateChanged(PlaybackState), Loaded, SeekRequested(f64), SeekCompleted, SpeedChanged(f64), VolumeChanged(f64), Ended, Failed{code} }
+pub enum Command { Load{uri}, Play, Pause, Seek{position_seconds}, SetSpeed(f64), SetVolume(f64), MarkLoaded, MarkSeeked{generation: u64}, MarkEnded, MarkFailed{code} }
+pub enum Event { StateChanged(PlaybackState), Loaded, SeekRequested(f64, u64), SeekCompleted, SpeedChanged(f64), VolumeChanged(f64), Ended, Failed{code} }
 ```
 
-Invariants: Failed is sticky until Load; MarkLoaded/MarkSeeked complete transitions and clear seek_target.
+`SeekRequested(position, generation)` gives an event-only worker the token it
+must echo in `MarkSeeked { generation }`. The generation is monotonic for the
+life of the `Transport`: each Seek, Load (new media epoch), MarkEnded and
+MarkFailed advances it by one; it is never reset to zero. A completion with a
+stale generation is ignored, including one from before a Load.
 
 State transition table:
-- Loading --MarkLoaded--> Playing
+- Loading --MarkLoaded--> Playing (emits Loaded once)
+- Loading/Seeking --MarkLoaded--> emits Loaded once; only Loading changes state
 - Playing --Seek--> Seeking (seek_paused=false)
 - Paused --Seek--> Seeking (seek_paused=true)
 - Seeking --Pause--> Paused (seek_paused=true)
 - Seeking --Play--> Playing (clears seek_target)
+- Ended/Failed --MarkLoaded--> ignored (load_pending was cleared)
 - Seeking/Paused --MarkSeeked { generation }--> Playing or Paused per seek_paused, clears target (only matching generation)
-- Playing/Seeking/Paused --MarkEnded--> Ended (clears target)
-- Playing/Seeking/Paused --MarkFailed--> Failed (clears target)
+- Playing/Seeking/Paused --MarkEnded--> Ended (clears target, load_pending and invalidates seeks)
+- Playing/Seeking/Paused --MarkFailed--> Failed (clears target, load_pending and invalidates seeks)
 - Failed rejects all commands except Load
 - Failed --Load--> Loading
-- Load resets seek_target and seek_paused.
+- Load clears seek_target and seek_paused, and advances the seek generation.
 
 Invariants:
 - Commands return immediately (no blocking, no I/O).
 - State transitions are explicit and validated.
-- Failed state ignores Play.
+- Failed is sticky until Load; Failed state ignores Play.
+- MarkSeeked clears the seek target only on a matching, still-live generation.
+- MarkLoaded emits Loaded at most once per Load and cannot fire in Ended/Failed.
 - Seek clamps to >= 0 and converts non-finite to 0.
 
 ### Codec boundary

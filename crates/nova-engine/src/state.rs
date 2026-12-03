@@ -28,12 +28,15 @@ pub enum Command {
 pub enum Event {
     StateChanged(PlaybackState),
     Loaded,
-    SeekRequested(f64),
+    /// Position and the seek generation the worker must echo in `MarkSeeked`.
+    SeekRequested(f64, u64),
     SeekCompleted,
     SpeedChanged(f64),
     VolumeChanged(f64),
     Ended,
-    Failed { code: i32 },
+    Failed {
+        code: i32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +46,7 @@ pub struct Transport {
     volume: f64,
     seek_target: Option<f64>,
     seek_paused: bool,
+    /// Monotonic for the life of the transport: never reset, even on Load.
     seek_generation: u64,
     load_pending: bool,
 }
@@ -96,7 +100,9 @@ impl Transport {
                 self.state = PlaybackState::Loading;
                 self.seek_target = None;
                 self.seek_paused = false;
-                self.seek_generation = 0;
+                // A new media epoch invalidates completions from the old media,
+                // but the counter must stay monotonic for the transport's life.
+                self.seek_generation = self.seek_generation.saturating_add(1);
                 self.load_pending = true;
                 events.push(Event::StateChanged(PlaybackState::Loading));
             }
@@ -126,7 +132,7 @@ impl Transport {
                 self.seek_target = Some(pos);
                 self.state = PlaybackState::Seeking;
                 events.push(Event::StateChanged(PlaybackState::Seeking));
-                events.push(Event::SeekRequested(pos));
+                events.push(Event::SeekRequested(pos, self.seek_generation));
             }
             Command::SetSpeed(s) => {
                 let s = if s.is_finite() && s > 0.0 {
@@ -147,7 +153,9 @@ impl Transport {
                 events.push(Event::VolumeChanged(v));
             }
             Command::MarkLoaded => {
-                if self.load_pending {
+                if self.load_pending
+                    && !matches!(self.state, PlaybackState::Ended | PlaybackState::Failed)
+                {
                     if self.state == PlaybackState::Loading {
                         self.state = PlaybackState::Playing;
                         events.push(Event::StateChanged(PlaybackState::Playing));
@@ -177,6 +185,7 @@ impl Transport {
             Command::MarkEnded => {
                 self.seek_target = None;
                 self.seek_paused = false;
+                self.load_pending = false;
                 self.seek_generation = self.seek_generation.saturating_add(1);
                 self.state = PlaybackState::Ended;
                 events.push(Event::StateChanged(PlaybackState::Ended));
@@ -242,7 +251,7 @@ mod tests {
         assert_eq!(t.seek_target(), Some(5.0));
         assert!(ev
             .iter()
-            .any(|e| matches!(e, Event::SeekRequested(x) if (*x - 5.0).abs() < 1e-9)));
+            .any(|e| matches!(e, Event::SeekRequested(x, g) if (*x - 5.0).abs() < 1e-9 && *g == t.seek_generation())));
     }
 
     #[test]
@@ -441,5 +450,47 @@ mod tests {
         });
         t.handle(Command::Pause);
         assert_eq!(t.state(), PlaybackState::Paused);
+    }
+
+    #[test]
+    fn seek_generation_is_monotonic_across_load() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "a".into() });
+        t.handle(Command::MarkLoaded);
+        t.handle(Command::Seek {
+            position_seconds: 1.0,
+        });
+        let old = t.seek_generation();
+        t.handle(Command::Load { uri: "b".into() });
+        assert!(t.seek_generation() > old, "Load must advance the epoch");
+        t.handle(Command::MarkLoaded);
+        let ev = t.handle(Command::Seek {
+            position_seconds: 2.0,
+        });
+        let new = t.seek_generation();
+        assert!(new > old);
+        assert!(ev.contains(&Event::SeekRequested(2.0, new)));
+        // The pre-Load completion must not complete the post-Load seek.
+        assert!(t.handle(Command::MarkSeeked { generation: old }).is_empty());
+        assert_eq!(t.state(), PlaybackState::Seeking);
+        assert_eq!(t.seek_target(), Some(2.0));
+        assert!(t
+            .handle(Command::MarkSeeked { generation: new })
+            .iter()
+            .any(|e| matches!(e, Event::SeekCompleted)));
+        assert_eq!(t.state(), PlaybackState::Playing);
+    }
+
+    #[test]
+    fn late_mark_loaded_after_ended_is_ignored() {
+        let mut t = Transport::new();
+        t.handle(Command::Load { uri: "x".into() });
+        t.handle(Command::Seek {
+            position_seconds: 1.0,
+        });
+        t.handle(Command::MarkEnded);
+        assert!(!t.load_pending());
+        assert!(t.handle(Command::MarkLoaded).is_empty());
+        assert_eq!(t.state(), PlaybackState::Ended);
     }
 }

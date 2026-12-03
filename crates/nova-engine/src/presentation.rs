@@ -66,6 +66,22 @@ impl PresentationScheduler {
         self.origin
     }
 
+    /// Build a `Duration` from i128 nanoseconds without truncating to u64.
+    /// Returns `None` when the value exceeds `Duration`'s representable range.
+    fn duration_from_nanos(nanos: i128) -> Option<Duration> {
+        if nanos < 0 {
+            return None;
+        }
+        let secs = nanos / 1_000_000_000;
+        if secs > i128::from(u64::MAX) {
+            return None;
+        }
+        Some(Duration::new(secs as u64, (nanos % 1_000_000_000) as u32))
+    }
+
+    /// Snap `instant` to the nearest refresh boundary. Computation is i128 so
+    /// inputs beyond u64 nanoseconds still snap. If the boundary is outside
+    /// `Duration`/`Instant` range, the input is returned unchanged.
     pub fn nearest_refresh(&self, instant: Instant) -> Instant {
         let period = self.refresh_period.as_nanos() as i128;
         let delta = if instant >= self.origin {
@@ -82,19 +98,15 @@ impl PresentationScheduler {
             return instant;
         }
         if nearest_delta >= 0 {
-            if nearest_delta <= i128::from(u64::MAX) {
-                self.origin
-                    .checked_add(Duration::from_nanos(nearest_delta as u64))
-                    .unwrap_or(instant)
-            } else {
-                instant
+            match Self::duration_from_nanos(nearest_delta) {
+                Some(d) => self.origin.checked_add(d).unwrap_or(instant),
+                None => instant,
             }
-        } else if -nearest_delta <= i128::from(u64::MAX) {
-            self.origin
-                .checked_sub(Duration::from_nanos((-nearest_delta) as u64))
-                .unwrap_or(instant)
         } else {
-            instant
+            match Self::duration_from_nanos(-nearest_delta) {
+                Some(d) => self.origin.checked_sub(d).unwrap_or(instant),
+                None => instant,
+            }
         }
     }
 
@@ -303,8 +315,34 @@ mod tests {
         let deadline = origin
             .checked_sub(Duration::from_millis(2))
             .unwrap_or(origin);
-        let _ = sched.present_decision(before, deadline);
-        let _ = sched.present_decision(origin, deadline);
+        assert_eq!(
+            sched.present_decision(before, deadline),
+            PresentAction::WaitUntil(origin)
+        );
+        assert_eq!(
+            sched.present_decision(origin, deadline),
+            PresentAction::Present
+        );
+    }
+
+    #[test]
+    fn nearest_refresh_non_boundary_beyond_u64_nanos() {
+        let origin = Instant::now();
+        let sched = PresentationScheduler::with_origin(
+            origin,
+            Duration::from_millis(16),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+        // 2 * u64::MAX nanoseconds plus one: beyond the u64 nanosecond range.
+        let huge = Duration::new(36_893_488_147, 419_103_230) + Duration::from_nanos(1);
+        let deadline = origin.checked_add(huge).unwrap();
+        let nearest = sched.nearest_refresh(deadline);
+        let boundary = nearest.duration_since(origin).as_nanos();
+        let input = deadline.duration_since(origin).as_nanos();
+        assert_ne!(nearest, deadline, "must snap, not return the input");
+        assert_eq!(boundary % 16_000_000, 0);
+        assert!((boundary as i128 - input as i128).abs() <= 8_000_000);
     }
 
     #[test]
