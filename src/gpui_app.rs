@@ -2299,7 +2299,7 @@ impl GpuiPlayer {
                     let version = self.about.read(cx).state().info().version.clone();
                     let text = format!(
                         "Nova Player {version} | {} | {}",
-                        "native (FFmpeg)".to_owned(),
+                        playback::backend_label().to_owned(),
                         self.about.read(cx).state().status()
                     );
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -6699,7 +6699,7 @@ impl GpuiPlayer {
                     .px(px(18.0))
                     .py(px(8.0))
                     .child(info_row("Title", title))
-                    .child(info_row("Backend", "native (FFmpeg)"))
+                    .child(info_row("Backend", playback::backend_label()))
                     .child(info_row("Container", container))
                     .child(info_row("Video", video_codec))
                     .child(info_row("Audio", audio_codec))
@@ -6916,10 +6916,7 @@ impl GpuiPlayer {
     }
 
     fn select_audio_track(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        let selection = match id {
-            None => TrackSelection::Auto,
-            Some(id) => TrackSelection::Stream(id as u32),
-        };
+        let selection = crate::engine::track_selection_from_id(id);
         if let Some(Playback::Native(engine)) = self.playback.as_mut() {
             if let Err(error) = engine.select_audio_track(selection) {
                 self.error = Some(error.message.to_string().into());
@@ -6930,10 +6927,7 @@ impl GpuiPlayer {
     }
 
     fn select_subtitle_track(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        let selection = match id {
-            None => TrackSelection::Auto,
-            Some(id) => TrackSelection::Stream(id as u32),
-        };
+        let selection = crate::engine::track_selection_from_id(id);
         self.apply_subtitle_choice(
             match selection {
                 TrackSelection::Stream(index) => SubtitleChoice::Embedded(index),

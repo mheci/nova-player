@@ -1775,18 +1775,21 @@ impl LinuxPlayer {
     }
 
     fn cycle_chapter(&mut self, forward: bool) {
-        let Some(engine) = self.playback.as_ref().and_then(Playback::native) else {
-            return;
+        let start = {
+            let Some(engine) = self.playback.as_ref().and_then(Playback::native) else {
+                return;
+            };
+            let chapters = engine.chapters();
+            if chapters.is_empty() {
+                return;
+            }
+            let current = engine.chapter_state().current.unwrap_or(0);
+            let step = if forward { 1isize } else { -1 };
+            let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
+            chapters[next].start
         };
-        let chapters = engine.chapters();
-        if chapters.is_empty() {
-            return;
-        }
-        let current = engine.chapter_state().current.unwrap_or(0);
-        let step = if forward { 1isize } else { -1 };
-        let next = (current as isize + step).clamp(0, chapters.len() as isize - 1) as usize;
         if let Some(playback) = &mut self.playback {
-            playback.seek(chapters[next].start);
+            playback.seek(start);
         }
     }
 
@@ -1826,7 +1829,7 @@ impl LinuxPlayer {
                     let version = self.about.read(cx).state().info().version.clone();
                     let text = format!(
                         "Nova Player {version} | {} | {}",
-                        crate::playback::backend_label(&self.settings),
+                        crate::playback::backend_label(),
                         self.about.read(cx).state().status()
                     );
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -2566,7 +2569,7 @@ impl LinuxPlayer {
     }
 
     fn feed_track_menu(&mut self, cx: &mut Context<Self>) {
-        let mut media = self
+        let media = self
             .playback
             .as_ref()
             .map(Playback::info)
@@ -2581,7 +2584,7 @@ impl LinuxPlayer {
         let native = self.playback.as_ref().and_then(Playback::native);
         let audio = native
             .map(|engine| engine.selected_audio_track())
-            .unwrap_or(TrackSelection::Auto);
+            .unwrap_or(TrackSelection::Disabled);
         let subtitle = self.current_subtitle_choice();
         let chapter = native.and_then(|engine| engine.chapter_state().current);
         let delay = 0.0;
@@ -2698,7 +2701,7 @@ impl LinuxPlayer {
             match event {
                 TrackMenuEvent::SelectAudio { index } => {
                     if let Some(Playback::Native(engine)) = self.playback.as_mut() {
-                        let selection = TrackSelection::Stream(index as u32);
+                        let selection = TrackSelection::Stream(index);
                         if let Err(error) = engine.select_audio_track(selection) {
                             self.error = Some(error.message.to_string().into());
                         }
@@ -2727,7 +2730,8 @@ impl LinuxPlayer {
                         _ => self.notice = Some("Chapter is no longer available.".into()),
                     }
                 }
-                TrackMenuEvent::CycleDelay { _delta } => {
+                TrackMenuEvent::CycleDelay { delta } => {
+                    let _ = delta;
                     self.notice =
                         Some("Playback delay is not available in the native engine.".into());
                 }
@@ -2975,7 +2979,7 @@ impl LinuxPlayer {
                         self.subtitle_choice = SubtitleChoice::Off;
                         if let Some(native) = self.playback.as_mut().and_then(Playback::native_mut)
                         {
-                            native.select_subtitle_track(None);
+                            let _ = native.select_subtitle_track(TrackSelection::Disabled);
                         }
                         self.show_subtitle_search = false;
                         self.notice = Some("Local subtitle loaded".into());

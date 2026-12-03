@@ -272,6 +272,11 @@ fn resume_start(source: &NormalizedSource, start_at: Option<f64>) -> Option<f64>
     }
 }
 
+/// Human-readable backend label for host UI and diagnostics.
+pub fn backend_label() -> &'static str {
+    "native (FFmpeg)"
+}
+
 /// Verify the ffmpeg-based native engine is usable.
 pub fn native_available() -> bool {
     engine::ffmpeg_available()

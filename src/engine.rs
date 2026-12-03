@@ -115,6 +115,15 @@ pub enum TrackSelection {
     Stream(u32),
 }
 
+/// Map a UI track id to an engine selection. The Off row passes `None`, which
+/// must disable the stream rather than fall back to automatic selection.
+pub fn track_selection_from_id(id: Option<i64>) -> TrackSelection {
+    match id {
+        None => TrackSelection::Disabled,
+        Some(index) => TrackSelection::Stream(index as u32),
+    }
+}
+
 impl TrackSelection {
     fn from_stream_index(index: Option<u32>) -> Self {
         match index {
@@ -3903,5 +3912,16 @@ mod tests {
                 "large frame path took {elapsed:?}, budget {budget} ms"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod off_track_selection_tests {
+    use super::{track_selection_from_id, TrackSelection};
+
+    #[test]
+    fn off_row_disables_and_ids_select_streams() {
+        assert_eq!(track_selection_from_id(None), TrackSelection::Disabled);
+        assert_eq!(track_selection_from_id(Some(7)), TrackSelection::Stream(7));
     }
 }

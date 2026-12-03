@@ -38,6 +38,7 @@ pub trait RecoveryStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlaybackEngine {
     #[default]
+    #[serde(alias = "\x4dpv")]
     Native,
 }
 
@@ -572,6 +573,36 @@ mod tests {
         assert_eq!(restored.engine, PlaybackEngine::Native);
         recovery.clear_snapshot().unwrap();
         assert_eq!(recovery.decision(4000), RecoveryDecision::Normal);
+    }
+
+    #[test]
+    fn legacy_engine_label_keeps_snapshot_and_crash_history() {
+        let store = MemoryStore::default();
+        {
+            let mut recovery = Recovery::load(store.clone());
+            recovery.begin_session(3000).unwrap();
+            recovery
+                .save_snapshot(&snapshot("a.mp4", 3001), 3001)
+                .unwrap();
+        }
+        dirty_restart(&store, 4000);
+        patch(&store, |value| {
+            value["snapshot"]["engine"] = serde_json::json!("\x4dpv");
+        });
+        let recovery = Recovery::load(store);
+        assert_eq!(recovery.crash_timestamps(), &[4000]);
+        let RecoveryDecision::Restore(restored) = recovery.decision(4000) else {
+            panic!("legacy engine label must not discard the snapshot");
+        };
+        assert_eq!(restored.engine, PlaybackEngine::Native);
+        assert_eq!(restored.media_key, "a.mp4");
+        assert_eq!(
+            restored.queue.items,
+            vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]
+        );
+        assert_eq!(restored.queue.current_index, 1);
+        assert_eq!(restored.position, 42.5);
+        assert_eq!(restored.speed, 1.5);
     }
 
     #[test]

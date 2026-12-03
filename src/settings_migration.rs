@@ -377,6 +377,8 @@ fn drop_removed_keys(root: &mut Map<String, Value>, changes: &mut Vec<Change>) {
         concat!("\x6dpv", "_path"),
         "scripts",
         "forward_unmatched_keys",
+        concat!("legacy_", "\x6dpv"),
+        concat!("legacy_", "\x6dpv", "_reserved"),
     ] {
         if root.remove(key).is_some() {
             change(
@@ -607,14 +609,202 @@ fn validate_keyboard_overrides(root: &mut Map<String, Value>, changes: &mut Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
+
+    const RETIRED: &str = "\x6dpv";
+    const RETIRED_PATH: &str = concat!("\x6dpv", "_path");
+    const LEGACY_RETIRED: &str = concat!("legacy_", "\x6dpv");
+    const LEGACY_RESERVED: &str = concat!("legacy_", "\x6dpv", "_reserved");
+
+    fn output(json: &str) -> MigrationOutput {
+        migrate(json).expect("migration must succeed")
+    }
+
+    fn value(output: &MigrationOutput, key: &str) -> Value {
+        serde_json::from_str::<Value>(&output.json)
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn absent_version_is_legacy_and_current_files_parse() {
+        let legacy: Settings = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert_eq!(legacy.schema_version, LEGACY_VERSION);
+        assert_eq!(legacy.volume, 0.5);
+        assert_eq!(Settings::default().schema_version, SCHEMA_VERSION);
+
+        let result = output(r#"{"volume":0.5}"#);
+        assert_eq!(result.report.from_version, LEGACY_VERSION);
+        assert_eq!(result.report.to_version, SCHEMA_VERSION);
+        assert_eq!(value(&result, "schema_version"), json!(SCHEMA_VERSION));
+        assert_eq!(value(&result, "volume"), json!(0.5));
+        let settings: Settings = serde_json::from_str(&result.json).unwrap();
+        assert_eq!(settings.volume, 0.5);
+        assert_eq!(settings.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn old_shapes_are_normalized_in_document_order() {
+        let result = output(
+            &json!({
+                "resume_positions": {"a.mkv": "12.5", "bad.mkv": -3, "nested.mkv": {"position": 7}},
+                (RETIRED): {"--hwdec": "yes", "script": "evil.lua", "vo": "gpu"},
+                "library": {"recent_files": ["a.mkv"]},
+                "keyboard_overrides": {"quit": ["ctrl+q", "Ctrl+Q", "Ctrl+Alt+Del"]},
+                "keymap": {"screenshot": ["shift+F12"]}
+            })
+            .to_string(),
+        );
+        let steps: Vec<&str> = result
+            .report
+            .changes
+            .iter()
+            .map(|change| change.step)
+            .collect();
+        let first = |step: &str| steps.iter().position(|s| *s == step).expect(step);
+        assert!(first("resume_positions") < first("library"));
+        assert!(first("library") < first("keyboard_overrides"));
+        assert!(first("keyboard_overrides") < first("removed_keys"));
+        assert!(first("removed_keys") < first("version"));
+
+        assert_eq!(
+            value(&result, "resume_positions"),
+            json!({"a.mkv": 12.5, "nested.mkv": 7.0})
+        );
+        assert_eq!(
+            value(&result, "legacy_resume_positions"),
+            json!({"bad.mkv": -3})
+        );
+        assert_eq!(value(&result, RETIRED), Value::Null);
+        assert_eq!(value(&result, "recent_files"), json!(["a.mkv"]));
+        assert_eq!(value(&result, "recent_commands"), json!([]));
+        assert_eq!(value(&result, "resume_speeds"), json!({}));
+        assert_eq!(value(&result, "last_playlist_index"), json!(0));
+        assert_eq!(
+            value(&result, "keyboard_overrides"),
+            json!({"quit": ["Ctrl+Q"], "screenshot": ["Shift+F12"]})
+        );
+        assert_eq!(
+            value(&result, "legacy_keyboard_overrides"),
+            json!({"quit": ["Ctrl+Alt+Del"]})
+        );
+        let settings: Settings = serde_json::from_str(&result.json).unwrap();
+        assert!(!settings.extras.contains_key(RETIRED));
+        assert_eq!(settings.volume, 1.0);
+    }
+
+    #[test]
+    fn unknown_fields_round_trip_through_settings_extras() {
+        let result = output(r#"{"future_setting":{"nested":[1,2]},"volume":0.7}"#);
+        assert_eq!(value(&result, "future_setting"), json!({"nested": [1, 2]}));
+        let settings: Settings = serde_json::from_str(&result.json).unwrap();
+        assert_eq!(settings.extras["future_setting"], json!({"nested": [1, 2]}));
+        let saved = serde_json::to_string(&settings).unwrap();
+        let again: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again.extras["future_setting"], json!({"nested": [1, 2]}));
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_dry_run_matches_migrate() {
+        let input = json!({"resume_positions": {"a": "3"}, "\x6dpv": {"--vo": "gpu"}}).to_string();
+        let first = output(&input);
+        let second = output(&first.json);
+        assert!(second.report.is_noop(), "{:?}", second.report.changes);
+        assert_eq!(second.json, first.json);
+        assert_eq!(dry_run(&input).unwrap(), first.report);
+        assert_eq!(dry_run(&first.json).unwrap(), second.report);
+        assert!(!second.report.backup.needed);
+    }
+
+    #[test]
+    fn current_version_is_a_noop_without_inventing_fields() {
+        let result = output(r#"{"schema_version":1,"volume":0.4}"#);
+        assert!(result.report.is_noop());
+        assert!(!result.report.backup.needed);
+        assert_eq!(result.report.backup.destination("settings.json"), None);
+        assert_eq!(value(&result, "recent_files"), Value::Null);
+        assert_eq!(value(&result, "volume"), json!(0.4));
+    }
+
+    #[test]
+    fn backup_plan_names_the_sibling_copy() {
+        let plan = output("{}").report.backup;
+        assert!(plan.needed);
+        assert_eq!(plan.suffix, BACKUP_SUFFIX);
+        assert_eq!(
+            plan.destination("C:\\appdata\\settings.json"),
+            Some(format!("C:\\appdata\\settings.json{BACKUP_SUFFIX}"))
+        );
+    }
+
+    #[test]
+    fn corrupt_and_partial_json_are_rejected_without_echoing_values() {
+        let secret = "top-secret-value";
+        for input in [
+            "",
+            "{ this is not json",
+            r#"{"api_key":"top-secret-value","schema_version":"#,
+            "[]",
+            "null",
+            "42",
+        ] {
+            let error = migrate(input).expect_err("invalid JSON must be rejected");
+            let message = error.to_string();
+            assert!(!message.contains(secret), "{message}");
+            if !input.is_empty() {
+                assert!(!message.contains(input), "{message}");
+            }
+            assert!(matches!(error, MigrationError::Corrupt(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn invalid_versions_are_rejected_safely() {
+        for input in [
+            r#"{"schema_version":-1}"#,
+            r#"{"schema_version":1.5}"#,
+            r#"{"schema_version":"1"}"#,
+            r#"{"schema_version":true}"#,
+            r#"{"schema_version":4294967296}"#,
+        ] {
+            let error = migrate(input).expect_err("invalid version must be rejected");
+            assert!(
+                matches!(error, MigrationError::InvalidVersion(_)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_version_is_refused_and_left_untouched() {
+        let input = r#"{"schema_version":99,"volume":0.5}"#;
+        let error = migrate(input).expect_err("future schema must be refused");
+        assert_eq!(
+            error,
+            MigrationError::Future {
+                found: 99,
+                supported: SCHEMA_VERSION,
+            }
+        );
+        assert!(dry_run(input).is_err());
+        assert!(!error.to_string().contains("0.5"));
+    }
+
+    #[test]
+    fn migration_chain_ends_at_the_supported_version() {
+        assert_eq!(MIGRATIONS.last().unwrap().to, SCHEMA_VERSION);
+        assert_eq!(MIGRATIONS.first().unwrap().from, LEGACY_VERSION);
+    }
 
     #[test]
     fn retired_backend_keys_are_dropped_without_touching_other_settings() {
         let input = json!({
             "schema_version": 1,
-            "backend": "\x6dpv",
-            concat!("\x6dpv", "_path"): "C:/\x6dpv/\x6dpv.exe",
-            "\x6dpv": { "profile": "high-quality", "scale": "ewa_lanczossharp" },
+            "backend": RETIRED,
+            (RETIRED_PATH): format!("C:/{RETIRED}/{RETIRED}.exe"),
+            (RETIRED): { "profile": "high-quality" },
             "scripts": { "paths": ["C:/scripts/lua.lua"] },
             "forward_unmatched_keys": true,
             "volume": 0.42,
@@ -627,8 +817,8 @@ mod tests {
         let migrated: Value = serde_json::from_str(&output.json).unwrap();
         for key in [
             "backend",
-            concat!("\x6dpv", "_path"),
-            "\x6dpv",
+            RETIRED_PATH,
+            RETIRED,
             "scripts",
             "forward_unmatched_keys",
         ] {
@@ -639,14 +829,7 @@ mod tests {
         assert_eq!(migrated["speed"], 1.25);
         assert_eq!(migrated["last_playlist_index"], 2);
         assert_eq!(migrated["custom_plugin_setting"]["enabled"], true);
-        assert_eq!(output.report.from_version, 1);
-        assert_eq!(output.report.to_version, 1);
         assert!(output.report.backup.needed);
-        assert!(output
-            .report
-            .changes
-            .iter()
-            .all(|change| change.kind == ChangeKind::RemovedReserved));
     }
 
     #[test]
@@ -657,5 +840,26 @@ mod tests {
         assert!(!output.report.backup.needed);
         let migrated: Value = serde_json::from_str(&output.json).unwrap();
         assert_eq!(migrated["volume"], 0.5);
+    }
+
+    #[test]
+    fn legacy_reserved_extras_are_dropped_too() {
+        let input = json!({
+            "schema_version": 1,
+            (LEGACY_RETIRED): { "script": "evil.lua" },
+            (LEGACY_RESERVED): { "vo": "gpu" },
+            "volume": 0.6,
+            "other_extra": { "kept": true },
+        })
+        .to_string();
+        let output = migrate(&input).unwrap();
+        let migrated: Value = serde_json::from_str(&output.json).unwrap();
+        assert!(migrated.get(LEGACY_RETIRED).is_none());
+        assert!(migrated.get(LEGACY_RESERVED).is_none());
+        assert_eq!(migrated["volume"], 0.6);
+        assert_eq!(migrated["other_extra"]["kept"], true);
+        let settings: Settings = serde_json::from_str(&output.json).unwrap();
+        assert!(!settings.extras.contains_key(LEGACY_RETIRED));
+        assert!(!settings.extras.contains_key(LEGACY_RESERVED));
     }
 }

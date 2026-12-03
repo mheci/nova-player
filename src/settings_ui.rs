@@ -1451,3 +1451,472 @@ impl PathKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::{Action, Modifiers};
+
+    fn state() -> SettingsUiState {
+        SettingsUiState::new(&Settings::default(), &Keymap::new())
+    }
+
+    #[test]
+    fn visible_cache_tracks_page_and_query_and_rows_resolve_by_id() {
+        let mut state = state();
+        state.select_page(PageId::Playback);
+        let expected: Vec<RowId> = state
+            .rows_on_page(PageId::Playback)
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(state.visible_rows_ref(), expected.as_slice());
+        for row in state.rows_on_page(PageId::Playback) {
+            assert_eq!(
+                state.row(&row.id).map(|found| found.id.as_str()),
+                Some(row.id.as_str())
+            );
+        }
+
+        state.set_query("volume");
+        let expected: Vec<RowId> = state
+            .rows_on_page(PageId::Playback)
+            .into_iter()
+            .filter(|row| row.label.to_ascii_lowercase().contains("volume"))
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(state.visible_rows_ref(), expected.as_slice());
+        assert!(state.focused_row().is_some());
+
+        state.set_query("");
+        assert_eq!(
+            state.visible_rows_ref().len(),
+            state.rows_on_page(PageId::Playback).len()
+        );
+    }
+
+    #[test]
+    fn pages_and_rows_are_ordered_with_stable_ids() {
+        assert_eq!(PageId::ALL.len(), 8);
+        assert_eq!(PageId::General.next(), PageId::Playback);
+        assert_eq!(PageId::Advanced.next(), PageId::General);
+        assert_eq!(PageId::General.prev(), PageId::Advanced);
+
+        let all = rows();
+        let ids: BTreeSet<&str> = all.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids.len(), all.len(), "row ids must be unique");
+        let second = rows();
+        let ordered: Vec<&str> = all.iter().map(|row| row.id.as_str()).collect();
+        let ordered_again: Vec<&str> = second.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ordered, ordered_again, "ids and order must be stable");
+        assert!(all.iter().any(|row| row.id == "playback.volume"));
+        assert!(all.iter().any(|row| row.id == "key.play_pause"));
+        for row in &all {
+            assert_eq!(row.page, row.page); // page is a plain enum
+            assert!(!row.label.is_empty());
+        }
+    }
+
+    #[test]
+    fn typed_dirty_apply_reset_and_no_op_saves() {
+        let mut state = state();
+        assert!(!state.is_dirty());
+        assert!(state.apply_all().is_empty(), "idle apply must be a no-op");
+
+        state.set_number("playback.volume", 0.5).unwrap();
+        state.set_toggle("general.mica", false).unwrap();
+        state.set_text("audio.preferred_language", "en").unwrap();
+        assert_eq!(
+            state.dirty_rows(),
+            vec![
+                "audio.preferred_language",
+                "general.mica",
+                "playback.volume",
+            ]
+        );
+        let diff = state.diff();
+        assert_eq!(diff.len(), 3);
+        assert_eq!(
+            diff.typed.get("playback.volume"),
+            Some(&(RowValue::Number(1.0), RowValue::Number(0.5)))
+        );
+        assert_eq!(state.value("playback.volume"), Some(RowValue::Number(0.5)));
+        assert_eq!(
+            state.committed().volume,
+            1.0,
+            "draft must not write through"
+        );
+
+        let applied = state.apply_row("playback.volume");
+        assert_eq!(applied.len(), 1);
+        assert_eq!(state.committed().volume, 0.5);
+        assert!(!state.diff().typed.contains_key("playback.volume"));
+
+        state.reset_row("general.mica");
+        assert_eq!(state.value("general.mica"), Some(RowValue::Toggle(true)));
+        let applied = state.apply_all();
+        assert_eq!(applied.len(), 1, "only the language edit remains");
+        assert_eq!(state.committed().preferred_audio_language, "en");
+        assert!(!state.is_dirty());
+        assert!(state.apply_all().is_empty());
+    }
+
+    #[test]
+    fn validation_errors_are_per_row() {
+        let mut state = state();
+        assert!(state.set_number("playback.volume", 2.0).is_err());
+        assert_eq!(
+            state.validation_error("playback.volume"),
+            Some("Volume must be between 0 and 1".into())
+        );
+        assert!(!state.is_dirty());
+
+        assert!(state.set_text("playback.speed", "fast").is_err());
+        assert!(state
+            .set_keybinding("key.play_pause", "Ctrl+Shift")
+            .is_err());
+        assert!(state.validation_error("key.play_pause").is_some());
+
+        // A missing path is rejected when the rule asks for existence.
+        let mut row = state.row("general.ytdlp_path").unwrap().clone();
+        row.path_rule = Some(PathRule {
+            kind: PathKind::File,
+            must_exist: true,
+        });
+        assert!(validate_value(&row, &RowValue::Path("no/such/exe".into())).is_err());
+        assert!(validate_value(&row, &RowValue::Path(String::new())).is_ok());
+
+        state.set_number("playback.volume", 0.5).unwrap();
+        assert!(state.validation_error("playback.volume").is_none());
+    }
+
+    #[test]
+    fn filter_searches_labels_in_stable_order() {
+        let state = state();
+        let all = state.filter("", None);
+        assert_eq!(
+            all,
+            rows().into_iter().map(|row| row.id).collect::<Vec<_>>()
+        );
+        let volume = state.filter("VOLUME", Some(PageId::Playback));
+        assert_eq!(volume, vec!["playback.volume".to_owned()]);
+        let volume_all = state.filter("volume", None);
+        assert!(volume_all.contains(&"playback.volume".to_owned()));
+        assert!(state.filter("volume", Some(PageId::Video)).is_empty());
+        assert!(!state.filter("shortcut", None).is_empty());
+    }
+
+    #[test]
+    fn smooth_motion_choices_stage_and_apply() {
+        let mut state = state();
+        assert_eq!(
+            state.value("playback.smooth_motion"),
+            Some(RowValue::Choice("60".into()))
+        );
+        state.set_choice("playback.smooth_motion", "120").unwrap();
+        assert_eq!(state.committed().smooth_motion, SmoothMotion::Fps60);
+        assert!(state.validation_error("playback.smooth_motion").is_none());
+        state.apply_all();
+        assert_eq!(state.committed().smooth_motion, SmoothMotion::Fps120);
+        assert!(state.set_choice("playback.smooth_motion", "fast").is_err());
+    }
+
+    #[test]
+    fn navigation_moves_the_cursor_and_restores_focus_by_page() {
+        let mut state = state();
+        assert_eq!(state.focused_row(), Some("general.ytdlp_path".into()));
+        state.move_down();
+        assert_eq!(state.focused_row(), Some("general.cookies".into()));
+        state.move_up();
+        assert_eq!(state.focused_row(), Some("general.ytdlp_path".into()));
+        state.page_down();
+        let general_len = state.visible_rows().len();
+        assert_eq!(state.navigation().cursor, general_len - 1);
+
+        state.select_page(PageId::Playback);
+        assert_eq!(state.navigation().page, PageId::Playback);
+        assert_eq!(state.focused_row(), Some("playback.volume".into()));
+        state.move_down();
+        state.select_page(PageId::General);
+        assert_eq!(
+            state.navigation().cursor,
+            general_len - 1,
+            "previous focus restored"
+        );
+        state.next_page();
+        assert_eq!(state.navigation().page, PageId::Playback);
+        assert_eq!(state.navigation().cursor, 1, "playback focus restored");
+        state.prev_page();
+        assert_eq!(state.navigation().page, PageId::General);
+
+        assert!(state.focus_row("subtitles.scale"));
+        assert_eq!(state.navigation().page, PageId::Subtitles);
+        assert_eq!(state.focused_row(), Some("subtitles.scale".into()));
+        assert!(!state.focus_row("missing.row"));
+
+        // Filtering the focused row away clamps the cursor deterministically.
+        state.set_query("zzz-no-such-label");
+        assert!(state.visible_rows().is_empty());
+        assert_eq!(state.navigation().cursor, 0);
+        assert_eq!(state.focused_row(), None);
+    }
+
+    #[test]
+    fn keybinding_edits_parse_format_and_surface_conflicts() {
+        let mut state = state();
+        state.set_keybinding("key.screenshot", "f12").unwrap();
+        assert_eq!(
+            state.value("key.screenshot"),
+            Some(RowValue::Keybinding("F12".into()))
+        );
+        let applied = state.apply_row("key.screenshot");
+        assert!(applied.keys.contains_key("screenshot"));
+        assert_eq!(
+            state
+                .committed_keymap()
+                .unwrap()
+                .action_for("F12", Modifiers::NONE),
+            Some(Action::Screenshot)
+        );
+        assert!(!state.is_dirty());
+
+        // Two actions claiming the same chord conflict and block apply.
+        state.set_keybinding("key.screenshot", "Q").unwrap();
+        assert!(state.validation_error("key.screenshot").is_some());
+        assert!(state.validation_error("key.quit").is_some());
+        assert!(state.validation_errors().contains_key("key.quit"));
+        assert!(state.apply_row("key.screenshot").is_empty());
+        assert!(state.is_dirty(), "conflicted row stays staged");
+        state.reset_row("key.screenshot");
+        assert!(state.validation_error("key.quit").is_none());
+        assert!(!state.is_dirty());
+
+        // Empty chord drops the override and restores the default.
+        assert_eq!(
+            state
+                .committed_keymap()
+                .unwrap()
+                .action_for("F12", Modifiers::NONE),
+            Some(Action::Screenshot)
+        );
+        state.set_keybinding("key.screenshot", "").unwrap();
+        state.apply_row("key.screenshot");
+        assert_eq!(
+            state
+                .committed_keymap()
+                .unwrap()
+                .action_for("F12", Modifiers::NONE),
+            None
+        );
+        assert_eq!(
+            state
+                .committed_keymap()
+                .unwrap()
+                .action_for("?", Modifiers::NONE),
+            Some(Action::ShowHelp)
+        );
+    }
+
+    #[test]
+    fn host_keymap_updates_rebase_staged_overrides() {
+        let mut state = state();
+        state.set_keybinding("key.screenshot", "F12").unwrap();
+        assert_eq!(
+            state.value("key.screenshot"),
+            Some(RowValue::Keybinding("F12".into()))
+        );
+
+        let changed =
+            Keymap::with_overrides(
+                [crate::keymap::Binding::parse(Action::Quit, "Ctrl+Q").unwrap()],
+            )
+            .unwrap();
+        state.update_keymap(&changed);
+        assert_eq!(state.committed_keymap().unwrap().to_map(), changed.to_map());
+        assert_eq!(
+            state.value("key.screenshot"),
+            Some(RowValue::Keybinding("F12".into())),
+            "pending edit survives the host feed"
+        );
+        assert_eq!(
+            state.value("key.quit"),
+            Some(RowValue::Keybinding("Ctrl+Q".into()))
+        );
+        assert!(state.is_dirty());
+
+        state.revert_all();
+        assert_eq!(
+            state.committed_keymap().unwrap().to_map(),
+            changed.to_map(),
+            "revert uses the fed map as the baseline"
+        );
+    }
+
+    #[test]
+    fn credential_rows_never_carry_a_secret() {
+        let mut state = state();
+        let row = state.row("credential.tmdb").unwrap().clone();
+        assert_eq!(row.kind, RowKind::Credential);
+        assert_eq!(
+            row.readonly_reason.as_deref(),
+            Some("managed by Windows Credential Manager")
+        );
+        assert_eq!(
+            state.credential_presence("credential.tmdb"),
+            Some(CredentialPresence::Missing)
+        );
+        assert_eq!(
+            state.value("credential.tmdb"),
+            Some(RowValue::Credential(CredentialPresence::Missing))
+        );
+        assert!(state.set_text("credential.tmdb", "hunter2").is_err());
+
+        state.refresh_credentials([
+            ("credential.tmdb".to_owned(), true),
+            ("not.a.row".to_owned(), true),
+        ]);
+        assert_eq!(
+            state.credential_presence("credential.tmdb"),
+            Some(CredentialPresence::Configured)
+        );
+        assert!(state.credential_presence("not.a.row").is_none());
+        assert!(!format!("{:?}", state).contains("hunter2"));
+        assert!(!format!("{:?}", row).contains("hunter2"));
+        assert!(
+            !state.is_dirty(),
+            "credential presence is not a settings edit"
+        );
+    }
+
+    #[test]
+    fn page_reset_revert_and_apply_are_scoped() {
+        let mut state = state();
+        state.set_toggle("general.mica", false).unwrap();
+        state.set_toggle("playback.muted", true).unwrap();
+        state.set_text("general.cookies", "firefox").unwrap();
+
+        state.reset_page(PageId::General);
+        assert_eq!(state.value("general.mica"), Some(RowValue::Toggle(true)));
+        assert_eq!(state.value("playback.muted"), Some(RowValue::Toggle(true)));
+        assert!(!state.diff().typed.contains_key("general.cookies"));
+
+        assert_eq!(state.apply_page(PageId::Playback).len(), 1);
+        assert!(state.committed().muted);
+        state.revert_row("playback.muted");
+        assert!(!state.committed().muted);
+        assert!(!state.is_dirty());
+        state.reset_row("playback.muted");
+        assert!(!state.is_dirty());
+
+        state.set_toggle("playback.muted", true).unwrap();
+        state.apply_page(PageId::Playback);
+        assert!(state.committed().muted);
+        state.revert_page(PageId::Playback);
+        assert!(!state.committed().muted);
+
+        state.set_toggle("subtitles.enabled", false).unwrap();
+        state.set_keybinding("key.screenshot", "F12").unwrap();
+        state.apply_all();
+        assert!(!state.committed().subtitles);
+        state.revert_all();
+        assert_eq!(state.committed(), &Settings::default());
+        assert_eq!(
+            state.committed_keymap().unwrap().to_map(),
+            Keymap::new().to_map()
+        );
+        assert!(!state.is_dirty());
+    }
+
+    #[test]
+    fn action_rows_and_disabled_reasons_are_reported() {
+        let mut state = state();
+        assert_eq!(state.value("library.scan"), None);
+        assert_eq!(state.row("library.scan").unwrap().kind, RowKind::Action);
+        assert!(state.disabled_reason("credential.smb").is_some());
+
+        state.set_toggle("playback.muted", true).unwrap();
+        assert_eq!(
+            state.disabled_reason("playback.volume"),
+            Some("unmute to adjust volume".into())
+        );
+        assert!(!state.apply_all().is_empty());
+    }
+
+    #[test]
+    fn dirty_and_error_caches_follow_every_edit() {
+        let mut state = state();
+        assert!(state.dirty_rows_ref().is_empty());
+        assert!(state.validation_errors_ref().is_empty());
+
+        state.set_toggle("playback.muted", true).unwrap();
+        assert!(state.dirty_rows_ref().contains("playback.muted"));
+        state.reset_row("playback.muted");
+        assert!(state.dirty_rows_ref().is_empty());
+
+        assert!(state.set_number("playback.speed", 0.0).is_err());
+        assert!(state.validation_errors_ref().contains_key("playback.speed"));
+        state.set_number("playback.speed", 2.0).unwrap();
+        assert!(!state.validation_errors_ref().contains_key("playback.speed"));
+        assert!(state.dirty_rows_ref().contains("playback.speed"));
+
+        state.apply_all();
+        assert!(state.dirty_rows_ref().is_empty());
+        assert!(!state.is_dirty());
+    }
+
+    #[test]
+    #[ignore = "manual perf probe: cargo test -- --ignored --nocapture advanced_page"]
+    fn advanced_page_render_model_stays_under_budget() {
+        use std::time::{Duration, Instant};
+
+        // Every key present, as in a settings file written by a long-lived install.
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        let settings: Settings = serde_json::from_str(&json).unwrap();
+        let keymap = Keymap::new();
+
+        let opened = Instant::now();
+        let mut state = SettingsUiState::new(&settings, &keymap);
+        let open_time = opened.elapsed();
+        state.select_page(PageId::Advanced);
+        let rows = state.visible_rows_ref().len();
+
+        let frames = 200u32;
+        let started = Instant::now();
+        for _ in 0..frames {
+            // An edit frame: the view rebuilds one snapshot per visible row.
+            let visible = state.visible_rows_ref();
+            let dirty = state.dirty_rows_ref();
+            let errors = state.validation_errors_ref();
+            for id in visible {
+                let Some(row) = state.row(id) else { continue };
+                let _ = row.id.clone();
+                let _ = state.value(id);
+                let _ = state.disabled_reason(id);
+                let _ = errors.get(id);
+                let _ = dirty.contains(id);
+            }
+        }
+        let edit_frame = started.elapsed() / frames;
+
+        let steady = Instant::now();
+        for _ in 0..frames {
+            // A steady frame: cached refs, no per-row work.
+            let _ = state.visible_rows_ref();
+            let _ = state.dirty_rows_ref();
+            let _ = state.validation_errors_ref();
+        }
+        let steady_frame = steady.elapsed() / frames;
+
+        println!(
+            "advanced rows: {rows}; open: {open_time:?}; edit frame: {edit_frame:?}; steady frame: {steady_frame:?}"
+        );
+        assert!(
+            edit_frame < Duration::from_millis(4),
+            "advanced page snapshot rebuild is {edit_frame:?} per edit frame"
+        );
+        assert!(
+            steady_frame < Duration::from_micros(100),
+            "advanced page steady frame is {steady_frame:?}"
+        );
+    }
+}

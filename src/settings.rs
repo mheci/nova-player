@@ -579,3 +579,690 @@ fn backup_corrupt(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("copy {} to {}: {e}", path.display(), backup.display()))?;
     Ok(backup)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+    use crate::audio_device::{AudioDeviceInfo, AudioDeviceKind};
+    use crate::audio_eq::{AudioEq, EqPreset};
+    use crate::audio_processing::{AudioProcessing, Preset as AudioPreset};
+    use crate::command_palette::RECENT_LIMIT;
+    use crate::display::SmoothMotion;
+    use crate::keymap::{Action, Modifiers};
+    use crate::mouse_controls::MouseConfig;
+    use crate::playback_limits::{PlaybackLimits, Preset as LimitsPreset};
+    use crate::proxy_config::{ProxyConfig, ProxyMode};
+    use crate::subtitle_position::{AlignmentPreset, PositionIntent, SubtitlePosition};
+    use crate::subtitle_style::SubtitleStyle;
+    use crate::update_notification::{NotificationPolicy, PersistedUpdateState, UpdateNotifier};
+    use crate::video_color::{ColorPreset, VideoColor};
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn device(id: &str, name: &str, is_default: bool, kind: AudioDeviceKind) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+            kind,
+            channels: None,
+            sample_rates: Vec::new(),
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nova-settings-test-{}-{label}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn smooth_motion_defaults_on_and_round_trips() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.smooth_motion, SmoothMotion::Fps60);
+
+        let dir = temp_dir("smooth-motion");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"schema_version":1}"#).unwrap();
+        assert_eq!(
+            Settings::load_from(&path).smooth_motion,
+            SmoothMotion::Fps60,
+            "legacy files pick up the default"
+        );
+
+        let mut changed = defaults.clone();
+        changed.smooth_motion = SmoothMotion::Off;
+        changed.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).smooth_motion, SmoothMotion::Off);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ui_text_scale_clamps_to_supported_range() {
+        let mut settings = Settings {
+            ui_text_scale: 2.0,
+            ..Settings::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.ui_text_scale, 1.3);
+
+        settings.ui_text_scale = 0.1;
+        settings.sanitize();
+        assert_eq!(settings.ui_text_scale, 0.9);
+
+        settings.ui_text_scale = f32::NAN;
+        settings.sanitize();
+        assert_eq!(settings.ui_text_scale, 1.0);
+    }
+
+    #[test]
+    fn session_and_speed_fields_round_trip_and_old_configs_default() {
+        let mut settings = Settings {
+            last_playlist: vec!["a.mp4".into(), "magnet:?xt=urn:btih:abc".into()],
+            last_playlist_index: 1,
+            ..Settings::default()
+        };
+        settings.resume_speeds.insert("a.mp4".into(), 1.5);
+        settings.library_folders = vec![PathBuf::from(r"C:\Media")];
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back.last_playlist, settings.last_playlist);
+        assert_eq!(back.last_playlist_index, 1);
+        assert_eq!(back.resume_speeds, settings.resume_speeds);
+        assert_eq!(back.library_folders, settings.library_folders);
+
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.last_playlist.is_empty());
+        assert_eq!(old.last_playlist_index, 0);
+        assert!(old.resume_speeds.is_empty());
+        assert!(old.library_enabled);
+        assert!(old.library_folders.is_empty());
+    }
+
+    #[test]
+    fn ytdlp_fields_round_trip_and_validate() {
+        let mut settings = Settings {
+            ytdlp_path: "C:\\tools\\yt-dlp.exe".into(),
+            ytdlp_cookies_from_browser: "firefox".into(),
+            last_stream_height: Some(720),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ytdlp_path, settings.ytdlp_path);
+        assert_eq!(back.ytdlp_cookies_from_browser, "firefox");
+        assert_eq!(back.last_stream_height, Some(720));
+        let config = back.ytdlp_config();
+        assert_eq!(config.path, settings.ytdlp_path);
+        assert_eq!(config.cookies_from_browser.as_deref(), Some("firefox"));
+        config.validate().unwrap();
+
+        settings.ytdlp_cookies_from_browser = "Firefox profile".into();
+        assert!(settings.ytdlp_config().validate().is_err());
+        settings.ytdlp_cookies_from_browser.clear();
+        assert_eq!(settings.ytdlp_config().cookies_from_browser, None);
+    }
+
+    #[test]
+    fn atomic_save_round_trips_resume_positions_and_leaves_no_temp_files() {
+        let dir = temp_dir("save");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            volume: 0.42,
+            ..Settings::default()
+        };
+        settings
+            .resume_positions
+            .insert("C:\\videos\\a.mkv".into(), 123.5);
+        settings.save_to(&path).unwrap();
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.42);
+        assert_eq!(
+            loaded.resume_positions.get("C:\\videos\\a.mkv"),
+            Some(&123.5)
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        settings.volume = 0.7;
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).volume, 0.7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn secret_urls_are_removed_or_redacted_when_settings_load_and_save() {
+        let dir = temp_dir("source-redaction");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            last_playlist: vec![
+                "local.mp4".into(),
+                "https://alice:top-secret@example.test/private.mp4?token=secret".into(),
+                "https://example.test/public.mp4".into(),
+            ],
+            last_playlist_index: 1,
+            ..Settings::default()
+        };
+        settings.resume_positions.insert("local.mp4".into(), 12.0);
+        settings.resume_positions.insert(
+            "https://alice:top-secret@example.test/private.mp4?token=secret".into(),
+            42.0,
+        );
+        settings.resume_speeds.insert(
+            "https://alice:top-secret@example.test/private.mp4?token=secret".into(),
+            1.5,
+        );
+
+        fs::write(&path, serde_json::to_string(&settings).unwrap()).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(
+            loaded.last_playlist,
+            ["local.mp4", "https://example.test/public.mp4"]
+        );
+        assert_eq!(loaded.last_playlist_index, 0);
+        assert_eq!(loaded.resume_positions.len(), 1);
+        assert_eq!(loaded.resume_positions.get("local.mp4"), Some(&12.0));
+        assert_eq!(
+            loaded
+                .resume_speeds
+                .get("https://example.test/…?<redacted>"),
+            Some(&1.5)
+        );
+
+        settings.save_to(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        for secret in ["alice", "top-secret", "private.mp4", "token=secret"] {
+            assert!(!json.contains(secret), "settings leaked {secret}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_and_defaults_used() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("settings.json");
+        let bad = "{ this is not json";
+        fs::write(&path, bad).unwrap();
+
+        let loaded = Settings::load_from(&path);
+        assert!(loaded.resume_positions.is_empty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            bad,
+            "corrupt file must not be destroyed"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
+            bad
+        );
+
+        Settings::load_from(&path);
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("settings.json.bad-")),
+            "{names:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_fields_default_when_absent_from_old_json() {
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert_eq!(old.volume, 0.5);
+        assert!(old.keyboard_overrides.is_empty());
+        assert!(old.recent_commands.is_empty());
+        assert!(old.recent_files.is_empty());
+        assert_eq!(old.update_notifications, PersistedUpdateState::default());
+
+        let dir = temp_dir("legacy-new-fields");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"volume":0.5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5);
+        assert!(loaded.keyboard_overrides.is_empty());
+        assert!(loaded.recent_commands.is_empty());
+        assert!(loaded.recent_files.is_empty());
+        assert_eq!(loaded.update_notifications, PersistedUpdateState::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keyboard_overrides_resolve_to_keymap_and_export_only_changes() {
+        let mut settings = Settings::default();
+        settings
+            .keyboard_overrides
+            .insert("screenshot".into(), vec!["F12".into(), "Ctrl+F12".into()]);
+        settings
+            .keyboard_overrides
+            .insert("quit".into(), vec!["Ctrl+Q".into()]);
+        let keymap = settings.keymap();
+        assert_eq!(
+            keymap.action_for("F12", Modifiers::NONE),
+            Some(Action::Screenshot)
+        );
+        assert_eq!(
+            keymap.action_for("Q", Modifiers::ctrl()),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            keymap.action_for("Space", Modifiers::NONE),
+            Some(Action::PlayPause),
+            "untouched actions keep their defaults"
+        );
+        assert!(keymap.conflicts().is_empty());
+
+        let exported = Settings::export_keyboard_overrides(&keymap);
+        assert_eq!(exported, settings.keyboard_overrides);
+        assert!(!exported.contains_key("play_pause"));
+
+        let dir = temp_dir("keyboard-overrides");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.keyboard_overrides, settings.keyboard_overrides);
+        assert_eq!(loaded.keymap().to_map(), keymap.to_map());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_unknown_and_duplicate_overrides_are_ignored_on_load() {
+        let dir = temp_dir("bad-overrides");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{"keyboard_overrides":{
+                "unknown_action":["Q"],
+                "quit":["Ctrl+Q","Ctrl+Q","Ctrl","Meta+Q"],
+                "screenshot":["shift+F12","Shift+F12","Ctrl"]
+            }}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path);
+        assert!(!loaded.keyboard_overrides.contains_key("unknown_action"));
+        assert_eq!(
+            loaded.keyboard_overrides.get("quit"),
+            Some(&vec!["Ctrl+Q".to_owned()])
+        );
+        assert_eq!(
+            loaded.keyboard_overrides.get("screenshot"),
+            Some(&vec!["Shift+F12".to_owned()])
+        );
+        let keymap = loaded.keymap();
+        assert_eq!(
+            keymap.action_for("Q", Modifiers::ctrl()),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            keymap.action_for("F12", Modifiers::shift()),
+            Some(Action::Screenshot)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recents_are_bounded_deduped_and_redacted_on_load_and_save() {
+        let secret = "https://alice:top-secret@example.test/private.mp4?token=secret";
+        let mut commands: Vec<String> = (0..RECENT_LIMIT + 5)
+            .map(|index| format!("action:{index}"))
+            .collect();
+        commands.push("action:0".into());
+        commands.push(format!("recent:{secret}"));
+        let settings = Settings {
+            recent_commands: commands,
+            recent_files: vec![
+                "C:\\videos\\a.mkv".into(),
+                "C:\\videos\\a.mkv".into(),
+                secret.into(),
+                "https://example.test/public.mp4".into(),
+            ],
+            ..Settings::default()
+        };
+
+        let dir = temp_dir("recents");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        for needle in ["alice", "top-secret", "private.mp4", "token=secret"] {
+            assert!(!saved.contains(needle), "settings leaked {needle}");
+        }
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.recent_commands.len(), RECENT_LIMIT);
+        assert_eq!(loaded.recent_commands[0], "action:0");
+        let unique: std::collections::BTreeSet<&str> =
+            loaded.recent_commands.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), RECENT_LIMIT);
+        assert_eq!(
+            loaded.recent_files,
+            ["C:\\videos\\a.mkv", "https://example.test/public.mp4"]
+        );
+
+        let mut pushed = Settings::default();
+        for index in 0..RECENT_LIMIT + 3 {
+            pushed.push_recent_command(format!("action:{index}"));
+        }
+        pushed.push_recent_command("action:0");
+        assert_eq!(pushed.recent_commands.len(), RECENT_LIMIT);
+        assert_eq!(pushed.recent_commands[0], "action:0");
+        pushed.push_recent_file("C:\\videos\\b.mkv");
+        pushed.push_recent_file("C:\\videos\\b.mkv");
+        assert_eq!(pushed.recent_files, ["C:\\videos\\b.mkv"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_notification_snapshot_round_trips_and_defaults_when_absent() {
+        let persisted = PersistedUpdateState {
+            ignored_versions: vec!["v0.4.0".into()],
+            last_check_unix_secs: Some(1_700_000_000),
+            snooze_until_unix_secs: Some(1_700_000_600),
+            snoozed_version: Some("0.4.0".into()),
+            consecutive_failures: 3,
+        };
+        let notifier =
+            UpdateNotifier::with_persisted(NotificationPolicy::default(), persisted.clone());
+        assert_eq!(notifier.snapshot(), persisted);
+
+        let settings = Settings {
+            update_notifications: persisted.clone(),
+            ..Settings::default()
+        };
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back.update_notifications, persisted);
+
+        let partial: Settings = serde_json::from_str(r#"{"update_notifications":{}}"#).unwrap();
+        assert_eq!(
+            partial.update_notifications,
+            PersistedUpdateState::default()
+        );
+    }
+
+    #[test]
+    fn audio_device_id_round_trips_and_defaults_to_system_default() {
+        assert_eq!(Settings::default().audio_device_id, None);
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.audio_device_id, None);
+
+        let settings = Settings {
+            audio_device_id: Some("headphones".into()),
+            ..Settings::default()
+        };
+        let dir = temp_dir("audio-device-roundtrip");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.audio_device_id.as_deref(), Some("headphones"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["audio_device_id"], "headphones");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_audio_device_trims_validates_and_clears() {
+        let mut settings = Settings::default();
+        assert!(settings.set_audio_device("  Speakers-2  "));
+        assert_eq!(settings.audio_device_id.as_deref(), Some("speakers-2"));
+        assert!(settings.set_audio_device("headphones"));
+        assert_eq!(settings.audio_device_id.as_deref(), Some("headphones"));
+        for bad in ["", "   ", "a b", "https://alice:secret@example.test"] {
+            assert!(!settings.set_audio_device(bad), "{bad:?}");
+            assert_eq!(settings.audio_device_id, None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn missing_saved_device_falls_back_and_reports_a_warning() {
+        let devices = vec![
+            device("speakers", "Speakers", false, AudioDeviceKind::Speakers),
+            device(
+                "headphones",
+                "Headphones",
+                true,
+                AudioDeviceKind::Headphones,
+            ),
+        ];
+        let stale = Settings {
+            audio_device_id: Some("usb".into()),
+            ..Settings::default()
+        };
+        let resolved = stale.resolve_audio_device(&devices);
+        assert_eq!(resolved.device.map(|d| d.id.as_str()), Some("headphones"));
+        assert!(resolved
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("usb")));
+
+        let saved = Settings {
+            audio_device_id: Some("speakers".into()),
+            ..Settings::default()
+        };
+        let resolved = saved.resolve_audio_device(&devices);
+        assert_eq!(resolved.device.map(|d| d.id.as_str()), Some("speakers"));
+        assert_eq!(resolved.warning, None);
+
+        let empty: Vec<AudioDeviceInfo> = Vec::new();
+        let resolved = stale.resolve_audio_device(&empty);
+        assert_eq!(resolved.device, None);
+        assert!(resolved.warning.is_some());
+    }
+
+    #[test]
+    fn changed_default_follows_the_fallback_when_saved_device_is_gone() {
+        let settings = Settings {
+            audio_device_id: Some("gone".into()),
+            ..Settings::default()
+        };
+        let before = vec![
+            device("a", "Speakers", true, AudioDeviceKind::Speakers),
+            device("b", "Headphones", false, AudioDeviceKind::Headphones),
+        ];
+        assert_eq!(
+            settings.resolve_audio_device(&before).device.unwrap().id,
+            "a"
+        );
+        let after = vec![
+            device("a", "Speakers", false, AudioDeviceKind::Speakers),
+            device("b", "Headphones", true, AudioDeviceKind::Headphones),
+        ];
+        assert_eq!(
+            settings.resolve_audio_device(&after).device.unwrap().id,
+            "b"
+        );
+    }
+
+    #[test]
+    fn invalid_and_blank_audio_device_ids_are_cleared_on_load() {
+        let dir = temp_dir("bad-audio-device");
+        let path = dir.join("settings.json");
+        for raw in [
+            "",
+            "   ",
+            "bad id",
+            "a/b",
+            "https://alice:secret@example.test/?token=secret",
+            "a\u{202e}b",
+        ] {
+            let json = format!(
+                "{{\"audio_device_id\":{}}}",
+                serde_json::to_string(raw).unwrap()
+            );
+            fs::write(&path, json).unwrap();
+            let loaded = Settings::load_from(&path);
+            assert_eq!(loaded.audio_device_id, None, "{raw:?}");
+        }
+        fs::write(&path, r#"{"audio_device_id":null}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).audio_device_id, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audio_device_id_never_serializes_secrets() {
+        let settings = Settings {
+            audio_device_id: Some("https://alice:top-secret@example.test/?token=secret".into()),
+            ..Settings::default()
+        };
+        let dir = temp_dir("audio-device-secrets");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        for needle in ["alice", "top-secret", "example.test", "token=secret"] {
+            assert!(!saved.contains(needle), "settings leaked {needle}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_models_default_when_absent_from_old_json() {
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert_eq!(old.volume, 0.5);
+        assert_eq!(old.audio_eq, AudioEq::default());
+        assert_eq!(old.video_color, VideoColor::default());
+        assert_eq!(old.audio_processing, AudioProcessing::default());
+        assert_eq!(old.subtitle_position, SubtitlePosition::default());
+        assert_eq!(old.subtitle_style, SubtitleStyle::default());
+        assert_eq!(old.playback_limits, PlaybackLimits::default());
+        assert_eq!(old.proxy, ProxyConfig::default());
+        assert_eq!(old.player_mouse, MouseConfig::default());
+
+        // A partial object still means the model's documented default.
+        let partial: Settings =
+            serde_json::from_str(r#"{"audio_eq":{},"audio_processing":{}}"#).unwrap();
+        assert_eq!(partial.audio_eq, AudioEq::default());
+        assert_eq!(partial.audio_processing, AudioProcessing::default());
+
+        let dir = temp_dir("legacy-media-models");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"volume":0.5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5);
+        assert_eq!(loaded.audio_eq, AudioEq::default());
+        assert_eq!(loaded.proxy, ProxyConfig::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_models_round_trip_through_atomic_save_and_load() {
+        let mouse = MouseConfig {
+            double_click_ms: 250,
+            click_delay_ms: 300,
+            ..MouseConfig::default()
+        };
+        let settings = Settings {
+            audio_eq: AudioEq::preset(EqPreset::Rock),
+            video_color: VideoColor::preset(ColorPreset::Cinema),
+            audio_processing: AudioProcessing::preset(AudioPreset::Night),
+            subtitle_position: SubtitlePosition::default()
+                .apply(PositionIntent::SetPosition(50.0))
+                .apply(PositionIntent::SetPreset(AlignmentPreset::Top)),
+            playback_limits: PlaybackLimits::preset(LimitsPreset::DataSaver),
+            proxy: ProxyConfig {
+                mode: ProxyMode::Manual,
+                http: Some("http://proxy.example:8080".into()),
+                credential_key: Some("main".into()),
+                ..ProxyConfig::default()
+            },
+            player_mouse: mouse,
+            ..Settings::default()
+        };
+        let dir = temp_dir("media-roundtrip");
+        let path = dir.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.audio_eq, settings.audio_eq);
+        assert_eq!(loaded.video_color, settings.video_color);
+        assert_eq!(loaded.audio_processing, settings.audio_processing);
+        assert_eq!(loaded.subtitle_position, settings.subtitle_position);
+        assert_eq!(loaded.subtitle_style, settings.subtitle_style);
+        assert_eq!(loaded.playback_limits, settings.playback_limits);
+        assert_eq!(loaded.proxy, settings.proxy);
+        assert_eq!(loaded.player_mouse, settings.player_mouse);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_media_models_are_reset_to_defaults_on_load_and_save() {
+        let dir = temp_dir("bad-media-models");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            json!({
+                "volume": 0.5,
+                "audio_eq": {"gains_db": [999.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                "video_color": {"brightness": 500.0},
+                "audio_processing": {"boost_db": 99.0},
+                "subtitle_position": {"position": 200.0, "font_scale": 1.0},
+                "subtitle_style": {"font_family": "sans-serif", "font_size": -1.0},
+                "playback_limits": {"max_height": 1},
+                "proxy": {"mode": "manual", "credential_key": "bad key"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5, "unrelated settings survive");
+        assert_eq!(loaded.audio_eq, AudioEq::default());
+        assert_eq!(loaded.video_color, VideoColor::default());
+        assert_eq!(loaded.audio_processing, AudioProcessing::default());
+        assert_eq!(loaded.subtitle_position, SubtitlePosition::default());
+        assert_eq!(loaded.subtitle_style, SubtitleStyle::default());
+        assert_eq!(loaded.playback_limits, PlaybackLimits::default());
+        assert_eq!(loaded.proxy, ProxyConfig::default());
+
+        let settings = Settings {
+            audio_eq: AudioEq {
+                gains_db: [999.0; 10],
+                ..AudioEq::default()
+            },
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).audio_eq, AudioEq::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proxy_serializes_only_a_credential_key_reference() {
+        let settings = Settings {
+            proxy: ProxyConfig {
+                mode: ProxyMode::Manual,
+                http: Some("http://proxy.example:8080".into()),
+                credential_key: Some("main".into()),
+                ..ProxyConfig::default()
+            },
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"credential_key\":\"main\""));
+        for field in [
+            "credential_secret",
+            "credential_password",
+            "password",
+            "secret",
+        ] {
+            assert!(!json.contains(field), "settings serialized {field}");
+        }
+        let debug = format!("{:?}", settings.proxy);
+        assert!(!debug.contains("main"), "proxy Debug echoed the key name");
+    }
+}
