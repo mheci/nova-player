@@ -4378,6 +4378,7 @@ dependencies = [
  "image",
  "keyring",
  "mpris-server",
+ "nova-app-engine",
  "rfd",
  "rodio",
  "roxmltree",

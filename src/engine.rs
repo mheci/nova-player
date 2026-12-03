@@ -26,13 +26,17 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
+use nova_app_engine::{
+    Command as RustCommand, Config as RustConfig, Event as RustEvent, RustPlayer,
+    TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
+};
 
 use crate::clock::{
     frame_action, samples_to_media, FrameAction, PlaybackClock, PACE_CHECK, STARTUP_PREROLL,
 };
 use crate::display::{self, SmoothMotion};
 use crate::probe::{
-    check_ffmpeg, ffmpeg_available as ffmpeg_tools_available, normalize_source,
+    check_ffmpeg, classify_source, ffmpeg_available as ffmpeg_tools_available, normalize_source,
     probe_checked_source, redact_urls_in_text, source_display, ChapterInfo, MediaInfo,
     NormalizedSource, ProbeError, ProbeErrorKind, SourceProtocol, TrackInfo,
 };
@@ -57,6 +61,26 @@ const MAX_ERROR_BYTES: usize = 8192;
 /// Headless test/QA runs set NOVA_MUTE so native audio never reaches the device.
 fn headless_muted() -> bool {
     std::env::var_os("NOVA_MUTE").is_some()
+}
+
+/// `NOVA_ENGINE=rust` opts local files into the Rust decode backend. Remote
+/// sources, and the default when the variable is unset, stay on FFmpeg.
+pub(crate) fn rust_requested() -> bool {
+    std::env::var("NOVA_ENGINE").as_deref() == Ok("rust")
+}
+
+pub(crate) fn rust_backend_selected(path: &Path) -> bool {
+    select_rust_backend(std::env::var("NOVA_ENGINE").ok().as_deref(), path)
+}
+
+/// Host-facing notices for features the Rust backend does not implement yet.
+pub const RUST_SPEED_NOTICE: &str =
+    "Playback speed is not supported on the Rust engine; keeping 1x.";
+pub const RUST_SMOOTH_MOTION_NOTICE: &str =
+    "Motion smoothing is not available on the Rust engine; using off.";
+
+fn select_rust_backend(engine: Option<&str>, path: &Path) -> bool {
+    engine == Some("rust") && classify_source(path) == SourceProtocol::Local
 }
 const MAX_SUBTITLE_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 const SUBTITLE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -680,6 +704,8 @@ pub struct Engine {
     /// generation cannot report errors or finish pipelines on a newer generation.
     generation: u64,
     chapter: Option<usize>,
+    /// Present when `NOVA_ENGINE=rust` selected the local-file backend.
+    rust: Option<RustBackend>,
 }
 
 struct AudioOut {
@@ -759,6 +785,227 @@ impl AudioVolume {
     }
 }
 
+/// State for the optional Rust decode backend. All transport state lives here;
+/// FFmpeg-only fields on `Engine` stay at their inert defaults.
+struct RustBackend {
+    player: RustPlayer,
+    position_bits: AtomicU64,
+    ended: AtomicBool,
+    /// Incremented on every seek the host sends. Position events and frames
+    /// carrying an older value are stale and dropped.
+    seek_generation: AtomicU64,
+    error: Mutex<Option<Arc<str>>>,
+    notice: Mutex<Option<Arc<str>>>,
+}
+
+impl RustBackend {
+    fn open(
+        source: &NormalizedSource,
+        display_hz: Option<f64>,
+        video: bool,
+        audio: bool,
+    ) -> Result<(Self, MediaInfo), EngineError> {
+        let refresh_hz = display_hz
+            .filter(|hz| hz.is_finite())
+            .map(|hz| hz.round().clamp(1.0, 1000.0) as u32)
+            .unwrap_or(60);
+        let player = RustPlayer::open(
+            &source.path,
+            RustConfig {
+                refresh_hz,
+                frame_capacity: 3,
+                start_paused: false,
+                video,
+                audio,
+            },
+        )
+        .map_err(|error| {
+            EngineError::fatal(
+                EngineErrorKind::Pipeline,
+                format!("Rust engine could not open: {error}"),
+            )
+        })?;
+        let backend = Self {
+            player,
+            position_bits: AtomicU64::new(0.0f64.to_bits()),
+            ended: AtomicBool::new(false),
+            seek_generation: AtomicU64::new(0),
+            error: Mutex::new(None),
+            notice: Mutex::new(None),
+        };
+        let mut duration = 0.0;
+        let mut tracks = Vec::new();
+        while let Ok(event) = backend.player.events().try_recv() {
+            match event {
+                RustEvent::Duration(seconds) => {
+                    if seconds.is_finite() && seconds > 0.0 {
+                        duration = seconds;
+                    }
+                }
+                RustEvent::Tracks(list) => tracks = list,
+                RustEvent::Position(seconds, generation) => {
+                    if generation == 0 {
+                        backend.store_position(seconds);
+                    }
+                }
+                RustEvent::Ended(generation) => {
+                    if generation == 0 {
+                        backend.ended.store(true, Ordering::Release);
+                    }
+                }
+                RustEvent::Error(error) => backend.set_error(error.to_string()),
+                RustEvent::State(_) => {}
+            }
+        }
+        Ok((backend, rust_media_info(source, duration, &tracks)))
+    }
+
+    fn refresh(&self) {
+        let generation = self.seek_generation.load(Ordering::Acquire);
+        while let Ok(event) = self.player.events().try_recv() {
+            match event {
+                RustEvent::Position(seconds, event_generation)
+                    if event_generation == generation =>
+                {
+                    self.store_position(seconds);
+                }
+                RustEvent::Ended(event_generation) if event_generation == generation => {
+                    self.ended.store(true, Ordering::Release);
+                }
+                RustEvent::Error(error) => self.set_error(error.to_string()),
+                RustEvent::State(_)
+                | RustEvent::Duration(_)
+                | RustEvent::Tracks(_)
+                | RustEvent::Position(_, _)
+                | RustEvent::Ended(_) => {}
+            }
+        }
+    }
+
+    fn seek(&self, target: f64) {
+        self.ended.store(false, Ordering::Release);
+        self.seek_generation.fetch_add(1, Ordering::AcqRel);
+        self.store_position(target);
+        self.send(RustCommand::Seek(target));
+    }
+
+    fn store_position(&self, seconds: f64) {
+        if seconds.is_finite() {
+            self.position_bits
+                .store(seconds.max(0.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    fn set_error(&self, message: impl Into<Arc<str>>) {
+        let message = message.into();
+        let changed = {
+            let slot = self.error.lock().unwrap_or_else(|error| error.into_inner());
+            slot.as_deref() != Some(&*message)
+        };
+        if changed {
+            crate::diag::warn(format_args!("Rust playback: {message}"));
+        }
+        *self.error.lock().unwrap_or_else(|error| error.into_inner()) = Some(message);
+    }
+
+    fn error_snapshot(&self) -> Option<Arc<str>> {
+        self.error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn notice(&self, message: impl Into<Arc<str>>) {
+        *self
+            .notice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(message.into());
+    }
+
+    fn take_notice(&self) -> Option<Arc<str>> {
+        self.notice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    fn position(&self, duration: f64) -> f64 {
+        self.refresh();
+        let raw = f64::from_bits(self.position_bits.load(Ordering::Acquire));
+        let value = if self.ended.load(Ordering::Acquire) && duration > 0.0 {
+            duration
+        } else {
+            raw
+        };
+        if duration > 0.0 {
+            value.clamp(0.0, duration)
+        } else {
+            value.max(0.0)
+        }
+    }
+
+    fn eof_reached(&self, duration: f64) -> bool {
+        self.refresh();
+        self.ended.load(Ordering::Acquire)
+            || (duration > 0.0
+                && f64::from_bits(self.position_bits.load(Ordering::Acquire)) + 0.05 >= duration)
+    }
+
+    fn send(&self, command: RustCommand) {
+        // Transport commands are best-effort and the queue is bounded; the
+        // worker reports real decode/seek failures as events.
+        if let Err(error) = self.player.commands().send(command) {
+            crate::diag::warn(format_args!("Rust playback command dropped: {error}"));
+        }
+    }
+}
+
+fn rust_media_info(
+    source: &NormalizedSource,
+    duration: f64,
+    tracks: &[RustTrackInfo],
+) -> MediaInfo {
+    let mut info = MediaInfo {
+        duration,
+        title: source
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned()),
+        ..MediaInfo::default()
+    };
+    for track in tracks {
+        match track.kind {
+            RustTrackKind::Video => {
+                info.has_video = true;
+                info.width = info.width.max(u32::from(track.width.unwrap_or(0)));
+                info.height = info.height.max(u32::from(track.height.unwrap_or(0)));
+                if info.video_codec.is_empty() {
+                    info.video_codec = track.codec.clone();
+                }
+            }
+            RustTrackKind::Audio => {
+                info.has_audio = true;
+                if info.audio_codec.is_empty() {
+                    info.audio_codec = track.codec.clone();
+                }
+                info.audio_tracks.push(rust_track_info(track));
+            }
+            RustTrackKind::Subtitle => info.subtitle_tracks.push(rust_track_info(track)),
+            RustTrackKind::Other => {}
+        }
+    }
+    info
+}
+
+fn rust_track_info(track: &RustTrackInfo) -> TrackInfo {
+    TrackInfo {
+        index: track.id,
+        codec: track.codec.clone(),
+        language: None,
+        title: (!track.codec.is_empty()).then(|| track.codec.clone()),
+    }
+}
+
 impl Engine {
     /// Opens media synchronously, including probe and decoder startup.
     /// Call this from a worker thread rather than directly from the UI paint loop.
@@ -805,6 +1052,20 @@ impl Engine {
         display_hz: Option<f64>,
         smooth_motion: SmoothMotion,
     ) -> Result<Engine, EngineError> {
+        if rust_backend_selected(&source.path) {
+            match Self::open_rust(&source, cfg, display_hz, smooth_motion) {
+                Ok(engine) => {
+                    crate::diag::info("playback backend: Rust (local file, no FFmpeg process)");
+                    return Ok(engine);
+                }
+                Err(error) => {
+                    crate::diag::warn(format_args!(
+                        "Rust engine could not open {}; falling back to FFmpeg: {error}",
+                        source_display(&source.path)
+                    ));
+                }
+            }
+        }
         check_ffmpeg()?;
         let http_headers = if source.protocol.is_http_family() {
             http_headers.into_boxed_slice()
@@ -911,9 +1172,96 @@ impl Engine {
             frames_sent: Arc::new(AtomicU64::new(0)),
             generation: 0,
             chapter: None,
+            rust: None,
         };
         engine.spawn_pipelines(0.0)?;
         Ok(engine)
+    }
+
+    /// Build an inactive-collector Engine around a Rust decode worker. FFmpeg
+    /// fields are inert; every public transport method dispatches on `rust`.
+    fn open_rust(
+        source: &NormalizedSource,
+        cfg: EngineConfig,
+        display_hz: Option<f64>,
+        smooth_motion: SmoothMotion,
+    ) -> Result<Engine, EngineError> {
+        let (backend, mut info) = RustBackend::open(source, display_hz, cfg.video, cfg.audio)?;
+        if !cfg.video {
+            info.has_video = false;
+            info.width = 0;
+            info.height = 0;
+        }
+        if smooth_motion != SmoothMotion::Off {
+            backend.notice(RUST_SMOOTH_MOTION_NOTICE);
+        }
+        let (frame_tx, frame_rx) = sync_channel::<VideoFrame>(2);
+        let native_fps = if info.fps.is_finite() && info.fps > 1.0 {
+            info.fps
+        } else {
+            30.0
+        };
+        let frames_sent = backend.player.frame_counter();
+        let initial_volume = if headless_muted() { 0.0 } else { 1.0 };
+        let shared = Arc::new(Shared::new(false, 1.0, initial_volume, false, 0));
+        Ok(Engine {
+            info,
+            path: source.path.clone(),
+            source_protocol: source.protocol,
+            frame_rx,
+            frame_tx,
+            video_child: Arc::new(Mutex::new(None)),
+            audio_child: Arc::new(Mutex::new(None)),
+            shared,
+            audio: None,
+            audio_volume: None,
+            audio_issue: None,
+            http_headers: Vec::new().into_boxed_slice(),
+            spawn_config: SpawnConfig {
+                hwdec: cfg.hwdec,
+                video: cfg.video,
+                audio: cfg.audio,
+                audio_track: None,
+                video_filters: Vec::new(),
+                audio_filters: Vec::new(),
+                extra_args: Vec::new(),
+                smooth_motion,
+            },
+            started_at: Instant::now(),
+            paused_accum: 0.0,
+            position_base: 0.0,
+            speed: 1.0,
+            volume: initial_volume,
+            muted: false,
+            paused: false,
+            video_enabled: cfg.video,
+            audio_enabled: cfg.audio,
+            hwdec: cfg.hwdec,
+            audio_track: None,
+            subtitle_track: None,
+            subtitle_path: None,
+            subtitle_cache: create_subtitle_cache_dir(),
+            video_filters: Vec::new(),
+            audio_filters: Vec::new(),
+            extra_args: Vec::new(),
+            loop_file: false,
+            native_fps,
+            smooth_motion,
+            display_hz,
+            frames_sent,
+            generation: 0,
+            chapter: None,
+            rust: Some(backend),
+        })
+    }
+
+    /// Backend handling decode for this engine.
+    pub fn backend_label(&self) -> &'static str {
+        if self.rust.is_some() {
+            "Rust"
+        } else {
+            "FFmpeg"
+        }
     }
 
     /// Move this engine onto a dedicated command thread. Submission and reply
@@ -947,6 +1295,12 @@ impl Engine {
     }
 
     pub fn select_audio_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
+        if self.rust.is_some() {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Unsupported,
+                "audio track selection is not available in the Rust engine yet",
+            ));
+        }
         let target = match selection {
             TrackSelection::Auto => None,
             TrackSelection::Disabled => Some(u32::MAX),
@@ -1023,6 +1377,20 @@ impl Engine {
         &mut self,
         selection: TrackSelection,
     ) -> Result<(), EngineError> {
+        if self.rust.is_some() {
+            return match selection {
+                TrackSelection::Auto | TrackSelection::Disabled => {
+                    self.subtitle_track =
+                        (selection == TrackSelection::Disabled).then_some(u32::MAX);
+                    self.clear_subtitle_asset();
+                    Ok(())
+                }
+                TrackSelection::Stream(_) => Err(EngineError::recoverable(
+                    EngineErrorKind::Unsupported,
+                    "embedded subtitle decode is not available in the Rust engine yet",
+                )),
+            };
+        }
         let index = match selection {
             TrackSelection::Auto => {
                 self.subtitle_track = None;
@@ -1643,6 +2011,25 @@ impl Engine {
     }
 
     pub fn seek(&mut self, to: f64) {
+        if let Some(rust) = &self.rust {
+            if !to.is_finite() {
+                rust.set_error("seek failed: position must be a finite number of seconds");
+                return;
+            }
+            let at = if self.info.duration > 0.0 {
+                to.clamp(0.0, self.info.duration)
+            } else {
+                to.max(0.0)
+            };
+            rust.seek(at);
+            if !self.paused {
+                // FFmpeg restarts its pipelines and resumes; mirror that so a
+                // seek after natural EOF continues from the new position.
+                rust.send(RustCommand::Play);
+            }
+            self.chapter = self.info.chapter_at(at).map(|(index, _)| index);
+            return;
+        }
         if let Err(e) = self.restart_at(to, "seek") {
             eprintln!("nova: {e}");
         } else {
@@ -1697,6 +2084,20 @@ impl Engine {
     }
 
     pub fn set_speed(&mut self, speed: f32) {
+        if let Some(rust) = &self.rust {
+            if !speed.is_finite() {
+                rust.set_error("speed change ignored: speed must be a finite number");
+                return;
+            }
+            if (speed - 1.0).abs() > 1e-6 {
+                rust.set_error(format!(
+                    "speed change rejected: the Rust engine keeps 1x playback; {speed:.2}x is not supported yet"
+                ));
+                rust.notice(RUST_SPEED_NOTICE);
+            }
+            self.speed = 1.0;
+            return;
+        }
         if !speed.is_finite() {
             set_error(
                 &self.shared,
@@ -1724,6 +2125,15 @@ impl Engine {
 
     pub fn set_paused(&mut self, paused: bool) {
         if paused == self.paused {
+            return;
+        }
+        if let Some(rust) = &self.rust {
+            rust.send(if paused {
+                RustCommand::Pause
+            } else {
+                RustCommand::Play
+            });
+            self.paused = paused;
             return;
         }
         let now = Instant::now();
@@ -1756,6 +2166,15 @@ impl Engine {
         if !volume.is_finite() {
             return;
         }
+        if let Some(rust) = &self.rust {
+            self.volume = if headless_muted() {
+                0.0
+            } else {
+                volume.clamp(0.0, 1.0)
+            };
+            rust.send(RustCommand::SetVolume(f64::from(self.volume)));
+            return;
+        }
         self.volume = if headless_muted() {
             0.0
         } else {
@@ -1768,6 +2187,11 @@ impl Engine {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
+        if let Some(rust) = &self.rust {
+            self.muted = muted;
+            rust.send(RustCommand::SetMute(muted));
+            return;
+        }
         self.muted = muted;
         self.shared.muted.store(muted, Ordering::SeqCst);
         self.update_audio_volume();
@@ -1815,6 +2239,9 @@ impl Engine {
 
     /// Current playback position in seconds (wall-clock estimate).
     pub fn position(&self) -> f64 {
+        if let Some(rust) = &self.rust {
+            return rust.position(self.info.duration);
+        }
         self.reap_children();
         if self.shared.ended.load(Ordering::SeqCst) {
             return f64::from_bits(self.shared.ended_position.load(Ordering::SeqCst));
@@ -1878,6 +2305,9 @@ impl Engine {
     }
 
     pub fn eof_reached(&self) -> bool {
+        if let Some(rust) = &self.rust {
+            return rust.eof_reached(self.info.duration);
+        }
         let position = self.position();
         self.shared.ended.load(Ordering::SeqCst)
             || (self.info.duration > 0.0 && position >= self.info.duration)
@@ -1885,6 +2315,10 @@ impl Engine {
 
     /// Allocation-free error snapshot for per-frame polling.
     pub fn error_snapshot(&self) -> Option<Arc<str>> {
+        if let Some(rust) = &self.rust {
+            rust.refresh();
+            return rust.error_snapshot();
+        }
         self.shared
             .stderr
             .lock()
@@ -1908,6 +2342,12 @@ impl Engine {
     /// Structured form of the first error; fatal errors take precedence over fallback warnings.
     /// Cloning is allocation-free because the message is `Arc`-backed.
     pub fn error_detail(&self) -> Option<EngineError> {
+        if let Some(rust) = &self.rust {
+            rust.refresh();
+            return rust.error_snapshot().map(|message| {
+                EngineError::recoverable(EngineErrorKind::Pipeline, message.to_string())
+            });
+        }
         self.shared
             .stderr
             .lock()
@@ -1916,6 +2356,27 @@ impl Engine {
     }
 
     pub fn try_recv_frame(&self) -> Option<VideoFrame> {
+        if let Some(rust) = &self.rust {
+            rust.refresh();
+            let generation = rust.seek_generation.load(Ordering::Acquire);
+            let frames = rust.player.frames();
+            let mut latest = None;
+            while let Ok(frame) = frames.try_recv() {
+                if frame.generation != generation {
+                    frames.recycle(frame);
+                    continue;
+                }
+                if let Some(previous) = latest.replace(frame) {
+                    frames.recycle(previous);
+                }
+            }
+            let latest = latest?;
+            return Some(VideoFrame {
+                width: latest.width,
+                height: latest.height,
+                bgra: latest.bgra,
+            });
+        }
         let mut latest = self.frame_rx.try_recv().ok()?;
         for _ in 0..8 {
             let Ok(frame) = self.frame_rx.try_recv() else {
@@ -1924,6 +2385,27 @@ impl Engine {
             latest = frame; // keep only the newest frame; drop stale ones
         }
         Some(latest)
+    }
+
+    /// Return a consumed Rust-backend frame buffer to its pool. FFmpeg frames
+    /// are not pooled, so this is a no-op there.
+    pub fn recycle_frame(&self, frame: VideoFrame) {
+        if let Some(rust) = &self.rust {
+            rust.player.frames().recycle_buffer(frame.bgra);
+        }
+    }
+
+    /// Frame pool accounting for the Rust backend, if selected.
+    pub fn frame_pool_stats(&self) -> Option<nova_app_engine::PoolStats> {
+        self.rust.as_ref().map(|rust| rust.player.pool_stats())
+    }
+
+    /// One-shot host notice from the Rust backend (unsupported speed, smoothing).
+    pub fn take_notice(&self) -> Option<String> {
+        self.rust
+            .as_ref()
+            .and_then(RustBackend::take_notice)
+            .map(|message| message.to_string())
     }
 
     /// Frames handed to the UI since this engine was opened.
@@ -3264,11 +3746,12 @@ mod tests {
     use super::{
         advance_played_frames, atempo_filters, chapter_state_at, chapter_step,
         create_subtitle_cache_dir, decode_pcm, generation_current, read_bounded_line, read_chunk,
-        render_dimensions, set_error, stderr_reader, subtitle_asset_format, video_filter_chain,
-        video_frame_size, video_reader, AudioClockState, ChapterState, Engine, EngineCommand,
-        EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity, EngineReply,
-        EngineRequest, MediaInfo, Pipeline, Shared, SourceProtocol, SpawnConfig,
-        SubtitleAssetFormat, TrackInfo, TrackSelection, VideoFormat,
+        render_dimensions, rust_media_info, select_rust_backend, set_error, stderr_reader,
+        subtitle_asset_format, video_filter_chain, video_frame_size, video_reader, AudioClockState,
+        ChapterState, Engine, EngineCommand, EngineCommands, EngineError, EngineErrorKind,
+        EngineErrorSeverity, EngineReply, EngineRequest, MediaInfo, NormalizedSource, Pipeline,
+        RustTrackInfo, RustTrackKind, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat,
+        TrackInfo, TrackSelection, VideoFormat,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3342,6 +3825,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rust_backend_selection_requires_env_and_a_local_path() {
+        let local = Path::new("movie.mkv");
+        let remote = Path::new("https://example.test/movie.mkv");
+        assert!(!select_rust_backend(None, local), "default is FFmpeg");
+        assert!(!select_rust_backend(Some("ffmpeg"), local));
+        assert!(select_rust_backend(Some("rust"), local));
+        assert!(
+            !select_rust_backend(Some("rust"), remote),
+            "remote sources stay on FFmpeg"
+        );
+    }
+
+    #[test]
+    fn rust_tracks_populate_media_info() {
+        let source = NormalizedSource {
+            path: PathBuf::from("movie.mkv"),
+            protocol: SourceProtocol::Local,
+        };
+        let tracks = [
+            RustTrackInfo {
+                id: 0,
+                kind: RustTrackKind::Video,
+                codec: "h264".into(),
+                width: Some(1920),
+                height: Some(1080),
+                sample_rate: None,
+                channels: None,
+            },
+            RustTrackInfo {
+                id: 1,
+                kind: RustTrackKind::Audio,
+                codec: "aac".into(),
+                width: None,
+                height: None,
+                sample_rate: Some(48_000),
+                channels: Some(2),
+            },
+            RustTrackInfo {
+                id: 2,
+                kind: RustTrackKind::Subtitle,
+                codec: "subrip".into(),
+                width: None,
+                height: None,
+                sample_rate: None,
+                channels: None,
+            },
+        ];
+        let info = rust_media_info(&source, 12.5, &tracks);
+        assert_eq!(info.duration, 12.5);
+        assert_eq!(info.title.as_deref(), Some("movie"));
+        assert!(info.has_video && info.has_audio);
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert_eq!(info.video_codec, "h264");
+        assert_eq!(info.audio_codec, "aac");
+        assert_eq!(info.audio_tracks.len(), 1);
+        assert_eq!(info.audio_tracks[0].index, 1);
+        assert_eq!(info.audio_tracks[0].codec, "aac");
+        assert_eq!(info.subtitle_tracks.len(), 1);
+    }
+
     /// Engine with probe metadata but no decoder/audio devices: enough to
     /// exercise command validation paths without ffmpeg or a sound card.
     fn synthetic_engine(info: MediaInfo) -> Engine {
@@ -3393,6 +3937,7 @@ mod tests {
             frames_sent: Arc::new(AtomicU64::new(0)),
             generation: 0,
             chapter: None,
+            rust: None,
         }
     }
 

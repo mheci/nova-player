@@ -16,6 +16,7 @@ path = "src/bin/nova-player-gpui.rs"
 
 [dependencies]
 ffmpeg-sidecar = "2.7"
+nova-app-engine = { path = "crates/nova-app-engine" }
 rodio = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
