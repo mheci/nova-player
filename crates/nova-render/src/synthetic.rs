@@ -25,11 +25,7 @@ const BARS: [[u8; 3]; 7] = [
 /// Build one of two test patterns. `variant` is 0 or 1; the two differ in bar
 /// order and in the position of the white block in the bottom band.
 pub fn synthetic_frame(width: u32, height: u32, variant: u8) -> YuvFrame {
-    assert!(width >= 2 && height >= 2, "frame must be at least 2x2");
-    assert!(
-        width.is_multiple_of(2) && height.is_multiple_of(2),
-        "YUV420p needs even dimensions"
-    );
+    assert!(width >= 1 && height >= 1, "frame must be at least 1x1");
 
     let mut y = vec![0u8; (width * height) as usize];
     for row in 0..height {
@@ -39,8 +35,8 @@ pub fn synthetic_frame(width: u32, height: u32, variant: u8) -> YuvFrame {
         }
     }
 
-    let cw = width / 2;
-    let ch = height / 2;
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
     let mut u = vec![0u8; (cw * ch) as usize];
     let mut v = vec![0u8; (cw * ch) as usize];
     for row in 0..ch {
@@ -145,6 +141,14 @@ mod tests {
         assert_eq!(frame.u.len(), 32 * 18);
         assert_eq!(frame.v.len(), 32 * 18);
         assert_eq!((frame.width, frame.height), (64, 36));
+    }
+
+    #[test]
+    fn odd_dimensions_use_div_ceil() {
+        let frame = synthetic_frame(5, 5, 0);
+        assert_eq!(frame.y.len(), 25);
+        assert_eq!(frame.u.len(), 3 * 3);
+        assert_eq!(frame.v.len(), 3 * 3);
     }
 
     #[test]

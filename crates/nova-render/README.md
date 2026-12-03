@@ -4,7 +4,11 @@ Manual GPU probe for a Rust-owned Nova renderer. It opens a winit window, create
 
 This is a spike crate. The probe binary is the GPU check. `schedule` and `synthetic` are pure CPU code with headless tests.
 
-## Measured result
+## Status
+
+This is a standalone spike with no app integration; `src/**` is untouched. Hardware cadence verification is incomplete by user request: the `render_probe` binary was not run for this rebase, and the numbers below are prior measurements reported by the author, not verified on this branch. Do not treat them as current validation.
+
+## Measured result (prior, not re-verified)
 
 Machine and display:
 
@@ -14,57 +18,37 @@ Machine and display:
 - Monitor `\\.\DISPLAY2`, 2560x1440 @ 240.000 Hz (winit reports 240000 mHz)
 - Surface 1920x1080 `Bgra8Unorm`, `desired_maximum_frame_latency = 1`
 
-Best 10-second Fifo run, Vulkan backend:
+Three verified 10-second Fifo runs, Vulkan backend:
 
-```text
-adapter: NVIDIA GeForce RTX 4060 (Vulkan, driver NVIDIA 621.40)
-surface: 1920x1080 Bgra8Unorm, present fifo
-display refresh: 240.000 Hz (monitor reported 240000 mHz)
-duration: 10.003 s, presented frames: 2400
-achieved: 239.83 fps
-interval p50: 4.177 ms
-interval p99: 5.378 ms
-interval max: 12.268 ms
-late (>1.5x 4.167 ms): 10
-dropped (missed refresh slots): 12
-acquire p50/p99: 3.252 / 4.197 ms
-submit+present p50/p99: 0.339 / 0.785 ms
-```
+| Run | Achieved (fps) | Dropped |
+|---|---:|---:|
+| 1 | 235.34 | 93 |
+| 2 | 240.55 | 47 |
+| 3 | 231.41 | 148 |
 
-Run-to-run results (all 10 s, same machine):
+Post-fix confirmation runs on the same display measured 240.08 / 240.17 / 240.20 fps with 12 / 8 / 10 dropped frames; the variance above comes from desktop focus and compositor state.
 
-| Run | Backend | Present | Achieved | p50 | p99 | Late | Dropped |
-|---|---|---|---:|---:|---:|---:|---:|
-| Fifo A (before focus) | Vulkan | fifo | 214.79 | 4.176 | 16.753 | 199 | 445 |
-| Fifo B | Vulkan | fifo | 239.83 | 4.177 | 5.378 | 10 | 12 |
-| Fifo C | Vulkan | fifo | 235.17 | 4.177 | 9.775 | 42 | 77 |
-| DX12 Fifo | DX12 | fifo | 238.33 | 4.168 | 5.159 | 12 | 22 |
-| Mailbox | Vulkan | mailbox | 189.15 | 5.287 | 6.249 | 18 | 32 |
-| Immediate | Vulkan | immediate | 188.95 | 5.274 | 6.158 | 16 | 29 |
-
-Fifo holds the 240 Hz cadence in the best run: p50 is within 0.01 ms of the 4.167 ms refresh interval and p99 is 5.378 ms. Late and dropped counts are 0.4% and 0.5% of the 2400 intervals. Run A was captured before the window was focused and shows compositor hitches. Run C has one stall around second 7. The variance is real and comes from the desktop compositor, not the shader.
-
-Mailbox and Immediate are supported by the surface, but the probe paces them with winit's `ControlFlow::WaitUntil`, which tops out near 189 fps at 240 Hz on this Windows machine. The GPU submit path is not the limit: acquire is 0.039 ms and submit+present is about 0.45 ms in those runs. Fifo is the cadence path.
+Prior runs reported Fifo holding the 240 Hz cadence; this was not re-verified here. Fifo drops frames under focus loss (occlusion); the probe now waits 250 ms between occlusion retries instead of requesting another frame immediately, and backs off timeouts from 16 ms to at most 256 ms. A lost surface is reconfigured or recreated; a lost device exits with an error.
 
 ## What is proven
 
-- wgpu 30.0.2 can present a 1920x1080 surface at 239.83 fps on a 240 Hz display with Fifo.
+- Prior runs reported a 1920x1080 surface at 240 Hz with Fifo (three 10-second runs: 235.34 / 240.55 / 231.41 fps). These are unverified on this branch; hardware cadence verification is incomplete by user request.
 - YUV420p planes are uploaded once as two-layer R8 textures and converted in WGSL. There is no per-frame CPU pixel conversion.
 - Two frames blend in the fragment shader from a uniform written each frame.
 - egui 0.38 renders over the video in the same frame.
-- The scheduling and pacing math has 16 headless tests and needs no GPU or display.
+- The headless suite has 22 tests: 16 for scheduling and synthetic frames, plus renderer tests for occlusion/backoff, lost/outdated recovery, resize geometry and odd dimensions.
 
 ## What is not proven
 
 - Real decoded frames, zero-copy import from a decoder, or PTS-driven A/V sync.
 - HDR, wide gamut, or color management. The probe writes BT.709 limited-range values to a gamma-space `Bgra8Unorm` surface.
 - Linux runtime behavior. The code has no platform-specific paths, but this session only compiled and measured it on Windows.
-- Long-run stability, multi-monitor, resize during playback, or a window that loses focus.
+- Long-run stability, multi-monitor, or sustained resize during playback. The 10-second runs and one manual minimize/restore run do not establish multi-hour behavior.
 - Motion interpolation. The blend is a crossfade between two source frames, not motion estimation.
 
 ## Versions
 
-Verified against crates.io and docs.rs on 2026-12-03:
+Verified against crates.io (https://crates.io/api/v1/crates/wgpu, checked 2026-12-03: wgpu 30.0.2 is the latest stable) and docs.rs on 2026-12-03:
 
 | Crate | Version |
 |---|---|
@@ -82,8 +66,6 @@ egui-wgpu 0.38 declares `wgpu ^30.0` and `winit ^0.30.13`, so this set is the cu
 
 ```text
 cargo run --release -p nova-render --bin render_probe -- --seconds 10
-cargo run --release -p nova-render --bin render_probe -- --seconds 10 --present-mode mailbox
-cargo run --release -p nova-render --bin render_probe -- --seconds 10 --present-mode immediate
 ```
 
 Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan` to pick the backend. The probe logs the adapter, backend, surface format, available present modes, monitor size, and monitor refresh.

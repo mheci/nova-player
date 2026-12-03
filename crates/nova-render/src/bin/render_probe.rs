@@ -15,6 +15,9 @@ use winit::window::{Window, WindowId};
 
 const WINDOW_WIDTH: u32 = 1920;
 const WINDOW_HEIGHT: u32 = 1080;
+/// Wake this often while occluded, so a missing un-occlude event cannot stall
+/// the probe forever. This is a retry, not redraw-as-fast-as-possible.
+const OCCLUDED_RETRY: Duration = Duration::from_millis(250);
 
 struct Args {
     seconds: f64,
@@ -108,7 +111,22 @@ impl Probe {
                 self.schedule_next(event_loop, now);
             }
             Ok(_) => {
-                self.schedule_next(event_loop, Instant::now());
+                // A skipped frame means wait a real interval, never redraw
+                // immediately. Occlusion uses a slower fixed retry; timeouts
+                // use bounded exponential backoff.
+                let delay = if renderer.is_occluded() {
+                    OCCLUDED_RETRY
+                } else {
+                    let backoff = renderer.last_backoff();
+                    if backoff.is_zero() {
+                        Duration::from_millis(16)
+                    } else {
+                        backoff
+                    }
+                };
+                let deadline = Instant::now() + delay;
+                self.next_deadline = Some(deadline);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
             Err(error) => {
                 eprintln!("render error: {error}");
@@ -364,6 +382,17 @@ impl ApplicationHandler for Probe {
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size);
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if occluded {
+                    let deadline = Instant::now() + OCCLUDED_RETRY;
+                    self.next_deadline = Some(deadline);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                } else {
+                    self.next_deadline = None;
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
