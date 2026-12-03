@@ -101,6 +101,16 @@ impl PlaybackClock {
         self.paused = paused;
     }
 
+    /// Reset the played-sample counter for a new media epoch. Unlike
+    /// `set_played_samples`, this works while paused: a seek from Paused must
+    /// not leave the old count as the baseline and swallow the first report
+    /// after resume.
+    pub fn reset_audio_epoch(&mut self) {
+        self.audio_played_samples = 0;
+        self.audio_sample_baseline = 0;
+        self.audio_epoch_has_report = true;
+    }
+
     pub fn set_played_samples(&mut self, now: Instant, played_samples: u64, rate: u32) -> bool {
         if !self.audio_master || self.paused {
             return false;
@@ -339,6 +349,26 @@ mod tests {
         // A decrease after the reset report is a real rewind.
         assert!(!clock.set_played_samples(zero, 24_000, 48_000));
         assert!((clock.at(zero) - 101.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reset_audio_epoch_works_while_paused() {
+        let t0 = Instant::now();
+        let mut clock = PlaybackClock::new(t0, 0.0, 1.0, true);
+        assert!(clock.set_played_samples(t0, 9_728, 48_000));
+        clock.set_paused(t0, 0.2, true);
+        clock.rebase(t0, 5.0, 1.0, true);
+        assert!(clock.paused());
+
+        clock.reset_audio_epoch();
+        assert_eq!(clock.played_samples(), 0);
+        assert!((clock.at(t0) - 5.0).abs() < 1e-9);
+
+        // Resume and report a short run: it must be measured from zero rather
+        // than swallowed as a counter reset against the pre-seek count.
+        clock.set_paused(t0, 5.0, false);
+        assert!(clock.set_played_samples(t0 + Duration::from_millis(200), 9_600, 48_000));
+        assert!((clock.at(t0 + Duration::from_millis(200)) - 5.2).abs() < 1e-9);
     }
 
     #[test]

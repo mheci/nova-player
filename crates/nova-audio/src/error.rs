@@ -9,6 +9,8 @@ pub enum AudioError {
     InvalidConfig(String),
     /// `AudioOutput::start()` was called before the prefill target was reached.
     NotPrefilled,
+    /// A ring/resampler reset was attempted while the device callback was live.
+    NotPaused,
     Headless,
 }
 
@@ -23,6 +25,7 @@ impl fmt::Display for AudioError {
             AudioError::NotPrefilled => {
                 write!(f, "output started before prefill target was reached")
             }
+            AudioError::NotPaused => write!(f, "output is still playing; pause before clearing"),
             AudioError::Headless => write!(f, "headless mode: no device"),
         }
     }

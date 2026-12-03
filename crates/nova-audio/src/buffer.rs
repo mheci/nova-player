@@ -61,6 +61,23 @@ impl RingBuffer {
         }
     }
 
+    /// Drop all queued samples and reset counters. Call only while the
+    /// consumer is paused: a live cpal callback could otherwise pop a slot
+    /// between the `write` and `read` stores.
+    pub fn clear(&self) {
+        self.write.store(0, Ordering::Release);
+        self.read.store(0, Ordering::Release);
+        self.overruns.store(0, Ordering::Relaxed);
+        self.underruns.store(0, Ordering::Relaxed);
+        self.callbacks.store(0, Ordering::Relaxed);
+        self.requested_samples.store(0, Ordering::Relaxed);
+        self.written_samples.store(0, Ordering::Relaxed);
+        self.pushed_samples.store(0, Ordering::Relaxed);
+        self.push_calls.store(0, Ordering::Relaxed);
+        self.min_available
+            .store(self.capacity as u64, Ordering::Relaxed);
+    }
+
     pub fn channels(&self) -> usize {
         self.channels
     }

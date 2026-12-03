@@ -1,0 +1,22 @@
+[package]
+name = "nova-playback"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Headless playback timeline core: nova-engine clock/transport over nova-audio output"
+license = "MIT"
+
+[dependencies]
+nova-engine = { path = "../nova-engine" }
+nova-audio = { path = "../nova-audio" }
+
+[[bin]]
+name = "playback_probe"
+path = "src/bin/playback_probe.rs"
+
+[lib]
+name = "nova_playback"
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
