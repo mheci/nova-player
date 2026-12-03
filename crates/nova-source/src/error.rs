@@ -21,6 +21,8 @@ pub enum SourceError {
     Cancelled,
     /// More than the configured redirect limit was followed.
     RedirectLimit,
+    /// A redirect target failed the scheme/host/userinfo/control policy.
+    RedirectRejected(&'static str),
     /// The URL is malformed or has no scheme/host.
     InvalidUrl,
     /// Only `http` and `https` are accepted.
@@ -49,6 +51,8 @@ pub enum SourceError {
     InvalidFinalLength { current: u64, final_len: u64 },
     /// The source was already finalized with a different length.
     AlreadyFinalized { existing: u64, requested: u64 },
+    /// The file was truncated or replaced while a read was in flight.
+    FileChanged,
 }
 
 impl fmt::Display for SourceError {
@@ -60,6 +64,7 @@ impl fmt::Display for SourceError {
             Self::Timeout => f.write_str("timed out"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::RedirectLimit => f.write_str("redirect limit exceeded"),
+            Self::RedirectRejected(reason) => write!(f, "redirect rejected ({reason})"),
             Self::InvalidUrl => f.write_str("invalid url"),
             Self::UnsupportedScheme => f.write_str("unsupported url scheme"),
             Self::RangeIgnored => f.write_str("server ignored the range request"),
@@ -91,6 +96,7 @@ impl fmt::Display for SourceError {
             } => {
                 write!(f, "already finalized at {existing}, requested {requested}")
             }
+            Self::FileChanged => f.write_str("file was truncated or replaced while reading"),
         }
     }
 }

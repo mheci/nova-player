@@ -115,6 +115,56 @@ fn follows_redirect_chain() {
 }
 
 #[test]
+fn head_403_or_404_falls_back_to_range_probe() {
+    let bytes = body(1024);
+    let served = bytes.clone();
+    let server =
+        Server::start(
+            move |request| match (request.method.as_str(), request.path_only()) {
+                ("HEAD", "/cdn403") => Response::new(403),
+                ("HEAD", "/cdn404") => Response::new(404),
+                ("GET", "/cdn403") | ("GET", "/cdn404") => serve_range(request, &served),
+                _ => Response::new(404),
+            },
+        );
+
+    for path in ["/cdn403", "/cdn404"] {
+        let source = HttpRangeSource::open(server.url(path)).expect("open via GET fallback");
+        assert_eq!(source.len(), Some(1024));
+        let mut buf = [0u8; 16];
+        assert_eq!(source.read_at(500, &mut buf).unwrap(), 16);
+        assert_eq!(&buf[..], &bytes[500..516]);
+    }
+}
+
+#[test]
+fn redirect_to_unsupported_scheme_is_rejected() {
+    let server =
+        Server::start(|_| Response::new(302).header("Location", "ftp://example.com/video"));
+    let error = HttpRangeSource::open(server.url("/start")).unwrap_err();
+    assert!(matches!(error, SourceError::RedirectRejected("scheme")));
+}
+
+#[test]
+fn redirect_to_userinfo_is_rejected() {
+    let server = Server::start(|_| {
+        Response::new(302).header("Location", "http://user:pass@127.0.0.1:1/video")
+    });
+    let error = HttpRangeSource::open(server.url("/start")).unwrap_err();
+    assert!(matches!(error, SourceError::RedirectRejected("userinfo")));
+}
+
+#[test]
+fn redirect_with_control_characters_is_rejected() {
+    let server = Server::start(|_| Response::new(302).header("Location", "/bad path"));
+    let error = HttpRangeSource::open(server.url("/start")).unwrap_err();
+    assert!(matches!(
+        error,
+        SourceError::RedirectRejected("control characters")
+    ));
+}
+
+#[test]
 fn redirect_loop_stops_at_five_and_does_not_leak_url() {
     let server =
         Server::start(|_| Response::new(302).header("Location", "/loop?token=secret-token"));

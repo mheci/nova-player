@@ -1,9 +1,10 @@
 //! HTTP range source.
 //!
 //! Length comes from a `HEAD` probe, falling back to a `Range: bytes=0-0`
-//! request. Reads always use an explicit range; a server that ignores ranges is
-//! only usable at offset zero. Redirects are followed by `ureq` with a hard cap
-//! of five. URL text is never logged, only the redacted scheme/host label.
+//! request. Redirects are followed manually so every hop can be validated:
+//! only `http`/`https`, no `https` to `http` downgrade, no embedded userinfo,
+//! and no raw control characters or whitespace. The chain is capped at five.
+//! Logs contain only the redacted scheme/host label and status.
 
 use crate::error::SourceError;
 use crate::redact::redact_url;
@@ -12,8 +13,24 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+use url::Url;
 
 type HttpResponse = ureq::http::Response<ureq::Body>;
+
+#[derive(Clone, Copy)]
+enum RequestKind<'a> {
+    Head,
+    Get { range: &'a str },
+}
+
+impl RequestKind<'_> {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Get { .. } => "get",
+        }
+    }
+}
 
 /// HTTP source limits.
 #[derive(Clone, Debug)]
@@ -41,7 +58,7 @@ impl Default for HttpConfig {
 /// Memory use is one caller buffer per read plus ureq's bounded connection
 /// buffers. No response body is ever collected into an unbounded `Vec`.
 pub struct HttpRangeSource {
-    url: String,
+    url: Url,
     label: String,
     agent: ureq::Agent,
     length: Mutex<Option<u64>>,
@@ -60,15 +77,15 @@ impl HttpRangeSource {
         url: impl Into<String>,
         config: HttpConfig,
     ) -> Result<Self, SourceError> {
-        let url = url.into();
-        validate_url(&url)?;
+        let raw_url = url.into();
+        let url = parse_url(&raw_url)?;
         let config = HttpConfig {
             max_read: config.max_read.min(MAX_READ),
             ..config
         };
         let agent = build_agent(&config);
         let source = Self {
-            label: redact_url(&url),
+            label: redact_url(url.as_str()),
             url,
             agent,
             length: Mutex::new(None),
@@ -111,15 +128,61 @@ impl HttpRangeSource {
         }
     }
 
+    /// Execute one request, following validated redirects up to the cap.
+    fn send(&self, kind: RequestKind<'_>) -> Result<HttpResponse, SourceError> {
+        let mut current = self.url.clone();
+        let mut redirects = 0u32;
+        loop {
+            if self.cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            let response = match kind {
+                RequestKind::Head => self
+                    .agent
+                    .head(current.as_str())
+                    .header("Accept-Encoding", "identity")
+                    .call(),
+                RequestKind::Get { range } => self
+                    .agent
+                    .get(current.as_str())
+                    .header("Range", range)
+                    .header("Accept-Encoding", "identity")
+                    .call(),
+            }
+            .map_err(|error| self.map_transport(error))?;
+
+            let status = response.status().as_u16();
+            if is_redirect(status) {
+                if redirects >= HTTP_MAX_REDIRECTS {
+                    return Err(SourceError::RedirectLimit);
+                }
+                let location = header(&response, "location")
+                    .ok_or(SourceError::RedirectRejected("missing location"))?;
+                let next = resolve_redirect(&current, location)?;
+                log::debug!(
+                    "redirect status {status} {} -> {}",
+                    redact_url(current.as_str()),
+                    redact_url(next.as_str())
+                );
+                current = next;
+                redirects = redirects
+                    .checked_add(1)
+                    .ok_or(SourceError::OffsetOverflow)?;
+                continue;
+            }
+
+            log::debug!(
+                "{} {} status {status}",
+                kind.label(),
+                redact_url(current.as_str())
+            );
+            return Ok(response);
+        }
+    }
+
     fn probe(&self) -> Result<Option<u64>, SourceError> {
-        let response = self
-            .agent
-            .head(&self.url)
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|e| self.map_transport(e))?;
+        let response = self.send(RequestKind::Head)?;
         let status = response.status().as_u16();
-        log::debug!("probe {} status {status}", self.label);
 
         match status {
             200 | 204 => {
@@ -138,8 +201,7 @@ impl HttpRangeSource {
                     }
                 }
             }
-            416 => {}
-            405 | 501 => {}
+            403 | 404 | 405 | 416 | 501 => {}
             _ => return Err(SourceError::HttpStatus(status)),
         }
 
@@ -147,15 +209,8 @@ impl HttpRangeSource {
     }
 
     fn probe_range(&self) -> Result<Option<u64>, SourceError> {
-        let response = self
-            .agent
-            .get(&self.url)
-            .header("Range", "bytes=0-0")
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|e| self.map_transport(e))?;
+        let response = self.send(RequestKind::Get { range: "bytes=0-0" })?;
         let status = response.status().as_u16();
-        log::debug!("probe range {} status {status}", self.label);
 
         match status {
             206 => {
@@ -353,15 +408,8 @@ impl ByteSource for HttpRangeSource {
             .ok_or(SourceError::OffsetOverflow)?;
         let range = format!("bytes={offset}-{last}");
 
-        let mut response = self
-            .agent
-            .get(&self.url)
-            .header("Range", range.as_str())
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|e| self.map_transport(e))?;
+        let mut response = self.send(RequestKind::Get { range: &range })?;
         let status = response.status().as_u16();
-        log::debug!("range {} offset {offset} status {status}", self.label);
 
         match status {
             206 => self.read_partial(&mut response, offset, want as u64, buf),
@@ -481,17 +529,89 @@ fn map_read_io(error: io::Error, cancel: &AtomicBool) -> SourceError {
     }
 }
 
-fn validate_url(url: &str) -> Result<(), SourceError> {
-    let Some((scheme, rest)) = url.split_once("://") else {
+fn has_control_or_whitespace(value: &str) -> bool {
+    value
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+}
+
+fn authority_of(rest: &str) -> &str {
+    rest.split(['/', '?', '#']).next().unwrap_or_default()
+}
+
+fn location_authority(location: &str) -> Option<&str> {
+    if let Some((_, rest)) = location.split_once("://") {
+        Some(authority_of(rest))
+    } else {
+        location.strip_prefix("//").map(authority_of)
+    }
+}
+
+fn parse_url(raw: &str) -> Result<Url, SourceError> {
+    if has_control_or_whitespace(raw) {
         return Err(SourceError::InvalidUrl);
-    };
+    }
+    let (scheme, rest) = raw.split_once("://").ok_or(SourceError::InvalidUrl)?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(SourceError::UnsupportedScheme);
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    if host.is_empty() || host == ":" {
+    let authority = authority_of(rest);
+    if authority.is_empty() || authority.contains('@') {
         return Err(SourceError::InvalidUrl);
+    }
+    let mut url = Url::parse(raw).map_err(|_| SourceError::InvalidUrl)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(SourceError::UnsupportedScheme);
+    }
+    if url.authority().contains('@') || !url.username().is_empty() || url.password().is_some() {
+        return Err(SourceError::InvalidUrl);
+    }
+    if url.host_str().is_none() {
+        return Err(SourceError::InvalidUrl);
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn resolve_redirect(base: &Url, location: &str) -> Result<Url, SourceError> {
+    if has_control_or_whitespace(location) {
+        return Err(SourceError::RedirectRejected("control characters"));
+    }
+    if let Some(authority) = location_authority(location) {
+        if authority.is_empty() {
+            return Err(SourceError::RedirectRejected("missing host"));
+        }
+        if authority.contains('@') {
+            return Err(SourceError::RedirectRejected("userinfo"));
+        }
+    }
+    let mut next = base
+        .join(location)
+        .map_err(|_| SourceError::RedirectRejected("invalid location"))?;
+    validate_redirect(base, &next)?;
+    next.set_fragment(None);
+    Ok(next)
+}
+
+fn validate_redirect(base: &Url, next: &Url) -> Result<(), SourceError> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(SourceError::RedirectRejected("scheme"));
+    }
+    if base.scheme() == "https" && next.scheme() == "http" {
+        return Err(SourceError::RedirectRejected("https downgrade"));
+    }
+    if has_control_or_whitespace(next.as_str()) {
+        return Err(SourceError::RedirectRejected("control characters"));
+    }
+    if next.authority().contains('@') || !next.username().is_empty() || next.password().is_some() {
+        return Err(SourceError::RedirectRejected("userinfo"));
+    }
+    if next.host_str().is_none() {
+        return Err(SourceError::RedirectRejected("missing host"));
     }
     Ok(())
 }
@@ -499,8 +619,8 @@ fn validate_url(url: &str) -> Result<(), SourceError> {
 fn build_agent(config: &HttpConfig) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .max_redirects(HTTP_MAX_REDIRECTS)
-        .max_redirects_will_error(true)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .max_response_header_size(16 * 1024)
         .max_idle_connections(2)
         .max_idle_connections_per_host(1)
@@ -516,8 +636,9 @@ fn build_agent(config: &HttpConfig) -> ureq::Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_content_range, parse_unsatisfied_total, validate_url};
+    use super::{parse_content_range, parse_unsatisfied_total, parse_url, resolve_redirect};
     use crate::error::SourceError;
+    use url::Url;
 
     #[test]
     fn parses_content_range() {
@@ -544,19 +665,83 @@ mod tests {
 
     #[test]
     fn validates_scheme_and_host() {
-        assert!(validate_url("http://127.0.0.1:1/x").is_ok());
-        assert!(validate_url("HTTPS://example.com/x").is_ok());
+        assert!(parse_url("http://127.0.0.1:1/x").is_ok());
+        assert!(parse_url("HTTPS://example.com/x").is_ok());
         assert!(matches!(
-            validate_url("file:///tmp/x"),
+            parse_url("file:///tmp/x"),
             Err(SourceError::UnsupportedScheme)
         ));
         assert!(matches!(
-            validate_url("https:///x"),
+            parse_url("https:///x"),
             Err(SourceError::InvalidUrl)
         ));
         assert!(matches!(
-            validate_url("example.com/x"),
+            parse_url("example.com/x"),
             Err(SourceError::InvalidUrl)
+        ));
+    }
+
+    #[test]
+    fn rejects_control_chars_and_whitespace() {
+        for value in [
+            "https://example.com/a b",
+            "https://example.com/a\tb",
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://example.com/a\u{7f}b",
+            " https://example.com/a",
+        ] {
+            assert!(
+                matches!(parse_url(value), Err(SourceError::InvalidUrl)),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_userinfo() {
+        for value in [
+            "https://user@example.com/x",
+            "https://user:pass@example.com/x",
+            "https://:pass@example.com/x",
+            "https://@example.com/x",
+        ] {
+            assert!(
+                matches!(parse_url(value), Err(SourceError::InvalidUrl)),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adv_downgrade_redirect_rejected() {
+        let base = Url::parse("https://example.com/video").expect("base url");
+        let error = resolve_redirect(&base, "http://example.com/video").unwrap_err();
+        assert!(matches!(
+            error,
+            SourceError::RedirectRejected("https downgrade")
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_redirect_scheme() {
+        let base = Url::parse("http://example.com/video").expect("base url");
+        let error = resolve_redirect(&base, "ftp://example.com/video").unwrap_err();
+        assert!(matches!(error, SourceError::RedirectRejected("scheme")));
+    }
+
+    #[test]
+    fn rejects_redirect_userinfo_and_control_chars() {
+        let base = Url::parse("http://example.com/video").expect("base url");
+        let userinfo = resolve_redirect(&base, "http://user:pass@example.com/x").unwrap_err();
+        assert!(matches!(
+            userinfo,
+            SourceError::RedirectRejected("userinfo")
+        ));
+        let control = resolve_redirect(&base, "/bad path").unwrap_err();
+        assert!(matches!(
+            control,
+            SourceError::RedirectRejected("control characters")
         ));
     }
 }

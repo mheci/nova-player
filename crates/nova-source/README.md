@@ -44,8 +44,9 @@ let stream = symphonia_core::io::MediaSourceStream::new(
 
 ## HTTP behavior
 
-- Length probe: `HEAD`; if `HEAD` is unsupported/no length, `GET` with
-  `Range: bytes=0-0`. A `416` with `Content-Range: bytes */N` also learns `N`.
+- Length probe: `HEAD`; if `HEAD` is unsupported, forbidden, not found, or has
+  no length, `GET` with `Range: bytes=0-0`. A `416` with
+  `Content-Range: bytes */N` also learns `N`.
 - Reads send an explicit `Range`. A `206` is accepted only when
   `Content-Range` starts at the requested offset, does not exceed the requested
   span, and agrees with `Content-Length` and any known total.
@@ -54,8 +55,15 @@ let stream = symphonia_core::io::MediaSourceStream::new(
 - `200` is usable at offset zero. A server that ignores `Range` at a nonzero
   offset returns `SourceError::RangeIgnored`; the crate does not download the
   prefix to fake a seek.
-- Redirects are followed with `ureq`, capped at **5**. A loop returns
-  `SourceError::RedirectLimit`.
+- Redirects are followed manually with ureq's own redirect following disabled.
+  Every hop must satisfy the policy:
+  - scheme must be `http` or `https`;
+  - `https` to `http` downgrades are rejected;
+  - targets with embedded userinfo are rejected;
+  - targets with raw control characters or whitespace are rejected;
+  - at most **5** redirects are followed.
+  A loop returns `SourceError::RedirectLimit`; a policy violation returns
+  `SourceError::RedirectRejected`.
 - Unknown length stays `None`; reads are allowed and EOF is discovered from the
   response. `len()` must not be assumed to be zero when it is `None`.
 - `cancel()` flags the source and shuts down the shared `ureq` agent, which
@@ -63,6 +71,10 @@ let stream = symphonia_core::io::MediaSourceStream::new(
 
 HTTP/TLS is `ureq` 3.5.2 with its `rustls` feature (default rustls provider and
 `webpki-roots`). Checked against the ureq 3.5.2 docs on 2026-12-03.
+
+Initial URLs and redirect targets are validated by this crate before ureq sees
+them: raw control characters/whitespace, empty hosts, and embedded userinfo are
+rejected explicitly rather than left to the client parser.
 
 ## Limits
 
@@ -81,8 +93,15 @@ Every buffer has a cap; no arithmetic on offsets is unchecked.
 
 `GrowingConfig` and `HttpConfig` allow smaller values; values above the hard
 caps are clamped. The growing cache stores exact spans, so overlapping small
-reads can waste space but can never exceed the byte or entry cap. Cached spans
-are immutable in an append-only file.
+reads can waste space but can never exceed the byte or entry cap.
+
+The growing source checks the path's metadata and file identity before each
+read. A length decrease, an identity change, or a same-length rewrite detected
+via modified time clears the cache and advances a generation counter; a read
+that straddles the change returns `SourceError::FileChanged`. Identity uses
+`same-file` (file index/volume on Windows, device/inode on Unix), so a replace
+that preserves timestamps and length is still detected. A single extra
+read-only identity handle is held per source.
 
 ## Security notes
 
@@ -92,13 +111,16 @@ are immutable in an append-only file.
   headers, query strings, file names, magnet links, or credentials.
 - Errors carry a status code or a static transport category; they never carry
   the URL or a response body.
+- Initial URLs and redirect targets are checked for scheme, userinfo, and raw
+  control/whitespace before being handed to ureq. Only `http` and `https` are
+  accepted.
 - `ureq`'s own `DEBUG` logging may include the request URI. Keep the `ureq`
   target at `INFO` or below in applications that handle private URLs; this crate
   cannot change a dependency's log output.
 - Range and content-length validation prevents a server from making a small
   read consume an unbounded body. A `200` at a nonzero offset is rejected.
-- Only `http` and `https` are accepted. TLS uses rustls; tests use plain HTTP on
-  `127.0.0.1` and never touch the public internet.
+- TLS uses rustls; tests use plain HTTP on `127.0.0.1` and never touch the
+  public internet.
 
 ## What is not covered
 
@@ -120,6 +142,8 @@ cargo run -p nova-source --bin source_probe -- <file-or-url> [offset] [length]
 ```
 
 The test server is a local `TcpListener`; tests cover normal ranges, redirect
-chains, redirect loops, 416, short bodies, oversized `Content-Length`, timeout,
-cancellation, `HEAD` fallback, 200 handling, file reads, growing-file waits,
-bounded cache, and Symphonia `MediaSourceStream`.
+chains, redirect loops, downgrade/unsupported-scheme/userinfo/control-character
+redirect rejection, 403/404 `HEAD` fallback, 416, short bodies, oversized
+`Content-Length`, timeout, cancellation, 200 handling, file reads, growing-file
+waits, bounded cache, truncate/replace cache invalidation, and Symphonia
+`MediaSourceStream`.

@@ -3805,8 +3805,10 @@ name = "nova-source"
 version = "0.1.0"
 dependencies = [
  "log",
+ "same-file",
  "symphonia-core",
  "ureq",
+ "url",
 ]
 
 [[package]]

@@ -4,16 +4,21 @@
 //! exact-span cache holds recently read bytes. Both the cache byte budget and
 //! the entry count are hard-capped; cache misses never buffer more than the
 //! caller's read length.
+//!
+//! A file may be truncated or replaced underneath a download. Each read checks
+//! the path's metadata first: a length decrease, an identity change, or a
+//! same-length rewrite clears the cache and advances a generation counter.
+//! Reads that straddle such a change return [`SourceError::FileChanged`].
 
 use crate::error::SourceError;
 use crate::{ByteSource, MAX_GROWING_CACHE_BYTES, MAX_GROWING_CACHE_ENTRIES, MAX_READ};
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Limits for a [`GrowingFileSource`].
 #[derive(Clone, Debug)]
@@ -47,10 +52,28 @@ struct CacheEntry {
     data: Vec<u8>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn new(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
 struct State {
     final_len: Option<u64>,
     cache: VecDeque<CacheEntry>,
     cache_bytes: usize,
+    stamp: Option<FileStamp>,
+    identity: Option<same_file::Handle>,
+    generation: u64,
 }
 
 /// Read-only view of a file that another process or thread is appending to.
@@ -60,6 +83,7 @@ struct State {
 /// waits for more bytes; it returns `Ok(0)` only once the source is finalized
 /// and the offset is at or past the final length.
 pub struct GrowingFileSource {
+    path: PathBuf,
     file: Mutex<File>,
     state: Mutex<State>,
     cancel: AtomicBool,
@@ -69,7 +93,10 @@ pub struct GrowingFileSource {
 impl GrowingFileSource {
     /// Open an existing append-only file. The caller may keep writing to it.
     pub fn open(path: impl AsRef<Path>, config: GrowingConfig) -> Result<Self, SourceError> {
-        let file = File::open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let file = File::open(&path)?;
+        let stamp = FileStamp::new(&fs::metadata(&path)?);
+        let identity = same_file::Handle::from_path(&path).map_err(SourceError::Io)?;
         let config = GrowingConfig {
             max_cache_bytes: config.max_cache_bytes.min(MAX_GROWING_CACHE_BYTES),
             max_cache_entries: config.max_cache_entries.min(MAX_GROWING_CACHE_ENTRIES),
@@ -78,11 +105,15 @@ impl GrowingFileSource {
             ..config
         };
         Ok(Self {
+            path,
             file: Mutex::new(file),
             state: Mutex::new(State {
                 final_len: None,
                 cache: VecDeque::new(),
                 cache_bytes: 0,
+                stamp: Some(stamp),
+                identity: Some(identity),
+                generation: 0,
             }),
             cancel: AtomicBool::new(false),
             config,
@@ -121,8 +152,7 @@ impl GrowingFileSource {
 
     /// Current on-disk length, independent of the final length marker.
     pub fn current_len(&self) -> Result<u64, SourceError> {
-        let file = self.file.lock().map_err(|_| SourceError::Poisoned)?;
-        file.metadata().map(|m| m.len()).map_err(SourceError::Io)
+        self.refresh_file_state().map(|(len, _)| len)
     }
 
     /// Bytes currently held in the sparse cache.
@@ -148,6 +178,88 @@ impl GrowingFileSource {
             .map_err(|_| SourceError::Poisoned)
     }
 
+    fn invalidate_cache(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cache.clear();
+            state.cache_bytes = 0;
+            state.generation = state.generation.wrapping_add(1);
+        }
+    }
+
+    /// Refresh the path stamp and clear the cache if the file changed shape.
+    ///
+    /// Returns the current length and the cache generation. A generation
+    /// change means cached bytes must not be returned. File identity comes from
+    /// `same-file` (file index/volume on Windows, device/inode on Unix), so a
+    /// replace that preserves timestamps and length is still detected.
+    fn refresh_file_state(&self) -> Result<(u64, u64), SourceError> {
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.invalidate_cache();
+                return Err(SourceError::Io(error));
+            }
+        };
+        let stamp = FileStamp::new(&metadata);
+        let identity = match same_file::Handle::from_path(&self.path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.invalidate_cache();
+                return Err(SourceError::Io(error));
+            }
+        };
+
+        let (metadata_changed, identity_changed) = {
+            let state = self.state.lock().map_err(|_| SourceError::Poisoned)?;
+            let identity_changed = state
+                .identity
+                .as_ref()
+                .is_some_and(|existing| existing != &identity);
+            let metadata_changed = identity_changed
+                || state.stamp.as_ref().is_some_and(|previous| {
+                    previous.len != stamp.len || previous.modified != stamp.modified
+                });
+            (metadata_changed, identity_changed)
+        };
+        let replacement = if metadata_changed {
+            match File::open(&self.path) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    self.invalidate_cache();
+                    return Err(SourceError::Io(error));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut state = self.state.lock().map_err(|_| SourceError::Poisoned)?;
+        let changed = match state.stamp.as_ref() {
+            None => identity_changed,
+            Some(previous) => {
+                let length_decreased = stamp.len < previous.len;
+                let same_length_rewrite = stamp.len <= previous.len
+                    && stamp.modified.is_some()
+                    && stamp.modified != previous.modified;
+                length_decreased || identity_changed || same_length_rewrite
+            }
+        };
+        if changed {
+            state.cache.clear();
+            state.cache_bytes = 0;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        state.stamp = Some(stamp.clone());
+        state.identity = Some(identity);
+        let generation = state.generation;
+        drop(state);
+
+        if let Some(replacement) = replacement {
+            *self.file.lock().map_err(|_| SourceError::Poisoned)? = replacement;
+        }
+        Ok((stamp.len, generation))
+    }
+
     fn wait_for(&self, end: u64) -> Result<(), SourceError> {
         let deadline = Instant::now()
             .checked_add(self.config.timeout)
@@ -156,7 +268,7 @@ impl GrowingFileSource {
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(SourceError::Cancelled);
             }
-            let current = self.current_len()?;
+            let (current, _) = self.refresh_file_state()?;
             let final_len = self.final_len()?;
             let needed = final_len.map_or(end, |len| end.min(len));
             if current >= needed {
@@ -280,6 +392,7 @@ impl ByteSource for GrowingFileSource {
             return Err(SourceError::Cancelled);
         }
 
+        let (_, generation_before) = self.refresh_file_state()?;
         let final_len = self.final_len()?;
         if let Some(len) = final_len {
             if offset >= len {
@@ -297,11 +410,19 @@ impl ByteSource for GrowingFileSource {
             .ok_or(SourceError::OffsetOverflow)?;
 
         if self.cache_copy(offset, target)? {
+            let (_, generation_after) = self.refresh_file_state()?;
+            if generation_after != generation_before {
+                return Err(SourceError::FileChanged);
+            }
             return Ok(writable);
         }
         self.wait_for(end)?;
 
         // `finalize` may have landed while this read was waiting.
+        let (_, generation_after) = self.refresh_file_state()?;
+        if generation_after != generation_before {
+            return Err(SourceError::FileChanged);
+        }
         let final_len = self.final_len()?;
         if let Some(len) = final_len {
             if offset >= len {
@@ -328,6 +449,10 @@ impl ByteSource for GrowingFileSource {
                     SourceError::Io(e)
                 }
             })?;
+        }
+        let (_, generation_post) = self.refresh_file_state()?;
+        if generation_post != generation_before {
+            return Err(SourceError::FileChanged);
         }
         self.cache_insert(offset, &target[..read_len]);
         Ok(read_len)

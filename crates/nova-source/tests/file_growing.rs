@@ -5,6 +5,7 @@ mod support;
 use nova_source::{
     ByteSource, FileSource, GrowingConfig, GrowingFileSource, SeekableSourceReader, SourceError,
 };
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::thread;
@@ -230,6 +231,68 @@ fn growing_finalize_during_wait_returns_available_bytes() {
     let (read, buf) = worker.join().expect("worker").expect("read");
     assert_eq!(read, 4);
     assert_eq!(&buf[..4], b"abcd");
+}
+
+#[test]
+fn adv_growing_truncated_or_replaced() {
+    let temp = TempFile::new("adv-growing", b"0123456789abcdef");
+    let source = GrowingFileSource::open(
+        temp.path(),
+        GrowingConfig {
+            timeout: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(5),
+            ..GrowingConfig::default()
+        },
+    )
+    .expect("open growing source");
+    source.finalize().expect("finalize");
+
+    let mut cached = [0u8; 8];
+    assert_eq!(source.read_at(0, &mut cached).unwrap(), 8);
+    assert_eq!(&cached, b"01234567");
+
+    // Truncate and rewrite to a shorter file. The first read may return a
+    // change error or fresh bytes, but must never return the old cache.
+    fs::write(temp.path(), b"NEW!").expect("rewrite shorter");
+    let mut truncated = [0u8; 4];
+    match source.read_at(0, &mut truncated) {
+        Ok(read) => assert_eq!(&truncated[..read], b"NEW!"),
+        Err(SourceError::FileChanged) => {}
+        Err(other) => panic!("unexpected truncate error: {other:?}"),
+    }
+    let mut fresh = [0u8; 4];
+    assert_eq!(source.read_at(0, &mut fresh).unwrap(), 4);
+    assert_eq!(&fresh, b"NEW!");
+
+    // Same-length rewrite in place: no length decrease, so the modified-time
+    // check must invalidate the warm cache. Wait out the filesystem timestamp
+    // granularity on platforms that update mtime lazily.
+    thread::sleep(Duration::from_millis(100));
+    fs::write(temp.path(), b"EVIL").expect("rewrite same length");
+    let mut rewritten = [0u8; 4];
+    match source.read_at(0, &mut rewritten) {
+        Ok(read) => assert_eq!(&rewritten[..read], b"EVIL"),
+        Err(SourceError::FileChanged) => {}
+        Err(other) => panic!("unexpected same-length error: {other:?}"),
+    }
+    let mut rewritten_fresh = [0u8; 4];
+    assert_eq!(source.read_at(0, &mut rewritten_fresh).unwrap(), 4);
+    assert_eq!(&rewritten_fresh, b"EVIL");
+
+    // Replace the path with a different file of the same length. Identity
+    // change must clear the cache and reopen the handle.
+    let replacement = TempFile::new("adv-replacement", b"REPL");
+    fs::remove_file(temp.path()).expect("remove old path");
+    fs::rename(replacement.path(), temp.path()).expect("rename replacement");
+    let mut replaced = [0u8; 4];
+    match source.read_at(0, &mut replaced) {
+        Ok(read) => assert_eq!(&replaced[..read], b"REPL"),
+        Err(SourceError::FileChanged) => {}
+        Err(other) => panic!("unexpected replacement error: {other:?}"),
+    }
+    let mut replaced_fresh = [0u8; 4];
+    assert_eq!(source.read_at(0, &mut replaced_fresh).unwrap(), 4);
+    assert_eq!(&replaced_fresh, b"REPL");
 }
 
 #[test]
