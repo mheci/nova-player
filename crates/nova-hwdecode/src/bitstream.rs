@@ -56,8 +56,6 @@ pub struct Pps {
 pub enum Mmco {
     RemoveShort(u32),
     ClearAll,
-    CurrentLongTerm(u32),
-    MaxLongTerm(u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,7 +74,6 @@ pub struct SliceHeader {
     pub num_ref_idx_l1: u32,
     pub direct_spatial_mv_pred: bool,
     pub mmco: Vec<Mmco>,
-    pub long_term_reference: bool,
     pub no_output_of_prior: bool,
     pub slice_qp_delta: i32,
     pub disable_deblocking: u32,
@@ -350,6 +347,10 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
     sps.frame_mbs_only = r.u(1)? == 1;
     if !sps.frame_mbs_only {
         sps.mb_aff = r.u(1)? == 1;
+        if sps.mb_aff {
+            return Err(Error::unsupported("H.264 MBAFF is not implemented"));
+        }
+        return Err(Error::unsupported("interlaced H.264 is not implemented"));
     }
     sps.direct_8x8 = r.u(1)? == 1;
     sps.width_mbs = width_mbs_minus1 + 1;
@@ -539,6 +540,9 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<SliceHeade
         if slice.is_b() {
             slice.num_ref_idx_l1 = r.ue()? + 1;
         }
+        if slice.num_ref_idx_l0 > 32 || slice.num_ref_idx_l1 > 32 {
+            return Err(Error::unsupported("more than 32 H.264 reference indices"));
+        }
     }
     skip_ref_pic_list_modification(&mut r, slice.slice_type)?;
     if (pps.weighted_pred && matches!(slice.slice_type % 5, 0 | 3))
@@ -549,7 +553,12 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<SliceHeade
     if slice.nal_ref_idc != 0 {
         if slice.idr {
             slice.no_output_of_prior = r.u(1)? == 1;
-            slice.long_term_reference = r.u(1)? == 1;
+            let long_term = r.u(1)? == 1;
+            if long_term {
+                return Err(Error::unsupported(
+                    "H.264 long-term reference (IDR long_term_reference_flag)",
+                ));
+            }
         } else if r.u(1)? == 1 {
             loop {
                 let op = r.ue()?;
@@ -573,13 +582,17 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<SliceHeade
                         ));
                     }
                     4 => {
-                        let max = r.ue()?;
-                        slice.mmco.push(Mmco::MaxLongTerm(max));
+                        let _max = r.ue()?;
+                        return Err(Error::unsupported(
+                            "MMCO 4 (max long-term frame index) is not implemented",
+                        ));
                     }
                     5 => slice.mmco.push(Mmco::ClearAll),
                     6 => {
-                        let idx = r.ue()?;
-                        slice.mmco.push(Mmco::CurrentLongTerm(idx));
+                        let _idx = r.ue()?;
+                        return Err(Error::unsupported(
+                            "MMCO 6 (current picture as long-term reference) is not implemented",
+                        ));
                     }
                     other => {
                         return Err(Error::unsupported(format!(
@@ -671,5 +684,225 @@ impl PocState {
             self.prev_lsb = slice.poc_lsb;
             self.prev_msb = top - slice.poc_lsb as i32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct BitWriter {
+        bits: Vec<bool>,
+    }
+
+    impl BitWriter {
+        fn u(&mut self, value: u32, count: u32) {
+            for shift in (0..count).rev() {
+                self.bits.push((value >> shift) & 1 == 1);
+            }
+        }
+
+        fn ue(&mut self, value: u32) {
+            let code = value + 1;
+            let len = 32 - code.leading_zeros();
+            for _ in 0..len - 1 {
+                self.bits.push(false);
+            }
+            self.u(code, len);
+        }
+
+        fn se(&mut self, value: i32) {
+            if value <= 0 {
+                self.ue((-value as u32) * 2);
+            } else {
+                self.ue(value as u32 * 2 - 1);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.bits.push(true);
+            while !self.bits.len().is_multiple_of(8) {
+                self.bits.push(false);
+            }
+            let mut out = Vec::with_capacity(self.bits.len() / 8);
+            for chunk in self.bits.chunks(8) {
+                let mut byte = 0u8;
+                for &bit in chunk {
+                    byte = (byte << 1) | u8::from(bit);
+                }
+                out.push(byte);
+            }
+            out
+        }
+    }
+
+    fn sps(
+        frame_mbs_only: bool,
+        mb_aff: bool,
+        high_10bit: bool,
+        width_mbs: u32,
+        height_units: u32,
+    ) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.u(if high_10bit { 100 } else { 66 }, 8);
+        w.u(0, 8);
+        w.u(40, 8);
+        w.ue(0);
+        if high_10bit {
+            w.ue(1);
+            w.ue(2);
+            w.ue(2);
+            w.u(0, 1);
+            w.u(0, 1);
+        }
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(1);
+        w.u(0, 1);
+        w.ue(width_mbs - 1);
+        w.ue(height_units - 1);
+        w.u(u32::from(frame_mbs_only), 1);
+        if !frame_mbs_only {
+            w.u(u32::from(mb_aff), 1);
+        }
+        w.u(1, 1);
+        w.u(1, 1);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(4);
+        w.u(0, 1);
+        let mut nal = vec![0x67];
+        nal.extend(w.finish());
+        nal
+    }
+
+    fn pps() -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(0);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.u(0, 1);
+        w.u(0, 2);
+        w.se(0);
+        w.se(0);
+        w.se(0);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        let mut nal = vec![0x68];
+        nal.extend(w.finish());
+        nal
+    }
+
+    fn p_slice(
+        nal_ref_idc: u8,
+        idr: bool,
+        override_l0: Option<u32>,
+        mmco6: bool,
+        long_term: bool,
+    ) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(if idr { 2 } else { 5 });
+        w.ue(0);
+        w.u(1, 4);
+        if idr {
+            w.ue(0);
+        }
+        w.u(0, 4);
+        if !idr {
+            if let Some(refs) = override_l0 {
+                w.u(1, 1);
+                w.ue(refs - 1);
+            } else {
+                w.u(0, 1);
+            }
+            w.u(0, 1);
+        }
+        if nal_ref_idc != 0 {
+            if idr {
+                w.u(0, 1);
+                w.u(u32::from(long_term), 1);
+            } else {
+                w.u(u32::from(mmco6), 1);
+                if mmco6 {
+                    w.ue(6);
+                    w.ue(0);
+                    w.ue(0);
+                }
+            }
+        }
+        w.se(0);
+        let mut nal = vec![((nal_ref_idc & 3) << 5) | if idr { 5 } else { 1 }];
+        nal.extend(w.finish());
+        nal
+    }
+
+    #[test]
+    fn parses_h264_sps_pps_and_slice_override() {
+        let sps = parse_sps(&sps(true, false, false, 120, 68)).unwrap();
+        assert_eq!(sps.width_mbs, 120);
+        assert_eq!(sps.height_mbs, 68);
+        assert_eq!(sps.width, 1920);
+        assert_eq!(sps.height, 1080);
+        let pps = parse_pps(&pps()).unwrap();
+        let slice =
+            parse_slice_header(&p_slice(2, false, Some(2), false, false), &sps, &pps).unwrap();
+        assert_eq!(slice.num_ref_idx_l0, 2);
+        assert_eq!(slice.num_ref_idx_l1, 1);
+        assert!(!slice.is_intra());
+    }
+
+    #[test]
+    fn h264_poc_type_zero_wraps() {
+        let sps = parse_sps(&sps(true, false, false, 120, 68)).unwrap();
+        let pps = parse_pps(&pps()).unwrap();
+        let slice = parse_slice_header(&p_slice(2, false, None, false, false), &sps, &pps).unwrap();
+        let mut state = PocState {
+            prev_lsb: 250,
+            prev_msb: 0,
+        };
+        let slice = SliceHeader {
+            poc_lsb: 2,
+            ..slice
+        };
+        assert_eq!(state.compute(&sps, &slice).unwrap().0, 18);
+        state.commit(&slice, 18);
+        assert_eq!(state.prev_lsb, 2);
+        assert_eq!(state.prev_msb, 16);
+    }
+
+    #[test]
+    fn rejects_truncated_h264_sps_and_overflow() {
+        let full = sps(true, false, false, 120, 68);
+        assert!(parse_sps(&full[..7]).is_err());
+        let mut zeros = vec![0x41];
+        zeros.extend_from_slice(&[0u8; 8]);
+        assert!(slice_pps_id(&zeros).is_err());
+        assert!(parse_avcc(&[1, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn rejects_h264_10bit_and_mbaff() {
+        assert!(parse_sps(&sps(true, false, true, 120, 68)).is_err());
+        let interlaced = parse_sps(&sps(false, true, false, 120, 68)).unwrap_err();
+        assert!(interlaced.to_string().contains("MBAFF"));
+        let interlaced = parse_sps(&sps(false, false, false, 120, 68)).unwrap_err();
+        assert!(interlaced.to_string().contains("interlaced"));
+    }
+
+    #[test]
+    fn rejects_h264_long_term_references() {
+        let sps = parse_sps(&sps(true, false, false, 120, 68)).unwrap();
+        let pps = parse_pps(&pps()).unwrap();
+        assert!(parse_slice_header(&p_slice(3, true, None, false, true), &sps, &pps).is_err());
+        assert!(parse_slice_header(&p_slice(2, false, None, true, false), &sps, &pps).is_err());
     }
 }

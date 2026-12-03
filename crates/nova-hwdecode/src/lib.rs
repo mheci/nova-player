@@ -95,13 +95,17 @@ pub struct ProbeInfo {
 }
 
 /// One decoded picture. `slot` selects the array slice in the decoder-owned
-/// NV12 texture. Read it (or wrap it) before the pool wraps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// NV12 texture. The frame holds a lease on that slot until it is dropped, so
+/// the decoder never writes over a picture the caller still owns. Read it (or
+/// wrap it) while the lease is alive.
+#[derive(Debug)]
 pub struct DecodedFrame {
     pub pts: i64,
     pub slot: u32,
     pub width: u32,
     pub height: u32,
+    #[cfg(windows)]
+    pub(crate) _lease: Option<d3d11::FrameLease>,
 }
 
 /// Visible luma plane copied back for verification only.

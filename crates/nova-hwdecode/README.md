@@ -39,6 +39,10 @@ if let Some(frame) = decoder.decode_access_unit(&annex_b_au, pts)? {
 
 `decode_access_unit` is synchronous per access unit. Output textures stay on
 the GPU; `read_luma` exists only for tests/benchmarks and is not a render path.
+`DecodedFrame` owns a lease on its array slice: the slot cannot be reused until
+the frame is dropped, and DPB references pin slots independently. Use
+`release_frame` semantics by simply dropping the value; the probe and tests
+hold two frames in flight to exercise this.
 
 The array texture is created with:
 
@@ -51,16 +55,17 @@ The array texture is created with:
 
 ## wgpu sharing
 
-The shared NT handle is real: a second D3D11/D3D12 device can open it. The
-blocker is on the wgpu side, not D3D11:
+The shared NT handle is real: a second D3D11/D3D12 device can open it. wgpu 30
+also has the import pieces this design needs: `dx12::Texture::with_plane_slice`
+for one plane of a multi-planar DXGI resource, `Device::create_texture_from_hal`
+with an explicit initial `TextureUses`, and NV12/P010 multi-planar formats
+(wgpu CHANGELOG, checked 2026-12-04).
 
-1. wgpu's public API has no "import an external D3D12/D3D11 texture" entry
-   point; that needs `wgpu-hal`'s raw D3D12 texture path.
-2. NV12 is a video format, not directly samplable as a single RGBA texture.
-   A GPU consumer needs either a D3D11 video processor (NV12 -> BGRA on the
-   GPU) or a D3D12 NV12 texture with separate R8/R8G8 plane views.
-3. Neither step is implemented in this spike. No CPU copy or conversion is
-   used to hide that.
+The remaining blocker is **cross-API synchronization/fencing** (PR #28), not an
+absent wgpu API: the D3D11VA decoder writes on the media device and the wgpu
+consumer reads on a different D3D12 device/queue, so the handoff needs a shared
+fence or keyed mutex and a defined initial `TextureUses` state. This spike does
+not implement that handoff, and it never copies or converts NV12 on the CPU.
 
 ## Scope and blockers
 
@@ -74,16 +79,25 @@ Supported now:
 Rejected with a typed error instead of guessed parameters:
 
 - H.264 long slice control (`ConfigBitstreamRaw = 1`), FMO/slice groups,
-  interlaced fields, POC type 1, MMCO 2/3, long-term references, 10-bit;
+  MBAFF/interlaced fields, POC type 1, MMCO 2/3/4/6, long-term references,
+  10-bit;
 - HEVC SPS RPS tables, long-term refs, tiles, scaling lists, multi-slice
   access units, >10-bit;
-- resolution changes after decoder creation.
+- resolution changes after decoder creation (H.264 and HEVC);
+- more than 32 H.264 or 15 HEVC active reference indices.
 
-The 17-slice pool reuses surfaces round-robin; the spike keeps the last 8 HEVC
-DPB pictures and the full H.264 reference list. A production player should
-add reference-counted texture leases and pace `DecoderBeginFrame` through its
-present queue. The headless benchmark retries `E_PENDING` (surface still in the
-GPU pipeline) up to 1 s, like FFmpeg's D3D11VA path.
+Every begun DXVA frame ends through an RAII guard, including when a decoder
+buffer upload or `SubmitDecoderBuffers` fails. The DXGI shared NT handle is
+closed on `HwDecoder::drop`, and `StatusReportFeedbackNumber` advances for each
+submitted picture.
+
+The 17-slice pool reuses surfaces round-robin; a frame holds its slot until the
+`DecodedFrame` is dropped, and H.264/HEVC reference pictures pin their slots
+independently. The spike keeps the last 8 HEVC DPB pictures and the full H.264
+reference list. A production player should add present-queue pacing and a
+dedicated fence for the wgpu handoff. The headless benchmark retries
+`E_PENDING` (surface still in the GPU pipeline) up to 1 s, like FFmpeg's
+D3D11VA path.
 
 ## Benchmark
 
@@ -95,14 +109,14 @@ ended by a 2x2 copy/map so the counter is complete. Software is
 `nova-media`'s `rusty_h264` / `rusty_h265` decoder on the same packets with no
 readback or conversion.
 
-Median of three runs:
+Clean-run medians (three runs, no readback in the timed path):
 
-| Codec | Path | Frames | Errors | CPU ms | CPU fps | GPU ms | GPU fps |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| H.264 | D3D11VA | 72 | 0 | 94.45 | 762 | 56.98 | 1264 |
-| H.264 | software | 72 | 0 | 192.16 | 375 | n/a | n/a |
-| HEVC | D3D11VA | 72 | 0 | 80.84 | 891 | 38.72 | 1860 |
-| HEVC | software | 72 | 0 | 735.13 | 98 | n/a | n/a |
+| Codec | Path | Frames | Errors | CPU ms | CPU fps | GPU ms | GPU fps | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| H.264 | D3D11VA | 72 | 0 | 94.45 | 762 | 56.98 | 1264 | 2.18x |
+| H.264 | software | 72 | 0 | 205.90 | 350 | n/a | n/a | |
+| HEVC | D3D11VA | 72 | 0 | 110.20 | 653 | 58.00 | 1241 | 6.68x |
+| HEVC | software | 72 | 0 | 736.00 | 98 | n/a | n/a | |
 
 Correctness: the first luma plane of every decoded frame was compared with
 FFmpeg's software decode of the same file. D3D11VA returns limited-range Y;

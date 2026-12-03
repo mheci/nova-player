@@ -164,7 +164,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if first_luma.is_none() {
                     first_luma = Some(decoder.read_luma(&frame)?);
                 }
-                last_frame = Some(frame);
                 if per_frame_hashes || dump.is_some() {
                     let luma = decoder.read_luma(&frame)?;
                     if per_frame_hashes {
@@ -177,6 +176,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         writer.write_all(&luma.data)?;
                     }
                 }
+                last_frame = Some(frame);
             }
             Ok(None) => {}
             Err(error) => {

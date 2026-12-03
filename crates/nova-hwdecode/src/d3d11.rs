@@ -8,9 +8,10 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 use windows::core::{Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -52,13 +53,109 @@ use crate::{Codec, DecodedFrame, Error, LumaPlane, ProbeInfo, Result};
 /// address.
 const ARRAY_SIZE: usize = 17;
 
+#[derive(Debug, Default)]
+pub(crate) struct SlotState {
+    in_flight: [bool; ARRAY_SIZE],
+}
+
+impl SlotState {
+    fn acquire(&mut self, busy: &[u32], last: &mut u32) -> Option<u32> {
+        for _ in 0..ARRAY_SIZE {
+            *last = (*last + 1) % ARRAY_SIZE as u32;
+            let slot = *last as usize;
+            if !self.in_flight[slot] && !busy.contains(last) {
+                self.in_flight[slot] = true;
+                return Some(*last);
+            }
+        }
+        None
+    }
+
+    fn release(&mut self, slot: u32) {
+        if let Some(entry) = self.in_flight.get_mut(slot as usize) {
+            *entry = false;
+        }
+    }
+}
+
+/// Owns one output slot for as long as the caller holds the decoded frame.
+#[derive(Debug)]
+pub(crate) struct FrameLease {
+    slot: u32,
+    pool: Arc<Mutex<SlotState>>,
+}
+
+impl Drop for FrameLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.pool.lock() {
+            state.release(self.slot);
+        }
+    }
+}
+
+/// Releases a slot unless the decode committed it into a `FrameLease`.
+struct SlotReservation {
+    slot: u32,
+    pool: Arc<Mutex<SlotState>>,
+    committed: bool,
+}
+
+impl SlotReservation {
+    fn commit(mut self) -> FrameLease {
+        self.committed = true;
+        FrameLease {
+            slot: self.slot,
+            pool: Arc::clone(&self.pool),
+        }
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut state) = self.pool.lock() {
+                state.release(self.slot);
+            }
+        }
+    }
+}
+
+/// Ends a DXVA frame even when upload/submit returns early with `?`.
+struct FrameGuard<'a> {
+    context: &'a ID3D11VideoContext,
+    decoder: ID3D11VideoDecoder,
+    active: bool,
+}
+
+impl<'a> FrameGuard<'a> {
+    fn new(context: &'a ID3D11VideoContext, decoder: &ID3D11VideoDecoder) -> Self {
+        Self {
+            context,
+            decoder: decoder.clone(),
+            active: true,
+        }
+    }
+
+    fn end(mut self) -> Result<()> {
+        self.active = false;
+        unsafe { self.context.DecoderEndFrame(&self.decoder) }?;
+        Ok(())
+    }
+}
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = unsafe { self.context.DecoderEndFrame(&self.decoder) };
+        }
+    }
+}
+
 struct RefFrame {
     slot: u32,
     frame_num: u32,
-    pic_id: u32,
     poc_top: i32,
     poc_bottom: i32,
-    long_term: bool,
 }
 
 struct HevcRef {
@@ -97,6 +194,7 @@ pub struct HwDecoder {
     hevc_poc: hevc::PocStateHevc,
     refs: Vec<RefFrame>,
     hevc_refs: Vec<HevcRef>,
+    slots: Arc<Mutex<SlotState>>,
     last_slot: u32,
     status_report: u32,
     coded_width: u32,
@@ -127,11 +225,19 @@ impl HwDecoder {
         let (config, config_count) = choose_config(&device.video_device, &desc, codec)?;
         let _decoder = unsafe { device.video_device.CreateVideoDecoder(&desc, &config) }?;
         let texture = create_output_texture(&device.device, texture_width, texture_height, true);
-        let shared = texture
+        let shared = match texture
             .as_ref()
             .ok()
             .and_then(|texture| shared_handle(texture).ok())
-            .is_some();
+        {
+            Some(handle) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                true
+            }
+            None => false,
+        };
         let (bind_flags, misc_flags) = match &texture {
             Ok(texture) => {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -218,6 +324,7 @@ impl HwDecoder {
             hevc_poc: hevc::PocStateHevc::default(),
             refs: Vec::new(),
             hevc_refs: Vec::new(),
+            slots: Arc::new(Mutex::new(SlotState::default())),
             last_slot: 0,
             status_report: 0,
             coded_width: align_up(width, 16),
@@ -348,7 +455,8 @@ impl HwDecoder {
         }
         self.apply_mmco(&first, &sps)?;
         let (poc_top, poc_bottom) = self.poc.compute(&sps, &first)?;
-        let slot = self.allocate_slot()?;
+        let reservation = self.allocate_slot()?;
+        let slot = reservation.slot;
         let intra = first.is_intra();
         let mut pp = self.picture_params(&sps, &pps, &first, poc_top, poc_bottom, intra);
         pp.curr_pic = PicEntryH264::new(slot, false);
@@ -389,6 +497,7 @@ impl HwDecoder {
         let mb_count = sps.width_mbs * sps.height_mbs;
         unsafe {
             self.begin_frame(&decoder, &view)?;
+            let guard = FrameGuard::new(&self.device.video_context, &decoder);
             self.upload_buffer(&decoder, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &pp)?;
             self.upload_buffer(
                 &decoder,
@@ -423,62 +532,34 @@ impl HwDecoder {
                     mb_count,
                 ),
             ];
-            let submit = self
-                .device
+            self.device
                 .video_context
-                .SubmitDecoderBuffers(&decoder, &buffers);
-            if let Err(error) = submit {
-                let _ = self.device.video_context.DecoderEndFrame(&decoder);
-                return Err(Error::decode(format!("SubmitDecoderBuffers: {error}")));
-            }
-            self.device.video_context.DecoderEndFrame(&decoder)?;
+                .SubmitDecoderBuffers(&decoder, &buffers)
+                .map_err(|error| Error::decode(format!("SubmitDecoderBuffers: {error}")))?;
+            guard.end()?;
         }
+        self.status_report = self.status_report.wrapping_add(1);
 
         if first.nal_ref_idc != 0 {
             self.poc.commit(&first, poc_top);
-            let long_term = first.long_term_reference
-                || first
-                    .mmco
-                    .iter()
-                    .any(|op| matches!(op, Mmco::CurrentLongTerm(_)));
-            let pic_id = first
-                .mmco
-                .iter()
-                .rev()
-                .find_map(|op| match op {
-                    Mmco::CurrentLongTerm(idx) => Some(*idx),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if !long_term {
-                self.refs.push(RefFrame {
-                    slot,
-                    frame_num: first.frame_num,
-                    pic_id: 0,
-                    poc_top,
-                    poc_bottom,
-                    long_term: false,
-                });
-            } else {
-                self.refs.push(RefFrame {
-                    slot,
-                    frame_num: first.frame_num,
-                    pic_id,
-                    poc_top,
-                    poc_bottom,
-                    long_term: true,
-                });
-            }
+            self.refs.push(RefFrame {
+                slot,
+                frame_num: first.frame_num,
+                poc_top,
+                poc_bottom,
+            });
             while self.refs.len() > 16 {
                 self.refs.remove(0);
             }
         }
         self.frames_decoded += 1;
+        let lease = reservation.commit();
         Ok(Some(DecodedFrame {
             pts,
             slot,
             width: self.display_width,
             height: self.display_height,
+            _lease: Some(lease),
         }))
     }
 
@@ -532,7 +613,8 @@ impl HwDecoder {
         }
         let poc = self.hevc_poc.compute(&sps, &first);
         self.ensure_decoder_hevc(&sps)?;
-        let slot = self.allocate_hevc_slot()?;
+        let reservation = self.allocate_hevc_slot()?;
+        let slot = reservation.slot;
         let pp = self.hevc_picture_params(&sps, &pps, &first, slot, poc)?;
 
         let mut bitstream = Vec::new();
@@ -563,6 +645,7 @@ impl HwDecoder {
         let view = self.views[slot as usize].clone();
         unsafe {
             self.begin_frame(&decoder, &view)?;
+            let guard = FrameGuard::new(&self.device.video_context, &decoder);
             self.upload_buffer(&decoder, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &pp)?;
             self.upload_bytes(&decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bitstream)?;
             self.upload_bytes(
@@ -587,32 +670,38 @@ impl HwDecoder {
                     0,
                 ),
             ];
-            let submit = self
-                .device
+            self.device
                 .video_context
-                .SubmitDecoderBuffers(&decoder, &buffers);
-            if let Err(error) = submit {
-                let _ = self.device.video_context.DecoderEndFrame(&decoder);
-                return Err(Error::decode(format!("SubmitDecoderBuffers: {error}")));
-            }
-            self.device.video_context.DecoderEndFrame(&decoder)?;
+                .SubmitDecoderBuffers(&decoder, &buffers)
+                .map_err(|error| Error::decode(format!("SubmitDecoderBuffers: {error}")))?;
+            guard.end()?;
         }
+        self.status_report = self.status_report.wrapping_add(1);
         self.hevc_poc.commit(&sps, &first, poc);
         self.hevc_refs.push(HevcRef { slot, poc });
         while self.hevc_refs.len() > 8 {
             self.hevc_refs.remove(0);
         }
         self.frames_decoded += 1;
+        let lease = reservation.commit();
         Ok(Some(DecodedFrame {
             pts,
             slot,
             width: self.display_width,
             height: self.display_height,
+            _lease: Some(lease),
         }))
     }
 
     fn ensure_decoder_hevc(&mut self, sps: &SpsHevc) -> Result<()> {
         if self.decoder.is_some() {
+            let (coded_width, coded_height) = sps.coded_size();
+            if self.coded_width != coded_width || self.coded_height != coded_height {
+                return Err(Error::unsupported(format!(
+                    "HEVC resolution change {}x{} -> {coded_width}x{coded_height} needs a new decoder",
+                    self.coded_width, self.coded_height
+                )));
+            }
             return Ok(());
         }
         let (coded_width, coded_height) = sps.coded_size();
@@ -631,7 +720,6 @@ impl HwDecoder {
                 .or_else(|_| {
                     create_output_texture(&self.device.device, texture_width, texture_height, false)
                 })?;
-        let shared = shared_handle(&texture).ok();
         let resource: ID3D11Resource = texture.cast()?;
         let mut views = Vec::with_capacity(ARRAY_SIZE);
         for slice in 0..ARRAY_SIZE as u32 {
@@ -657,6 +745,7 @@ impl HwDecoder {
         let staging_resource: ID3D11Resource = staging.cast()?;
         let sync_texture = create_sync_texture(&self.device.device)?;
         let sync_resource: ID3D11Resource = sync_texture.cast()?;
+        let shared = shared_handle(&texture).ok();
         self.config = config;
         self.decoder = Some(decoder);
         self.texture = Some(texture);
@@ -701,9 +790,9 @@ impl HwDecoder {
         pp.num_short_term_ref_pic_sets = sps.num_short_term_rps as u8;
         pp.num_long_term_ref_pics_sps = 0;
         pp.num_ref_idx_l0_default_active_minus1 =
-            (pps.num_ref_idx_l0_default.saturating_sub(1)) as u8;
+            slice.num_ref_idx_l0.saturating_sub(1).min(15) as u8;
         pp.num_ref_idx_l1_default_active_minus1 =
-            (pps.num_ref_idx_l1_default.saturating_sub(1)) as u8;
+            slice.num_ref_idx_l1.saturating_sub(1).min(15) as u8;
         pp.init_qp_minus26 = pps.init_qp_minus26 as i8;
         pp.num_delta_pocs_of_ref_rps_idx = 0;
         pp.num_bits_for_short_term_rps_in_slice = slice.rps.bits as u16;
@@ -787,18 +876,21 @@ impl HwDecoder {
         Ok(pp)
     }
 
-    fn allocate_hevc_slot(&mut self) -> Result<u32> {
-        for _ in 0..ARRAY_SIZE {
-            self.last_slot = (self.last_slot + 1) % ARRAY_SIZE as u32;
-            if !self
-                .hevc_refs
-                .iter()
-                .any(|frame| frame.slot == self.last_slot)
-            {
-                return Ok(self.last_slot);
-            }
-        }
-        Err(Error::decode("no free D3D11VA output slice"))
+    fn allocate_hevc_slot(&mut self) -> Result<SlotReservation> {
+        let busy: Vec<u32> = self.hevc_refs.iter().map(|frame| frame.slot).collect();
+        let pool = Arc::clone(&self.slots);
+        let mut state = pool
+            .lock()
+            .map_err(|_| Error::decode("output slot pool is poisoned"))?;
+        let slot = state
+            .acquire(&busy, &mut self.last_slot)
+            .ok_or_else(|| Error::decode("no free D3D11VA output slice (leased or referenced)"))?;
+        drop(state);
+        Ok(SlotReservation {
+            slot,
+            pool,
+            committed: false,
+        })
     }
 
     /// Copy one decoded picture's visible luma plane to the CPU. This is for
@@ -973,6 +1065,14 @@ impl HwDecoder {
 
     fn ensure_decoder(&mut self, sps: &Sps) -> Result<()> {
         if self.decoder.is_some() {
+            let coded_width = sps.width_mbs * 16;
+            let coded_height = sps.height_mbs * 16;
+            if self.coded_width != coded_width || self.coded_height != coded_height {
+                return Err(Error::unsupported(format!(
+                    "H.264 resolution change {}x{} -> {coded_width}x{coded_height} needs a new decoder",
+                    self.coded_width, self.coded_height
+                )));
+            }
             return Ok(());
         }
         let coded_width = sps.width_mbs * 16;
@@ -992,7 +1092,6 @@ impl HwDecoder {
                 .or_else(|_| {
                     create_output_texture(&self.device.device, texture_width, texture_height, false)
                 })?;
-        let shared = shared_handle(&texture).ok();
         let resource: ID3D11Resource = texture.cast()?;
         let mut views = Vec::with_capacity(ARRAY_SIZE);
         for slice in 0..ARRAY_SIZE as u32 {
@@ -1018,6 +1117,7 @@ impl HwDecoder {
         let staging_resource: ID3D11Resource = staging.cast()?;
         let sync_texture = create_sync_texture(&self.device.device)?;
         let sync_resource: ID3D11Resource = sync_texture.cast()?;
+        let shared = shared_handle(&texture).ok();
         self.config = config;
         self.decoder = Some(decoder);
         self.texture = Some(texture);
@@ -1068,8 +1168,16 @@ impl HwDecoder {
         pp.second_chroma_qp_index_offset = pps.second_chroma_qp_index_offset as i8;
         pp.continuation_flag = 1;
         pp.pic_init_qp_minus26 = (pps.pic_init_qp - 26) as i8;
-        pp.num_ref_idx_l0_active_minus1 = (pps.l0_default - 1) as u8;
-        pp.num_ref_idx_l1_active_minus1 = (pps.l1_default - 1) as u8;
+        pp.num_ref_idx_l0_active_minus1 = if slice.is_intra() {
+            0
+        } else {
+            slice.num_ref_idx_l0.saturating_sub(1).min(31) as u8
+        };
+        pp.num_ref_idx_l1_active_minus1 = if slice.is_b() {
+            slice.num_ref_idx_l1.saturating_sub(1).min(31) as u8
+        } else {
+            0
+        };
         pp.frame_num = slice.frame_num as u16;
         pp.log2_max_frame_num_minus4 = (sps.log2_max_frame_num - 4) as u8;
         pp.pic_order_cnt_type = sps.poc_type as u8;
@@ -1089,11 +1197,7 @@ impl HwDecoder {
         for (i, frame) in self.refs.iter().take(16).enumerate() {
             pp.ref_frame_list[i] = PicEntryH264::new(frame.slot, false);
             pp.field_order_cnt_list[i] = [frame.poc_top, frame.poc_bottom];
-            pp.frame_num_list[i] = if frame.long_term {
-                frame.pic_id as u16
-            } else {
-                frame.frame_num as u16
-            };
+            pp.frame_num_list[i] = frame.frame_num as u16;
             pp.used_for_reference_flags |= 0b11 << (2 * i);
         }
         pp
@@ -1109,25 +1213,29 @@ impl HwDecoder {
                         (1u32 << sps.log2_max_frame_num) - 1
                     };
                     let target = slice.frame_num.wrapping_sub(diff + 1) & mask;
-                    self.refs
-                        .retain(|frame| frame.long_term || frame.frame_num != target);
+                    self.refs.retain(|frame| frame.frame_num != target);
                 }
                 Mmco::ClearAll => self.refs.clear(),
-                Mmco::MaxLongTerm(_) => {}
-                Mmco::CurrentLongTerm(_) => {}
             }
         }
         Ok(())
     }
 
-    fn allocate_slot(&mut self) -> Result<u32> {
-        for _ in 0..ARRAY_SIZE {
-            self.last_slot = (self.last_slot + 1) % ARRAY_SIZE as u32;
-            if !self.refs.iter().any(|frame| frame.slot == self.last_slot) {
-                return Ok(self.last_slot);
-            }
-        }
-        Err(Error::decode("no free D3D11VA output slice"))
+    fn allocate_slot(&mut self) -> Result<SlotReservation> {
+        let busy: Vec<u32> = self.refs.iter().map(|frame| frame.slot).collect();
+        let pool = Arc::clone(&self.slots);
+        let mut state = pool
+            .lock()
+            .map_err(|_| Error::decode("output slot pool is poisoned"))?;
+        let slot = state
+            .acquire(&busy, &mut self.last_slot)
+            .ok_or_else(|| Error::decode("no free D3D11VA output slice (leased or referenced)"))?;
+        drop(state);
+        Ok(SlotReservation {
+            slot,
+            pool,
+            committed: false,
+        })
     }
 
     /// E_PENDING means every output surface is still in the GPU pipeline.
@@ -1197,6 +1305,16 @@ impl HwDecoder {
                 .ReleaseDecoderBuffer(decoder, kind)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for HwDecoder {
+    fn drop(&mut self) {
+        if let Some(handle) = self.shared_handle.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
     }
 }
 
@@ -1488,5 +1606,64 @@ fn create_query(
 impl From<windows::core::Error> for Error {
     fn from(error: windows::core::Error) -> Self {
         Error::device(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_in_flight_leases_hold_distinct_slots_until_dropped() {
+        let pool = Arc::new(Mutex::new(SlotState::default()));
+        let mut last = 0;
+        let mut leases = Vec::new();
+        for _ in 0..2 {
+            let slot = pool
+                .lock()
+                .unwrap()
+                .acquire(&[], &mut last)
+                .expect("free slot");
+            leases.push(FrameLease {
+                slot,
+                pool: Arc::clone(&pool),
+            });
+        }
+        assert_ne!(
+            leases[0].slot, leases[1].slot,
+            "two live frames share a slot"
+        );
+
+        while leases.len() < ARRAY_SIZE {
+            let slot = pool
+                .lock()
+                .unwrap()
+                .acquire(&[], &mut last)
+                .expect("free slot");
+            leases.push(FrameLease {
+                slot,
+                pool: Arc::clone(&pool),
+            });
+        }
+        assert!(
+            pool.lock().unwrap().acquire(&[], &mut last).is_none(),
+            "a fully leased pool must not hand out another slot"
+        );
+
+        let released = leases.remove(0).slot;
+        assert_eq!(
+            pool.lock().unwrap().acquire(&[], &mut last),
+            Some(released),
+            "only the released slot may be reused"
+        );
+    }
+
+    #[test]
+    fn referenced_slots_are_not_allocated() {
+        let mut state = SlotState::default();
+        let mut last = 0;
+        let first = state.acquire(&[], &mut last).unwrap();
+        let second = state.acquire(&[first], &mut last).unwrap();
+        assert_ne!(first, second);
     }
 }

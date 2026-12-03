@@ -433,6 +433,9 @@ pub fn parse_slice(nal: &[u8], sps: &SpsHevc, pps: &PpsHevc) -> Result<SliceHevc
                 slice.num_ref_idx_l1 = r.ue()? + 1;
             }
         }
+        if slice.num_ref_idx_l0 > 15 || slice.num_ref_idx_l1 > 15 {
+            return Err(Error::unsupported("more than 15 HEVC reference indices"));
+        }
     }
     if slice.is_b() {
         let _mvd_l1_zero = r.u(1)?;
@@ -541,4 +544,209 @@ pub fn parse_hvcc(data: &[u8]) -> Result<Hvcc> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct BitWriter {
+        bits: Vec<bool>,
+    }
+
+    impl BitWriter {
+        fn u(&mut self, value: u32, count: u32) {
+            for shift in (0..count).rev() {
+                self.bits.push((value >> shift) & 1 == 1);
+            }
+        }
+
+        fn ue(&mut self, value: u32) {
+            let code = value + 1;
+            let len = 32 - code.leading_zeros();
+            for _ in 0..len - 1 {
+                self.bits.push(false);
+            }
+            self.u(code, len);
+        }
+
+        fn se(&mut self, value: i32) {
+            if value <= 0 {
+                self.ue((-value as u32) * 2);
+            } else {
+                self.ue(value as u32 * 2 - 1);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.bits.push(true);
+            while !self.bits.len().is_multiple_of(8) {
+                self.bits.push(false);
+            }
+            let mut out = Vec::with_capacity(self.bits.len() / 8);
+            for chunk in self.bits.chunks(8) {
+                let mut byte = 0u8;
+                for &bit in chunk {
+                    byte = (byte << 1) | u8::from(bit);
+                }
+                out.push(byte);
+            }
+            out
+        }
+    }
+
+    fn sps_nal(num_short_term_rps: u32, long_term: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.u(0, 4);
+        w.u(0, 3);
+        w.u(1, 1);
+        for _ in 0..12 {
+            w.u(120, 8);
+        }
+        w.ue(0);
+        w.ue(1);
+        w.ue(1920);
+        w.ue(1088);
+        w.u(1, 1);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(4);
+        w.ue(0);
+        w.ue(0);
+        w.ue(4);
+        w.u(1, 1);
+        w.ue(4);
+        w.ue(0);
+        w.ue(0);
+        w.ue(1);
+        w.ue(1);
+        w.ue(0);
+        w.ue(3);
+        w.ue(0);
+        w.ue(0);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.ue(num_short_term_rps);
+        w.u(u32::from(long_term), 1);
+        if long_term {
+            w.ue(0);
+        }
+        w.u(1, 1);
+        w.u(1, 1);
+        let mut nal = vec![33 << 1, 1];
+        nal.extend(w.finish());
+        nal
+    }
+
+    fn pps_nal(tiles: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(0);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 3);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.ue(0);
+        w.ue(0);
+        w.se(0);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(1, 1);
+        w.ue(0);
+        w.se(0);
+        w.se(0);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(u32::from(tiles), 1);
+        w.u(1, 1);
+        w.u(1, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.ue(0);
+        w.u(0, 1);
+        let mut nal = vec![34 << 1, 1];
+        nal.extend(w.finish());
+        nal
+    }
+
+    fn p_slice(override_l0: Option<u32>) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.u(1, 1);
+        w.ue(0);
+        w.ue(1);
+        w.u(4, 8);
+        w.u(0, 1);
+        w.ue(1);
+        w.ue(0);
+        w.ue(3);
+        w.u(1, 1);
+        w.u(1, 1);
+        match override_l0 {
+            Some(refs) => {
+                w.u(1, 1);
+                w.ue(refs - 1);
+            }
+            None => w.u(0, 1),
+        }
+        w.ue(3);
+        w.se(19);
+        let mut nal = vec![1 << 1, 1];
+        nal.extend(w.finish());
+        nal
+    }
+
+    #[test]
+    fn parses_hevc_sps_pps_and_slice_rps() {
+        let sps = parse_sps(&sps_nal(0, false)).unwrap();
+        assert_eq!(sps.coded_width, 1920);
+        assert_eq!(sps.coded_height, 1088);
+        assert_eq!(sps.width, 1920);
+        assert_eq!(sps.height, 1080);
+        assert_eq!(sps.min_cb_width, 120);
+        assert_eq!(sps.min_cb_height, 68);
+        let pps = parse_pps(&pps_nal(false)).unwrap();
+        let slice = parse_slice(&p_slice(Some(2)), &sps, &pps).unwrap();
+        assert_eq!(slice.num_ref_idx_l0, 2);
+        assert_eq!(slice.poc_lsb, 4);
+        assert_eq!(slice.rps.bits, 10);
+        assert_eq!(slice.rps.used_deltas().0, vec![-4]);
+    }
+
+    #[test]
+    fn hevc_poc_wraps() {
+        let sps = parse_sps(&sps_nal(0, false)).unwrap();
+        let pps = parse_pps(&pps_nal(false)).unwrap();
+        let mut slice = parse_slice(&p_slice(None), &sps, &pps).unwrap();
+        let mut state = PocStateHevc {
+            prev_lsb: 250,
+            prev_msb: 0,
+        };
+        slice.poc_lsb = 2;
+        assert_eq!(state.compute(&sps, &slice), 258);
+        state.commit(&sps, &slice, 258);
+        assert_eq!(state.prev_lsb, 2);
+        assert_eq!(state.prev_msb, 256);
+    }
+
+    #[test]
+    fn rejects_hevc_truncated_and_unsupported() {
+        assert!(parse_sps(&sps_nal(0, false)[..20]).is_err());
+        assert!(parse_sps(&sps_nal(1, false)).is_err());
+        assert!(parse_sps(&sps_nal(0, true)).is_err());
+        let sps = parse_sps(&sps_nal(0, false)).unwrap();
+        let pps = parse_pps(&pps_nal(false)).unwrap();
+        let mut bad = p_slice(None);
+        bad[2] = 0b0000_0110; // slice_type 3
+        assert!(parse_slice(&bad, &sps, &pps).is_err());
+        assert!(parse_pps(&pps_nal(true)).is_err());
+        assert!(parse_hvcc(&[1, 0, 0]).is_err());
+    }
 }
