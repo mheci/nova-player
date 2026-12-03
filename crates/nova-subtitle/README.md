@@ -40,15 +40,25 @@ Parsing:
 
 Rendering:
 
-- System fonts only; no committed font. A style font that is not installed
-  falls back to the generic sans-serif family.
+- System fonts only; no committed font. An ASS comma-separated font list is
+  checked case-insensitively (including prefix/postscript names); the first
+  installed family wins, then the generic sans-serif family. cosmic-text still
+  falls back per glyph when a chosen family lacks a codepoint.
 - Word wrap within the style/event margins, alignment from style or `\an`,
   absolute placement from `\pos`, and scaling from `PlayRes` to the requested
-  canvas size.
-- Glyph alpha masks composited into a straight-alpha RGBA canvas. Outline and
-  shadow are approximated by stamping the same mask at offsets (no path
-  stroking). Colour glyphs are copied as RGBA; `SubpixelMask` glyphs are
-  skipped.
+  canvas size. Non-positioned cues are clamped inside the canvas; `\pos`
+  anchors are left free to go offscreen as ASS specifies.
+- Glyph alpha masks composited into a straight-alpha RGBA canvas. The outline
+  is a true disc-dilated coverage mask (max filter, not repeated stamping);
+  shadow is that silhouette offset down/right. Layers composite shadow, then
+  outline, then fill, so overlaps do not double-darken edges.
+- Underline and strikeout are drawn from cosmic-text's font decoration metrics
+  (per span), not just set as attributes.
+- GPU path: `GlyphAtlas` packs body and outline coverage masks into one RGBA8
+  texture (white RGB, coverage in alpha, 1px gutters, UVs and a generation
+  counter). `Renderer::atlas_frame` / `atlas_track_at` return tinted glyph and
+  decoration draw commands in canvas pixels without allocating a full RGBA
+  frame. The atlas is reused across frames and repacks itself when full.
 - Overlapping events are composited in ascending layer order.
 
 ## Not covered (named gaps)
@@ -61,13 +71,18 @@ Rendering:
 - Secondary/outline/back colour overrides (`\2c`, `\3c`, `\4c`), font-name
   changes via `\rStyle` (the named style's colour/weight/size is applied, not
   its font name), and `\q`/wrap-style quirks.
-- Underline and strikeout are parsed and passed to cosmic-text attributes, but
-  this spike's manual glyph blitter does not draw the decoration lines.
 - SRT HTML tags (`<i>`, `<b>`, `<font>`) are treated as literal text; SRT
   position fields are ignored.
-- No true outline stroking, no font hinting configuration, no glyph cache
-  reuse across frames and no performance benchmark. Layout is rebuilt per cue
-  per frame.
+- Font hinting configuration and vector path stroking (real pen strokes with
+  join styles) are not exposed; the outline is a pixel-space disc dilation.
+- `SubpixelMask` glyphs are skipped; colour glyphs are reduced to their alpha
+  and tinted, losing the embedded palette.
+- An atlas full of unique glyphs clears and repacks on demand; the GPU client
+  must re-upload whenever `generation()` changes. There is no LRU eviction.
+- Simultaneous cues at the same anchor still overlap; layers only control draw
+  order, there is no collision avoidance.
+- Layout is still rebuilt per cue per frame (glyph raster masks and atlas
+  entries are cached). A loose 8-frame/1080p timing test guards regressions.
 - Complex script shaping relies on cosmic-text/harfrust but is not validated
   here; results depend on installed fonts.
 
@@ -85,6 +100,9 @@ cues at several timestamps, and writes:
 - `target/subtitle-probe/srt-1.5s.png` at 1920x1080
 - `target/subtitle-probe/ass-2.2s.png` (overlapping cues) at 1920x1080
 - `target/subtitle-probe/ass-4.8s.png` (inline tags) at 1920x1080
+- `target/subtitle-probe/srt-1.5s-4k.png` at 3840x2160
+- `target/subtitle-probe/glyph-atlas.png` (packed RGBA atlas)
+- `target/subtitle-probe/glyph-atlas-preview.png` (visible coverage preview)
 
 An output directory can be passed as the first argument:
 
@@ -105,6 +123,22 @@ let bitmap = renderer
 bitmap.write_png("frame.png")?;
 ```
 
+For GPU compositing, skip the full-canvas bitmap and upload the atlas once per
+`generation()` change:
+
+```rust
+let frame = renderer
+    .atlas_track_at(&track, 12.5, 1920, 1080)
+    .expect("valid canvas");
+for glyph in &frame.glyphs {
+    let (u0, v0, u1, v1) = glyph.body.uv(renderer.atlas().size());
+    // Draw a quad at (glyph.x + glyph.body.offset_x, glyph.y + glyph.body.offset_y)
+    // tinted with glyph.colour; repeat for `glyph.outline` and the shadow
+    // displaced by (glyph.shadow_dx, glyph.shadow_dy).
+}
+let pixels = renderer.atlas().rgba(); // RGBA8 upload
+```
+
 ## Tests
 
 ```text
@@ -113,9 +147,11 @@ cargo clippy -p nova-subtitle --all-targets -- -D warnings
 ```
 
 Tests cover time lookup and boundaries, overlapping events, SRT/ASS parse
-errors, style inheritance and fallback, empty style tables, inline tag parsing,
-multi-byte text around tag boundaries, canvas-size overflow, out-of-bounds
-pixel reads, bitmap dimensions, alpha coverage and content bounds, `\pos`/`\an`
-placement, colour output, translucent shadows, clipping, and malformed input
-without panics. Rendering assertions check painted-pixel counts and bounds
+errors, style inheritance and fallback (including decorations/colours/geometry),
+empty style tables, inline tag parsing, multi-byte text around tag boundaries,
+canvas-size overflow, out-of-bounds pixel reads, bitmap dimensions, alpha
+coverage and content bounds, `\pos`/`\an` placement, colour output, outline,
+underline/strikeout, translucent shadows, clipping, 1080p/4K rendering, atlas
+packing/UVs/cache reuse, PNG output, an 8-frame timing budget, and malformed
+input without panics. Rendering assertions check painted-pixel counts and bounds
 rather than exact glyph shapes, because system fonts differ between machines.
