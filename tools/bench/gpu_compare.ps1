@@ -194,7 +194,7 @@ function Get-GpuCountersForPids {
   $result = @{ DedicatedBytes = 0.0; CommittedBytes = 0.0; Engine3DPct = 0.0; EngineTotalPct = 0.0; Available = $false }
   if (-not $Pids -or $Pids.Count -eq 0) { return $result }
   $now = [DateTime]::UtcNow
-  if ($UseCache -and $script:GpuCounterCache -and ($now - $script:GpuCounterCacheAt).TotalSeconds -lt 3) {
+  if ($UseCache -and $script:GpuCounterCache) {
     $cached = $script:GpuCounterCache
   } else {
     $cached = @{ Mem = @(); Eng = @(); Ok = $false }
@@ -386,6 +386,8 @@ function Invoke-BenchRun {
   $xOff = if ($WindowX -ge 0) { $WindowX } else { 40 + (Get-Random -Minimum 0 -Maximum 120) }
   $yOff = if ($WindowY -ge 0) { $WindowY } else { 40 + (Get-Random -Minimum 0 -Maximum 120) }
 
+  $script:GpuCounterCache = $null
+  $script:GpuCounterCacheAt = [DateTime]::MinValue
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $argString = ($ArgList | ForEach-Object {
     $a = [string]$_
@@ -517,7 +519,7 @@ function Invoke-BenchRun {
     $gComMax = if($gpuAvail -and $gCom.Count){[double]($gCom|Measure-Object -Maximum).Maximum}else{$null}
     $g3dAvg = if($gpuAvail -and $g3d.Count){[double]($g3d|Measure-Object -Average).Average}else{$null}
     $g3dMax = if($gpuAvail -and $g3d.Count){[double]($g3d|Measure-Object -Maximum).Maximum}else{$null}
-    if (-not $gpuAvail) { $note += '; GPU perf counters unavailable or no matching PID samples' }
+    if (-not $gpuAvail) { $note += '; GPU perf counters unavailable or no matching PID samples' } else { $note += '; GPU counters queried once and reused across samples for 1Hz cadence' }
     return New-ResultRow -Player $Player -Binary $Exe -Status $status -Note $note -WallSeconds $wall -Samples $samples.Count `
       -CpuAvgPct $cpuAvg -CpuMaxPct $cpuMax `
       -WsAvgMb $wsAvg -WsMaxMb $wsMax `
