@@ -1,0 +1,21 @@
+[package]
+name = "nova-gpui-surface-probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Spike: can GPUI present a GPU-converted YUV video surface without CPU BGRA?"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "gpui_surface_probe"
+path = "src/bin/gpui_surface_probe.rs"
+
+[dependencies]
+ffmpeg-sidecar = "2.7"
+pollster = "1.0.3"
+wgpu = "30.0.2"
+winit = "0.30.13"
+
+[lints.rust]
+unsafe_code = "forbid"
