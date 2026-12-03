@@ -61,15 +61,23 @@ fn main() {
     let mut frames = 0u64;
     let mut bad_lengths = 0u64;
     let mut ended = false;
+    let mut ended_at = None;
     let mut errors = Vec::new();
     let mut positions = Vec::new();
     let mut duration_event = None;
     let mut track_count = 0usize;
 
-    while started.elapsed() < deadline && !ended {
+    while (started.elapsed() < deadline || !ended)
+        && started.elapsed() < deadline + Duration::from_secs(1)
+    {
         while let Ok(event) = player.events().try_recv() {
             match event {
-                Event::Ended => ended = true,
+                Event::Ended => {
+                    ended = true;
+                    if ended_at.is_none() {
+                        ended_at = Some(started.elapsed());
+                    }
+                }
                 Event::Error(error) => errors.push(error.to_string()),
                 Event::Position(seconds) => positions.push(seconds),
                 Event::Duration(seconds) => duration_event = Some(seconds),
@@ -86,7 +94,7 @@ fn main() {
         }
     }
 
-    let elapsed = started.elapsed();
+    let elapsed = ended_at.unwrap_or_else(|| started.elapsed());
     let stats = player.stats();
     let timing = player.timing();
     let rss = rss_bytes();
@@ -97,8 +105,9 @@ fn main() {
     };
     println!("file: {path}");
     println!(
-        "run: wall {:.3}s  refresh {refresh}Hz  capacity {capacity}  headless  tracks {track_count}  duration {:?}",
+        "run: wall {:.3}s  refresh {refresh}Hz  capacity {capacity}  headless {}  tracks {track_count}  duration {:?}",
         elapsed.as_secs_f64(),
+        player.is_headless(),
         duration_event
     );
     println!("frames: {frames}  fps {fps:.2}  bad_lengths {bad_lengths}  ended {ended}");
@@ -111,6 +120,13 @@ fn main() {
         stats.video_selected,
         stats.video_late,
         stats.video_superseded
+    );
+    println!(
+        "ended_media: {:.3}s  media video/dropped/queue_full {}/{}/{}",
+        stats.ended_media,
+        stats.media_video_frames,
+        stats.media_dropped_video,
+        stats.media_queue_full
     );
     println!(
         "decode+render: p50 {}us  p99 {}us  samples {}",

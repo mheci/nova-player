@@ -2,7 +2,7 @@
 
 use crate::source::AudioSource;
 use crate::video::{VideoCounters, VideoFrame, VideoQueueLimits};
-use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder, RingBuffer};
+use nova_audio::{AudioError, AudioOutput, BufferPolicy, FeedReport, Feeder, RingBuffer};
 use nova_engine::{
     Command as EngineCommand, Event as EngineEvent, FrameMeta, FrameQueue, PlaybackClock,
     PlaybackState, PresentAction, PresentationScheduler, PushOutcome, Transport,
@@ -79,6 +79,14 @@ pub struct PlaybackCore {
     video_queue: FrameQueue,
     video_frames: VecDeque<VideoFrame>,
     video_counters: VideoCounters,
+    /// Wall anchor for headless pacing: media advances by real elapsed time,
+    /// not by the whole audio chunks the feeder produces per call.
+    wall_tick: Instant,
+    /// Accumulated wall time awaiting a device feed, so a 4 ms refresh does
+    /// not consume a full 10.7 ms audio chunk every time.
+    device_feed_debt: Duration,
+    /// Last device-written frame count used to advance the audio clock.
+    last_written_frames: u64,
 }
 
 impl PlaybackCore {
@@ -154,6 +162,9 @@ impl PlaybackCore {
             video_queue: FrameQueue::new(video_limits.max_frames, video_limits.max_bytes),
             video_frames: VecDeque::new(),
             video_counters: VideoCounters::default(),
+            wall_tick: now,
+            device_feed_debt: Duration::from_secs_f64(CHUNK_FRAMES as f64 / f64::from(src_rate)),
+            last_written_frames: 0,
         })
     }
 
@@ -191,6 +202,7 @@ impl PlaybackCore {
                 }
                 self.clock
                     .set_paused(Instant::now(), self.media_time(), false);
+                self.reset_wall_anchor();
                 let _ = self.feeder.output.resume();
             }
             PlaybackCommand::Pause => {
@@ -290,6 +302,7 @@ impl PlaybackCore {
         self.source.seek(position);
         let now = Instant::now();
         self.clock.rebase(now, position, self.speed, true);
+        self.reset_wall_anchor();
         // set_played_samples ignores reports while paused. Reset the counter
         // directly so a seek from Paused does not swallow the first report
         // after resume.
@@ -465,6 +478,18 @@ impl PlaybackCore {
         self.video_counters
     }
 
+    fn chunk_duration(&self) -> Duration {
+        Duration::from_secs_f64(CHUNK_FRAMES as f64 / f64::from(self.src_rate))
+    }
+
+    /// Restart wall pacing after a transport change. Paused and seek time must
+    /// not be charged to media time; the next device feed starts fresh.
+    fn reset_wall_anchor(&mut self) {
+        self.wall_tick = Instant::now();
+        self.device_feed_debt = self.chunk_duration();
+        self.last_written_frames = self.ring().written_samples() / self.channels().max(1) as u64;
+    }
+
     /// The clock divides played samples by both rate and speed; because the
     /// source counter already advances at `speed`, hand it the atempo-adjusted
     /// rate so media time advances at the transport speed.
@@ -472,8 +497,14 @@ impl PlaybackCore {
         (f64::from(self.src_rate) / self.speed).round().max(1.0) as u32
     }
 
-    /// Feed audio for `duration`. Pause/seek/terminal states stop feeding;
-    /// media time freezes with them. Commands take effect between calls.
+    /// Advance one refresh. Pause/seek/terminal states stop feeding; media
+    /// time freezes with them. Commands take effect between calls.
+    ///
+    /// Headless has no device consumer, so the audio clock is anchored to wall
+    /// time; counting whole feeder chunks would advance media up to 10.7 ms
+    /// per 4.17 ms refresh and end playback early. Device runs still use
+    /// device-written frames, but a full chunk is only fed once the wall-time
+    /// debt covers it.
     pub fn run_for(&mut self, duration: Duration) -> Result<RunReport, AudioError> {
         let mut events = Vec::new();
         if self.transport.state() != PlaybackState::Playing || self.feeder.output.is_lost() {
@@ -481,38 +512,94 @@ impl PlaybackCore {
             return Ok(self.report(0, 0, 0, false, events));
         }
 
+        let now = Instant::now();
+        let wall = now.saturating_duration_since(self.wall_tick);
+        self.wall_tick = now;
+
         let mut buffer = vec![0.0f32; CHUNK_FRAMES * self.src_channels];
         let channels = self.src_channels;
         let speed = self.speed;
-        let source = &mut self.source;
-        let feed = self.feeder.run_eof(duration, || {
-            if source.is_eof() {
-                return None;
-            }
-            let frames = source.produce(&mut buffer);
-            Some(buffer[..frames * channels].to_vec())
-        })?;
-
-        // Prefill is queued, not played, so it never enters the clock on a
-        // normal run. At EOF all queued frames will be played and no more
-        // arrive, so they count. A device reports frames it actually popped;
-        // headless has no consumer and uses frames fed after prefill.
-        let frames = if feed.eof {
-            feed.prefill_frames + feed.played_frames
-        } else if self.headless {
-            feed.played_frames
+        let chunk = self.chunk_duration();
+        let headless = self.headless;
+        // In headless mode, pulling a whole 512-frame chunk per short refresh
+        // decodes video faster than wall time and fills the adapter's bounded
+        // video queue. Cap each pull to the audio frames that actually belong
+        // to the elapsed wall interval, except while prefill needs a full ring.
+        let headless_ring = if headless {
+            let output = &self.feeder.output;
+            let prefill = output
+                .buffer_policy()
+                .prefill_samples(output.sample_rate(), output.channels() as usize);
+            let budget = if output.ring().available() < prefill {
+                CHUNK_FRAMES
+            } else {
+                ((wall.as_secs_f64() * f64::from(self.src_rate))
+                    .round()
+                    .max(1.0) as usize)
+                    .min(CHUNK_FRAMES)
+            };
+            Some((output.ring(), prefill, budget))
         } else {
-            feed.written_frames
+            None
         };
-        self.played_media_frames += frames as f64 * speed;
-        let _ = self.clock.set_played_samples(
-            Instant::now(),
-            self.played_media_frames.round() as u64,
-            self.clock_rate(),
-        );
+        let source = &mut self.source;
+        let mut written_delta = 0u64;
+        let mut feed = FeedReport::default();
+
+        if headless {
+            let mut produced = 0usize;
+            feed = self.feeder.run_eof(duration, || {
+                if source.is_eof() {
+                    return None;
+                }
+                let (ring, prefill, budget) = headless_ring.as_ref().expect("headless ring");
+                let limit = if ring.available() < *prefill {
+                    CHUNK_FRAMES
+                } else {
+                    budget.saturating_sub(produced)
+                };
+                let frames = source.produce(&mut buffer[..limit * channels]);
+                produced += frames;
+                Some(buffer[..frames * channels].to_vec())
+            })?;
+            // Wall pacing: media time advances by real elapsed time, never by
+            // the chunk granularity of the headless feeder.
+            let media = self.clock.at(now) + wall.as_secs_f64() * speed;
+            self.clock.rebase(now, media, speed, true);
+            self.clock.reset_audio_epoch();
+        } else {
+            self.device_feed_debt = self.device_feed_debt.saturating_add(wall);
+            if self.device_feed_debt >= chunk {
+                self.device_feed_debt = Duration::ZERO;
+                feed = self.feeder.run_eof(chunk, || {
+                    if source.is_eof() {
+                        return None;
+                    }
+                    let frames = source.produce(&mut buffer);
+                    Some(buffer[..frames * channels].to_vec())
+                })?;
+            }
+            let written = self.ring().written_samples() / self.channels().max(1) as u64;
+            written_delta = written.saturating_sub(self.last_written_frames);
+            self.last_written_frames = written;
+            if written_delta > 0 {
+                self.played_media_frames += written_delta as f64 * speed;
+                let _ = self.clock.set_played_samples(
+                    now,
+                    self.played_media_frames.round() as u64,
+                    self.clock_rate(),
+                );
+            }
+        }
+
         if feed.eof {
-            for event in self.transport.handle(EngineCommand::MarkEnded) {
-                self.translate(event, &mut events);
+            // Headless audio can drain before the wall-paced timeline reaches
+            // the container duration. The host decides when to finish; ending
+            // here would cut playback short.
+            if !self.headless {
+                for event in self.transport.handle(EngineCommand::MarkEnded) {
+                    self.translate(event, &mut events);
+                }
             }
             self.feeder.output.pause();
         }
@@ -520,7 +607,7 @@ impl PlaybackCore {
         Ok(self.report(
             feed.resyncs,
             feed.prefill_frames,
-            feed.written_frames,
+            written_delta,
             feed.eof,
             events,
         ))

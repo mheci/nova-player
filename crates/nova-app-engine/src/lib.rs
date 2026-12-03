@@ -14,10 +14,9 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{
-    channel, sync_channel, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender, TryRecvError,
-    TrySendError,
+    sync_channel, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
 };
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -33,6 +32,7 @@ use nova_render::gpu::RenderError;
 use nova_render::offscreen::{ColorSpace, OffscreenRenderer};
 
 const COMMAND_CAPACITY: usize = 16;
+const EVENT_CAPACITY: usize = 256;
 const EVENT_POSITION_INTERVAL: Duration = Duration::from_millis(100);
 const VIDEO_LEAD: f64 = 0.05;
 const POOL_EXTRA: usize = 4;
@@ -277,6 +277,11 @@ pub struct Stats {
     pub video_selected: u64,
     pub video_late: u64,
     pub video_superseded: u64,
+    /// Media position at the end event, for wall-clock diagnostics.
+    pub ended_media: f64,
+    pub media_video_frames: u64,
+    pub media_dropped_video: u64,
+    pub media_queue_full: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -297,6 +302,10 @@ struct Counters {
     video_selected: AtomicU64,
     video_late: AtomicU64,
     video_superseded: AtomicU64,
+    ended_media_bits: AtomicU64,
+    media_video_frames: AtomicU64,
+    media_dropped_video: AtomicU64,
+    media_queue_full: AtomicU64,
     /// Bounded sample set, so a long playback cannot grow memory without limit.
     latencies: Mutex<Vec<u64>>,
 }
@@ -343,6 +352,9 @@ pub struct RustPlayer {
     frames: FrameReceiver,
     join: Option<JoinHandle<()>>,
     counters: Arc<Counters>,
+    /// Set on drop/shutdown so a full command queue cannot keep the worker alive.
+    stop: Arc<AtomicBool>,
+    headless: bool,
 }
 
 impl RustPlayer {
@@ -368,9 +380,10 @@ impl RustPlayer {
         // One headless audio chunk moves the clock ~10.6 ms; 50 ms keeps a
         // 24 fps frame alive until its own due time instead of retiring it.
         core.set_late_drop(Duration::from_millis(50));
+        let headless = core.is_headless();
 
         let (request_tx, request_rx) = sync_channel(COMMAND_CAPACITY);
-        let (event_tx, event_rx) = channel();
+        let (event_tx, event_rx) = sync_channel(EVENT_CAPACITY);
         let (frame_tx, frame_rx) = sync_channel(config.frame_capacity);
         let pool = Pool {
             buffers: Arc::new(Mutex::new(Vec::with_capacity(
@@ -379,17 +392,19 @@ impl RustPlayer {
             limit: config.frame_capacity + POOL_EXTRA,
         };
         let counters = Arc::new(Counters::default());
+        let stop = Arc::new(AtomicBool::new(false));
 
         if config.start_paused {
             emit_playback_events(&event_tx, core.command(PlaybackCommand::Pause));
         }
-        let _ = event_tx.send(Event::State(core.state()));
+        let _ = event_tx.try_send(Event::State(core.state()));
         if let Some(seconds) = duration.filter(|seconds| seconds.is_finite() && *seconds >= 0.0) {
-            let _ = event_tx.send(Event::Duration(seconds));
+            let _ = event_tx.try_send(Event::Duration(seconds));
         }
-        let _ = event_tx.send(Event::Tracks(tracks));
+        let _ = event_tx.try_send(Event::Tracks(tracks));
 
         let worker = Worker {
+            media,
             video,
             core,
             requests: request_rx,
@@ -398,8 +413,11 @@ impl RustPlayer {
             renderer,
             pool: pool.clone(),
             counters: counters.clone(),
+            stop: stop.clone(),
             period: config.period(),
             next_position: Instant::now() + EVENT_POSITION_INTERVAL,
+            last_error: None,
+            duration,
         };
         let join = thread::Builder::new()
             .name("nova-app-engine".into())
@@ -416,6 +434,8 @@ impl RustPlayer {
             },
             join: Some(join),
             counters,
+            stop,
+            headless,
         })
     }
 
@@ -431,6 +451,11 @@ impl RustPlayer {
         &self.frames
     }
 
+    /// True when `nova-audio` is using its headless output (no device).
+    pub fn is_headless(&self) -> bool {
+        self.headless
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             frames_sent: self.counters.frames_sent.load(Ordering::Relaxed),
@@ -440,6 +465,10 @@ impl RustPlayer {
             video_selected: self.counters.video_selected.load(Ordering::Relaxed),
             video_late: self.counters.video_late.load(Ordering::Relaxed),
             video_superseded: self.counters.video_superseded.load(Ordering::Relaxed),
+            ended_media: f64::from_bits(self.counters.ended_media_bits.load(Ordering::Relaxed)),
+            media_video_frames: self.counters.media_video_frames.load(Ordering::Relaxed),
+            media_dropped_video: self.counters.media_dropped_video.load(Ordering::Relaxed),
+            media_queue_full: self.counters.media_queue_full.load(Ordering::Relaxed),
         }
     }
 
@@ -449,6 +478,7 @@ impl RustPlayer {
 
     /// Request shutdown off the UI thread and join the worker.
     pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
         let _ = self.commands.requests.send(Command::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -458,26 +488,40 @@ impl RustPlayer {
 
 impl Drop for RustPlayer {
     fn drop(&mut self) {
+        // The flag is authoritative: a full command queue must not leave a
+        // worker decoding after the host dropped its handles.
+        self.stop.store(true, Ordering::Release);
         let _ = self.commands.requests.try_send(Command::Stop);
     }
 }
 
 struct Worker {
+    media: MediaSource,
     video: MediaVideoSource,
     core: PlaybackCore,
     requests: Receiver<Command>,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     frames: SyncSender<VideoFrame>,
     renderer: OffscreenRenderer,
     pool: Pool,
     counters: Arc<Counters>,
+    stop: Arc<AtomicBool>,
     period: Duration,
     next_position: Instant,
+    /// Coalesce repeated worker errors: the event queue is bounded and one
+    /// failing stage must not flood it every refresh.
+    last_error: Option<String>,
+    /// Container duration, used to end wall-paced playback even when a slow
+    /// (debug) decoder leaves audio behind the media clock.
+    duration: Option<f64>,
 }
 
 impl Worker {
     fn run(mut self) {
         loop {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
             match self.requests.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Ok(command) => self.handle(command),
@@ -487,13 +531,27 @@ impl Worker {
             let report = match self.core.run_for(self.period) {
                 Ok(report) => report,
                 Err(error) => {
-                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = self.events.send(Event::Error(Error::from(error)));
+                    self.error(error.to_string());
                     thread::sleep(self.period);
                     continue;
                 }
             };
             emit_playback_events(&self.events, report.events);
+
+            // Wall pacing reaches the container duration before a headless
+            // audio source necessarily drains. End on the timeline; with no
+            // declared duration, fall back to the audio EOF report.
+            let should_finish = self.core.state() == PlaybackState::Playing
+                && match self.duration {
+                    Some(duration) => self.core.media_time() >= duration,
+                    None => report.eof,
+                };
+            if should_finish {
+                self.counters
+                    .ended_media_bits
+                    .store(self.core.media_time().to_bits(), Ordering::Relaxed);
+                emit_playback_events(&self.events, self.core.command(PlaybackCommand::Finish));
+            }
 
             if self.core.state() == PlaybackState::Playing && !self.core.clock().paused() {
                 let max_pts = self.core.media_time() + VIDEO_LEAD;
@@ -540,16 +598,40 @@ impl Worker {
             self.counters
                 .video_superseded
                 .store(video.superseded, Ordering::Relaxed);
+            let media = self.media.stats();
+            self.counters
+                .media_video_frames
+                .store(media.video_frames, Ordering::Relaxed);
+            self.counters
+                .media_dropped_video
+                .store(media.dropped_video_frames, Ordering::Relaxed);
+            self.counters
+                .media_queue_full
+                .store(media.queue_full, Ordering::Relaxed);
 
             let now = Instant::now();
             if now >= self.next_position {
-                let _ = self.events.send(Event::Position(self.core.media_time()));
+                let _ = self
+                    .events
+                    .try_send(Event::Position(self.core.media_time()));
                 self.next_position = now + EVENT_POSITION_INTERVAL;
             }
             if !matches!(self.core.state(), PlaybackState::Playing) || report.eof {
                 thread::sleep(self.period);
             }
         }
+    }
+
+    /// Count and coalesce worker errors so a failing stage cannot flood the
+    /// bounded event queue at refresh rate.
+    fn error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        if self.last_error.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        self.last_error = Some(message.clone());
+        let _ = self.events.try_send(Event::Error(Error::new(message)));
     }
 
     fn handle(&mut self, command: Command) {
@@ -563,9 +645,7 @@ impl Worker {
             }
             Command::Seek(position) => {
                 if !position.is_finite() {
-                    let _ = self
-                        .events
-                        .send(Event::Error(Error::new("seek position is not finite")));
+                    self.error("seek position is not finite");
                     return;
                 }
                 let requested = self.core.command(PlaybackCommand::Seek(position.max(0.0)));
@@ -579,16 +659,19 @@ impl Worker {
                 emit_playback_events(&self.events, requested);
                 emit_playback_events(&self.events, completed);
                 if generation.is_none() {
-                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = self
-                        .events
-                        .send(Event::Error(Error::new("seek was not accepted")));
+                    self.error("seek was not accepted");
                 }
             }
-            Command::SetSpeed(speed) => emit_playback_events(
-                &self.events,
-                self.core.command(PlaybackCommand::SetSpeed(speed)),
-            ),
+            // MediaAudioSource has no tempo path. Applying speed to the clock
+            // alone would leave audio at 1x, so reject it explicitly instead
+            // of silently desynchronising.
+            Command::SetSpeed(speed) => {
+                if (speed - 1.0).abs() > 1e-6 {
+                    self.error(
+                        "audio tempo change is not supported; keeping 1x to avoid A/V desync",
+                    );
+                }
+            }
             Command::SetVolume(volume) => emit_playback_events(
                 &self.events,
                 self.core.command(PlaybackCommand::SetVolume(volume)),
@@ -623,8 +706,7 @@ impl Worker {
             &mut bgra,
         );
         if let Err(error) = rendered {
-            self.counters.errors.fetch_add(1, Ordering::Relaxed);
-            let _ = self.events.send(Event::Error(Error::from(error)));
+            self.error(error.to_string());
             self.pool.give(bgra);
             return SendOutcome::Dropped;
         }
@@ -663,17 +745,17 @@ fn rgba_to_bgra(pixels: &mut [u8]) {
     }
 }
 
-fn emit_playback_events(events: &Sender<Event>, playback: Vec<PlaybackEvent>) {
+fn emit_playback_events(events: &SyncSender<Event>, playback: Vec<PlaybackEvent>) {
     for event in playback {
         match event {
             PlaybackEvent::State(state) => {
-                let _ = events.send(Event::State(state));
+                let _ = events.try_send(Event::State(state));
             }
             PlaybackEvent::Ended => {
-                let _ = events.send(Event::Ended);
+                let _ = events.try_send(Event::Ended);
             }
             PlaybackEvent::Failed(code) => {
-                let _ = events.send(Event::Error(Error::new(format!(
+                let _ = events.try_send(Event::Error(Error::new(format!(
                     "playback failed with code {code}"
                 ))));
             }
