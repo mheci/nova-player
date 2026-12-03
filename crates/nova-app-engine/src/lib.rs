@@ -1,0 +1,722 @@
+#![forbid(unsafe_code)]
+//! App-facing native playback engine.
+//!
+//! `RustPlayer::open` opens a local media file, creates a headless/device audio
+//! master clock and moves everything to one decode worker. The worker pulls
+//! decoded audio to pace time, selects the frame due at that time, converts
+//! YUV420p to BGRA through `nova-render`'s surface-free offscreen path and
+//! offers the result on a bounded channel. A slow consumer causes frames to be
+//! dropped, never an unbounded queue.
+//!
+//! No FFmpeg, mpv, window, surface or display handle is involved. `NOVA_MUTE=1`
+//! selects `nova-audio`'s headless output; otherwise the device path is used.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{
+    channel, sync_channel, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender, TryRecvError,
+    TrySendError,
+};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use nova_media::{MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
+use nova_media_playback::{MediaSource, MediaVideoSource};
+use nova_playback::{
+    AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
+    PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
+};
+use nova_render::gpu::RenderError;
+use nova_render::offscreen::{ColorSpace, OffscreenRenderer};
+
+const COMMAND_CAPACITY: usize = 16;
+const EVENT_POSITION_INTERVAL: Duration = Duration::from_millis(100);
+const VIDEO_LEAD: f64 = 0.05;
+const POOL_EXTRA: usize = 4;
+const MAX_LATENCY_SAMPLES: usize = 4096;
+
+/// Errors surfaced by construction, commands and the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    message: Arc<str>,
+}
+
+impl Error {
+    fn new(message: impl Into<Arc<str>>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<MediaError> for Error {
+    fn from(error: MediaError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<AudioError> for Error {
+    fn from(error: AudioError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<RenderError> for Error {
+    fn from(error: RenderError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<TrySendError<Command>> for Error {
+    fn from(error: TrySendError<Command>) -> Self {
+        match error {
+            TrySendError::Full(command) => Self::new(format!("command queue full: {command:?}")),
+            TrySendError::Disconnected(_) => Self::new("playback worker is gone"),
+        }
+    }
+}
+
+/// Explicit worker settings. 240/180 Hz are the supported high-refresh values;
+/// 60 Hz is the ordinary default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    pub refresh_hz: u32,
+    pub frame_capacity: usize,
+    pub start_paused: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            refresh_hz: 60,
+            frame_capacity: 3,
+            start_paused: false,
+        }
+    }
+}
+
+impl Config {
+    fn validated(self) -> Result<Self, Error> {
+        if self.refresh_hz == 0 || self.refresh_hz > 1000 {
+            return Err(Error::new("refresh_hz must be in 1..=1000"));
+        }
+        if self.frame_capacity == 0 || self.frame_capacity > 64 {
+            return Err(Error::new("frame_capacity must be in 1..=64"));
+        }
+        Ok(self)
+    }
+
+    fn period(self) -> Duration {
+        Duration::from_secs_f64(1.0 / f64::from(self.refresh_hz))
+    }
+}
+
+/// Transport commands. `seek` is a media position in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Command {
+    Play,
+    Pause,
+    Seek(f64),
+    SetSpeed(f64),
+    SetVolume(f64),
+    SetMute(bool),
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub id: u32,
+    pub kind: TrackKind,
+    pub codec: String,
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+}
+
+impl From<MediaTrack> for TrackInfo {
+    fn from(track: MediaTrack) -> Self {
+        let kind = match track.kind {
+            MediaTrackKind::Video => TrackKind::Video,
+            MediaTrackKind::Audio => TrackKind::Audio,
+            MediaTrackKind::Subtitle => TrackKind::Subtitle,
+            MediaTrackKind::Other => TrackKind::Other,
+        };
+        Self {
+            id: track.id,
+            kind,
+            codec: track.codec,
+            width: track.width,
+            height: track.height,
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+        }
+    }
+}
+
+/// Events emitted by the worker. Position is throttled to 10 Hz.
+#[derive(Debug, Clone)]
+pub enum Event {
+    State(PlaybackState),
+    Position(f64),
+    Duration(f64),
+    Tracks(Vec<TrackInfo>),
+    Ended,
+    Error(Error),
+}
+
+/// One BGRA frame. `bgra` is tightly packed, four bytes per pixel, top-down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoFrame {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub pts: f64,
+}
+
+impl VideoFrame {
+    pub fn byte_len(&self) -> usize {
+        self.bgra.len()
+    }
+}
+
+/// Cloneable, non-blocking command producer.
+#[derive(Clone)]
+pub struct Commands {
+    requests: SyncSender<Command>,
+}
+
+impl Commands {
+    pub fn send(&self, command: Command) -> Result<(), Error> {
+        self.requests.try_send(command).map_err(Error::from)
+    }
+}
+
+#[derive(Clone)]
+struct Pool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    limit: usize,
+}
+
+impl Pool {
+    fn take(&self) -> Vec<u8> {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+
+    fn give(&self, buffer: Vec<u8>) {
+        let mut buffers = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if buffers.len() < self.limit {
+            buffers.push(buffer);
+        }
+    }
+}
+
+/// Frame receiver with an explicit recycle step: call `recycle` after the
+/// texture upload so the worker can reuse the same BGRA allocation.
+pub struct FrameReceiver {
+    frames: Receiver<VideoFrame>,
+    pool: Pool,
+}
+
+impl FrameReceiver {
+    pub fn recv(&self) -> Result<VideoFrame, RecvError> {
+        self.frames.recv()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<VideoFrame, RecvTimeoutError> {
+        self.frames.recv_timeout(timeout)
+    }
+
+    pub fn try_recv(&self) -> Result<VideoFrame, TryRecvError> {
+        self.frames.try_recv()
+    }
+
+    pub fn recycle(&self, frame: VideoFrame) {
+        self.pool.give(frame.bgra);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    pub frames_sent: u64,
+    pub frames_dropped: u64,
+    pub errors: u64,
+    pub video_pushed: u64,
+    pub video_selected: u64,
+    pub video_late: u64,
+    pub video_superseded: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timing {
+    pub samples: usize,
+    /// p50 of worker-side decode + convert time, in microseconds.
+    pub p50_us: u64,
+    /// p99 of the same measurement.
+    pub p99_us: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    frames_sent: AtomicU64,
+    frames_dropped: AtomicU64,
+    errors: AtomicU64,
+    video_pushed: AtomicU64,
+    video_selected: AtomicU64,
+    video_late: AtomicU64,
+    video_superseded: AtomicU64,
+    /// Bounded sample set, so a long playback cannot grow memory without limit.
+    latencies: Mutex<Vec<u64>>,
+}
+
+impl Counters {
+    fn record_latency(&self, elapsed: Duration) {
+        let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        let mut samples = self
+            .latencies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if samples.len() == MAX_LATENCY_SAMPLES {
+            samples.remove(0);
+        }
+        samples.push(micros);
+    }
+
+    fn timing(&self) -> Timing {
+        let samples = self
+            .latencies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if samples.is_empty() {
+            return Timing::default();
+        }
+        let mut sorted = samples.clone();
+        sorted.sort_unstable();
+        let percentile = |fraction: usize| -> u64 {
+            let index = sorted.len().saturating_sub(1) * fraction / 100;
+            sorted[index]
+        };
+        Timing {
+            samples: sorted.len(),
+            p50_us: percentile(50),
+            p99_us: percentile(99),
+        }
+    }
+}
+
+/// Owns the worker. Dropping requests shutdown; `shutdown` also joins.
+pub struct RustPlayer {
+    commands: Commands,
+    events: Receiver<Event>,
+    frames: FrameReceiver,
+    join: Option<JoinHandle<()>>,
+    counters: Arc<Counters>,
+}
+
+impl RustPlayer {
+    /// Open a local file and start the decode worker.
+    pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
+        let config = config.validated()?;
+        let path: PathBuf = path.as_ref().to_owned();
+        let source = path
+            .to_str()
+            .ok_or_else(|| Error::new("media path is not valid UTF-8"))?;
+        let media = MediaSource::open(source)?;
+        let duration = media.duration_seconds();
+        let tracks: Vec<TrackInfo> = media.tracks().into_iter().map(TrackInfo::from).collect();
+        let renderer = OffscreenRenderer::new()?;
+
+        let audio = Box::new(media.audio()) as Box<dyn AudioSource>;
+        let video = media.video();
+        let mut core = PlaybackCore::new_with_video_limits(
+            audio,
+            config.period(),
+            VideoQueueLimits::default(),
+        )?;
+        // One headless audio chunk moves the clock ~10.6 ms; 50 ms keeps a
+        // 24 fps frame alive until its own due time instead of retiring it.
+        core.set_late_drop(Duration::from_millis(50));
+
+        let (request_tx, request_rx) = sync_channel(COMMAND_CAPACITY);
+        let (event_tx, event_rx) = channel();
+        let (frame_tx, frame_rx) = sync_channel(config.frame_capacity);
+        let pool = Pool {
+            buffers: Arc::new(Mutex::new(Vec::with_capacity(
+                config.frame_capacity + POOL_EXTRA,
+            ))),
+            limit: config.frame_capacity + POOL_EXTRA,
+        };
+        let counters = Arc::new(Counters::default());
+
+        if config.start_paused {
+            emit_playback_events(&event_tx, core.command(PlaybackCommand::Pause));
+        }
+        let _ = event_tx.send(Event::State(core.state()));
+        if let Some(seconds) = duration.filter(|seconds| seconds.is_finite() && *seconds >= 0.0) {
+            let _ = event_tx.send(Event::Duration(seconds));
+        }
+        let _ = event_tx.send(Event::Tracks(tracks));
+
+        let worker = Worker {
+            video,
+            core,
+            requests: request_rx,
+            events: event_tx,
+            frames: frame_tx,
+            renderer,
+            pool: pool.clone(),
+            counters: counters.clone(),
+            period: config.period(),
+            next_position: Instant::now() + EVENT_POSITION_INTERVAL,
+        };
+        let join = thread::Builder::new()
+            .name("nova-app-engine".into())
+            .spawn(move || worker.run())?;
+
+        Ok(Self {
+            commands: Commands {
+                requests: request_tx,
+            },
+            events: event_rx,
+            frames: FrameReceiver {
+                frames: frame_rx,
+                pool,
+            },
+            join: Some(join),
+            counters,
+        })
+    }
+
+    pub fn commands(&self) -> Commands {
+        self.commands.clone()
+    }
+
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    pub fn frames(&self) -> &FrameReceiver {
+        &self.frames
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            frames_sent: self.counters.frames_sent.load(Ordering::Relaxed),
+            frames_dropped: self.counters.frames_dropped.load(Ordering::Relaxed),
+            errors: self.counters.errors.load(Ordering::Relaxed),
+            video_pushed: self.counters.video_pushed.load(Ordering::Relaxed),
+            video_selected: self.counters.video_selected.load(Ordering::Relaxed),
+            video_late: self.counters.video_late.load(Ordering::Relaxed),
+            video_superseded: self.counters.video_superseded.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn timing(&self) -> Timing {
+        self.counters.timing()
+    }
+
+    /// Request shutdown off the UI thread and join the worker.
+    pub fn shutdown(mut self) {
+        let _ = self.commands.requests.send(Command::Stop);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for RustPlayer {
+    fn drop(&mut self) {
+        let _ = self.commands.requests.try_send(Command::Stop);
+    }
+}
+
+struct Worker {
+    video: MediaVideoSource,
+    core: PlaybackCore,
+    requests: Receiver<Command>,
+    events: Sender<Event>,
+    frames: SyncSender<VideoFrame>,
+    renderer: OffscreenRenderer,
+    pool: Pool,
+    counters: Arc<Counters>,
+    period: Duration,
+    next_position: Instant,
+}
+
+impl Worker {
+    fn run(mut self) {
+        loop {
+            match self.requests.try_recv() {
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
+                Ok(command) => self.handle(command),
+                Err(TryRecvError::Empty) => {}
+            }
+
+            let report = match self.core.run_for(self.period) {
+                Ok(report) => report,
+                Err(error) => {
+                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.events.send(Event::Error(Error::from(error)));
+                    thread::sleep(self.period);
+                    continue;
+                }
+            };
+            emit_playback_events(&self.events, report.events);
+
+            if self.core.state() == PlaybackState::Playing && !self.core.clock().paused() {
+                let max_pts = self.core.media_time() + VIDEO_LEAD;
+                let mut started = Instant::now();
+                self.video.push_until(&mut self.core, max_pts);
+                loop {
+                    let now = Instant::now();
+                    let Some(frame) = self.core.next_video_frame(now) else {
+                        break;
+                    };
+                    // `WaitUntil` is a compositor-phase hint, not a reason to
+                    // discard the only frame due at this refresh. The UI
+                    // presents on its next draw, so hand it over now.
+                    if matches!(
+                        self.core.video_present_decision(now, &frame),
+                        PresentAction::Drop
+                    ) {
+                        continue;
+                    }
+                    match self.render_and_send(frame) {
+                        SendOutcome::Sent => {
+                            self.counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SendOutcome::Dropped => {
+                            self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SendOutcome::Stopped => return,
+                    }
+                    self.counters.record_latency(started.elapsed());
+                    started = Instant::now();
+                }
+            }
+
+            let video = self.core.video_counters();
+            self.counters
+                .video_pushed
+                .store(video.pushed, Ordering::Relaxed);
+            self.counters
+                .video_selected
+                .store(video.selected, Ordering::Relaxed);
+            self.counters
+                .video_late
+                .store(video.late, Ordering::Relaxed);
+            self.counters
+                .video_superseded
+                .store(video.superseded, Ordering::Relaxed);
+
+            let now = Instant::now();
+            if now >= self.next_position {
+                let _ = self.events.send(Event::Position(self.core.media_time()));
+                self.next_position = now + EVENT_POSITION_INTERVAL;
+            }
+            if !matches!(self.core.state(), PlaybackState::Playing) || report.eof {
+                thread::sleep(self.period);
+            }
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Stop => {}
+            Command::Play => {
+                emit_playback_events(&self.events, self.core.command(PlaybackCommand::Play))
+            }
+            Command::Pause => {
+                emit_playback_events(&self.events, self.core.command(PlaybackCommand::Pause))
+            }
+            Command::Seek(position) => {
+                if !position.is_finite() {
+                    let _ = self
+                        .events
+                        .send(Event::Error(Error::new("seek position is not finite")));
+                    return;
+                }
+                let requested = self.core.command(PlaybackCommand::Seek(position.max(0.0)));
+                let generation = requested.iter().find_map(|event| match event {
+                    PlaybackEvent::SeekRequested(_, generation) => Some(*generation),
+                    _ => None,
+                });
+                let completed = generation
+                    .map(|generation| self.core.command(PlaybackCommand::CompleteSeek(generation)))
+                    .unwrap_or_default();
+                emit_playback_events(&self.events, requested);
+                emit_playback_events(&self.events, completed);
+                if generation.is_none() {
+                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = self
+                        .events
+                        .send(Event::Error(Error::new("seek was not accepted")));
+                }
+            }
+            Command::SetSpeed(speed) => emit_playback_events(
+                &self.events,
+                self.core.command(PlaybackCommand::SetSpeed(speed)),
+            ),
+            Command::SetVolume(volume) => emit_playback_events(
+                &self.events,
+                self.core.command(PlaybackCommand::SetVolume(volume)),
+            ),
+            Command::SetMute(mute) => emit_playback_events(
+                &self.events,
+                self.core.command(PlaybackCommand::SetMute(mute)),
+            ),
+        }
+    }
+
+    fn render_and_send(&mut self, frame: VideoFrameYuv) -> SendOutcome {
+        let width = match u32::try_from(frame.width) {
+            Ok(width) => width,
+            Err(_) => return SendOutcome::Dropped,
+        };
+        let height = match u32::try_from(frame.height) {
+            Ok(height) => height,
+            Err(_) => return SendOutcome::Dropped,
+        };
+        let uv_stride = frame.width / 2;
+        let mut bgra = self.pool.take();
+        let rendered = self.renderer.render_yuv_into(
+            width,
+            height,
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            frame.stride,
+            uv_stride,
+            ColorSpace::Bt709Limited,
+            &mut bgra,
+        );
+        if let Err(error) = rendered {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+            let _ = self.events.send(Event::Error(Error::from(error)));
+            self.pool.give(bgra);
+            return SendOutcome::Dropped;
+        }
+        rgba_to_bgra(&mut bgra);
+        let frame = VideoFrame {
+            bgra,
+            width,
+            height,
+            pts: frame.pts,
+        };
+        match self.frames.try_send(frame) {
+            Ok(()) => SendOutcome::Sent,
+            Err(TrySendError::Full(frame)) => {
+                self.pool.give(frame.bgra);
+                SendOutcome::Dropped
+            }
+            Err(TrySendError::Disconnected(frame)) => {
+                self.pool.give(frame.bgra);
+                SendOutcome::Stopped
+            }
+        }
+    }
+}
+
+enum SendOutcome {
+    Sent,
+    Dropped,
+    Stopped,
+}
+
+/// The offscreen shader emits RGBA; GPUI's frame shape is BGRA. Swap in place
+/// so no second frame-sized allocation is needed.
+fn rgba_to_bgra(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+}
+
+fn emit_playback_events(events: &Sender<Event>, playback: Vec<PlaybackEvent>) {
+    for event in playback {
+        match event {
+            PlaybackEvent::State(state) => {
+                let _ = events.send(Event::State(state));
+            }
+            PlaybackEvent::Ended => {
+                let _ = events.send(Event::Ended);
+            }
+            PlaybackEvent::Failed(code) => {
+                let _ = events.send(Event::Error(Error::new(format!(
+                    "playback failed with code {code}"
+                ))));
+            }
+            PlaybackEvent::SeekRequested(_, _) | PlaybackEvent::SeekCompleted => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_to_bgra_swaps_only_red_and_blue() {
+        let mut pixels = vec![1, 2, 3, 255, 4, 5, 6, 255];
+        rgba_to_bgra(&mut pixels);
+        assert_eq!(pixels, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn config_rejects_zero_refresh_and_capacity() {
+        assert!(Config {
+            refresh_hz: 0,
+            ..Config::default()
+        }
+        .validated()
+        .is_err());
+        assert!(Config {
+            frame_capacity: 0,
+            ..Config::default()
+        }
+        .validated()
+        .is_err());
+        assert!(Config {
+            refresh_hz: 240,
+            frame_capacity: 3,
+            ..Config::default()
+        }
+        .validated()
+        .is_ok());
+        assert_eq!(
+            Config::default().period(),
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
+    }
+}

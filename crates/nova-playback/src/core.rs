@@ -168,6 +168,19 @@ impl PlaybackCore {
         );
     }
 
+    /// Widen the media-time lateness window. Coarse audio chunks advance the
+    /// clock by a whole 512-frame block, so a narrow window retires video
+    /// frames that are still within one content frame of their due time.
+    pub fn set_late_drop(&mut self, late_drop: Duration) {
+        let origin = self.presentation.origin();
+        self.presentation = PresentationScheduler::with_origin(
+            origin,
+            self.presentation.refresh_period(),
+            self.presentation.pre_present_lead(),
+            late_drop,
+        );
+    }
+
     /// Apply a transport command. Events are returned to the caller verbatim.
     pub fn command(&mut self, cmd: PlaybackCommand) -> Vec<PlaybackEvent> {
         let mut out = Vec::new();

@@ -25,6 +25,16 @@ pub enum ColorSpace {
     Bt709Limited,
 }
 
+/// How `render` should handle the readback buffer.
+enum Readback<'a> {
+    /// Leave the result on the GPU (e2e probe path).
+    None,
+    /// Allocate a new RGBA vector (the public `render_yuv` path).
+    New,
+    /// Repack into a caller-owned buffer (the app engine's pooled path).
+    Into(&'a mut Vec<u8>),
+}
+
 /// A wgpu device/queue pair with the YUV pipeline, usable without a surface.
 pub struct OffscreenRenderer {
     device: wgpu::Device,
@@ -178,8 +188,27 @@ impl OffscreenRenderer {
         uv_stride: usize,
         color: ColorSpace,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render(width, height, y, u, v, y_stride, uv_stride, color, true)?
+        self.render(width, height, y, u, v, y_stride, uv_stride, color, Readback::New)?
             .ok_or_else(|| RenderError::Other("offscreen readback missing".into()))
+    }
+
+    /// Like [`Self::render_yuv`], but reads back into a caller-owned buffer so a
+    /// steady-state pipeline can reuse its output allocation.
+    #[allow(clippy::too_many_arguments)] // fixed bridge signature: dims, three planes, two strides, color, out
+    pub fn render_yuv_into(
+        &self,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        y_stride: usize,
+        uv_stride: usize,
+        color: ColorSpace,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        self.render(width, height, y, u, v, y_stride, uv_stride, color, Readback::Into(out))
+            .map(|_| ())
     }
 
     /// Render one YUV420p frame into the cached offscreen target without a
@@ -197,7 +226,7 @@ impl OffscreenRenderer {
         uv_stride: usize,
         color: ColorSpace,
     ) -> Result<(), RenderError> {
-        self.render(width, height, y, u, v, y_stride, uv_stride, color, false)
+        self.render(width, height, y, u, v, y_stride, uv_stride, color, Readback::None)
             .map(|_| ())
     }
 
@@ -212,7 +241,7 @@ impl OffscreenRenderer {
         y_stride: usize,
         uv_stride: usize,
         _color: ColorSpace,
-        readback: bool,
+        readback: Readback<'_>,
     ) -> Result<Option<Vec<u8>>, RenderError> {
         validate_dimensions(width, height)?;
         let limit = self.device.limits().max_texture_dimension_2d;
@@ -306,7 +335,7 @@ impl OffscreenRenderer {
             pass.draw(0..3, 0..1);
         }
 
-        if readback {
+        if !matches!(&readback, Readback::None) {
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
                     texture: &frame.target,
@@ -331,17 +360,25 @@ impl OffscreenRenderer {
         }
         self.queue.submit(Some(encoder.finish()));
 
-        if readback {
-            readback_buffer(
+        match readback {
+            Readback::None => Ok(None),
+            Readback::New => readback_buffer(
                 &self.device,
                 &frame.readback,
                 height as usize,
                 frame.row_bytes as usize,
                 frame.padded_bytes as usize,
             )
-            .map(Some)
-        } else {
-            Ok(None)
+            .map(Some),
+            Readback::Into(out) => readback_into(
+                &self.device,
+                &frame.readback,
+                height as usize,
+                frame.row_bytes as usize,
+                frame.padded_bytes as usize,
+                out,
+            )
+            .map(|_| None),
         }
     }
 
@@ -514,6 +551,19 @@ fn readback_buffer(
     row_bytes: usize,
     padded_bytes: usize,
 ) -> Result<Vec<u8>, RenderError> {
+    let mut rgba = Vec::new();
+    readback_into(device, buffer, height, row_bytes, padded_bytes, &mut rgba)?;
+    Ok(rgba)
+}
+
+fn readback_into(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    height: usize,
+    row_bytes: usize,
+    padded_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), RenderError> {
     let ready = Arc::new(AtomicBool::new(false));
     let flag = ready.clone();
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
@@ -540,17 +590,22 @@ fn readback_buffer(
     let view = buffer
         .get_mapped_range(..)
         .map_err(|error| RenderError::Other(error.to_string()))?;
-    let mut rgba = Vec::with_capacity(row_bytes * height);
+    let needed = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| RenderError::Other("readback size overflows usize".into()))?;
+    out.clear();
+    out.try_reserve_exact(needed)
+        .map_err(|error| RenderError::Other(error.to_string()))?;
     for row in 0..height {
         let start = row * padded_bytes;
         let bytes = view.get(start..start + row_bytes).ok_or_else(|| {
             RenderError::Other("offscreen readback is shorter than expected".into())
         })?;
-        rgba.extend_from_slice(bytes);
+        out.extend_from_slice(bytes);
     }
     drop(view);
     buffer.unmap();
-    Ok(rgba)
+    Ok(())
 }
 
 /// Copy each row out of a possibly padded plane into a reusable tight buffer.
@@ -761,6 +816,27 @@ mod tests {
                 ColorSpace::Bt709Limited,
             )
             .is_err());
+    }
+
+    #[test]
+    fn reused_output_buffer_receives_exact_frame() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let mut out = vec![0u8; 16];
+        let (y, u, v) = solid_planes([255, 0, 0], 2, 2);
+        renderer
+            .render_yuv_into(2, 2, &y, &u, &v, 2, 1, ColorSpace::Bt709Limited, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 16);
+        assert_pixel(&out, 0, [255, 0, 0]);
+
+        let (y, u, v) = solid_planes([0, 0, 255], 2, 2);
+        renderer
+            .render_yuv_into(2, 2, &y, &u, &v, 2, 1, ColorSpace::Bt709Limited, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 16);
+        assert_pixel(&out, 3, [0, 0, 255]);
     }
 
     #[test]
