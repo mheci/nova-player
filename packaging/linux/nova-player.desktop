@@ -2,7 +2,7 @@
 Type=Application
 Name=Nova Player
 GenericName=Video Player
-Comment=Native Rust/GPU video player with magnet streaming and picture-in-picture
+Comment=Native video player with a Rust engine and GPU front end
 Exec=nova-player %F
 Icon=nova-player
 Terminal=false

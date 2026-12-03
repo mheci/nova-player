@@ -6,20 +6,21 @@ Branch: `engine/release-prep` (from `main` at `2d7c1ee`).
 
 ## Scope
 
-- Engine: Rust/GPU playback path for local files; FFmpeg remains for remote and unsupported media paths.
-- mpv is not part of the release surface.
+- Engine: local playback defaults to the Rust engine with the GPUI front end. Current video conversion is CPU YUV->BGRA before GPUI upload; a dedicated GPU video path is in progress.
+- FFmpeg is used only for remote URLs and named fallback gaps (`speed != 1`, audio disabled, or explicit `NOVA_ENGINE=auto`). Unsupported local codecs error by default.
+- Optional GPU player binary artifact is deferred for 0.8.0 until `nova-gpu-player` merges; document as future work, do not package a placeholder artifact.
 - Packaging/release surfaces audited: `installer/nova.iss`, `tools/fetch-vendor-tools.ps1`, `packaging/linux/*`, `.github/workflows/release.yml`, `README.md`.
 
 ## Release checklist
 
 - [ ] Final gate passes on `main`/release candidate (no version bump in this prep PR).
-- [ ] Verify Rust/GPU local-file playback on supported Windows and Linux targets.
-- [ ] Verify FFmpeg fallback for remote URLs and unsupported local formats/codecs.
-- [ ] Confirm no mpv runtime dependency in shipped artifacts or user-facing install notes.
+- [ ] Verify default local playback uses the Rust engine on supported Windows and Linux targets.
+- [ ] Verify FFmpeg fallback only for remote URLs and named gaps (`speed != 1`, audio disabled, or explicit `NOVA_ENGINE=auto`).
+- [ ] Verify unsupported local codecs error by default (no silent FFmpeg fallback for unsupported local codecs).
 - [ ] Run full release CI workflow in dry-run mode (`workflow_dispatch`, `dry_run=true`).
 - [ ] Validate Windows artifacts: `NovaPlayer-Portable-<version>.exe`, `NovaPlayer-Setup-<version>.exe`, `SHA256SUMS.txt`.
 - [ ] Validate Linux artifacts: generic tarball, Ubuntu/Debian `.deb`, Fedora `.rpm`, Arch `.pkg.tar.zst`.
-- [ ] If a GPU player binary crate exists, confirm `NovaPlayer-Gpu-<version>.exe` (or equivalent) is built, checksummed, and uploaded as a release artifact.
+- [ ] Confirm no optional GPU player binary artifact is published for 0.8.0; track `nova-gpu-player` as future work.
 - [ ] Smoke-test install/launch/uninstall on Windows 11 and a Wayland/X11 Linux target.
 - [ ] Confirm SmartScreen/unsigned-package notes are present in release notes.
 - [ ] Confirm license/source-offer files for bundled third-party tools are included in the Windows installer.
@@ -29,19 +30,20 @@ Branch: `engine/release-prep` (from `main` at `2d7c1ee`).
 
 | Target | Goal | Gate |
 | --- | --- | --- |
-| GPU presentation | Video frames are presented through the GPU path; no CPU frame rendering in the steady-state local playback path. | Required before 0.8.0 publish |
-| Frame pacing | Playback follows content cadence/display refresh without CPU-copy presentation regressions. | Required; validate with representative 24/30/60 fps samples |
-| CPU usage | No CPU-side frame rendering/blit loop for supported local GPU playback; CPU usage should remain stable during steady playback. | Required; compare against 0.7.x baseline on same hardware |
+| GPU front-end presentation | Local playback presents frames through the GPUI/GPU front end; current conversion path is CPU YUV->BGRA before upload. Dedicated GPU video conversion is in progress, not a 0.8.0 claim. | Required: no regression in presentation stability vs 0.7.x |
+| Frame pacing | Playback follows content cadence/display refresh without presentation regressions. | Required; validate with representative 24/30/60 fps samples |
+| CPU usage | Steady-state local playback CPU usage does not regress versus 0.7.x on target hardware; document CPU YUV->BGRA conversion cost. | Required; compare against 0.7.x baseline on same hardware |
 | Startup/open | No user-visible regression opening local files versus 0.7.x on target hardware. | Required smoke check |
-| Fallback cost | FFmpeg fallback path is acceptable for remote/unsupported media, but is not the default local-file path. | Required behavior check |
+| Fallback behavior | FFmpeg is used only for remote URLs and named gaps (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`); unsupported local codecs error by default. | Required behavior check |
 
 ## Known gaps / release blockers to track
 
-- **Playback speed control:** not yet at parity; do not advertise as complete until final gate confirms.
-- **Audio/subtitle track selection:** track switching/parity gaps remain; verify before publish.
+- **Playback speed control:** `speed != 1` is a named FFmpeg fallback gap; do not advertise parity until final gate confirms.
+- **Audio disabled / track selection:** audio-disabled playback is a named FFmpeg fallback gap; track switching/parity gaps remain. Verify before publish.
 - **Subtitle rendering/selection parity:** incomplete; keep release notes explicit.
-- **Remote/unsupported media:** still depends on FFmpeg/ffprobe; this is intentional until parity.
-- **GPU player binary artifact:** release packaging includes optional GPU binary handling if a GPU player binary crate exists. No such crate/binary is present in this tree at prep time; confirm before final gate whether a separate GPU player artifact is required.
+- **Remote URLs and unsupported local codecs:** remote URLs use FFmpeg fallback. Unsupported local codecs error by default (no silent FFmpeg fallback). FFmpeg/ffprobe remain required for fallback paths.
+- **Dedicated GPU video path:** CPU YUV->BGRA conversion before GPUI upload is the current path; dedicated GPU video conversion is in progress.
+- **GPU player binary artifact:** deferred for 0.8.0 until `nova-gpu-player` merges. Do not add optional GPU artifact packaging/release upload until that crate/binary exists and release wiring is made correct (build, clean stale files, checksum, distinct names, fail when expected and missing).
 - **Unsigned binaries/packages:** Windows SmartScreen and Linux package trust/signing expectations remain unchanged.
 
 ## Install
@@ -51,14 +53,14 @@ Branch: `engine/release-prep` (from `main` at `2d7c1ee`).
 1. Download `NovaPlayer-Setup-0.8.0.exe` (installer) or `NovaPlayer-Portable-0.8.0.exe` (portable) from the GitHub release.
 2. Verify checksums against `SHA256SUMS.txt`.
 3. Installer: run Setup, keep bundled playback tools enabled unless you manage FFmpeg/yt-dlp/rqbit separately.
-4. Portable: place the EXE in a writable directory and ensure FFmpeg/ffprobe are on `PATH` for remote/unsupported media.
+4. Portable: place the EXE in a writable directory and ensure FFmpeg/ffprobe are on `PATH` for remote URLs and named fallback gaps (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`). Unsupported local codecs error by default.
 
 ### Linux
 
 1. Download the package matching your distro, or `NovaPlayer-Linux-x86_64-0.8.0.tar.gz`.
 2. Verify checksums against `SHA256SUMS.txt`.
 3. Install with the distro package manager (`apt`, `dnf`, `pacman`) or extract the tarball and install `nova-player`, desktop file, and icon.
-4. Ensure FFmpeg/ffprobe are on `PATH` for remote/unsupported media paths. Install optional `yt-dlp`/`rqbit`/portal packages as needed.
+4. Ensure FFmpeg/ffprobe are on `PATH` for remote URLs and named fallback gaps (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`). Unsupported local codecs error by default. Install optional `yt-dlp`/`rqbit`/portal packages as needed.
 
 ## Rollback
 

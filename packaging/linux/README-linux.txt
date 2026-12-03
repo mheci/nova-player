@@ -3,7 +3,7 @@ Nova Player - Linux (Wayland/X11) build
 
 This archive contains:
 
-  nova-player            native GPUI player (Wayland first, X11 fallback), Rust/GPU engine
+  nova-player            native GPUI player (Wayland first, X11 fallback), Rust engine + GPU front end
   nova-player.desktop    freedesktop launcher
   nova-player.png        application icon
   README-linux.txt       this file
@@ -11,8 +11,10 @@ This archive contains:
 Requirements
 ------------
 - A Wayland compositor (KDE Plasma, Hyprland, Sway) or an X11 session.
-- FFmpeg and ffprobe on PATH for remote URLs and unsupported media paths; local
-  files use the Rust/GPU engine.
+- FFmpeg and ffprobe on PATH for remote URLs and named fallback gaps
+  (speed != 1, audio disabled, or NOVA_ENGINE=auto). Local files use the Rust
+  engine with the GPU front end by default; unsupported local codecs error by
+  default.
 - Optional: rqbit for magnet streaming, yt-dlp for URLs. Set NOVA_RQBIT or
   NOVA_YTDLP to explicit paths.
 - File and folder pickers use the XDG desktop portal. Install

@@ -95,17 +95,6 @@ try {
     Write-Host ''
     Write-Host "Portable : $portable"
     Write-Host "SHA256   : $hash"
-
-    foreach ($gpuName in @('nova-player-gpu.exe', 'nova-gpu-player.exe')) {
-        $gpuExe = Join-Path $root "target\release\$gpuName"
-        if (Test-Path -LiteralPath $gpuExe -PathType Leaf) {
-            $gpuOut = Join-Path $dist ("NovaPlayer-Gpu-$version.exe")
-            Copy-Item -LiteralPath $gpuExe -Destination $gpuOut -Force
-            $gpuHash = (Get-FileHash -LiteralPath $gpuOut -Algorithm SHA256).Hash
-            Write-Host "GPU      : $gpuOut"
-            Write-Host "SHA256   : $gpuHash"
-        }
-    }
     Write-Host ''
 } catch {
     Write-Host "Packaging failed: $($_.Exception.Message)" -ForegroundColor Red

@@ -7,7 +7,7 @@ name = "nova-player"
 version = "0.7.2"
 edition = "2021"
 rust-version = "1.95"
-description = "Native Windows 11 and Wayland video player with a Rust/GPU engine and GPUI front end; FFmpeg handles remote and unsupported media"
+description = "Native Windows 11 and Wayland video player with a Rust engine and GPUI front end; FFmpeg handles remote URLs and named fallback gaps"
 license = "MIT"
 
 [[bin]]
