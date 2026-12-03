@@ -1336,6 +1336,28 @@ impl LinuxPlayer {
                     self.notice =
                         Some("Hidden from the library view; files were not deleted.".into());
                 }
+                LibraryEvent::ManageSources => {
+                    let Some(path) = crate::file_dialogs::open_folder("Add a library folder")
+                    else {
+                        continue;
+                    };
+                    if !add_library_folder(&mut self.settings.library_folders, path.clone()) {
+                        self.notice = Some("Library folder already added.".into());
+                        continue;
+                    }
+                    self.settings.library_enabled = true;
+                    self.settings.save();
+                    self.library_view.update(cx, |view, cx| {
+                        view.set_sources(self.settings.library_folders.clone());
+                        cx.notify();
+                    });
+                    if self.library_worker.is_none() {
+                        self.start_library(cx);
+                    } else {
+                        self.scan_library_path(path, cx);
+                    }
+                    self.notice = Some("Library folder added.".into());
+                }
                 LibraryEvent::Close => self.show_library = false,
             }
         }
@@ -4410,4 +4432,44 @@ pub fn run() {
         cx.activate(true);
     });
     drop(guard);
+}
+
+fn add_library_folder(folders: &mut Vec<PathBuf>, path: PathBuf) -> bool {
+    if folders.iter().any(|existing| existing == &path) {
+        return false;
+    }
+    folders.push(path);
+    true
+}
+
+#[cfg(test)]
+mod library_folder_tests {
+    use super::add_library_folder;
+    use std::path::PathBuf;
+
+    #[test]
+    fn add_library_folder_adds_new_path() {
+        let mut folders = Vec::new();
+        let path = PathBuf::from("/media/movies");
+        assert!(add_library_folder(&mut folders, path.clone()));
+        assert_eq!(folders, vec![path]);
+    }
+
+    #[test]
+    fn add_library_folder_ignores_duplicate() {
+        let path = PathBuf::from("/media/movies");
+        let mut folders = vec![path.clone()];
+        assert!(!add_library_folder(&mut folders, path.clone()));
+        assert_eq!(folders, vec![path]);
+    }
+
+    #[test]
+    fn add_library_folder_handles_path_without_filename() {
+        let path = PathBuf::from("/");
+        let mut folders = Vec::new();
+        assert!(add_library_folder(&mut folders, path.clone()));
+        assert_eq!(folders, vec![path.clone()]);
+        assert!(!add_library_folder(&mut folders, path.clone()));
+        assert_eq!(folders.len(), 1);
+    }
 }

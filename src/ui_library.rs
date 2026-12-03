@@ -44,6 +44,7 @@ pub enum LibraryEvent {
     Match(Vec<PathBuf>),
     Reveal(PathBuf),
     Remove(Vec<PathBuf>),
+    ManageSources,
     Close,
 }
 
@@ -387,6 +388,11 @@ impl LibraryView {
         self.events.push(LibraryEvent::CancelScan);
     }
 
+    /// Queue a host request to open the library source manager.
+    pub fn open_sources(&mut self) {
+        self.events.push(LibraryEvent::ManageSources);
+    }
+
     pub fn handle_key(&mut self, keystroke: &Keystroke) -> bool {
         let key = keystroke.key.as_str();
         let ctrl = keystroke.modifiers.control;
@@ -630,19 +636,41 @@ impl LibraryView {
                     .child(section_label("Library"))
                     .child(
                         div()
-                            .id("library-close")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded_md()
-                            .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
-                            .child("Close")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.events.push(LibraryEvent::Close);
-                                cx.notify();
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("library-sources-open")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded_md()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
+                                    .child("Sources")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.open_sources();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("library-close")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded_md()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x303030)).text_color(rgb(TEXT)))
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.events.push(LibraryEvent::Close);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         for (nav, count) in counts {
@@ -733,7 +761,13 @@ impl LibraryView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(0x181818))
             .bg(rgb(ACCENT))
-            .child(if self.loading { "Cancel scan" } else { "Scan" });
+            .child(if self.loading {
+                "Cancel scan"
+            } else if self.sources.is_empty() {
+                "Add folder"
+            } else {
+                "Scan"
+            });
         if self.loading {
             panel.child(scan.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.cancel_scan();
@@ -745,7 +779,14 @@ impl LibraryView {
                 cx.notify();
             })))
         } else {
-            panel.child(scan.bg(rgb(0x363636)).text_color(rgb(MUTED)))
+            panel.child(
+                scan.cursor_pointer()
+                    .hover(|style| style.opacity(0.92))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_sources();
+                        cx.notify();
+                    })),
+            )
         }
     }
 
@@ -877,7 +918,7 @@ impl LibraryView {
 
     fn empty_panel(&self, cx: &Context<Self>) -> gpui::Div {
         let body = if self.sources.is_empty() {
-            "The host has not added any library sources."
+            "Add a folder to your library to start browsing."
         } else {
             "Choose Scan to index your library folders."
         };
@@ -893,14 +934,20 @@ impl LibraryView {
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .child(if self.sources.is_empty() {
-                "No library folders configured"
+                "Add folder"
             } else {
                 "Scan library"
             });
         let panel = status_panel("No media yet", body, false).child(if self.sources.is_empty() {
             button
-                .bg(rgb(0x363636))
-                .text_color(rgb(MUTED))
+                .bg(rgb(ACCENT))
+                .text_color(rgb(0x181818))
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.92))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_sources();
+                    cx.notify();
+                }))
                 .into_any_element()
         } else {
             button
@@ -1561,6 +1608,14 @@ mod tests {
                 LibraryEvent::Remove(vec![path]),
             ]
         );
+        assert!(view.events().is_empty());
+    }
+
+    #[test]
+    fn open_sources_pushes_manage_sources_event() {
+        let mut view = LibraryView::new(Vec::new());
+        view.open_sources();
+        assert_eq!(view.events(), vec![LibraryEvent::ManageSources]);
         assert!(view.events().is_empty());
     }
 
