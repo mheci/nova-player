@@ -1,6 +1,6 @@
 use nova_playback::{
-    PlaybackCommand, PlaybackCore, PlaybackEvent, PushOutcome, SineSource, SyntheticVideoSource,
-    VideoFrame, VideoFrameError, VideoQueueLimits, VideoSource,
+    PlaybackCommand, PlaybackCore, PlaybackEvent, PresentAction, PushOutcome, SineSource,
+    SyntheticVideoSource, VideoFrame, VideoFrameError, VideoQueueLimits, VideoSource,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -383,6 +383,45 @@ fn present_decision_is_exact_at_180_and_240_hz() {
             nova_playback::PresentAction::Drop
         );
     }
+}
+
+#[test]
+fn selected_frame_present_decision_never_drops_under_wall_drift() {
+    let mut core = new_core(VideoQueueLimits::default());
+    let origin = core.clock().deadline(0.0).unwrap();
+    let now = origin
+        .checked_add(Duration::from_millis(50))
+        .expect("virtual tick fits Instant");
+    assert_eq!(push(&mut core, 0.0, 8), PushOutcome::Accepted);
+
+    // The old wall-based decision drops this frame with frozen audio.
+    assert_eq!(core.present_decision(now, 0.0), PresentAction::Drop);
+    let selected = core.next_video_frame(now).unwrap();
+    let decision = core.video_present_decision(now, &selected);
+    assert!(
+        matches!(
+            decision,
+            PresentAction::Present | PresentAction::WaitUntil(_)
+        ),
+        "selected frame must never be dropped, got {decision:?}"
+    );
+
+    // A frame whose media time has not passed waits for its refresh phase.
+    let future = frame(0.05, 8);
+    assert!(matches!(
+        core.video_present_decision(now, &future),
+        PresentAction::WaitUntil(at) if at > now
+    ));
+
+    // With audio advanced to the frame's PTS, the same drift still presents.
+    let mut caught_up = new_core(VideoQueueLimits::default());
+    assert!(caught_up.report_played_samples(now, 2_400, 48_000));
+    assert_eq!(push(&mut caught_up, 0.05, 8), PushOutcome::Accepted);
+    let selected = caught_up.next_video_frame(now).unwrap();
+    assert!(matches!(
+        caught_up.video_present_decision(now, &selected),
+        PresentAction::Present | PresentAction::WaitUntil(_)
+    ));
 }
 
 #[test]

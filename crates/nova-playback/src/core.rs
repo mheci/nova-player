@@ -312,7 +312,9 @@ impl PlaybackCore {
 
     /// Admit one owned decoded frame to the bounded video queue. `generation`
     /// is the token the producer read when it started decoding: a frame from
-    /// before a seek must not be presented in the new media epoch.
+    /// before a seek must not be presented in the new media epoch. A `Seek`
+    /// advances the token once when requested and again on live completion, so
+    /// workers must capture it from `video_generation()` at decode start.
     pub fn push_video_frame(&mut self, frame: VideoFrame, generation: u64) -> PushOutcome {
         self.video_counters.pushed = self.video_counters.pushed.saturating_add(1);
         if frame.validate().is_err() {
@@ -423,6 +425,10 @@ impl PlaybackCore {
         self.clock.set_played_samples(now, samples, rate)
     }
 
+    /// Current video generation. `Seek` advances it immediately and a live
+    /// `CompleteSeek` advances it once more; both clear queued frames. The
+    /// double bump is intentional: it invalidates frames decoded during the
+    /// seek, so workers should capture this token at decode start.
     pub fn video_generation(&self) -> u64 {
         self.video_queue.generation()
     }
@@ -621,6 +627,31 @@ impl PlaybackCore {
         match self.frame_deadline(pts) {
             Some(deadline) => self.presentation.present_decision(now, deadline),
             None => PresentAction::Drop,
+        }
+    }
+
+    /// Media-aware present decision for a frame returned by `next_video_frame`.
+    /// `present_decision` maps PTS through the clock's wall origin and can say
+    /// `Drop` when wall time runs ahead of a stalled audio clock. This method
+    /// anchors the deadline at `now` using the frame's remaining media distance
+    /// instead, so it only returns `Present` or `WaitUntil` on a refresh phase.
+    /// Renderers must use this for selected frames.
+    pub fn video_present_decision(&self, now: Instant, frame: &VideoFrame) -> PresentAction {
+        if !frame.pts.is_finite() {
+            return PresentAction::Drop;
+        }
+        let media_time = self.clock.at(now);
+        if !media_time.is_finite() {
+            return PresentAction::Present;
+        }
+        let delta_media = (frame.pts - media_time) / self.clock.speed();
+        let ahead = Duration::try_from_secs_f64(delta_media.max(0.0)).unwrap_or(Duration::MAX);
+        let deadline = now.checked_add(ahead).unwrap_or(now);
+        let present = self.presentation.present_at(deadline);
+        if now < present {
+            PresentAction::WaitUntil(present)
+        } else {
+            PresentAction::Present
         }
     }
 }
