@@ -389,23 +389,23 @@ fn padded_strides_are_honored() {
 }
 
 #[test]
-fn bt709_10bit_bars_match_reference() {
+fn bt709_10bit_75_percent_bars_match_reference() {
     let Some(renderer) = renderer_or_skip() else {
         return;
     };
-    // 100% BT.709 bars in 10-bit narrow range: the 8-bit codes
-    // (white 235/128/128, yellow 219/16/169, ...) scaled by four, because
-    // 10-bit narrow range is exactly four times the 8-bit code scale.
-    // Expected RGB is decoded independently with Y/876, CbCr/896, the
-    // BT.709 EOTF and sRGB output encoding.
+    // BT.709 75% bars in 10-bit narrow range. Codes come from the standard
+    // BT.709 quantization: Y = 64 + 876*Y', Cb/Cr = 512 + 896*(B'-Y')/...
+    // for R'G'B' in {0.0, 0.75}. Expected RGB is decoded independently with
+    // Y/876, CbCr/896, the BT.709 EOTF and sRGB output encoding. These
+    // mid-amplitude bars fail if chroma is divided by 448 instead of 896.
     const BARS: [([u16; 3], [u8; 3]); 7] = [
-        ([940, 512, 512], [255, 255, 255]),
-        ([876, 64, 676], [255, 240, 0]),
-        ([752, 648, 104], [33, 248, 255]),
-        ([692, 168, 104], [0, 255, 3]),
-        ([312, 856, 960], [255, 0, 254]),
-        ([252, 408, 960], [255, 2, 0]),
-        ([128, 960, 472], [2, 0, 255]),
+        ([721, 512, 512], [198, 198, 198]),
+        ([674, 176, 543], [198, 198, 0]),
+        ([581, 589, 176], [0, 198, 198]),
+        ([534, 253, 207], [0, 198, 0]),
+        ([251, 771, 817], [198, 0, 198]),
+        ([204, 435, 848], [198, 0, 0]),
+        ([111, 848, 481], [0, 0, 198]),
     ];
     let (width, height) = (14u32, 2u32);
     let mut y = Vec::with_capacity(width as usize * height as usize * 2);

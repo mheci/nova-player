@@ -64,7 +64,7 @@ cargo check --all-targets
 ```
 
 GPU tests skip with a printed note when no adapter is available. The offscreen
-suite covers SDR black/white/primaries, BT.709 10-bit 100% bars against
+suite covers SDR black/white/primaries, BT.709 10-bit 75% bars against
 hard-coded reference RGB, PQ black/white/reference white and primaries, HLG
 black/75%/white, P010 versus planar equivalence, the tone curve at nine
 luminance points, odd-dimension chroma, padded strides, invalid frames, row
