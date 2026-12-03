@@ -34,13 +34,27 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
   generation on `Seek` and again on a live `CompleteSeek`; callers must await
   `CompleteSeek` before admitting new frames.
 
+## Threading
+
+`MediaSource` and both handles are `Send`: open on one thread and move the
+source and handles to a single decode worker. One worker per source — its
+audio/video pulls are sequential, and any pull may advance the shared demuxer.
+All shared state is behind one short-lived mutex: it covers
+`MediaFile::next_output()` (demux + decode of the shared decoder state) and the
+queue/stat bookkeeping, and is released before returning to the caller. Two
+threads pulling at once are memory-safe but unsupported: demux order, and thus
+frame order, becomes arbitrary. Keep `stats`/`pending`/`last_error` checks on
+the worker or after it stops pulling.
+
 ## Probe
 
 `media_playback_probe <file> [--seconds 3] [--seek N]... [--slice-ms 100]
-[--device]` plays headless when `NOVA_MUTE=1` and prints decoded counts, first
+[--device] [--worker]` plays headless when `NOVA_MUTE=1` and prints decoded counts, first
 and last PTS, effective/container channels, clock, adapter queue caps and
-counters, fatal/seek/backpressure errors and seek target/actual/first PTS. Run
-the probe with a release build; debug decoding cannot keep real-time pace.
+counters, fatal/seek/backpressure errors and seek target/actual/first PTS.
+`--worker` moves the source and both handles to a spawned thread before the
+same run. Run the probe with a release build; debug decoding cannot keep
+real-time pace.
 
 ## Tests / gaps
 
