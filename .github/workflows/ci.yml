@@ -153,6 +153,12 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: e2e probe (nova-e2e)
+        shell: pwsh
+        run: |
+          cargo test --locked -p nova-e2e
+          cargo clippy --locked -p nova-e2e --all-targets -- -D warnings
+
       - name: cargo test
         shell: pwsh
         run: cargo test --locked
