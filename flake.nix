@@ -73,7 +73,6 @@
           wrapProgram "$out/bin/nova-player" \
             --prefix PATH : ${pkgs.lib.makeBinPath [
               pkgs.ffmpeg
-              pkgs.mpv
               pkgs.yt-dlp
               pkgs.xdg-utils
             ]} \
