@@ -36,6 +36,8 @@ pub struct Feeder {
     out_channels: usize,
     chunk_frames: usize,
     policy: BufferPolicy,
+    /// `produce` reported EOF and the resampler tail was already queued.
+    eof: bool,
 }
 
 impl Feeder {
@@ -80,7 +82,25 @@ impl Feeder {
             out_channels,
             chunk_frames,
             policy,
+            eof: false,
         })
+    }
+
+    /// Samples the ring must hold before the device may start.
+    pub fn prefill_target(&self) -> usize {
+        self.policy
+            .prefill_samples(self.output.sample_rate(), self.out_channels)
+    }
+
+    /// Steady-state top-up level: nearly the full ring, with room for one
+    /// source chunk so a device tick never drops samples as overruns.
+    pub fn fill_target(&self) -> usize {
+        let reserve = self.out_channels * 1024;
+        self.output
+            .ring()
+            .capacity()
+            .saturating_sub(reserve)
+            .max(self.prefill_target())
     }
 
     /// Feed `duration` of audio. Pacing uses the frames `produce()` actually
@@ -89,7 +109,7 @@ impl Feeder {
     where
         F: FnMut() -> Vec<f32>,
     {
-        self.run_inner(duration, move || Some(produce()))
+        self.run_inner(duration, move || Some(produce()), true)
     }
 
     /// `None` from `produce` means EOF: prefill stops with whatever is queued,
@@ -99,21 +119,43 @@ impl Feeder {
     where
         F: FnMut() -> Option<Vec<f32>>,
     {
-        self.run_inner(duration, produce)
+        self.run_inner(duration, produce, true)
     }
 
-    fn run_inner<F>(&mut self, duration: Duration, mut produce: F) -> Result<FeedReport, AudioError>
+    /// Produce `duration` of audio as fast as `produce` supplies it. Headless
+    /// playback uses this and lets the host pace the refresh; there is no
+    /// device consumer to underrun, and OS sleep granularity must not be
+    /// charged to media time.
+    pub fn run_eof_unpaced<F>(
+        &mut self,
+        duration: Duration,
+        produce: F,
+    ) -> Result<FeedReport, AudioError>
+    where
+        F: FnMut() -> Option<Vec<f32>>,
+    {
+        self.run_inner(duration, produce, false)
+    }
+
+    fn run_inner<F>(
+        &mut self,
+        duration: Duration,
+        mut produce: F,
+        paced: bool,
+    ) -> Result<FeedReport, AudioError>
     where
         F: FnMut() -> Option<Vec<f32>>,
     {
         let ring = self.output.ring();
-        let prefill_target = self
-            .policy
-            .prefill_samples(self.output.sample_rate(), self.out_channels);
+        let prefill_target = self.prefill_target();
         let start_written = ring.written_samples();
         let mut prefill_frames = 0u64;
         let mut played_frames = 0u64;
-        let mut eof = false;
+        let mut eof = self.eof;
+
+        if eof {
+            return Ok(self.report(start_written, 0, 0, 0, true));
+        }
 
         // Prefill with the device stopped: there is no consumer yet, so no
         // waiting is needed. Empty chunks are retried until a bounded deadline.
@@ -125,6 +167,7 @@ impl Feeder {
                 ));
             }
             let Some(src) = self.next_chunk(&mut produce)? else {
+                self.eof = true;
                 eof = true;
                 break;
             };
@@ -162,14 +205,39 @@ impl Feeder {
 
         let reference_chunk =
             Duration::from_secs_f64(self.chunk_frames.max(1) as f64 / self.src_rate as f64);
+        let mut resyncs = 0u64;
+
+        if !paced {
+            let mut produced = Duration::ZERO;
+            while produced < duration {
+                let Some(src) = self.next_chunk(&mut produce)? else {
+                    self.eof = true;
+                    eof = true;
+                    break;
+                };
+                let frames = src.len() / self.src_channels;
+                if frames == 0 {
+                    break;
+                }
+                played_frames += frames as u64;
+                produced += Duration::from_secs_f64(frames as f64 / f64::from(self.src_rate));
+                let resampled = self.resampler.push(&src)?;
+                if !resampled.is_empty() {
+                    let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                    push_split(&ring, &buf, self.out_channels, None);
+                }
+            }
+            return Ok(self.report(start_written, 0, prefill_frames, played_frames, eof));
+        }
+
         let start = Instant::now();
         let end = start + duration;
         let mut next = Instant::now();
-        let mut resyncs = 0u64;
         let mut stall_since: Option<Instant> = None;
 
         while Instant::now() < end {
             let Some(src) = self.next_chunk(&mut produce)? else {
+                self.eof = true;
                 eof = true;
                 break;
             };
@@ -219,6 +287,69 @@ impl Feeder {
         Ok(self.report(start_written, resyncs, prefill_frames, played_frames, eof))
     }
 
+    /// Top the device ring up to `target_samples` without wall pacing. The
+    /// device callback is the clock: production may run ahead while the worker
+    /// decodes, and the ring absorbs that burst. Starts the stream once the
+    /// prefill target is reached (or plays a short source at EOF).
+    pub fn fill_eof<F>(
+        &mut self,
+        target_samples: usize,
+        mut produce: F,
+    ) -> Result<FeedReport, AudioError>
+    where
+        F: FnMut() -> Option<Vec<f32>>,
+    {
+        let ring = self.output.ring();
+        let start_written = ring.written_samples();
+        let target = target_samples.min(ring.capacity());
+        let prefill_target = self.prefill_target();
+        let mut prefill_frames = 0u64;
+        let mut played_frames = 0u64;
+
+        while !self.eof && ring.available() < target {
+            let Some(src) = self.next_chunk(&mut produce)? else {
+                self.eof = true;
+                let tail = self.resampler.flush()?;
+                if !tail.is_empty() {
+                    let buf = to_output_channels(&tail, self.src_channels, self.out_channels);
+                    // The device drains while we queue the tail; wait briefly
+                    // so the real samples in front of the silence are kept.
+                    push_split(
+                        &ring,
+                        &buf,
+                        self.out_channels,
+                        Some(Instant::now() + Duration::from_millis(50)),
+                    );
+                }
+                break;
+            };
+            if src.is_empty() {
+                break;
+            }
+            let frames = (src.len() / self.src_channels) as u64;
+            if self.output.is_playing() {
+                played_frames += frames;
+            } else {
+                prefill_frames += frames;
+            }
+            let resampled = self.resampler.push(&src)?;
+            if !resampled.is_empty() {
+                let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                push_fit(&ring, &buf, self.out_channels);
+            }
+            if !self.output.is_playing() && ring.available() >= prefill_target {
+                self.output.start()?;
+            }
+        }
+
+        if self.eof && !self.output.is_playing() && ring.available() > 0 {
+            // A source shorter than the prefill target still has to play.
+            self.output.start_partial()?;
+        }
+
+        Ok(self.report(start_written, 0, prefill_frames, played_frames, self.eof))
+    }
+
     /// Drop queued audio, reset the resampler delay line and zero counters.
     /// Requires a paused output: a live device callback could otherwise pop a
     /// slot between the ring's `write` and `read` stores.
@@ -234,6 +365,7 @@ impl Feeder {
             self.src_channels,
             self.chunk_frames,
         )?;
+        self.eof = false;
         Ok(())
     }
 
@@ -273,6 +405,16 @@ impl Feeder {
             )));
         }
         Ok(Some(src))
+    }
+}
+
+/// Push only the whole frames that fit; the caller keeps the ring below
+/// `fill_target` so a normal chunk never reaches this limit.
+fn push_fit(ring: &RingBuffer, buf: &[f32], channels: usize) {
+    let free = ring.capacity().saturating_sub(ring.available()) / channels.max(1);
+    let frames = (buf.len() / channels.max(1)).min(free);
+    if frames > 0 {
+        ring.push(&buf[..frames * channels.max(1)]);
     }
 }
 
@@ -515,6 +657,64 @@ mod tests {
         assert!(report.played_frames > 0);
         assert!(report.written_frames > 0);
         assert!(report.written_frames < report.played_frames * 2);
+        assert!(!report.eof);
+    }
+
+    #[test]
+    fn fill_eof_tops_up_without_pacing_or_overruns() {
+        let mut feeder = headless(2);
+        let ring = feeder.output.ring();
+        let target = feeder.fill_target();
+        assert!(target > feeder.prefill_target());
+        let started = Instant::now();
+        let report = feeder.fill_eof(target, || Some(chunk(512, 2))).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "fill must not wall-pace 300 ms of audio"
+        );
+        assert!(ring.available() >= feeder.prefill_target());
+        assert!(feeder.output.is_playing());
+        assert_eq!(report.overruns, 0);
+        assert!(!report.eof);
+
+        // Already at the high-water mark: no push, no overrun.
+        let report = feeder.fill_eof(target, || Some(chunk(512, 2))).unwrap();
+        assert_eq!(report.overruns, 0);
+        assert_eq!(feeder.output.underruns(), 0);
+    }
+
+    #[test]
+    fn fill_eof_drains_a_short_source_and_starts_partial() {
+        let mut feeder = headless(2);
+        let mut remaining = 2400usize;
+        let report = feeder
+            .fill_eof(feeder.fill_target(), || {
+                if remaining == 0 {
+                    return None;
+                }
+                let frames = 512.min(remaining);
+                remaining -= frames;
+                Some(chunk(frames, 2))
+            })
+            .unwrap();
+        assert!(report.eof);
+        assert!(feeder.output.is_playing(), "short source must start");
+        assert!(feeder.output.ring().available() > 0);
+    }
+
+    #[test]
+    fn unpaced_run_produces_its_duration_without_sleeping() {
+        let mut feeder = headless(2);
+        let started = Instant::now();
+        let report = feeder
+            .run_eof_unpaced(Duration::from_secs(2), || Some(chunk(512, 2)))
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "unpaced run slept for wall time"
+        );
+        let produced = report.played_frames as f64 / 48_000.0;
+        assert!((produced - 2.0).abs() < 0.05, "produced {produced}s");
         assert!(!report.eof);
     }
 

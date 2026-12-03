@@ -626,6 +626,10 @@ pub struct Stats {
     pub media_video_frames: u64,
     pub media_dropped_video: u64,
     pub media_queue_full: u64,
+    /// Device callback underrun samples (0 on the headless path).
+    pub audio_underruns: u64,
+    pub audio_overruns: u64,
+    pub audio_resyncs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -650,6 +654,9 @@ struct Counters {
     media_video_frames: AtomicU64,
     media_dropped_video: AtomicU64,
     media_queue_full: AtomicU64,
+    audio_underruns: AtomicU64,
+    audio_overruns: AtomicU64,
+    audio_resyncs: AtomicU64,
     /// Bounded sample set, so a long playback cannot grow memory without limit.
     latencies: Mutex<Vec<u64>>,
 }
@@ -826,6 +833,9 @@ impl RustPlayer {
             media_video_frames: self.counters.media_video_frames.load(Ordering::Relaxed),
             media_dropped_video: self.counters.media_dropped_video.load(Ordering::Relaxed),
             media_queue_full: self.counters.media_queue_full.load(Ordering::Relaxed),
+            audio_underruns: self.counters.audio_underruns.load(Ordering::Relaxed),
+            audio_overruns: self.counters.audio_overruns.load(Ordering::Relaxed),
+            audio_resyncs: self.counters.audio_resyncs.load(Ordering::Relaxed),
         }
     }
 
@@ -887,8 +897,14 @@ struct Worker {
     duration: Option<f64>,
 }
 
+/// Longest wall interval a headless refresh may make up after a stall. A slow
+/// debug decode or a busy machine can block one refresh for seconds; media
+/// must still catch up to wall time, as the audio device would have played.
+const MAX_CATCHUP: Duration = Duration::from_secs(5);
+
 impl Worker {
     fn run(mut self) {
+        let mut next_tick = Instant::now();
         loop {
             if self.stop.load(Ordering::Acquire) {
                 return;
@@ -899,7 +915,19 @@ impl Worker {
                 Err(TryRecvError::Empty) => {}
             }
 
-            let report = match self.core.run_for(self.period) {
+            // Headless has no audio consumer pacing the clock: feed the wall
+            // time the previous refresh actually took, then sleep to the next
+            // deadline. A coarse OS sleep therefore cannot slow media time.
+            let playing = self.core.state() == PlaybackState::Playing;
+            let step = if self.core.is_headless() && playing {
+                let late = Instant::now()
+                    .saturating_duration_since(next_tick)
+                    .min(MAX_CATCHUP);
+                self.period + late
+            } else {
+                self.period
+            };
+            let report = match self.core.run_for(step) {
                 Ok(report) => report,
                 Err(error) => {
                     self.error(error.to_string());
@@ -907,7 +935,31 @@ impl Worker {
                     continue;
                 }
             };
+            if self.core.is_headless() {
+                if playing {
+                    next_tick += step;
+                    let now = Instant::now();
+                    if now < next_tick {
+                        thread::sleep(next_tick.saturating_duration_since(now));
+                    } else {
+                        next_tick = now;
+                    }
+                } else {
+                    next_tick = Instant::now() + self.period;
+                }
+            }
             emit_playback_events(&self.events, report.events, self.generation);
+            if let Some(counters) = report.counters {
+                self.counters
+                    .audio_underruns
+                    .store(counters.underruns, Ordering::Relaxed);
+                self.counters
+                    .audio_overruns
+                    .store(counters.overruns, Ordering::Relaxed);
+                self.counters
+                    .audio_resyncs
+                    .store(counters.resyncs, Ordering::Relaxed);
+            }
 
             // Wall pacing reaches the container duration before a headless
             // audio source necessarily drains. End on the timeline; with no
