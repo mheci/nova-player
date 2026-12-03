@@ -1,0 +1,12 @@
+[package]
+name = "gpu-phase-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Headless YUV upload / shader / completion timing for the gpu-profile harness"
+publish = false
+
+[workspace]
+
+[dependencies]
+pollster = "1.0.3"
+wgpu = "30.0.2"
