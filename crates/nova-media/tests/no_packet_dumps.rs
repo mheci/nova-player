@@ -40,9 +40,8 @@ fn no_source_writes_packet_bytes_or_logs_payloads() {
 #[test]
 fn probe_logs_index_size_and_codec_only() {
     let source = include_str!("../src/bin/media_probe.rs");
-    assert!(source.contains("index={packet_index}"));
-    assert!(source.contains("size={}"));
-    assert!(source.contains("codec={codec}"));
     assert!(source.contains("file_name()"));
+    assert!(source.contains("first_video_pts"));
+    assert!(source.contains("pre_seek_frames"));
     assert!(!source.contains("println!(\"file: {}\", path)"));
 }

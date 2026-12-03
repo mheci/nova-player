@@ -34,17 +34,22 @@ Pure-Rust media demux + decode spike for Nova Player.
   duplicated GOP/IDR, and on a 1000-frame slice of the real 720p file. No whole
   GOP or whole file is retained.
 - AAC decode including 5.1, with audio frame counts reported by the probe.
+- Per-frame timing: `VideoFrame { pts, duration, width, height, picture }` and
+  `AudioBlock { pts, frames, channels, sample_rate, samples }` carry the packet
+  PTS through the decoder/reorder path. `MediaFile::next_output()` returns them
+  in ascending PTS order with a bounded 32-output lookahead.
 - Accurate seek: `MediaFile::seek(seconds)` uses Symphonia `SeekMode::Accurate`,
-  discards packets older than the reported `SeekOutcome::actual_seconds`, and
-  keeps keyframe-to-target preroll packets so a reset decoder can reconstruct
-  the target frame. NaN/negative/out-of-range positions are rejected; seek to 0
-  and near-EOF work. `VideoDecoder::reset` / `AudioDecoder::reset` clear DPB,
-  POC, reorder and AAC state; callers must invoke them after a seek. Because
-  some Symphonia readers cannot seek backwards and Symphonia's MP4 reader can
-  lose atom sync at EOF, the demux reader is rebuilt from the source path when
-  seeking — the process and decoder engine are not restarted.
-- `media_probe --seek N` reports target, actual position, discarded/buffered
-  packets, post-seek packet/frame counts and zero pre-seek packets/frames.
+  resets the owned decoders, decodes from the preroll keyframe to the target,
+  and discards every output ending at/before the target. `SeekOutcome`
+  `actual_seconds` is the first returned output PTS (target-accurate, not the
+  keyframe time); `exact` is false if the exact target was not decodable. AAC
+  blocks that straddle the target are trimmed to it instead of being dropped.
+  NaN/negative/out-of-range positions are rejected; seek to 0 and near-EOF
+  work. Because some Symphonia readers cannot seek backwards and its MP4 reader
+  can lose atom sync at EOF, the demux reader is rebuilt from the source path
+  on seek — a few-millisecond re-probe, not a process restart.
+- `media_probe --seek N` prints target, actual first output PTS, first video and
+  audio PTS, preroll frames dropped and zero pre-seek frames.
 - Release throughput, 2026-12-03, `cargo build --release -p nova-media`:
   - Independent verifier baseline: 300.74 fps (720p H.264), 95.71 fps (1080p
     HEVC).
@@ -82,8 +87,8 @@ Pure-Rust media demux + decode spike for Nova Player.
   default so `cargo test -p nova-media` stays self-contained.
 - Seek preroll is a fixed 16-second window. Containers with GOPs longer than
   that fall back to a scan from zero; very long GOPs therefore seek more
-  slowly and report an earlier actual position.
-- Packets arrive in decode order: B-frame PTS may step back by a frame or two
-  even after a seek. Monotonicity is checked with a small reorder tolerance,
-  not as strict PTS ordering. `YuvFrame` does not carry per-frame PTS, so frame
-  position is verified via the packets/frames decoded around the target.
+  slowly. A 32-output lookahead buffers decoded frames to emit ascending PTS;
+  that costs up to ~40 MB at 1080p.
+- HEVC frames are shared `rusty_h265::Picture`s, not copied planes, and HEVC
+  display order is still owned by `rusty_h265`; it is not cross-checked against
+  an independent reference. Multi-AU packets share one PTS in this spike.

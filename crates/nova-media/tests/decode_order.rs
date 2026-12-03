@@ -119,6 +119,7 @@ fn reorder_across_idr_and_end_of_stream_flush() {
         .map(|p| Packet {
             track_id: p.track_id,
             pts: p.pts + 30_000,
+            duration: p.duration,
             data: p.data.clone(),
         })
         .collect();
@@ -148,6 +149,7 @@ fn multi_access_unit_packet_decodes_all_frames() {
     let packet = Packet {
         track_id: packets[0].track_id,
         pts: packets[0].pts,
+        duration: packets[0].duration,
         data: merged.clone(),
     };
 

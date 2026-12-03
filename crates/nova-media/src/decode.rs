@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use crate::bitstream::{self, BitstreamFormat, NalLengthSize, NalSyntax};
 use crate::error::MediaError;
+use crate::frame::{AudioBlock, VideoFrame, VideoPicture};
 use crate::packet::Packet;
 use rusty_h264_common::YuvFrame;
 use rusty_h264_decoder::Sps;
@@ -14,6 +17,9 @@ pub enum VideoCodec {
     H265,
 }
 
+/// POC, picture, PTS and duration in the packet's timebase units.
+type ReorderEntry = (i32, YuvFrame, i64, u64);
+
 pub struct VideoDecoder {
     codec: VideoCodec,
     h264: Option<rusty_h264_decoder::Decoder>,
@@ -21,7 +27,7 @@ pub struct VideoDecoder {
     param_sets: Vec<u8>,
     format: BitstreamFormat,
     reorder_capacity: usize,
-    reorder: Vec<(i32, YuvFrame)>,
+    reorder: Vec<ReorderEntry>,
 }
 
 fn format_from_config(
@@ -73,21 +79,63 @@ fn reorder_capacity(extra_data: Option<&[u8]>) -> usize {
     MAX_REORDER
 }
 
-fn emit_earliest(reorder: &mut Vec<(i32, YuvFrame)>, sink: &mut impl FnMut(YuvFrame)) {
-    if let Some(idx) = reorder
+fn h264_frame(entry: ReorderEntry) -> VideoFrame {
+    let (_, picture, pts, duration) = entry;
+    VideoFrame {
+        track_id: 0,
+        pts,
+        duration,
+        width: picture.width,
+        height: picture.height,
+        picture: VideoPicture::H264(picture),
+    }
+}
+
+fn hevc_frame(frame: rusty_h265::Frame, fallback_pts: i64) -> VideoFrame {
+    VideoFrame {
+        track_id: 0,
+        pts: frame.pts.unwrap_or(fallback_pts),
+        duration: 0,
+        width: frame.width,
+        height: frame.height,
+        picture: VideoPicture::Hevc(Arc::new(frame)),
+    }
+}
+
+fn emit_earliest(reorder: &mut Vec<ReorderEntry>, sink: &mut impl FnMut(VideoFrame)) {
+    let Some(idx) = reorder
         .iter()
         .enumerate()
         .min_by_key(|(_, entry)| entry.0)
         .map(|(idx, _)| idx)
+    else {
+        return;
+    };
+    // PTS values belong to display order, not decode order. Give the earliest
+    // picture the earliest packet PTS currently waiting in the reorder buffer.
+    if let Some(pts_idx) = reorder
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| entry.2)
+        .map(|(i, _)| i)
     {
-        sink(reorder.remove(idx).1);
+        if pts_idx != idx {
+            reorder.swap(idx, pts_idx);
+        }
+        let entry = reorder.remove(pts_idx);
+        sink(h264_frame(entry));
+        return;
     }
+    let entry = reorder.remove(idx);
+    sink(h264_frame(entry));
 }
 
-fn drain_reorder(reorder: &mut Vec<(i32, YuvFrame)>, sink: &mut impl FnMut(YuvFrame)) {
-    reorder.sort_by_key(|(poc, _)| *poc);
-    for (_, frame) in reorder.drain(..) {
-        sink(frame);
+fn drain_reorder(reorder: &mut Vec<ReorderEntry>, sink: &mut impl FnMut(VideoFrame)) {
+    reorder.sort_by_key(|(poc, _, _, _)| *poc);
+    let mut pts: Vec<(i64, u64)> = reorder.iter().map(|(_, _, p, d)| (*p, *d)).collect();
+    pts.sort_by_key(|(p, _)| *p);
+    for (entry, (pts, duration)) in reorder.drain(..).zip(pts) {
+        sink(h264_frame((entry.0, entry.1, pts, duration)));
     }
 }
 
@@ -130,9 +178,26 @@ impl VideoDecoder {
         })
     }
 
-    /// Decode one H.264 packet, returning pictures in display order. Frames
-    /// delayed by B-reordering come out on a later call or on `flush`.
-    pub fn decode_h264(&mut self, packet: &Packet) -> Result<Vec<YuvFrame>, MediaError> {
+    /// Drop DPB/POC/CABAC and reorder state after a demux seek. Parameter sets
+    /// and bitstream format are static config and stay in place.
+    pub fn reset(&mut self) -> Result<(), MediaError> {
+        match self.codec {
+            VideoCodec::H264 => self.h264 = Some(rusty_h264_decoder::Decoder::new()),
+            VideoCodec::H265 => self.h265 = Some(rusty_h265::Decoder::new()),
+        }
+        self.reorder.clear();
+        Ok(())
+    }
+
+    /// Decode one packet into frames carrying packet PTS in display order.
+    pub fn decode_video(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>, MediaError> {
+        match self.codec {
+            VideoCodec::H264 => self.decode_video_h264(packet),
+            VideoCodec::H265 => self.decode_video_h265(packet),
+        }
+    }
+
+    fn decode_video_h264(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>, MediaError> {
         let annexb =
             bitstream::to_annexb_with_format(&packet.data, self.format, self.nal_syntax())?;
         let mut buf = Vec::with_capacity(self.param_sets.len() + annexb.len());
@@ -147,39 +212,79 @@ impl VideoDecoder {
         for au in rusty_h264_decoder::split_access_units(&buf) {
             if rusty_h264_decoder::au_is_idr(au) {
                 // An IDR ends the current GOP; POC restarts at zero.
-                drain_reorder(reorder, &mut |f| out.push(f));
+                drain_reorder(reorder, &mut |frame| out.push(frame));
             }
             let frame = dec
                 .decode(au)
                 .map_err(|e| MediaError::Decode(e.to_string()))?;
             if let Some(frame) = frame {
                 if reorder.len() >= capacity {
-                    emit_earliest(reorder, &mut |f| out.push(f));
+                    emit_earliest(reorder, &mut |frame| out.push(frame));
                 }
-                reorder.push((dec.last_poc(), frame));
+                reorder.push((dec.last_poc(), frame, packet.pts, packet.duration));
             }
         }
         Ok(out)
     }
 
-    /// Drop DPB/POC/CABAC and reorder state after a demux seek. Parameter sets
-    /// and bitstream format are static config and stay in place.
-    pub fn reset(&mut self) -> Result<(), MediaError> {
-        match self.codec {
-            VideoCodec::H264 => self.h264 = Some(rusty_h264_decoder::Decoder::new()),
-            VideoCodec::H265 => self.h265 = Some(rusty_h265::Decoder::new()),
+    fn decode_video_h265(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>, MediaError> {
+        let annexb =
+            bitstream::to_annexb_with_format(&packet.data, self.format, self.nal_syntax())?;
+        let mut buf = Vec::with_capacity(self.param_sets.len() + annexb.len());
+        buf.extend_from_slice(&self.param_sets);
+        buf.extend_from_slice(&annexb);
+        let dec = self.h265.as_mut().expect("h265 decoder");
+        dec.push_annexb(&buf, Some(packet.pts))
+            .map_err(|e| MediaError::Decode(e.to_string()))?;
+        let mut out = Vec::new();
+        while let Ok(frame) = dec.next_frame() {
+            out.push(hevc_frame(frame, packet.pts));
         }
-        self.reorder.clear();
-        Ok(())
+        for frame in &mut out {
+            frame.duration = packet.duration;
+        }
+        Ok(out)
+    }
+
+    /// Decode one H.264 packet, returning pictures in display order. Frames
+    /// delayed by B-reordering come out on a later call or on `flush`.
+    pub fn decode_h264(&mut self, packet: &Packet) -> Result<Vec<YuvFrame>, MediaError> {
+        Ok(self
+            .decode_video_h264(packet)?
+            .into_iter()
+            .map(|frame| match frame.picture {
+                VideoPicture::H264(picture) => picture,
+                VideoPicture::Hevc(_) => unreachable!("h264 decoder produced HEVC frame"),
+            })
+            .collect())
+    }
+
+    /// Drain the H.264 reorder buffer in display order, with PTS.
+    pub fn flush_video(&mut self) -> Vec<VideoFrame> {
+        let mut out = Vec::new();
+        match self.codec {
+            VideoCodec::H264 => drain_reorder(&mut self.reorder, &mut |frame| out.push(frame)),
+            VideoCodec::H265 => {
+                if let Some(dec) = self.h265.as_mut() {
+                    dec.flush();
+                    while let Ok(frame) = dec.next_frame() {
+                        out.push(hevc_frame(frame, 0));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Drain the H.264 reorder buffer in display order.
     pub fn flush_h264(&mut self) -> Vec<YuvFrame> {
-        let mut out = Vec::new();
-        if self.codec == VideoCodec::H264 {
-            drain_reorder(&mut self.reorder, &mut |f| out.push(f));
-        }
-        out
+        self.flush_video()
+            .into_iter()
+            .map(|frame| match frame.picture {
+                VideoPicture::H264(picture) => picture,
+                VideoPicture::Hevc(_) => unreachable!("h264 decoder produced HEVC frame"),
+            })
+            .collect()
     }
 
     fn nal_syntax(&self) -> NalSyntax {
@@ -190,42 +295,11 @@ impl VideoDecoder {
     }
 
     pub fn flush(&mut self) -> usize {
-        match self.codec {
-            VideoCodec::H264 => self.flush_h264().len(),
-            VideoCodec::H265 => {
-                if let Some(dec) = self.h265.as_mut() {
-                    dec.flush();
-                    let mut count = 0usize;
-                    while dec.next_frame().is_ok() {
-                        count += 1;
-                    }
-                    count
-                } else {
-                    0
-                }
-            }
-        }
+        self.flush_video().len()
     }
 
     pub fn decode_packet(&mut self, packet: &Packet) -> Result<usize, MediaError> {
-        match self.codec {
-            VideoCodec::H264 => Ok(self.decode_h264(packet)?.len()),
-            VideoCodec::H265 => {
-                let annexb =
-                    bitstream::to_annexb_with_format(&packet.data, self.format, self.nal_syntax())?;
-                let mut buf = Vec::with_capacity(self.param_sets.len() + annexb.len());
-                buf.extend_from_slice(&self.param_sets);
-                buf.extend_from_slice(&annexb);
-                let dec = self.h265.as_mut().expect("h265 decoder");
-                dec.push_annexb(&buf, Some(packet.pts))
-                    .map_err(|e| MediaError::Decode(e.to_string()))?;
-                let mut count = 0usize;
-                while dec.next_frame().is_ok() {
-                    count += 1;
-                }
-                Ok(count)
-            }
-        }
+        Ok(self.decode_video(packet)?.len())
     }
 }
 
@@ -249,12 +323,29 @@ impl AudioDecoder {
         Ok(())
     }
 
-    pub fn decode_packet(&mut self, packet: &Packet) -> Result<usize, MediaError> {
+    pub fn decode_block(&mut self, packet: &Packet) -> Result<Option<AudioBlock>, MediaError> {
         match self.aac.decode(&packet.data, Some(packet.pts)) {
-            Ok(decoded) => Ok(decoded.frames()),
-            Err(rusty_aac::Error::Again) => Ok(0),
+            Ok(decoded) => {
+                let frames = decoded.frames();
+                if frames == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(AudioBlock {
+                    track_id: 0,
+                    pts: decoded.pts.unwrap_or(packet.pts),
+                    frames,
+                    channels: decoded.channels,
+                    sample_rate: decoded.sample_rate,
+                    samples: decoded.samples,
+                }))
+            }
+            Err(rusty_aac::Error::Again) => Ok(None),
             Err(e) => Err(MediaError::Decode(e.to_string())),
         }
+    }
+
+    pub fn decode_packet(&mut self, packet: &Packet) -> Result<usize, MediaError> {
+        Ok(self.decode_block(packet)?.map_or(0, |b| b.frames))
     }
 }
 

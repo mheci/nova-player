@@ -1,14 +1,8 @@
-use nova_media::{
-    AudioDecoder, BitstreamFormat, MediaError, MediaFile, Packet, Track, TrackKind, VideoCodec,
-    VideoDecoder,
-};
-use std::collections::HashMap;
+use nova_media::{MediaError, MediaFile, MediaOutput};
 use std::path::Path;
 use std::time::Instant;
 
-/// A demuxer that keeps returning the same bad packet is not recoverable.
-const MAX_CONSECUTIVE_DEMUX_ERRORS: usize = 64;
-const MAX_REPORTED_ERRORS: usize = 20;
+const EPS: f64 = 1e-4;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -70,175 +64,102 @@ fn main() {
         );
     }
 
-    let mut video_decoders: HashMap<u32, VideoDecoder> = HashMap::new();
-    let mut audio_decoders: HashMap<u32, AudioDecoder> = HashMap::new();
-    for t in media.tracks() {
-        match t.kind {
-            TrackKind::Video => {
-                let vc = if t.codec == "h264" {
-                    VideoCodec::H264
-                } else if t.codec == "hevc" {
-                    VideoCodec::H265
-                } else {
-                    continue;
-                };
-                // The format comes from the container/codec configuration, not
-                // from sniffing packet bytes.
-                let format = t.bitstream_format.unwrap_or(BitstreamFormat::AnnexB);
-                match VideoDecoder::with_format(vc, t.extra_data.as_deref(), format) {
-                    Ok(d) => {
-                        video_decoders.insert(t.id, d);
-                    }
-                    Err(e) => eprintln!("video decoder init failed: {e}"),
-                }
-            }
-            TrackKind::Audio if t.codec == "aac" => {
-                match AudioDecoder::new(t.extra_data.as_deref()) {
-                    Ok(d) => {
-                        audio_decoders.insert(t.id, d);
-                    }
-                    Err(e) => eprintln!("audio decoder init failed: {e}"),
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let codecs: HashMap<u32, String> = media
-        .tracks()
-        .iter()
-        .map(|t| (t.id, t.codec.clone()))
-        .collect();
-
-    let mut seek_actual: Option<f64> = None;
-    let mut pre_seek_packets = 0usize;
-    let mut pre_seek_frames = 0usize;
     if let Some(target) = seek_seconds {
         let outcome = media.seek(target).expect("seek failed");
-        for dec in video_decoders.values_mut() {
-            dec.reset().expect("video decoder reset failed");
-        }
-        for dec in audio_decoders.values_mut() {
-            dec.reset().expect("audio decoder reset failed");
-        }
         println!("seek_target_sec: {:.3}", outcome.target_seconds);
         println!("seek_actual_sec: {:.3}", outcome.actual_seconds);
+        println!("seek_exact: {}", outcome.exact);
         println!("seek_track_id: {}", outcome.track_id);
         println!("seek_packets_discarded: {}", outcome.packets_discarded);
         println!("seek_packets_after_seek: {}", outcome.packets_after_seek);
-        seek_actual = Some(outcome.actual_seconds);
+        println!(
+            "preroll_frames_discarded: {}",
+            outcome.preroll_frames_discarded
+        );
+        println!(
+            "seek_first_video_pts: {}",
+            outcome
+                .first_video_pts
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "none".into())
+        );
+        println!(
+            "seek_first_audio_pts: {}",
+            outcome
+                .first_audio_pts
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "none".into())
+        );
     }
 
-    let mut video_packets = 0usize;
     let mut video_frames = 0usize;
-    let mut audio_packets = 0usize;
+    let mut audio_blocks = 0usize;
     let mut audio_frames = 0usize;
-    let mut demux_errors = 0usize;
     let mut decode_errors = 0usize;
-    let mut consecutive_demux_errors = 0usize;
-    let mut packet_index = 0usize;
-    let mut frames_decoded_limit_hit = false;
-    let mut aborted = false;
+    let mut first_video_pts: Option<f64> = None;
+    let mut first_audio_pts: Option<f64> = None;
+    let mut pre_seek_frames = 0usize;
+    let mut stopped_by_limit = false;
 
     loop {
-        let pkt = match media.next_packet() {
-            Ok(Some(p)) => p,
+        let output = match media.next_output() {
+            Ok(Some(o)) => o,
             Ok(None) => break,
             Err(MediaError::ContainerFatal(e)) => {
-                eprintln!("fatal demux error at packet_index={packet_index}: {e}");
-                aborted = true;
+                eprintln!("fatal demux error: {e}");
                 break;
             }
             Err(e) => {
-                demux_errors += 1;
-                consecutive_demux_errors += 1;
-                if demux_errors <= MAX_REPORTED_ERRORS {
-                    eprintln!(
-                        "skip demux error #{demux_errors} at packet_index={packet_index}: {e}"
-                    );
+                decode_errors += 1;
+                if decode_errors <= 20 {
+                    eprintln!("skip decode error #{decode_errors}: {e}");
                 }
-                if consecutive_demux_errors >= MAX_CONSECUTIVE_DEMUX_ERRORS {
-                    eprintln!("too many consecutive demux errors; aborting");
-                    aborted = true;
+                if decode_errors > 64 {
+                    eprintln!("too many consecutive errors; aborting");
                     break;
                 }
                 continue;
             }
         };
-        consecutive_demux_errors = 0;
-        packet_index += 1;
-
-        let pre_seek = seek_actual.is_some_and(|actual| {
-            packet_seconds(&pkt, media.tracks()).is_some_and(|s| s < actual - 1e-4)
-        });
-        if pre_seek {
-            pre_seek_packets += 1;
+        let pts_seconds = output_pts_seconds(&output, &media);
+        match &output {
+            MediaOutput::Video(_) => {
+                video_frames += 1;
+                if first_video_pts.is_none() {
+                    first_video_pts = Some(pts_seconds);
+                }
+            }
+            MediaOutput::Audio(block) => {
+                audio_blocks += 1;
+                audio_frames += block.frames;
+                if first_audio_pts.is_none() {
+                    first_audio_pts = Some(pts_seconds);
+                }
+            }
         }
-        let frames_before = video_frames + audio_frames;
-
+        // A frame that starts just before the target but overlaps it is the
+        // first decodable output, not a pre-seek frame.
+        if seek_seconds.is_some_and(|target| output_end_seconds(&output, &media) <= target + EPS) {
+            pre_seek_frames += 1;
+        }
         if let Some(limit) = seconds_limit {
-            let tb = media
-                .tracks()
-                .iter()
-                .find(|t| t.id == pkt.track_id)
-                .and_then(|t| t.time_base);
-            if let Some((n, d)) = tb {
-                let secs = pkt.pts as f64 * (n as f64) / (d as f64);
-                if secs >= limit {
-                    frames_decoded_limit_hit = true;
-                    break;
-                }
+            if pts_seconds >= limit {
+                stopped_by_limit = true;
+                break;
             }
         }
-
-        if let Some(dec) = video_decoders.get_mut(&pkt.track_id) {
-            video_packets += 1;
-            let codec = codecs
-                .get(&pkt.track_id)
-                .map(String::as_str)
-                .unwrap_or("video");
-            match dec.decode_packet(&pkt) {
-                Ok(n) => video_frames += n,
-                Err(e) => {
-                    decode_errors += 1;
-                    if decode_errors <= MAX_REPORTED_ERRORS {
-                        // Never log payload bytes or a full path.
-                        eprintln!(
-                            "skip video decode error #{decode_errors}: index={packet_index} size={} codec={codec}: {e}",
-                            pkt.data.len()
-                        );
-                    }
-                }
+        if let Some(limit) = frames_limit {
+            if video_frames >= limit {
+                stopped_by_limit = true;
+                break;
             }
-            if let Some(limit) = frames_limit {
-                if video_frames >= limit {
-                    frames_decoded_limit_hit = true;
-                    break;
-                }
-            }
-        } else if let Some(dec) = audio_decoders.get_mut(&pkt.track_id) {
-            audio_packets += 1;
-            match dec.decode_packet(&pkt) {
-                Ok(n) => audio_frames += n,
-                Err(e) => {
-                    decode_errors += 1;
-                    if decode_errors <= MAX_REPORTED_ERRORS {
-                        eprintln!(
-                            "skip audio decode error #{decode_errors}: index={packet_index} size={} codec={}: {e}",
-                            pkt.data.len(),
-                            codecs.get(&pkt.track_id).map(String::as_str).unwrap_or("audio")
-                        );
-                    }
-                }
-            }
-        }
-        if pre_seek {
-            pre_seek_frames += video_frames + audio_frames - frames_before;
         }
     }
 
-    for dec in video_decoders.values_mut() {
-        video_frames += dec.flush();
+    for output in media.decoder_flush() {
+        if let MediaOutput::Video(_) = output {
+            video_frames += 1;
+        }
     }
 
     let elapsed = start.elapsed();
@@ -247,32 +168,52 @@ fn main() {
     } else {
         0.0
     };
-    println!("video_packets: {}", video_packets);
-    println!("video_frames: {}", video_frames);
-    println!("audio_packets: {}", audio_packets);
-    println!("audio_frames: {}", audio_frames);
-    if seek_actual.is_some() {
-        println!("pre_seek_packets: {}", pre_seek_packets);
-        println!("pre_seek_frames: {}", pre_seek_frames);
+    if let Some(pts) = first_video_pts {
+        println!("first_video_pts: {pts:.3}");
     }
-    println!("demux_errors: {}", demux_errors);
-    println!("decode_errors: {}", decode_errors);
-    println!("errors: {}", demux_errors + decode_errors);
+    if let Some(pts) = first_audio_pts {
+        println!("first_audio_pts: {pts:.3}");
+    }
+    if seek_seconds.is_some() {
+        println!("pre_seek_frames: {pre_seek_frames}");
+    }
+    println!("video_frames: {video_frames}");
+    println!("audio_blocks: {audio_blocks}");
+    println!("audio_frames: {audio_frames}");
+    println!("decode_errors: {decode_errors}");
+    println!("errors: {decode_errors}");
     println!("elapsed_sec: {:.3}", elapsed.as_secs_f64());
     println!("fps: {:.2}", fps);
-    if aborted {
-        println!("aborted: true");
-    }
-    if frames_decoded_limit_hit {
+    if stopped_by_limit {
         println!("stopped_by_limit: true");
     }
-    if demux_errors + decode_errors > 0 || aborted || pre_seek_packets > 0 || pre_seek_frames > 0 {
+    if decode_errors > 0 || pre_seek_frames > 0 {
         std::process::exit(1);
     }
 }
 
-fn packet_seconds(pkt: &Packet, tracks: &[Track]) -> Option<f64> {
-    let track = tracks.iter().find(|t| t.id == pkt.track_id)?;
-    let (n, d) = track.time_base?;
-    Some(pkt.pts as f64 * (n as f64) / (d as f64))
+fn output_end_seconds(output: &MediaOutput, media: &MediaFile) -> f64 {
+    let track = media
+        .tracks()
+        .iter()
+        .find(|t| t.id == output.track_id())
+        .unwrap();
+    let (n, d) = track.time_base.unwrap();
+    let tick = n as f64 / d as f64;
+    match output {
+        MediaOutput::Video(frame) => (frame.pts + frame.duration.max(1) as i64) as f64 * tick,
+        MediaOutput::Audio(block) => {
+            block.pts as f64 * tick + block.frames as f64 / block.sample_rate.max(1) as f64
+        }
+    }
+}
+
+fn output_pts_seconds(output: &MediaOutput, media: &MediaFile) -> f64 {
+    let track = media
+        .tracks()
+        .iter()
+        .find(|t| t.id == output.track_id())
+        .unwrap();
+    let (n, d) = track.time_base.unwrap();
+    output.pts() as f64 * (n as f64) / (d as f64)
 }

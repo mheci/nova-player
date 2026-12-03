@@ -1,7 +1,4 @@
-use nova_media::{
-    AudioDecoder, MediaError, MediaFile, Packet, SeekOutcome, TrackKind, VideoCodec, VideoDecoder,
-};
-use std::collections::HashMap;
+use nova_media::{MediaError, MediaFile, MediaOutput, Packet};
 use std::path::PathBuf;
 
 const CLIP: &[u8] = include_bytes!("data/small_b.mp4");
@@ -19,36 +16,54 @@ fn clip_path() -> PathBuf {
     path
 }
 
-fn packet_seconds(pkt: &Packet, media: &MediaFile) -> f64 {
+fn seconds(media: &MediaFile, track_id: u32, pts: i64) -> f64 {
     let (n, d) = media
         .tracks()
         .iter()
-        .find(|t| t.id == pkt.track_id)
+        .find(|t| t.id == track_id)
         .unwrap()
         .time_base
         .unwrap();
-    pkt.pts as f64 * (n as f64) / (d as f64)
+    pts as f64 * (n as f64) / (d as f64)
 }
 
-fn collect_packets(media: &mut MediaFile) -> Vec<Packet> {
+fn output_seconds(media: &MediaFile, output: &MediaOutput) -> f64 {
+    seconds(media, output.track_id(), output.pts())
+}
+
+fn collect_outputs(media: &mut MediaFile, limit: usize) -> Vec<MediaOutput> {
     let mut out = Vec::new();
-    while let Some(p) = media.next_packet().unwrap() {
-        out.push(p);
+    while out.len() < limit {
+        match media.next_output().unwrap() {
+            Some(o) => out.push(o),
+            None => break,
+        }
     }
     out
 }
 
-fn assert_no_pre_seek_packets(packets: &[Packet], outcome: &SeekOutcome, media: &MediaFile) {
-    let mut last: HashMap<u32, i64> = HashMap::new();
-    for p in packets {
-        let seconds = packet_seconds(p, media);
+fn assert_first_outputs_at_target(
+    media: &MediaFile,
+    outputs: &[MediaOutput],
+    target: f64,
+    frame_interval: f64,
+) {
+    for output in outputs {
+        let at = output_seconds(media, output);
         assert!(
-            seconds >= outcome.actual_seconds - EPS,
-            "packet at {seconds:.6} predates seek position {:.6}",
-            outcome.actual_seconds
+            at >= target - frame_interval - EPS,
+            "output at {at:.6}s precedes target {target:.6}s"
         );
-        let prev = last.insert(p.track_id, p.pts);
-        assert!(prev.is_none_or(|pts| p.pts > pts), "PTS went backwards");
+    }
+    let mut last: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    for output in outputs {
+        let at = output_seconds(media, output);
+        if let Some(prev) = last.insert(output.track_id(), at) {
+            assert!(
+                at >= prev - EPS,
+                "display PTS went backwards: {prev:.6} -> {at:.6}"
+            );
+        }
     }
 }
 
@@ -70,159 +85,97 @@ fn seek_rejects_invalid_positions() {
 }
 
 #[test]
-fn seek_to_zero_starts_at_first_keyframe() {
+fn seek_to_zero_returns_first_frame_at_zero() {
     let mut media = MediaFile::open(clip_path().to_str().unwrap()).unwrap();
     let outcome = media.seek(0.0).unwrap();
     assert_eq!(outcome.target_seconds, 0.0);
     assert!(outcome.actual_seconds.abs() <= EPS);
-    let packets = collect_packets(&mut media);
-    assert_eq!(packets.len(), 30);
-    assert_no_pre_seek_packets(&packets, &outcome, &media);
+    assert!(outcome.exact);
+    assert!(outcome.first_video_pts.is_some());
+    let outputs = collect_outputs(&mut media, 40);
+    assert_eq!(outputs.len(), 30);
+    assert_first_outputs_at_target(&media, &outputs, 0.0, 1.0 / 30.0);
 }
 
 #[test]
-fn forward_backward_and_repeated_seek_stay_monotonic() {
+fn forward_backward_and_repeated_seek_prune_preroll() {
     let mut media = MediaFile::open(clip_path().to_str().unwrap()).unwrap();
     for target in [0.6, 0.2, 0.8, 0.0, 0.95] {
         let outcome = media.seek(target).unwrap();
         assert!(outcome.actual_seconds <= target + EPS);
-        assert!(outcome.packets_after_seek > 0);
-        let packets = collect_packets(&mut media);
-        assert!(!packets.is_empty(), "seek to {target}");
-        assert_no_pre_seek_packets(&packets, &outcome, &media);
+        assert!(outcome.actual_seconds >= target - 1.0 / 30.0 - EPS);
+        assert!(outcome.preroll_frames_discarded > 0 || target == 0.0);
+        let outputs = collect_outputs(&mut media, 40);
+        assert!(!outputs.is_empty(), "seek to {target}");
+        assert_first_outputs_at_target(&media, &outputs, target, 1.0 / 30.0);
     }
 }
 
 #[test]
-fn seek_near_eof_returns_remaining_packets() {
+fn seek_near_eof_returns_remaining_frames() {
     let mut media = MediaFile::open(clip_path().to_str().unwrap()).unwrap();
     let duration = media.duration_seconds().unwrap();
-    let outcome = media.seek(duration - 0.05).unwrap();
-    let packets = collect_packets(&mut media);
-    assert!(!packets.is_empty());
-    assert_no_pre_seek_packets(&packets, &outcome, &media);
+    media.seek(duration - 0.05).unwrap();
+    let outputs = collect_outputs(&mut media, 40);
+    assert!(!outputs.is_empty());
+    assert_first_outputs_at_target(&media, &outputs, duration - 0.05, 1.0 / 30.0);
 }
 
 #[test]
-fn reset_drops_b_reorder_state_after_seek() {
-    let path = clip_path();
-    let mut media = MediaFile::open(path.to_str().unwrap()).unwrap();
-    let track = media
-        .tracks()
-        .iter()
-        .find(|t| matches!(t.kind, TrackKind::Video))
-        .unwrap()
-        .clone();
-    let mut decoder = VideoDecoder::new(VideoCodec::H264, track.extra_data.as_deref()).unwrap();
-
+fn seek_during_b_frame_reorder_has_no_stale_output() {
+    let mut media = MediaFile::open(clip_path().to_str().unwrap()).unwrap();
+    // Consume part of a GOP so a decoder reset is required.
     for _ in 0..15 {
-        let pkt = media.next_packet().unwrap().unwrap();
-        decoder.decode_packet(&pkt).unwrap();
+        assert!(media.next_output().unwrap().is_some());
     }
-    assert!(!decoder.flush_h264().is_empty(), "B-frames were reordered");
-
     let outcome = media.seek(0.6).unwrap();
-    decoder.reset().unwrap();
-    assert_eq!(decoder.flush(), 0, "reset must drop the old reorder buffer");
-
-    let packets = collect_packets(&mut media);
-    assert_no_pre_seek_packets(&packets, &outcome, &media);
-    let mut frames = 0usize;
-    for pkt in &packets {
-        frames += decoder.decode_packet(pkt).unwrap();
-    }
-    frames += decoder.flush_h264().len();
-    assert_eq!(
-        frames,
-        packets.len(),
-        "reset must leave no stale frames to emit"
-    );
+    assert!(outcome.actual_seconds >= 0.6 - 1.0 / 30.0 - EPS);
+    let outputs = collect_outputs(&mut media, 40);
+    assert_first_outputs_at_target(&media, &outputs, 0.6, 1.0 / 30.0);
 }
 
 #[test]
 fn audio_decoder_reset_keeps_configuration() {
-    let mut decoder = AudioDecoder::new(Some(&[17, 144])).unwrap();
+    let mut decoder = nova_media::AudioDecoder::new(Some(&[17, 144])).unwrap();
     decoder.reset().unwrap();
     let packet = Packet {
         track_id: 1,
         pts: 0,
+        duration: 1024,
         data: vec![0x21, 0x10, 0x05, 0x00],
     };
-    // Reset must leave a usable decoder, not one that rejects all input.
     let _ = decoder.decode_packet(&packet);
 }
 
-fn real_seek_round_trip(path: &str, forward: f64, backward: f64, codec: VideoCodec) {
+fn real_seek_round_trip(path: &str, forward: f64, backward: f64, frame_interval: f64) {
     let mut media = MediaFile::open(path).unwrap();
-    let video_track = media
-        .tracks()
-        .iter()
-        .find(|t| matches!(t.kind, TrackKind::Video))
-        .unwrap()
-        .clone();
-    let mut decoder = VideoDecoder::new(codec, video_track.extra_data.as_deref()).unwrap();
-
     for target in [forward, backward] {
         let outcome = media.seek(target).unwrap();
-        eprintln!(
-            "seek {codec:?} target={target} actual={:.3} discarded={} buffered={}",
-            outcome.actual_seconds, outcome.packets_discarded, outcome.packets_after_seek
+        println!(
+            "seek target={:.3} actual={:.3} exact={} video_pts={:?} audio_pts={:?} preroll_dropped={}",
+            target,
+            outcome.actual_seconds,
+            outcome.exact,
+            outcome.first_video_pts,
+            outcome.first_audio_pts,
+            outcome.preroll_frames_discarded
         );
         assert!(outcome.actual_seconds <= target + EPS);
-        assert!(target - outcome.actual_seconds <= 16.0 + EPS);
-        decoder.reset().unwrap();
-
-        let mut packets = 0usize;
-        let mut video_packets = 0usize;
-        let mut total_frames = 0usize;
-        let mut frames_at_target = 0usize;
-        let mut last_video_seconds = None;
-        let mut last_audio_pts = None;
-        for _ in 0..5000 {
-            let Some(pkt) = media.next_packet().unwrap() else {
-                break;
-            };
-            let seconds = packet_seconds(&pkt, &media);
-            assert!(seconds >= outcome.actual_seconds - EPS);
-            packets += 1;
-            if pkt.track_id == video_track.id {
-                // Packets arrive in decode order: B-frame PTS may step back by
-                // a frame or two, but no stale pre-seek jump is allowed.
-                assert!(
-                    last_video_seconds.is_none_or(|s| seconds >= s - 0.25),
-                    "video pts jumped back to {seconds:.3}s from {last_video_seconds:?}"
-                );
-                last_video_seconds = Some(seconds);
-                video_packets += 1;
-                let frames = decoder.decode_packet(&pkt).unwrap();
-                total_frames += frames;
-                // H.264 display-order reorder delays frame emission by a few
-                // packets, so count the window around the target.
-                if seconds >= target - 1.0 {
-                    frames_at_target += frames;
-                }
-            } else if media
-                .tracks()
-                .iter()
-                .any(|t| t.id == pkt.track_id && matches!(t.kind, TrackKind::Audio))
-            {
-                assert!(last_audio_pts.is_none_or(|p| pkt.pts > p));
-                last_audio_pts = Some(pkt.pts);
-            }
-            if seconds >= target + 1.0 {
-                break;
-            }
-        }
-        eprintln!(
-            "  decoded: packets={packets} video={video_packets} total_frames={total_frames} frames_near_target={frames_at_target}"
+        assert!(outcome.actual_seconds >= target - frame_interval - EPS);
+        assert!(outcome.first_video_pts.is_some());
+        assert!(outcome.first_audio_pts.is_some());
+        assert!(
+            outcome.first_video_pts.unwrap() as f64 >= 0.0,
+            "video PTS missing"
         );
-        assert!(packets > 0);
-        assert!(video_packets > 0);
-        assert!(frames_at_target > 0, "no decoded frames at {target}s");
-        println!(
-            "seek target={:.3} actual={:.3} packets={} video_packets={} frames_at_target={}",
-            target, outcome.actual_seconds, packets, video_packets, frames_at_target
-        );
+        let outputs = collect_outputs(&mut media, 400);
+        assert!(!outputs.is_empty());
+        assert_first_outputs_at_target(&media, &outputs, target, frame_interval);
+        let video_count = outputs
+            .iter()
+            .filter(|o| matches!(o, MediaOutput::Video(_)))
+            .count();
+        assert!(video_count > 0, "no decoded video at {target}s");
     }
 }
 
@@ -232,7 +185,7 @@ fn real_720p_h264_seek_forward_and_back() {
         eprintln!("NOVA_MEDIA_720P not set; skipping real seek check");
         return;
     };
-    real_seek_round_trip(&path, 30.0, 20.0, VideoCodec::H264);
+    real_seek_round_trip(&path, 30.0, 20.0, 1.0 / 30.0);
 }
 
 #[test]
@@ -241,5 +194,5 @@ fn real_1080p_hevc_seek_forward_and_back() {
         eprintln!("NOVA_MEDIA_1080P_HEVC not set; skipping real seek check");
         return;
     };
-    real_seek_round_trip(&path, 30.0, 20.0, VideoCodec::H265);
+    real_seek_round_trip(&path, 30.0, 20.0, 1.0 / 24.0);
 }

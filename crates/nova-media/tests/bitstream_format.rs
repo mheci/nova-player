@@ -58,6 +58,7 @@ fn explicit_annexb_decode_does_not_reinterpret_length_looking_prefix() {
     let raw = Packet {
         track_id: packet.track_id,
         pts: packet.pts,
+        duration: packet.duration,
         data: annexb,
     };
     let mut decoder = VideoDecoder::with_format(
@@ -78,6 +79,7 @@ fn ambiguous_raw_packet_is_rejected_with_a_clear_error() {
     let packet = Packet {
         track_id: 1,
         pts: 0,
+        duration: 0,
         data: vec![0x65, 1, 2, 3],
     };
     let err = decoder.decode_h264(&packet).unwrap_err();
