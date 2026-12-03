@@ -183,31 +183,29 @@ fn ass_event_format(extra_data: &[u8]) -> Option<Vec<String>> {
     None
 }
 
-/// Extract one ASS `Dialogue:` line. The leading fields follow the declared
-/// `Format:` order; everything from `Text` onward is raw cue text, so commas
-/// and `{\...}` override blocks inside it are preserved. The renderer feeds
-/// that text to `nova_subtitle::parse_ass_text`, which applies the spans.
+/// Extract one ASS `Dialogue:` line or Matroska `S_TEXT/ASS` block. The field
+/// order comes from the CodecPrivate `Format:` line, never from how many
+/// commas happen to appear in the block. Matroska blocks omit the script label
+/// and carry timing outside the block, so a full ASS `Format:` (with Start and
+/// End) does not describe them; the standard 9-field block order is used then.
+/// The raw Text — commas and `{\...}` override blocks included — is kept for
+/// `nova_subtitle`'s renderer to style with `parse_ass_text`.
 fn cues_from_ass_packet(line: &str, format: &[String], start: f64, end: f64) -> Vec<Event> {
-    // Matroska stores only the field list; a full ASS script line carries the
-    // `Dialogue:` label. Both forms occur in the wild.
     if line
         .get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("comment:"))
     {
         return Vec::new();
     }
-    let value = if line
+    let labelled = line
         .get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dialogue:"))
-    {
-        &line[9..]
-    } else {
-        line
-    };
-    let fields: Vec<&str> = value.split(',').collect();
-    // Prefer the declared Format when it matches the packet. Matroska normally
-    // declares the full 10-field ASS dialogue format but stores 9-field blocks.
-    let resolved = if format.len() <= fields.len() && format.iter().any(|f| f == "text") {
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dialogue:"));
+    let value = if labelled { &line[9..] } else { line };
+
+    let full_script = format.iter().any(|f| f == "start") && format.iter().any(|f| f == "end");
+    let resolved: Vec<String> = if !labelled && full_script {
+        default_ass_format()
+    } else if format.iter().any(|f| f == "text") {
         format.to_vec()
     } else {
         default_ass_format()
@@ -215,15 +213,26 @@ fn cues_from_ass_packet(line: &str, format: &[String], start: f64, end: f64) -> 
     let text_index = resolved
         .iter()
         .position(|field| field == "text")
-        .unwrap_or_else(|| resolved.len().saturating_sub(1));
-    // shortcut: fields declared after Text would be appended to the cue text;
-    // upgrade if a container ever uses such an event format.
-    let raw = fields
-        .get(text_index..)
-        .unwrap_or_default()
-        .join(",")
-        .trim_end_matches(['\r', '\n'])
-        .to_string();
+        .unwrap_or_else(|| resolved.len() - 1);
+    let trailing = resolved.len() - text_index - 1;
+    let parts: Vec<&str> = value.split(',').collect();
+    // splitn leaves every comma belonging to Text in its final field. When a
+    // custom Format puts fields after Text, strip those from the right first.
+    let raw = if trailing == 0 {
+        value
+            .splitn(text_index + 1, ',')
+            .nth(text_index)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        let text_end = parts.len().saturating_sub(trailing);
+        if text_end > text_index {
+            parts[text_index..text_end].join(",")
+        } else {
+            String::new()
+        }
+    };
+    let raw = raw.trim_end_matches(['\r', '\n']);
     let text = raw.replace("\\N", "\n").replace("\\n", "\n");
     if text.is_empty() {
         return Vec::new();
@@ -231,7 +240,7 @@ fn cues_from_ass_packet(line: &str, format: &[String], start: f64, end: f64) -> 
     let style = resolved
         .iter()
         .position(|field| field == "style")
-        .and_then(|index| fields.get(index))
+        .and_then(|index| parts.get(index))
         .map(|name| name.trim())
         .filter(|name| !name.is_empty())
         .unwrap_or("Default");
@@ -326,6 +335,60 @@ mod tests {
             2.0,
         );
         assert_eq!(cues[0].text, "{\\i1}Second{\\i0} ASS cue");
+    }
+
+    #[test]
+    fn ass_text_index_comes_from_format_not_comma_count() {
+        let script = script_format();
+        // A comma in Text must not move Text to the next split field.
+        let cues = cues_from_ass_packet(
+            "1,0,Default,,0,0,0,,Hello, world {\\i1}styled{\\i0}",
+            &script,
+            1.0,
+            2.0,
+        );
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Hello, world {\\i1}styled{\\i0}");
+        assert_eq!(cues[0].style, "Default");
+
+        // Commas inside an override block must not shift the Text field.
+        let cues = cues_from_ass_packet(
+            "2,0,Default,,0,0,0,,{\\pos(10,20)}styled",
+            &script,
+            2.0,
+            3.0,
+        );
+        assert_eq!(cues[0].text, "{\\pos(10,20)}styled");
+
+        // A declared 9-field CodecPrivate format is used as-is.
+        let block_format = ass_event_format(
+            b"Format: ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        )
+        .unwrap();
+        let cues = cues_from_ass_packet("3,0,Other,,0,0,0,,Hello, world", &block_format, 3.0, 4.0);
+        assert_eq!(cues[0].text, "Hello, world");
+        assert_eq!(cues[0].style, "Other");
+
+        // Without any Format line the standard Matroska 9-field order applies.
+        let cues = cues_from_ass_packet("4,0,Default,,0,0,0,,Hello, world", &[], 4.0, 5.0);
+        assert_eq!(cues[0].text, "Hello, world");
+    }
+
+    #[test]
+    fn ass_text_before_a_trailing_field_is_isolated() {
+        // ASS allows reordered event formats; Text need not be the last field.
+        let format = ass_event_format(
+            b"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Text, Effect",
+        )
+        .unwrap();
+        let cues = cues_from_ass_packet(
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,Hello, world,Tail",
+            &format,
+            0.0,
+            1.0,
+        );
+        assert_eq!(cues[0].text, "Hello, world");
+        assert_eq!(cues[0].style, "Default");
     }
 
     #[test]

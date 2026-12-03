@@ -121,13 +121,20 @@ fn mkv_ass_dialogue_cues_keep_only_the_text_field() {
     assert_eq!(tracks.len(), 1, "expected one ASS subtitle track");
     assert_eq!(tracks[0].codec, "ass");
     let cues = &tracks[0].cues;
-    assert_eq!(cues.len(), 2);
-    assert_eq!(cues[0].text, "First ASS cue");
-    assert_eq!(cues[1].text, "{\\i1}Second{\\i0} ASS cue");
-    assert_eq!((cues[0].start, cues[0].end), (0.0, 1.0));
-    assert_eq!((cues[1].start, cues[1].end), (1.0, 2.0));
-    for cue in cues {
+    assert_eq!(cues.len(), 4);
+    let expected = [
+        "First ASS cue",
+        "{\\i1}Second{\\i0} ASS cue",
+        "Hello, world {\\i1}styled{\\i0}",
+        "{\\pos(10,20)}styled",
+    ];
+    for (cue, text) in cues.iter().zip(expected) {
+        assert_eq!(cue.text, text);
         println!("ass cue {:.0}-{:.0}: {:?}", cue.start, cue.end, cue.text);
+    }
+    for (index, cue) in cues.iter().enumerate() {
+        assert_eq!((cue.start, cue.end), (index as f64, index as f64 + 1.0));
+        assert_eq!(cue.style, "Default");
     }
 }
 
