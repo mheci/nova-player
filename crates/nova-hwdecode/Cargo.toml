@@ -1,0 +1,35 @@
+[package]
+name = "nova-hwdecode"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Windows D3D11VA hardware video decode spike for Nova: H.264/HEVC on the GPU without FFmpeg, mpv or C codec libraries"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nova_hwdecode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hwdecode_probe"
+path = "src/bin/hwdecode_probe.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+] }
+
+[dev-dependencies]
+nova-media = { path = "../nova-media" }
+
+[dependencies]
+nova-media = { path = "../nova-media" }
+
+[lints.rust]
+unsafe_code = "allow"
