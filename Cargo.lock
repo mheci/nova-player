@@ -4360,6 +4360,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-magnet"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "nova-media",
+ "nova-media-playback",
+ "nova-source",
+ "serde_json",
+ "symphonia-core 0.6.1",
+]
+
+[[package]]
 name = "nova-media"
 version = "0.1.0"
 dependencies = [

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use symphonia::core::codecs::subtitle::well_known as subtitle_ids;
 use symphonia::core::codecs::CodecParameters;
@@ -45,7 +46,9 @@ pub struct SeekOutcome {
 }
 
 pub struct MediaFile {
-    path: String,
+    path: Option<String>,
+    /// Rebuilds the reader when a seek needs a fresh demuxer (no path to reopen).
+    reopen: Option<Arc<dyn Fn() -> Result<Self, MediaError> + Send + Sync>>,
     format: Box<dyn FormatReader>,
     tracks: Vec<Track>,
     chapters: Vec<MediaChapter>,
@@ -66,6 +69,35 @@ impl MediaFile {
         if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
+        Self::from_stream(mss, hint, Some(Path::new(path)), None)
+    }
+
+    /// Open from any seekable Symphonia source, such as a growing file.
+    /// `reopen` must produce a fresh reader over the same source; seeks rebuild
+    /// the demuxer and need it.
+    pub fn open_source(
+        source: Box<dyn symphonia::core::io::MediaSource>,
+        extension: Option<&str>,
+        reopen: Arc<dyn Fn() -> Result<Self, MediaError> + Send + Sync>,
+    ) -> Result<Self, MediaError> {
+        let mut hint = Hint::new();
+        if let Some(extension) = extension {
+            hint.with_extension(extension);
+        }
+        Self::from_stream(
+            MediaSourceStream::new(source, Default::default()),
+            hint,
+            None,
+            Some(reopen),
+        )
+    }
+
+    fn from_stream(
+        mss: MediaSourceStream<'static>,
+        hint: Hint,
+        path: Option<&Path>,
+        reopen: Option<Arc<dyn Fn() -> Result<Self, MediaError> + Send + Sync>>,
+    ) -> Result<Self, MediaError> {
         let format = symphonia::default::get_probe()
             .probe(
                 &hint,
@@ -80,7 +112,9 @@ impl MediaFile {
             .map(chapter::from_group)
             .unwrap_or_default();
         if chapters.is_empty() {
-            chapters = chapter::mp4_chapters(Path::new(path));
+            if let Some(path) = path {
+                chapters = chapter::mp4_chapters(path);
+            }
         }
         finalize_chapter_ends(&mut chapters, duration_seconds);
         let mut tracks = Vec::new();
@@ -93,7 +127,8 @@ impl MediaFile {
             .find(|t| matches!(t.kind, TrackKind::Audio) && decoders.has_audio(t.id))
             .map(|t| t.id);
         Ok(Self {
-            path: path.to_owned(),
+            path: path.map(|path| path.to_string_lossy().into_owned()),
+            reopen,
             format,
             tracks,
             chapters,
@@ -292,7 +327,16 @@ impl MediaFile {
 
     fn reopen(&mut self) -> Result<(), MediaError> {
         let selected = self.selected_audio_track;
-        let fresh = MediaFile::open(&self.path)?;
+        let fresh = match self.reopen.as_ref() {
+            Some(reopen) => reopen()?,
+            None => {
+                let path = self
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| MediaError::Seek("cannot reopen source".into()))?;
+                MediaFile::open(path)?
+            }
+        };
         self.format = fresh.format;
         self.tracks = fresh.tracks;
         self.duration_seconds = fresh.duration_seconds;

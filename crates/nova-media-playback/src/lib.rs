@@ -145,7 +145,10 @@ struct Shared {
 
 impl Shared {
     fn open(path: &str) -> Result<Self, MediaError> {
-        let media = MediaFile::open(path)?;
+        Self::from_media(MediaFile::open(path)?)
+    }
+
+    fn from_media(media: MediaFile) -> Result<Self, MediaError> {
         let video_track = media
             .tracks()
             .iter()
@@ -431,6 +434,14 @@ impl MediaSource {
     pub fn open(path: &str) -> Result<Self, MediaError> {
         Ok(Self {
             shared: Arc::new(Mutex::new(Shared::open(path)?)),
+        })
+    }
+
+    /// Open a demuxer built from a non-path source, such as a growing file
+    /// that is still downloading.
+    pub fn from_media(media: MediaFile) -> Result<Self, MediaError> {
+        Ok(Self {
+            shared: Arc::new(Mutex::new(Shared::from_media(media)?)),
         })
     }
 
