@@ -403,7 +403,7 @@ function Format-Num {
 }
 
 function Fmt-OrEmpty($v, [int]$decimals = 2) {
-  if ($null -eq $v -or $v -eq '') { return '' }
+  if ($null -eq $v -or ([string]$v) -eq '') { return '' }
   try { return [math]::Round([double]$v, $decimals) } catch { return '' }
 }
 
