@@ -1,0 +1,23 @@
+[package]
+name = "nova-d3d11-wgpu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "D3D11 NV12 shared-NT-handle to wgpu texture bridge (Windows, DX12 backend)"
+license = "MIT"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+] }
+wgpu = "30.0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+pollster = "1.0.3"
