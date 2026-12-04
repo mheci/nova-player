@@ -102,6 +102,11 @@ opt-level = 3
 [profile.test.package.nova-media-playback]
 opt-level = 3
 
+# The DSP runs 12 biquads per channel on every frame; an unoptimized test
+# build measures debug arithmetic rather than the real playback cost.
+[profile.test.package.nova-audio]
+opt-level = 3
+
 # The SIMD conversion loop is unusably slow at opt-level 0 (the debug
 # benchmark measured 439 ms per 1080p frame). Keep the crate optimized in
 # tests so the real-file timing checks measure the pipeline, not debug code.

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use nova_app_engine::AudioDsp;
 use serde::{Deserialize, Serialize};
 
 use crate::audio_device::sanitize_name;
@@ -536,6 +537,15 @@ impl AudioProcessing {
         }
     }
 
+    /// Copy normalization gain and clipping prevention into the native
+    /// feeder's DSP config. The engine has no ReplayGain tag reader, so the
+    /// absent-tag fallback is used.
+    pub fn apply_to_dsp(&self, dsp: &mut AudioDsp, volume: f32) {
+        let native = self.to_native(volume, false, false);
+        dsp.gain_db = native.gain_db;
+        dsp.limiter = native.limiter;
+    }
+
     /// Short, sanitized, profile-independent label (no device names).
     pub fn display_label(&self) -> String {
         let rate = self.sample_rate.label();
@@ -1019,6 +1029,11 @@ mod tests {
         assert_eq!(clamp_volume(-1.0, false), 0.0);
         assert_eq!(clamp_volume(0.5, false), 0.5);
         assert_eq!(clamp_volume(1.0, true), 0.0);
+
+        let mut dsp = AudioDsp::default();
+        AudioProcessing::default().apply_to_dsp(&mut dsp, 1.0);
+        assert_eq!(dsp.gain_db, -6.0, "absent-tag fallback reaches the DSP");
+        assert!(dsp.limiter, "clipping prevention becomes the peak limiter");
     }
 
     #[test]

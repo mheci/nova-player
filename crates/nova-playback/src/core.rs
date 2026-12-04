@@ -2,7 +2,7 @@
 
 use crate::source::AudioSource;
 use crate::video::{VideoCounters, VideoFrame, VideoQueueLimits};
-use nova_audio::{AudioError, AudioOutput, BufferPolicy, Feeder, RingBuffer};
+use nova_audio::{AudioDsp, AudioError, AudioOutput, BufferPolicy, Feeder, RingBuffer};
 use nova_engine::{
     Command as EngineCommand, Event as EngineEvent, FrameMeta, FrameQueue, PlaybackClock,
     PlaybackState, PresentAction, PresentationScheduler, PushOutcome, Transport,
@@ -29,6 +29,8 @@ pub enum PlaybackCommand {
     SetSpeed(f64),
     SetVolume(f64),
     SetMute(bool),
+    /// Live-update the native EQ/processing chain (no reseek required).
+    SetAudioDsp(AudioDsp),
     /// EOF from the next media unit.
     Finish,
 }
@@ -282,6 +284,7 @@ impl PlaybackCore {
                 self.feeder.output.set_volume(volume as f32);
             }
             PlaybackCommand::SetMute(mute) => self.feeder.output.set_mute(mute),
+            PlaybackCommand::SetAudioDsp(dsp) => self.feeder.set_dsp(dsp),
             PlaybackCommand::Finish => {
                 for event in self.transport.handle(EngineCommand::MarkEnded) {
                     self.translate(event, &mut out);

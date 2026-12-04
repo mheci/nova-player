@@ -1,5 +1,6 @@
 use crate::buffer::RingBuffer;
 use crate::downmix::to_output_channels;
+use crate::dsp::{AudioDsp, DspProcessor};
 use crate::output::{AudioOutput, BufferPolicy};
 use crate::resampler::Resampler;
 use crate::AudioError;
@@ -31,6 +32,7 @@ pub struct FeedReport {
 pub struct Feeder {
     pub output: AudioOutput,
     resampler: Resampler,
+    dsp: DspProcessor,
     src_rate: u32,
     src_channels: usize,
     out_channels: usize,
@@ -47,6 +49,26 @@ impl Feeder {
         src_channels: usize,
         chunk_frames: usize,
         policy: BufferPolicy,
+    ) -> Result<Self, AudioError> {
+        Self::new_with_dsp(
+            output,
+            src_rate,
+            src_channels,
+            chunk_frames,
+            policy,
+            AudioDsp::default(),
+        )
+    }
+
+    /// Same as [`Self::new`], with the native EQ/processing chain active from
+    /// the first frame (the default config is a bypass).
+    pub fn new_with_dsp(
+        output: AudioOutput,
+        src_rate: u32,
+        src_channels: usize,
+        chunk_frames: usize,
+        policy: BufferPolicy,
+        dsp: AudioDsp,
     ) -> Result<Self, AudioError> {
         policy.validate()?;
         if src_rate == 0 || chunk_frames == 0 || src_channels == 0 {
@@ -74,9 +96,11 @@ impl Feeder {
         }
 
         let resampler = Resampler::new(src_rate, out_rate, src_channels, chunk_frames)?;
+        let dsp = DspProcessor::new(dsp, out_rate, out_channels);
         Ok(Self {
             output,
             resampler,
+            dsp,
             src_rate,
             src_channels,
             out_channels,
@@ -101,6 +125,20 @@ impl Feeder {
             .capacity()
             .saturating_sub(reserve)
             .max(self.prefill_target())
+    }
+
+    /// Live-update the EQ/processing chain. Coefficients change without
+    /// clearing the filter history, so a settings change does not click.
+    pub fn set_dsp(&mut self, dsp: AudioDsp) {
+        let rate = self.output.sample_rate();
+        self.dsp.set_config(dsp, rate, self.out_channels);
+    }
+
+    /// Downmix then run the native DSP stage on one resampled chunk.
+    fn process_chunk(&mut self, resampled: &[f32]) -> Vec<f32> {
+        let mut buf = to_output_channels(resampled, self.src_channels, self.out_channels);
+        self.dsp.process(&mut buf);
+        buf
     }
 
     /// Feed `duration` of audio. Pacing uses the frames `produce()` actually
@@ -183,7 +221,7 @@ impl Feeder {
             if resampled.is_empty() {
                 continue;
             }
-            let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+            let buf = self.process_chunk(&resampled);
             push_split(&ring, &buf, self.out_channels, None);
         }
 
@@ -193,7 +231,7 @@ impl Feeder {
             // prefill that will never happen.
             let tail = self.resampler.flush()?;
             if !tail.is_empty() {
-                let buf = to_output_channels(&tail, self.src_channels, self.out_channels);
+                let buf = self.process_chunk(&tail);
                 push_split(&ring, &buf, self.out_channels, None);
             }
             self.output.start_partial()?;
@@ -223,7 +261,7 @@ impl Feeder {
                 produced += Duration::from_secs_f64(frames as f64 / f64::from(self.src_rate));
                 let resampled = self.resampler.push(&src)?;
                 if !resampled.is_empty() {
-                    let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                    let buf = self.process_chunk(&resampled);
                     push_split(&ring, &buf, self.out_channels, None);
                 }
             }
@@ -261,7 +299,7 @@ impl Feeder {
             played_frames += frames as u64;
             let resampled = self.resampler.push(&src)?;
             if !resampled.is_empty() {
-                let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                let buf = self.process_chunk(&resampled);
                 // Wait briefly for a device callback to drain a full ring;
                 // if it does not, the ring drops the remainder as overruns.
                 let wait_until = Instant::now() + Duration::from_millis(5);
@@ -311,7 +349,7 @@ impl Feeder {
                 self.eof = true;
                 let tail = self.resampler.flush()?;
                 if !tail.is_empty() {
-                    let buf = to_output_channels(&tail, self.src_channels, self.out_channels);
+                    let buf = self.process_chunk(&tail);
                     // The device drains while we queue the tail; wait briefly
                     // so the real samples in front of the silence are kept.
                     push_split(
@@ -334,7 +372,7 @@ impl Feeder {
             }
             let resampled = self.resampler.push(&src)?;
             if !resampled.is_empty() {
-                let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                let buf = self.process_chunk(&resampled);
                 push_fit(&ring, &buf, self.out_channels);
             }
             if !self.output.is_playing() && ring.available() >= prefill_target {
@@ -366,6 +404,7 @@ impl Feeder {
             self.chunk_frames,
         )?;
         self.eof = false;
+        self.dsp.reset();
         Ok(())
     }
 
@@ -716,6 +755,93 @@ mod tests {
         let produced = report.played_frames as f64 / 48_000.0;
         assert!((produced - 2.0).abs() < 0.05, "produced {produced}s");
         assert!(!report.eof);
+    }
+
+    #[test]
+    fn dsp_stage_runs_on_resampled_frames() {
+        // Full-left balance with a left-only source: without the DSP stage the
+        // right channel would carry the resampled tone unchanged.
+        let dsp = AudioDsp {
+            enabled: true,
+            balance: -1.0,
+            ..AudioDsp::default()
+        };
+        let mut feeder = Feeder::new_with_dsp(
+            AudioOutput::open_headless_with_policy(policy()),
+            48_000,
+            2,
+            512,
+            policy(),
+            dsp,
+        )
+        .unwrap();
+        feeder
+            .run(Duration::from_millis(150), || {
+                let mut chunk = vec![0.0f32; 512 * 2];
+                for frame in chunk.chunks_exact_mut(2) {
+                    frame[0] = 0.5;
+                }
+                chunk
+            })
+            .unwrap();
+        let ring = feeder.output.ring();
+        let mut out = vec![0.0f32; 8192];
+        ring.pop_into(&mut out);
+        let active = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|frame| frame[0].abs() > 0.1)
+            .collect::<Vec<_>>();
+        assert!(!active.is_empty(), "no left signal reached the ring");
+        assert!(
+            active.iter().all(|frame| frame[1].abs() < 0.01),
+            "right channel was not silenced by balance"
+        );
+    }
+
+    #[test]
+    fn eq_applies_after_five_one_downmix() {
+        // 5.1 center-only tone at 1 kHz: the downmixed stereo pair must still
+        // carry the +12 dB EQ boost at that band.
+        fn output_rms(gain_db: f32) -> f64 {
+            let dsp = AudioDsp {
+                enabled: true,
+                eq_bands_db: std::array::from_fn(|index| if index == 5 { gain_db } else { 0.0 }),
+                ..AudioDsp::default()
+            };
+            let mut feeder = Feeder::new_with_dsp(
+                AudioOutput::open_headless_with_policy(policy()),
+                48_000,
+                6,
+                512,
+                policy(),
+                dsp,
+            )
+            .unwrap();
+            feeder
+                .run(Duration::from_millis(300), || {
+                    let mut chunk = vec![0.0f32; 512 * 6];
+                    for frame in 0..512 {
+                        let phase = 2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0;
+                        chunk[frame * 6 + 2] = (0.25 * phase.sin()) as f32; // center
+                    }
+                    chunk
+                })
+                .unwrap();
+            let ring = feeder.output.ring();
+            let mut out = vec![0.0f32; 16_384];
+            ring.pop_into(&mut out);
+            let settled = &out[2048..];
+            (settled.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / settled.len() as f64).sqrt()
+        }
+        let flat = output_rms(0.0);
+        let boosted = output_rms(12.0);
+        let ratio = boosted / flat;
+        assert!(
+            (ratio - 4.0).abs() < 0.6,
+            "downmixed EQ ratio {ratio:.2}, expected ~4"
+        );
     }
 
     #[test]

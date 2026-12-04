@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use nova_app_engine::AudioDsp;
 use serde::{Deserialize, Serialize};
 
 /// Ten octave-spaced center frequencies, in ascending band order (Hz).
@@ -200,7 +201,7 @@ pub struct NativeEq {
     pub preamp_db: f32,
     /// Linear amplitude for the preamp (`10^(dB/20)`).
     pub preamp_gain: f32,
-    /// False until the native engine implements a biquad filter stage.
+    /// The native audio feeder now owns the biquad filter stage.
     pub supported: bool,
 }
 
@@ -290,6 +291,16 @@ impl AudioEq {
         (!chain.is_empty()).then_some(chain)
     }
 
+    /// Copy this curve into the native feeder's DSP config. The DSP stage
+    /// normalizes again at its trust boundary; using `to_native()` here keeps
+    /// raw out-of-band JSON from reaching the biquad coefficients.
+    pub fn apply_to_dsp(&self, dsp: &mut AudioDsp) {
+        let native = self.to_native();
+        dsp.enabled = native.enabled;
+        dsp.eq_bands_db = std::array::from_fn(|index| native.bands[index].1);
+        dsp.preamp_db = native.preamp_db;
+    }
+
     /// Clamp/normalize everything so raw out-of-band values stay harmless.
     pub fn to_native(&self) -> NativeEq {
         let bands = std::array::from_fn(|index| {
@@ -299,15 +310,13 @@ impl AudioEq {
             )
         });
         let preamp_db = normalize(self.preamp_db, PREAMP_MIN_DB, PREAMP_MAX_DB);
-        // shortcut: native engine has no EQ stage; advisory only until a
-        // biquad stage lands, then replace the descriptor with real filters.
         NativeEq {
             enabled: self.enabled,
             preset: self.preset,
             bands,
             preamp_db,
             preamp_gain: 10.0_f32.powf(preamp_db / 20.0),
-            supported: false,
+            supported: true,
         }
     }
 
@@ -745,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn native_descriptor_is_normalized_and_advisory() {
+    fn native_descriptor_is_normalized() {
         let eq = AudioEq::preset(EqPreset::Rock)
             .apply(EqCommand::SetPreampDb(-6.0))
             .unwrap();
@@ -756,7 +765,13 @@ mod tests {
         assert_eq!(native.bands[9], (16000, 3.0));
         assert_eq!(native.preamp_db, -6.0);
         assert!((native.preamp_gain - 0.5011872).abs() < 1e-5);
-        assert!(!native.supported, "native engine has no EQ stage yet");
+        assert!(native.supported, "native feeder has a biquad EQ stage");
+        let mut dsp = AudioDsp::default();
+        eq.apply_to_dsp(&mut dsp);
+        assert!(dsp.enabled);
+        assert_eq!(dsp.eq_bands_db[0], 4.0);
+        assert_eq!(dsp.eq_bands_db[9], 3.0);
+        assert_eq!(dsp.preamp_db, -6.0);
         let disabled = eq.apply(EqCommand::SetEnabled(false)).unwrap().to_native();
         assert!(!disabled.enabled);
         assert_eq!(disabled.bands, native.bands, "curve survives a toggle");

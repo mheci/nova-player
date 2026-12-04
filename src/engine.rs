@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 use nova_app_engine::{
-    ChapterInfo as RustChapterInfo, Command as RustCommand, Config as RustConfig,
+    AudioDsp, ChapterInfo as RustChapterInfo, Command as RustCommand, Config as RustConfig,
     Event as RustEvent, RustPlayer, TrackInfo as RustTrackInfo, TrackKind as RustTrackKind,
     MAX_SPEED, MIN_SPEED,
 };
@@ -2312,6 +2312,14 @@ impl Engine {
             .volume_bits
             .store(self.volume.to_bits() as u64, Ordering::SeqCst);
         self.update_audio_volume();
+    }
+
+    /// Push a new EQ/processing config to the native audio feeder. No-op on
+    /// the FFmpeg backend, which keeps its own filter arguments.
+    pub fn set_audio_dsp(&mut self, dsp: AudioDsp) {
+        if let Some(rust) = &self.rust {
+            rust.send(RustCommand::SetAudioDsp(dsp));
+        }
     }
 
     pub fn set_muted(&mut self, muted: bool) {
