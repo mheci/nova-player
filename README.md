@@ -53,9 +53,10 @@ Requirements:
 - Windows 10/11 x64
 - Rust 1.95+ and Cargo
 - FFmpeg and ffprobe on `PATH` for remote URLs and named fallback gaps
-  (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`), and for smoke tests;
-  local files use the built-in Rust engine by default and unsupported local
-  codecs error by default
+  (`speed != 1`, audio disabled, `NOVA_ENGINE=auto`, and local containers such
+  as AVI/WMV/TS that Symphonia cannot demux), and for smoke tests; local files
+  use the built-in Rust engine by default and unsupported local codecs error by
+  default when FFmpeg is absent
 - optional: yt-dlp, rqbit
 
 ```powershell
@@ -89,8 +90,9 @@ Requirements:
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libxcb-xkb-dev libssl-dev`
 - FFmpeg and ffprobe on `PATH` for remote URLs and named fallback gaps
-  (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`), and for smoke tests;
-  unsupported local codecs error by default; optional rqbit, yt-dlp
+  (`speed != 1`, audio disabled, `NOVA_ENGINE=auto`, AVI/WMV/TS and other
+  containers Symphonia cannot demux), and for smoke tests; unsupported local
+  codecs error by default when FFmpeg is absent; optional rqbit, yt-dlp
 
 ```bash
 cargo build --locked --release --bin nova-player

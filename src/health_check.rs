@@ -660,14 +660,25 @@ impl HealthChecker {
     }
 }
 
+/// A bare tool name resolves through `PATH`; an explicit path must be a file.
+fn installed_tool(path: PathBuf) -> Option<PathBuf> {
+    if path.is_absolute() || path.components().count() > 1 {
+        return path.is_file().then_some(path);
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(&path))
+        .find(|candidate| candidate.is_file())
+}
+
 /// Real probes. Nothing in this type is used by unit tests.
 pub struct SystemProbe;
 
 impl HealthProbe for SystemProbe {
     fn tool(&self, tool: Tool, timeout: Duration) -> ToolResult {
         let (path, label, arg) = match tool {
-            Tool::Ffmpeg => (Some(probe::ffmpeg_path()), "FFmpeg", "-version"),
-            Tool::Ffprobe => (Some(probe::ffprobe_path()), "ffprobe", "-version"),
+            Tool::Ffmpeg => (installed_tool(probe::ffmpeg_path()), "FFmpeg", "-version"),
+            Tool::Ffprobe => (installed_tool(probe::ffprobe_path()), "ffprobe", "-version"),
             Tool::YtDlp => (ytdlp::find_ytdlp(), "yt-dlp", "--version"),
             Tool::Rqbit => (torrent::find_rqbit(), "rqbit", "--version"),
         };
@@ -689,7 +700,10 @@ impl HealthProbe for SystemProbe {
     }
 
     fn decoders(&self, timeout: Duration) -> Result<Vec<String>, String> {
-        let mut command = Command::new(probe::ffmpeg_path());
+        let Some(ffmpeg) = installed_tool(probe::ffmpeg_path()) else {
+            return Err("FFmpeg is not installed".into());
+        };
+        let mut command = Command::new(ffmpeg);
         command.args(["-hide_banner", "-decoders"]);
         let output = probe::run_output(command, "ffmpeg decoder list", timeout)
             .map_err(|error| error.to_string())?;

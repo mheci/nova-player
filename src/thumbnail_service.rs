@@ -266,16 +266,38 @@ pub trait CommandRunner: Send + Sync {
 /// Injectable in-process frame source for local files. Tests can supply a
 /// synthetic frame instead of a real video file.
 pub trait FrameExtractor: Send + Sync {
-    fn extract(&self, path: &Path, timestamp: f64) -> Result<DecodedFrame, ThumbnailError>;
+    fn extract(
+        &self,
+        path: &Path,
+        timestamp: f64,
+        timeout: Duration,
+    ) -> Result<DecodedFrame, ThumbnailError>;
 }
 
 /// Decode a local frame through `nova-app-engine`; no tool process is used.
 pub struct SystemFrameExtractor;
 
 impl FrameExtractor for SystemFrameExtractor {
-    fn extract(&self, path: &Path, timestamp: f64) -> Result<DecodedFrame, ThumbnailError> {
-        nova_app_engine::extract_frame(path, timestamp)
-            .map_err(|_| ThumbnailError::decode("could not decode a local thumbnail frame"))
+    fn extract(
+        &self,
+        path: &Path,
+        timestamp: f64,
+        timeout: Duration,
+    ) -> Result<DecodedFrame, ThumbnailError> {
+        let path = path.to_path_buf();
+        let (sender, receiver) = sync_channel(1);
+        thread::Builder::new()
+            .name("nova-thumb-decode".into())
+            .spawn(move || {
+                let _ = sender.send(
+                    nova_app_engine::extract_frame(&path, timestamp)
+                        .map_err(|_| ThumbnailError::decode("unsupported local container")),
+                );
+            })
+            .map_err(|_| ThumbnailError::io("could not start local thumbnail decoding"))?;
+        receiver
+            .recv_timeout(timeout)
+            .map_err(|_| ThumbnailError::timeout(timeout))?
     }
 }
 
@@ -432,9 +454,13 @@ fn write_frame(
     max_dimension: u32,
     output: &Path,
 ) -> Result<(), ThumbnailError> {
-    let buffer =
-        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(frame.width, frame.height, frame.bgra.clone())
-            .ok_or_else(|| ThumbnailError::decode("decoded frame has an unexpected size"))?;
+    // The engine delivers tightly packed BGRA; `image` expects RGBA.
+    let mut rgba = Vec::with_capacity(frame.bgra.len());
+    for pixel in frame.bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(frame.width, frame.height, rgba)
+        .ok_or_else(|| ThumbnailError::decode("decoded frame has an unexpected size"))?;
     let mut image = DynamicImage::ImageRgba8(buffer);
     if max_dimension > 0 && (image.width() > max_dimension || image.height() > max_dimension) {
         let scale = max_dimension as f32 / image.width().max(image.height()) as f32;
@@ -873,8 +899,27 @@ fn extract(shared: &Shared, job: &Job) -> Result<PathBuf, ThumbnailError> {
         return Ok(target);
     }
     let (program, frame) = if classify_source(&job.source) == SourceProtocol::Local {
-        let frame = shared.extractor.extract(&job.source, job.timestamp)?;
-        (PathBuf::new(), Some(frame))
+        match shared
+            .extractor
+            .extract(&job.source, job.timestamp, job.options.timeout)
+        {
+            Ok(frame) => (PathBuf::new(), Some(frame)),
+            // Named gap: containers the Rust demuxer cannot parse use FFmpeg
+            // when it is installed. Without it, fail with a clear error.
+            Err(_error) if crate::probe::ffmpeg_available() => {
+                crate::diag::warn("local thumbnail fell back to FFmpeg (unsupported container)");
+                (resolve_ffmpeg()?, None)
+            }
+            Err(error) => {
+                return Err(ThumbnailError::new(
+                    error.kind,
+                    format!(
+                        "{}; install FFmpeg for the named unsupported-container fallback",
+                        error.message
+                    ),
+                ));
+            }
+        }
     } else {
         (resolve_ffmpeg()?, None)
     };
@@ -1125,7 +1170,12 @@ mod tests {
     struct FakeExtractor;
 
     impl FrameExtractor for FakeExtractor {
-        fn extract(&self, _path: &Path, timestamp: f64) -> Result<DecodedFrame, ThumbnailError> {
+        fn extract(
+            &self,
+            _path: &Path,
+            timestamp: f64,
+            _timeout: Duration,
+        ) -> Result<DecodedFrame, ThumbnailError> {
             Ok(DecodedFrame {
                 width: 64,
                 height: 48,
@@ -1133,6 +1183,62 @@ mod tests {
                 pts: timestamp,
                 generation: 0,
             })
+        }
+    }
+
+    struct RedFrameExtractor;
+
+    impl FrameExtractor for RedFrameExtractor {
+        fn extract(
+            &self,
+            _path: &Path,
+            timestamp: f64,
+            _timeout: Duration,
+        ) -> Result<DecodedFrame, ThumbnailError> {
+            Ok(DecodedFrame {
+                width: 8,
+                height: 8,
+                // BGRA red: blue and red must be swapped before encoding.
+                bgra: [0u8, 0, 255, 255].repeat(8 * 8),
+                pts: timestamp,
+                generation: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn bgra_frames_are_encoded_with_the_red_and_blue_channels_swapped() {
+        for format in [ThumbnailFormat::Png, ThumbnailFormat::Jpeg] {
+            let cache = TempDir::new("bgra");
+            let media = TempDir::new("bgra-media");
+            let source = media_file(&media.0, "clip.mp4");
+            let service = ThumbnailService::with_workers(
+                &cache.0,
+                Arc::new(RedFrameExtractor),
+                Arc::new(SystemCommandRunner),
+                1,
+            )
+            .with_options(ThumbnailOptions {
+                format,
+                ..ThumbnailOptions::default()
+            });
+            let path = service
+                .request(ThumbnailRequest::at(&source, 1.0))
+                .unwrap()
+                .wait()
+                .unwrap();
+            let decoded = ImageReader::open(&path)
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .decode()
+                .unwrap()
+                .to_rgba8();
+            let pixel = decoded.get_pixel(0, 0).0;
+            assert!(
+                pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15 && pixel[3] > 240,
+                "{format:?} wrote BGRA as-is: {pixel:?}"
+            );
         }
     }
 

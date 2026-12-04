@@ -443,6 +443,11 @@ impl MediaSource {
         lock(&self.shared).media.chapters().to_vec()
     }
 
+    /// Display rotation declared by the container, in degrees.
+    pub fn rotation(&self) -> i32 {
+        lock(&self.shared).media.rotation()
+    }
+
     /// Last error seen by the adapter, including dropped frames and backpressure.
     pub fn last_error(&self) -> Option<AdapterError> {
         lock(&self.shared).last_error.clone()

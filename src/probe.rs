@@ -164,10 +164,14 @@ impl Prober for RustProber {
     }
 }
 
+/// Named local gap: containers Symphonia cannot demux (for example AVI, WMV
+/// and MPEG-TS) use FFmpeg when it is installed, for probing and thumbnails.
+pub const LOCAL_FFMPEG_GAP: &str =
+    "unsupported local containers (AVI/WMV/TS and other non-Symphonia demuxers)";
+
 /// Read embedded tags from one local file through `nova-media`/Symphonia and
-/// return the JSON shape the existing `media_tags` parser consumes. `timeout`
-/// is unused because no process is spawned; it keeps the `Prober` seam intact.
-pub fn probe_json(path: &Path, _timeout: Duration) -> Result<String, ProbeError> {
+/// return the JSON shape the existing `media_tags` parser consumes.
+pub fn probe_json(path: &Path, timeout: Duration) -> Result<String, ProbeError> {
     let source = normalize_source(path)?;
     if source.protocol.is_remote() {
         return Err(ProbeError::new(
@@ -176,7 +180,14 @@ pub fn probe_json(path: &Path, _timeout: Duration) -> Result<String, ProbeError>
         ));
     }
     check_local_file(&source.path)?;
-    let media = open_local_media(&source.path)?;
+    let media = match open_local_media(&source.path) {
+        Ok(media) => media,
+        Err(_error) if ffmpeg_available() => {
+            crate::diag::warn(format_args!("local metadata fallback: {LOCAL_FFMPEG_GAP}"));
+            return ffprobe_json_source(&source, timeout);
+        }
+        Err(error) => return Err(error),
+    };
     let mut tags = serde_json::Map::new();
     for (key, value) in media.tags() {
         tags.insert(
@@ -185,6 +196,30 @@ pub fn probe_json(path: &Path, _timeout: Duration) -> Result<String, ProbeError>
         );
     }
     Ok(serde_json::json!({ "format": { "tags": tags }, "streams": [] }).to_string())
+}
+
+/// ffprobe JSON for the named unsupported-local-container fallback.
+fn ffprobe_json_source(source: &NormalizedSource, timeout: Duration) -> Result<String, ProbeError> {
+    let description = format!("ffprobe for {}", source_display(&source.path));
+    let mut command = ffprobe_command();
+    command.arg(&source.path);
+    let out = run_output(command, &description, timeout)?;
+    if !out.status.success() {
+        return Err(ffprobe_failure(&out, &source.path, false));
+    }
+    let json = String::from_utf8(out.stdout).map_err(|_| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMetadata,
+            format!("ffprobe returned non-UTF-8 metadata for {description}"),
+        )
+    })?;
+    serde_json::from_str::<serde_json::Value>(&json).map_err(|error| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMetadata,
+            format!("ffprobe returned invalid metadata for {description}: {error}"),
+        )
+    })?;
+    Ok(json)
 }
 
 /// Spell container tag keys the way the ffprobe-shaped tag parser expects.
@@ -780,7 +815,16 @@ pub fn probe(path: &Path) -> MediaInfo {
 pub(crate) fn probe_checked(path: &Path) -> Result<MediaInfo, ProbeError> {
     let source = normalize_source(path)?;
     if !source.protocol.is_remote() {
-        return probe_local_rust(&source);
+        return match probe_local_rust(&source) {
+            Ok(info) => Ok(info),
+            // Named gap: never report a silent zero duration for a container
+            // the Rust demuxer cannot read when FFmpeg is available.
+            Err(_) if ffmpeg_available() => {
+                crate::diag::warn(format_args!("local probe fallback: {LOCAL_FFMPEG_GAP}"));
+                probe_checked_ffprobe(&source, &[])
+            }
+            Err(error) => Err(error),
+        };
     }
     probe_checked_ffprobe(&source, &[])
 }

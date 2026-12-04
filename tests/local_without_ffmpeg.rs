@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nova_player::health_check::{HealthChecker, Status};
 use nova_player::media_tags;
 use nova_player::playback::Playback;
 use nova_player::probe;
@@ -64,6 +65,12 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn tagged_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/nova-media/tests/data")
+        .join(name)
+}
+
 #[test]
 fn local_open_probe_metadata_and_thumbnail_need_no_ffmpeg() {
     let _serial = ENV.lock().unwrap_or_else(|error| error.into_inner());
@@ -116,4 +123,30 @@ fn local_open_probe_metadata_and_thumbnail_need_no_ffmpeg() {
     let info = probe::probe(remote);
     assert_eq!(info.duration, 0.0);
     assert!(!info.has_video);
+
+    // The real health probe must see a missing binary as "not installed", not
+    // as a failed version check.
+    let report = HealthChecker::system(Duration::from_secs(5)).refresh();
+    let ffmpeg = report
+        .checks
+        .iter()
+        .find(|check| check.id == "ffmpeg")
+        .expect("ffmpeg health check");
+    assert_eq!(ffmpeg.status, Status::Skip, "{}", ffmpeg.message);
+    assert!(ffmpeg.message.contains("remote URLs"), "{}", ffmpeg.message);
+}
+
+#[test]
+fn tagged_mkv_mp3_and_m4a_metadata_survives_the_local_probe_path() {
+    let _serial = ENV.lock().unwrap_or_else(|error| error.into_inner());
+    let _stripped = StripFfmpeg::new();
+    for name in ["tagged.mkv", "tagged.mp3", "tagged.m4a"] {
+        let path = tagged_fixture(name);
+        let json = probe::probe_json(&path, Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("{name} metadata: {error}"));
+        let tags = media_tags::parse_ffprobe_json(&json).expect("ffprobe-shaped JSON");
+        assert_eq!(tags.title.as_deref(), Some("Rust Probe Title"), "{name}");
+        assert_eq!(tags.artist.as_deref(), Some("Rust Probe Artist"), "{name}");
+        assert_eq!(tags.album.as_deref(), Some("Rust Probe Album"), "{name}");
+    }
 }

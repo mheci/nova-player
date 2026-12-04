@@ -1158,18 +1158,21 @@ pub fn extract_frame(path: impl AsRef<Path>, timestamp: f64) -> Result<VideoFram
         .to_str()
         .ok_or_else(|| Error::new("media path is not valid UTF-8"))?;
     let media = MediaSource::open(source)?;
+    let rotation = media.rotation();
     media.seek(timestamp);
     let mut video = media.video();
     let frame = video
         .next_frame()
         .map_err(|error| Error::new(error.to_string()))?
         .ok_or_else(|| Error::new("no decodable video frame at the requested timestamp"))?;
-    let width = u32::try_from(frame.width)
-        .map_err(|_| Error::new("video frame width is too large for a thumbnail"))?;
-    let height = u32::try_from(frame.height)
-        .map_err(|_| Error::new("video frame height is too large for a thumbnail"))?;
     let mut bgra = Vec::new();
     yuv420p_to_bgra(&frame, &mut bgra)?;
+    let (bgra, width, height) = rotate_bgra(&bgra, frame.width, frame.height, rotation)
+        .ok_or_else(|| Error::new("video frame is too large to rotate"))?;
+    let width = u32::try_from(width)
+        .map_err(|_| Error::new("video frame width is too large for a thumbnail"))?;
+    let height = u32::try_from(height)
+        .map_err(|_| Error::new("video frame height is too large for a thumbnail"))?;
     Ok(VideoFrame {
         bgra,
         width,
@@ -1177,6 +1180,45 @@ pub fn extract_frame(path: impl AsRef<Path>, timestamp: f64) -> Result<VideoFram
         pts: timestamp,
         generation: 0,
     })
+}
+
+/// Rotate tightly packed BGRA pixels by a container display rotation. This is
+/// only for one-shot thumbnails; the live player keeps its own frame path.
+fn rotate_bgra(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    degrees: i32,
+) -> Option<(Vec<u8>, usize, usize)> {
+    let turn = degrees.rem_euclid(360);
+    if turn == 0 {
+        return Some((input.to_vec(), width, height));
+    }
+    let pixels = width.checked_mul(height)?;
+    if input.len() < pixels.saturating_mul(4) {
+        return None;
+    }
+    let quarter = turn == 90 || turn == 270;
+    let (out_width, out_height) = if quarter {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut out = vec![0u8; pixels.checked_mul(4)?];
+    for y in 0..height {
+        for x in 0..width {
+            let from = (y * width + x) * 4;
+            let (dx, dy) = match turn {
+                90 => (height - 1 - y, x),
+                180 => (width - 1 - x, height - 1 - y),
+                270 => (y, width - 1 - x),
+                _ => unreachable!(),
+            };
+            let to = (dy * out_width + dx) * 4;
+            out[to..to + 4].copy_from_slice(&input[from..from + 4]);
+        }
+    }
+    Some((out, out_width, out_height))
 }
 
 #[cfg(test)]
@@ -1472,5 +1514,25 @@ mod tests {
             full.send(Command::Stop).is_err(),
             "stop must not block on a full queue"
         );
+    }
+
+    #[test]
+    fn rotate_bgra_turns_thumbnail_pixels_clockwise() {
+        // 2x3 source: column 0 red, column 1 blue. A 90-degree display turn
+        // makes the first destination row all red.
+        let mut input = Vec::new();
+        for _ in 0..3 {
+            input.extend_from_slice(&[0, 0, 255, 255]);
+            input.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let (out, width, height) = rotate_bgra(&input, 2, 3, 90).expect("rotate 90");
+        assert_eq!((width, height), (3, 2));
+        for x in 0..3 {
+            assert_eq!(&out[x * 4..x * 4 + 4], &[0, 0, 255, 255]);
+            assert_eq!(&out[(3 + x) * 4..(3 + x) * 4 + 4], &[255, 0, 0, 255]);
+        }
+        let (back, w, h) = rotate_bgra(&out, width, height, 270).expect("rotate back");
+        assert_eq!((w, h), (2, 3));
+        assert_eq!(back, input);
     }
 }
