@@ -34,7 +34,8 @@ Optional parameters:
 - `-WindowX` / `-WindowY` - window offset on target screen; default is a fresh random offset.
 - `-SampleIntervalMs` - sampling interval (default 1000ms, 1 Hz).
 - `-SkipNova` / `-SkipMpv` - run only one side.
-- `-BuildNova` - if `crates/nova-gpu-player` exists and the binary is missing, run `cargo build --release -p nova-gpu-player` before benchmarking.
+- `-BuildNova` - if `crates/nova-gpu-player` exists and the binary is missing, run `cargo build --release -p nova-gpu-player --bin gpu_player` before benchmarking.
+- `-Runs <n>` - run each player n times, alternating order (mpv first on odd runs, gpu_player first on even runs).
 
 ## Display mapping
 
@@ -58,11 +59,11 @@ mpv metrics are captured via IPC properties: `estimated-vf-fps`, `frame-drop-cou
 
 ### Nova
 
-Preferred binary: `target/release/nova-gpu-player.exe`.
+Preferred binary: `target/release/nova-gpu-player.exe`, then `target/release/gpu_player.exe` (the persistent-surface binary from `nova-gpu-player`).
 
 Fallback: `target/release/render_probe.exe` with `--seconds <n> --present-mode fifo`. `render_probe` is a synthetic GPU probe (generated YUV frames), not media playback; the harness reports it as fallback and does not treat it as directly comparable to mpv media playback.
 
-If `crates/nova-gpu-player` exists, pass `-BuildNova` to build it. If neither Nova binary exists, the harness runs the mpv baseline (unless `-SkipMpv`) and writes a `missing-binary` row for Nova.
+If `crates/nova-gpu-player` exists, pass `-BuildNova` to build `gpu_player.exe`. If neither Nova binary exists, the harness runs the mpv baseline (unless `-SkipMpv`) and writes a `missing-binary` row for Nova.
 
 ## Metrics
 
@@ -71,7 +72,8 @@ No fake metrics: unavailable values are left blank and the note explains why.
 | Column | Source | Notes |
 |---|---|---|
 | `wall_duration_s` | Stopwatch | Actual run wall time. |
-| `samples` | Harness | Number of samples collected (1 Hz for full duration target). |
+| `samples` | Harness | Number of alive-process samples collected in the 10s playback window. |
+| `run_index` | Harness | Alternating run number. |
 | `cpu_avg_pct`, `cpu_max_pct` | `Get-Process` CPU seconds delta over process tree / wall / logical CPUs | Process tree includes child processes. |
 | `working_set_avg_mb`, `working_set_max_mb` | `Get-Process.WorkingSet64` | Process tree sum. |
 | `private_avg_mb`, `private_max_mb` | `Get-Process.PrivateMemorySize64` | Process tree sum. |
@@ -94,7 +96,7 @@ timestamp,player,binary,file,display_target,duration_target_s,wall_duration_s,sa
 
 ## Caveats
 
-- GPU Performance Counters are process-filtered by PID but can include multiple engines/adapters; values are best-effort real samples, not estimates.
+- Per-process GPU Performance Counters are refreshed ~2s by a background snapshot job with a timestamp in the raw notes; nvidia-smi overall GPU util/memory is sampled each tick. Values are real samples, not estimates.
 - `render_probe` does not decode/play the media file; it only exercises Nova render scheduling/present path.
 - `nova-gpu-player` CLI is assumed as `--file <file> --seconds <n>` until the binary exists; adjust the harness if its interface differs.
 - If mpv exits before the deadline, the harness records the early exit in `note` and continues sampling until the deadline as requested.
