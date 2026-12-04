@@ -8,6 +8,10 @@
 //! consumer causes frames to be dropped, never an unbounded queue. There is no
 //! second wgpu instance, device or readback in the player path.
 //!
+//! Speed changes run through a pitch-preserving WSOLA stage in the audio
+//! source; the transport clock and the video frame deadlines share the same
+//! speed. Exactly 1x bypasses the stretcher and stays bit-identical.
+//!
 //! No FFmpeg, mpv, window, surface or display handle is involved. `NOVA_MUTE=1`
 //! selects `nova-audio`'s headless output; otherwise the device path is used.
 
@@ -40,6 +44,10 @@ const MAX_LATENCY_SAMPLES: usize = 4096;
 /// Same 16 M luma sample cap as the removed offscreen path: a 4K frame fits,
 /// while a malformed frame cannot drive an unbounded BGRA allocation.
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
+/// WSOLA is tuned and tested for this range. Values outside are rejected so
+/// the clock and the audio tempo can never disagree.
+pub const MIN_SPEED: f64 = 0.5;
+pub const MAX_SPEED: f64 = 2.0;
 
 /// Errors surfaced by construction, commands and the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -976,6 +984,13 @@ impl Worker {
                     self.generation,
                 );
             }
+            // #45's headless core ends at source EOF by itself; record the
+            // media end for hosts/tests even when no explicit Finish ran.
+            if self.core.state() == PlaybackState::Ended {
+                self.counters
+                    .ended_media_bits
+                    .store(self.core.media_time().to_bits(), Ordering::Relaxed);
+            }
 
             if self.video_enabled
                 && self.core.state() == PlaybackState::Playing
@@ -1101,15 +1116,21 @@ impl Worker {
                         .try_send(Event::Position(target, self.generation));
                 }
             }
-            // MediaAudioSource has no tempo path. Applying speed to the clock
-            // alone would leave audio at 1x, so reject it explicitly instead
-            // of silently desynchronising.
+            // The WSOLA stage and the clock are updated by the same core
+            // command, so audio content, media time and frame deadlines share
+            // one speed. Out-of-range values keep the current speed.
             Command::SetSpeed(speed) => {
-                if (speed - 1.0).abs() > 1e-6 {
-                    self.error(
-                        "audio tempo change is not supported; keeping 1x to avoid A/V desync",
-                    );
+                if !speed.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+                    self.error(format!(
+                        "speed {speed} is outside the supported {MIN_SPEED}x..={MAX_SPEED}x range"
+                    ));
+                    return;
                 }
+                emit_playback_events(
+                    &self.events,
+                    self.core.command(PlaybackCommand::SetSpeed(speed)),
+                    self.generation,
+                );
             }
             Command::SetVolume(volume) => emit_playback_events(
                 &self.events,

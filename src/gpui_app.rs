@@ -4201,11 +4201,8 @@ impl GpuiPlayer {
         std::thread::spawn(move || {
             // One probe supplies the resume guard without probing the URL twice.
             // The effective backend decides whether Rust or ffprobe reads it.
-            let rust = crate::engine::rust_backend_selected_for(
-                &source,
-                settings.speed,
-                !settings.audio_disabled(),
-            );
+            let rust =
+                crate::engine::rust_backend_selected_for(&source, !settings.audio_disabled());
             let info = if rust {
                 crate::probe::MediaInfo {
                     duration: playback::probe_duration(&source, &settings),

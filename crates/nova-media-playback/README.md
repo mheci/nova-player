@@ -20,7 +20,11 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
 - `MediaSource::audio()` returns a `MediaAudioSource` (`nova_playback::AudioSource`).
   It pulls `AudioBlock`s, passes interleaved f32 through at the source rate and
   channels, and lets the `Feeder`/`to_output_channels` do 5.1/7.1 -> stereo
-  downmix and resampling.
+  downmix and resampling. `set_speed` (0.25x-4x, app policy 0.5x-2x) runs a
+  pure-Rust WSOLA stage so pitch is preserved; exactly 1x bypasses the stage and
+  is sample-for-sample identical to the direct path.
+- `MediaVideoSource::push_until` bounds decoding to the audio-master clock, so a
+  speed change moves video frame deadlines and audio tempo together.
 - `MediaSource::video()` returns a `MediaVideoSource` (`nova_playback::VideoSource`).
   It maps H.264/HEVC planes, stride/crop, bit depth and PTS to owned 8-bit
   YUV420p `VideoFrame`s in display order, and drops frames before a seek target.
@@ -66,6 +70,8 @@ real-time pace.
 
 `tests/data` has small 7.1/5.1/stereo/mono AAC fixtures (including a 7.1 MP4
 with video) and a longer audio-only fixture for the stalled-consumer tests.
+`tests/tempo.rs` covers 1x bit-identity, full-file 0.5x/2x output ratios, media
+consumption at 3 s windows, seek during tempo and core clock-vs-wall checks.
 Real-file tests are env-gated with `NOVA_MEDIA_720P` and
 `NOVA_MEDIA_1080P_HEVC` (same as `nova-media`); `NOVA_TEST_SECONDS` changes the
 decode window and `NOVA_AUDIO_DEVICE_TEST=1` enables the device underrun test.

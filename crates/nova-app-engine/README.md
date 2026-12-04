@@ -60,8 +60,10 @@ headless run on early audio EOF.
 to create test data; the crate itself never invokes ffmpeg.
 
 `cargo run --release -p nova-app-engine --bin app_engine_probe -- <file>
-[--seconds N] [--refresh N] [--capacity N]` prints frame count, FPS, sent and
-dropped frames, decode+render p50/p99, RSS, event errors and end-of-file state.
+[--seconds N] [--refresh N] [--capacity N] [--speed N] [--paused]` prints frame
+count, FPS, sent and dropped frames, decode+render p50/p99, RSS, event errors and
+end-of-file state. `--paused` applies `--speed` before `Play`, so the wall time
+is measured from the first media frame.
 
 ## Wiring
 
@@ -71,10 +73,11 @@ sources and the named gaps below stay on FFmpeg. Set `NOVA_ENGINE=ffmpeg` (or
 allow an FFmpeg retry if Rust cannot open a local file. An unset variable and a
 Rust open failure return the Rust error instead of silently falling back.
 
-FFmpeg-only gaps, tracked in `FFMPEG_GAPS`:
+Speed 0.5x-2x is rendered by the Rust engine: `MediaAudioSource` uses a
+pitch-preserving WSOLA stage and the transport clock and video deadlines share
+the same speed. At 1x the stage is bypassed and samples are unchanged. The only
+remaining FFmpeg-only gap, tracked in `FFMPEG_GAPS`:
 
-- tempo change (`speed != 1x`), which `MediaAudioSource` cannot render; those
-  sessions open on FFmpeg, while an in-session change is rejected with a notice.
 - audio-disabled playback, because the Rust master clock requires audio.
 
 Audio track switching and embedded subtitle extraction are still FFmpeg-only;

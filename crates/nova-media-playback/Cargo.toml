@@ -17,6 +17,9 @@ path = "src/bin/media_playback_probe.rs"
 [dependencies]
 nova-media = { path = "../nova-media" }
 nova-playback = { path = "../nova-playback" }
+# Pure-Rust WSOLA (MIT, 0.3.0, 2026-10-24). Pitch is preserved and the crate
+# keeps 1x reconstructing the input; the source bypasses it at 1x anyway.
+wsola = "0.3"
 
 [dev-dependencies]
 rusty_h265 = "0.8.0"

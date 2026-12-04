@@ -107,3 +107,10 @@ opt-level = 3
 # tests so the real-file timing checks measure the pipeline, not debug code.
 [profile.test.package.nova-app-engine]
 opt-level = 3
+
+# WSOLA does a correlation search per hop; debug code would make the 0.5x
+# real-time tests measure this crate instead of the playback pipeline.
+[profile.dev.package.wsola]
+opt-level = 3
+[profile.test.package.wsola]
+opt-level = 3

@@ -172,17 +172,17 @@ fn default_local_playback_uses_rust_without_ffmpeg() {
     );
 
     let mut settings = Settings::default();
-    let notice = playback::apply_speed(&mut playback, &mut settings, 2.0)
-        .expect("host speed notice for the Rust backend");
-    assert!(notice.contains("speed"), "{notice}");
-    assert_eq!(settings.speed, 1.0, "host persisted the rejected speed");
-    assert_eq!(playback.speed(), 1.0, "the Rust backend must stay at 1x");
     assert!(
-        playback
-            .take_notice()
-            .is_some_and(|notice| notice.contains("speed")),
-        "engine speed notice missing"
+        playback::apply_speed(&mut playback, &mut settings, 2.0).is_none(),
+        "2x is inside the Rust tempo range"
     );
+    assert_eq!(settings.speed, 2.0, "host persisted the applied speed");
+    assert_eq!(playback.speed(), 2.0, "the Rust backend must honor 2x");
+    let notice = playback::apply_speed(&mut playback, &mut settings, 4.0)
+        .expect("out-of-range speed notice for the Rust backend");
+    assert!(notice.contains("0.5x-2x"), "{notice}");
+    assert_eq!(settings.speed, 2.0, "out-of-range speed must clamp");
+    assert_eq!(playback.speed(), 2.0);
 
     let after = ffmpeg_processes();
     assert!(
@@ -297,13 +297,9 @@ fn chaptered_local_file_reports_and_seeks_chapters_on_rust() {
 }
 
 #[test]
-fn two_x_chaptered_session_uses_the_effective_ffmpeg_backend() {
+fn two_x_chaptered_session_stays_on_the_rust_backend() {
     let _serial = serial();
     default_env();
-    if !playback::native_available() {
-        eprintln!("skipping 2x chaptered check: FFmpeg/ffprobe unavailable");
-        return;
-    }
     let path = fixture("h264_aac_720p_3s_chapters.mp4");
     let settings = Settings {
         speed: 2.0,
@@ -314,16 +310,17 @@ fn two_x_chaptered_session_uses_the_effective_ffmpeg_backend() {
         "effective-backend duration probe failed for a 2x chaptered session"
     );
     let playback =
-        Playback::open(&path, &settings, None, None).expect("open 2x chaptered playback on FFmpeg");
+        Playback::open(&path, &settings, None, None).expect("open 2x chaptered Rust playback");
     assert_eq!(
         playback.backend(),
-        "FFmpeg",
-        "a 2x chaptered session must use the effective FFmpeg backend"
+        "Rust",
+        "the Rust engine now serves local 2x sessions"
     );
+    assert_eq!(playback.speed(), 2.0);
 }
 
 #[test]
-fn ffmpeg_serves_forced_speed_gap_and_audio_disabled_sessions() {
+fn ffmpeg_serves_forced_and_audio_disabled_sessions() {
     let _serial = serial();
     default_env();
     if !playback::native_available() {
@@ -340,20 +337,6 @@ fn ffmpeg_serves_forced_speed_gap_and_audio_disabled_sessions() {
     drop(forced);
 
     default_env();
-    let settings = Settings {
-        speed: 2.0,
-        ..Settings::default()
-    };
-    let speed = Playback::open(&path, &settings, None, None)
-        .expect("open speed-2x local playback on FFmpeg");
-    assert_eq!(
-        speed.backend(),
-        "FFmpeg",
-        "speed != 1x is a named Rust gap and must route to FFmpeg"
-    );
-    assert_eq!(speed.speed(), 2.0);
-    drop(speed);
-
     let audio_off = Engine::open(
         &path,
         EngineConfig {
