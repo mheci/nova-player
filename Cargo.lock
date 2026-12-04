@@ -4401,6 +4401,7 @@ dependencies = [
  "keyring",
  "mpris-server",
  "nova-app-engine",
+ "nova-media",
  "rfd",
  "rodio",
  "roxmltree",

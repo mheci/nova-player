@@ -39,9 +39,10 @@ Stable builds ship as:
 <https://github.com/mheci/nova-player/releases>
 
 The binaries are unsigned, so Windows SmartScreen may warn about an unknown
-publisher. The portable EXE needs FFmpeg and ffprobe on `PATH`; the Setup can
-bundle FFmpeg, yt-dlp and rqbit under `tools\`. The Linux packages need
-FFmpeg/ffprobe on `PATH`; see `packaging/linux/README-linux.txt`.
+publisher. Local playback, thumbnails, metadata and startup health work without
+FFmpeg. FFmpeg/ffprobe are optional additions for remote URLs, unsupported
+features and forced-FFmpeg sessions; the Setup can bundle them with yt-dlp and
+rqbit under `tools\`. See `packaging/linux/README-linux.txt`.
 
 ## Build from source
 
@@ -52,9 +53,10 @@ Requirements:
 - Windows 10/11 x64
 - Rust 1.95+ and Cargo
 - FFmpeg and ffprobe on `PATH` for remote URLs and named fallback gaps
-  (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`), and for smoke tests;
-  local files use the built-in Rust engine by default and unsupported local
-  codecs error by default
+  (`speed != 1`, audio disabled, `NOVA_ENGINE=auto`, and local containers such
+  as AVI/WMV/TS that Symphonia cannot demux), and for smoke tests; local files
+  use the built-in Rust engine by default and unsupported local codecs error by
+  default when FFmpeg is absent
 - optional: yt-dlp, rqbit
 
 ```powershell
@@ -88,8 +90,9 @@ Requirements:
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libxcb-xkb-dev libssl-dev`
 - FFmpeg and ffprobe on `PATH` for remote URLs and named fallback gaps
-  (`speed != 1`, audio disabled, or `NOVA_ENGINE=auto`), and for smoke tests;
-  unsupported local codecs error by default; optional rqbit, yt-dlp
+  (`speed != 1`, audio disabled, `NOVA_ENGINE=auto`, AVI/WMV/TS and other
+  containers Symphonia cannot demux), and for smoke tests; unsupported local
+  codecs error by default when FFmpeg is absent; optional rqbit, yt-dlp
 
 ```bash
 cargo build --locked --release --bin nova-player
@@ -150,7 +153,9 @@ NOVA_MUTE=1 cargo test --locked --lib
 ```
 
 Headless runs must set `NOVA_MUTE=1`. Tests that need FFmpeg, yt-dlp or rqbit
-skip when those tools are unavailable.
+skip when those tools are unavailable. `local_without_ffmpeg.rs` runs the local
+open/probe/metadata/thumbnail path with `PATH` stripped; the health check treats
+FFmpeg as optional for local files.
 
 All file and folder selectors use the system picker: the native Windows common
 item dialog on Windows and the XDG desktop portal on Wayland/X11. The views only

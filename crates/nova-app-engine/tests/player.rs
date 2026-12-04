@@ -389,3 +389,14 @@ fn probe_duration_reads_the_container_without_starting_playback() {
         .expect("duration");
     assert!((duration - 10.0).abs() < 0.5, "duration {duration}");
 }
+
+#[test]
+fn extract_frame_decodes_one_local_thumbnail_without_a_subprocess() {
+    let frame = nova_app_engine::extract_frame(fixture("h264_aac_720p_3s.mp4"), 1.0)
+        .expect("Rust thumbnail frame");
+    assert!(frame.width > 0 && frame.height > 0);
+    assert_eq!(
+        frame.bgra.len(),
+        frame.width as usize * frame.height as usize * 4
+    );
+}
