@@ -69,6 +69,80 @@ pub struct FrameTiming {
     pub presented: bool,
 }
 
+/// Aspect-preserving destination rectangle in physical target pixels. The
+/// render pass clears the whole target black and draws the video only inside
+/// this viewport, so a non-matching window letterboxes or pillarboxes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Viewport {
+    pub fn is_zero(&self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+
+    pub fn fills(&self, width: u32, height: u32, tolerance: f32) -> bool {
+        self.x.abs() <= tolerance
+            && self.y.abs() <= tolerance
+            && (self.width - width as f32).abs() <= tolerance
+            && (self.height - height as f32).abs() <= tolerance
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoGeometry {
+    pub target: (u32, u32),
+    pub video: (u32, u32),
+    pub viewport: Viewport,
+    pub full: bool,
+}
+
+/// Fit `video` inside `target` without stretching. The returned rectangle is
+/// centred; the whole target is cleared black around it by the caller.
+fn fit_viewport(
+    target_width: u32,
+    target_height: u32,
+    video_width: u32,
+    video_height: u32,
+) -> Viewport {
+    if target_width == 0 || target_height == 0 {
+        return Viewport::default();
+    }
+    if video_width == 0 || video_height == 0 {
+        return Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: target_width as f32,
+            height: target_height as f32,
+        };
+    }
+    let target_aspect = f64::from(target_width) / f64::from(target_height);
+    let video_aspect = f64::from(video_width) / f64::from(video_height);
+    if video_aspect >= target_aspect {
+        // Full width; bars above and below.
+        let height = (f64::from(target_width) / video_aspect).clamp(1.0, f64::from(target_height));
+        Viewport {
+            x: 0.0,
+            y: ((f64::from(target_height) - height) / 2.0) as f32,
+            width: target_width as f32,
+            height: height as f32,
+        }
+    } else {
+        // Full height; bars left and right.
+        let width = (f64::from(target_height) * video_aspect).clamp(1.0, f64::from(target_width));
+        Viewport {
+            x: ((f64::from(target_width) - width) / 2.0) as f32,
+            y: 0.0,
+            width: width as f32,
+            height: target_height as f32,
+        }
+    }
+}
+
 /// Surface-backed presenter. It owns the swapchain and the persistent video
 /// surface; a frame upload only writes the surface's plane textures.
 pub struct SurfaceRenderer {
@@ -194,6 +268,19 @@ impl SurfaceRenderer {
         self.video.stats()
     }
 
+    /// Current aspect-fit geometry for the surface and decoded source.
+    pub fn video_geometry(&self) -> VideoGeometry {
+        let target = (self.config.width, self.config.height);
+        let video = (self.video.width(), self.video.height());
+        let viewport = fit_viewport(target.0, target.1, video.0, video.1);
+        VideoGeometry {
+            target,
+            video,
+            viewport,
+            full: viewport.fills(target.0, target.1, 0.5),
+        }
+    }
+
     pub fn is_device_lost(&self) -> bool {
         self.device_lost.load(Ordering::SeqCst)
     }
@@ -285,7 +372,41 @@ impl SurfaceRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        self.video.render(&mut encoder, &view);
+        let geometry = self.video_geometry();
+        if geometry.full || geometry.viewport.is_zero() {
+            self.video.render(&mut encoder, &view);
+        } else {
+            // The surface's own pipeline/bind group, drawn into the fitted
+            // viewport. The pass clears the whole target black first, so the
+            // bars never contain stale pixels.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("video-letterbox"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(self.video.pipeline());
+            pass.set_bind_group(0, self.video.bind_group(), &[]);
+            pass.set_viewport(
+                geometry.viewport.x,
+                geometry.viewport.y,
+                geometry.viewport.width,
+                geometry.viewport.height,
+                0.0,
+                1.0,
+            );
+            pass.draw(0..3, 0..1);
+        }
         drop(view);
 
         let present_start = Instant::now();
@@ -297,5 +418,72 @@ impl SurfaceRenderer {
             present,
             presented: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 1e-4
+    }
+
+    #[test]
+    fn aspect_fit_letterboxes_16_9_in_4_3() {
+        let viewport = fit_viewport(1024, 768, 1920, 1080);
+        assert!(close(viewport.x, 0.0));
+        assert!(close(viewport.y, 96.0));
+        assert!(close(viewport.width, 1024.0));
+        assert!(close(viewport.height, 576.0));
+        assert!(!viewport.fills(1024, 768, 0.5));
+    }
+
+    #[test]
+    fn aspect_fit_pillarboxes_4_3_in_16_9() {
+        let viewport = fit_viewport(1920, 1080, 1024, 768);
+        assert!(close(viewport.x, 240.0));
+        assert!(close(viewport.y, 0.0));
+        assert!(close(viewport.width, 1440.0));
+        assert!(close(viewport.height, 1080.0));
+        assert!(!viewport.fills(1920, 1080, 0.5));
+    }
+
+    #[test]
+    fn aspect_fit_same_aspect_uses_the_full_window() {
+        let viewport = fit_viewport(1280, 720, 1920, 1080);
+        assert!(viewport.fills(1280, 720, 0.5));
+        let exact = fit_viewport(1920, 1080, 1920, 1080);
+        assert!(exact.fills(1920, 1080, 0.5));
+
+        let square = fit_viewport(1000, 1000, 1920, 1080);
+        assert!(close(square.x, 0.0));
+        assert!(close(square.y, 218.75));
+        assert!(close(square.width, 1000.0));
+        assert!(close(square.height, 562.5));
+        assert!(!square.fills(1000, 1000, 0.5));
+    }
+
+    #[test]
+    fn aspect_fit_handles_zero_and_odd_dimensions() {
+        assert!(fit_viewport(0, 0, 1920, 1080).is_zero());
+        assert!(fit_viewport(1920, 0, 1920, 1080).is_zero());
+
+        // Zero video dimensions fall back to the full target rather than NaN.
+        let zero_video = fit_viewport(100, 100, 0, 1080);
+        assert!(zero_video.fills(100, 100, 0.5));
+
+        // 5x3 in 100x100: full width, 60 px high, 20 px bars.
+        let odd = fit_viewport(100, 100, 5, 3);
+        assert!(close(odd.x, 0.0));
+        assert!(close(odd.y, 20.0));
+        assert!(close(odd.width, 100.0));
+        assert!(close(odd.height, 60.0));
+
+        // An odd target keeps a finite rect inside the target.
+        let odd_target = fit_viewport(7, 5, 1920, 1080);
+        assert!(odd_target.x >= 0.0 && odd_target.y >= 0.0);
+        assert!(odd_target.x + odd_target.width <= 7.0 + 1e-4);
+        assert!(odd_target.y + odd_target.height <= 5.0 + 1e-4);
     }
 }

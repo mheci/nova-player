@@ -312,6 +312,19 @@ impl App {
                 stats.plane_rebuilds,
                 stats.allocated_bytes() as f64 / (1024.0 * 1024.0)
             );
+            let geometry = renderer.video_geometry();
+            println!(
+                "geometry: target {}x{} video {}x{} viewport ({:.1},{:.1}) {:.1}x{:.1} full={}",
+                geometry.target.0,
+                geometry.target.1,
+                geometry.video.0,
+                geometry.video.1,
+                geometry.viewport.x,
+                geometry.viewport.y,
+                geometry.viewport.width,
+                geometry.viewport.height,
+                geometry.full
+            );
         }
         if let Some(size) = self.monitor_size {
             println!(
