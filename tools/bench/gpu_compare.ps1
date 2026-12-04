@@ -17,7 +17,8 @@ param(
   [int]$SampleIntervalMs = 1000,
   [switch]$SkipNova,
   [switch]$SkipMpv,
-  [switch]$BuildNova
+  [switch]$BuildNova,
+  [int]$Runs = 1
 )
 
 Set-StrictMode -Version Latest
@@ -56,11 +57,18 @@ function Find-Nova {
     if (Test-Path $NovaExe) { return @{ Path = (Resolve-Path $NovaExe).Path; Kind = 'nova-gpu-player'; Missing = $false } }
     throw "NovaExe not found: $NovaExe"
   }
-  $preferred = Join-Path $RepoRoot 'target\release\nova-gpu-player.exe'
-  if (Test-Path $preferred) { return @{ Path = (Resolve-Path $preferred).Path; Kind = 'nova-gpu-player'; Missing = $false } }
-  $fallback = Join-Path $RepoRoot 'target\release\render_probe.exe'
-  if (Test-Path $fallback) { return @{ Path = (Resolve-Path $fallback).Path; Kind = 'render_probe'; Missing = $false; Note = 'nova-gpu-player.exe missing; used render_probe fallback' } }
-  return @{ Path = $null; Kind = 'nova-gpu-player'; Missing = $true; Note = 'target/release/nova-gpu-player.exe and target/release/render_probe.exe not found' }
+  $candidates = @(
+    @{ p = (Join-Path $RepoRoot 'target\release\nova-gpu-player.exe'); k = 'nova-gpu-player' },
+    @{ p = (Join-Path $RepoRoot 'target\release\gpu_player.exe'); k = 'gpu_player' },
+    @{ p = (Join-Path $RepoRoot 'target\release\render_probe.exe'); k = 'render_probe' }
+  )
+  foreach ($c in $candidates) {
+    if (Test-Path $c.p) {
+      $n = if ($c.k -eq 'gpu_player') { 'nova-gpu-player bin gpu_player (persistent surface)' } elseif ($c.k -eq 'render_probe') { 'nova-gpu-player.exe missing; used render_probe fallback' } else { $null }
+      return @{ Path = (Resolve-Path $c.p).Path; Kind = $c.k; Missing = $false; Note = $n }
+    }
+  }
+  return @{ Path = $null; Kind = 'nova-gpu-player'; Missing = $true; Note = 'target/release/nova-gpu-player.exe, gpu_player.exe and render_probe.exe not found' }
 }
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -187,44 +195,58 @@ function Move-WindowToScreen {
   return [Win32Bench]::SetWindowPos($Handle, [Win32Bench]::HWND_TOP, $x, $y, $W, $H, [Win32Bench]::SWP_NOZORDER -bor [Win32Bench]::SWP_SHOWWINDOW)
 }
 
+function Start-GpuSnapshotJob {
+  param([int]$RootPid, [string]$Path, [double]$Seconds)
+  return Start-Job -ScriptBlock {
+    param($PidFilter, $OutPath, $TotalSeconds)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TotalSeconds) {
+      $ded = 0.0; $com = 0.0; $e3 = 0.0; $ok = $false
+      try {
+        $mem = @((Get-Counter '\GPU Process Memory(*)\*' -ErrorAction Stop).CounterSamples)
+        foreach ($s in $mem) {
+          if ($s.Path -match 'pid_(\d+)' -and [int]$Matches[1] -eq $PidFilter) {
+            $ok = $true
+            if ($s.Path -like '*Dedicated Usage*') { $ded += [double]$s.CookedValue }
+            if ($s.Path -like '*Total Committed*') { $com += [double]$s.CookedValue }
+          }
+        }
+      } catch {}
+      try {
+        $eng = @((Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop).CounterSamples)
+        foreach ($s in $eng) {
+          if ($s.Path -match 'pid_(\d+)' -and [int]$Matches[1] -eq $PidFilter) {
+            $ok = $true
+            if ($s.Path -match 'engtype_3D') { $e3 += [double]$s.CookedValue }
+          }
+        }
+      } catch {}
+      $snap = [ordered]@{ timestamp = (Get-Date).ToString('o'); dedicated_bytes = $ded; committed_bytes = $com; engine3d_pct = $e3; available = $ok }
+      $snap | ConvertTo-Json -Compress | Set-Content -Path $OutPath -Encoding UTF8
+      Start-Sleep -Seconds 2
+    }
+  } -ArgumentList @($RootPid, $Path, $Seconds)
+}
+
 $script:GpuCounterCache = $null
 $script:GpuCounterCacheAt = [DateTime]::MinValue
 function Get-GpuCountersForPids {
   param([int[]]$Pids, [switch]$UseCache)
   $result = @{ DedicatedBytes = 0.0; CommittedBytes = 0.0; Engine3DPct = 0.0; EngineTotalPct = 0.0; Available = $false }
   if (-not $Pids -or $Pids.Count -eq 0) { return $result }
-  $now = [DateTime]::UtcNow
-  if ($UseCache -and $script:GpuCounterCache) {
-    $cached = $script:GpuCounterCache
-  } else {
-    $cached = @{ Mem = @(); Eng = @(); Ok = $false }
-    try { $cached.Mem = @((Get-Counter '\GPU Process Memory(*)\*' -ErrorAction Stop).CounterSamples); $cached.Ok = $true } catch {}
-    try { $cached.Eng = @((Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop).CounterSamples); $cached.Ok = $true } catch {}
-    $script:GpuCounterCache = $cached
-    $script:GpuCounterCacheAt = $now
-  }
-  $pidSet = @{}
-  foreach ($p in $Pids) { $pidSet[[string]$p] = $true }
-  foreach ($s in $cached.Mem) {
-    if ($s.Path -match 'pid_(\d+)') {
-      $spid = $Matches[1]
-      if ($pidSet.ContainsKey($spid)) {
+  if ($script:GpuSnapshotFile -and (Test-Path $script:GpuSnapshotFile)) {
+    try {
+      $snap = Get-Content $script:GpuSnapshotFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      $age = ((Get-Date) - [datetime]$snap.timestamp).TotalSeconds
+      if ($age -le 5 -and $snap.available) {
+        $result.DedicatedBytes = [double]$snap.dedicated_bytes
+        $result.CommittedBytes = [double]$snap.committed_bytes
+        $result.Engine3DPct = [double]$snap.engine3d_pct
+        $result.EngineTotalPct = [double]$snap.engine3d_pct
         $result.Available = $true
-        if ($s.Path -like '*Dedicated Usage*') { $result.DedicatedBytes += [double]$s.CookedValue }
-        if ($s.Path -like '*Total Committed*') { $result.CommittedBytes += [double]$s.CookedValue }
+        return $result
       }
-    }
-  }
-  foreach ($s in $cached.Eng) {
-    if ($s.Path -match 'pid_(\d+)') {
-      $spid = $Matches[1]
-      if ($pidSet.ContainsKey($spid)) {
-        $result.Available = $true
-        $val = [double]$s.CookedValue
-        $result.EngineTotalPct += $val
-        if ($s.Path -match 'engtype_3D') { $result.Engine3DPct += $val }
-      }
-    }
+    } catch {}
   }
   return $result
 }
@@ -256,38 +278,63 @@ function Sample-ProcessMetrics {
 }
 
 $script:MpvReqId = 0
+$script:MpvClient = $null
+
+function Connect-MpvIpc {
+  param([string]$PipeName, [int]$TimeoutMs = 15000)
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $client = $null
+    try {
+      $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
+      $client.Connect(500)
+      $writer = New-Object System.IO.StreamWriter($client)
+      $writer.AutoFlush = $true
+      $reader = New-Object System.IO.StreamReader($client)
+      $script:MpvClient = @{ Client = $client; Writer = $writer; Reader = $reader; Pipe = $PipeName }
+      return $true
+    } catch {
+      if ($client) { try { $client.Dispose() } catch {} }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  return $false
+}
+
+function Disconnect-MpvIpc {
+  if ($script:MpvClient) {
+    try { $script:MpvClient.Client.Dispose() } catch {}
+    $script:MpvClient = $null
+  }
+}
+
+# Single persistent NamedPipeClientStream for the whole mpv run.
 function Send-MpvCommand {
-  param([string]$PipeName, [object]$Command)
+  param([string]$PipeName, [object]$Command, [int]$TimeoutMs = 2000)
+  if (-not $script:MpvClient -or $script:MpvClient.Pipe -ne $PipeName) {
+    if (-not (Connect-MpvIpc -PipeName $PipeName)) { return $null }
+  }
   try {
     $script:MpvReqId++
+    $rid = $script:MpvReqId
     $cmd = @{}
     foreach ($k in $Command.Keys) { $cmd[$k] = $Command[$k] }
-    $cmd['request_id'] = $script:MpvReqId
-    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
-    $pipe.Connect(1000)
-    $writer = New-Object System.IO.StreamWriter($pipe)
-    $reader = New-Object System.IO.StreamReader($pipe)
-    $writer.AutoFlush = $true
-    $json = $cmd | ConvertTo-Json -Compress -Depth 5
-    $writer.WriteLine($json)
-    Start-Sleep -Milliseconds 100
-    $deadline = [DateTime]::UtcNow.AddMilliseconds(500)
+    $cmd['request_id'] = $rid
+    $script:MpvClient.Writer.WriteLine(($cmd | ConvertTo-Json -Compress -Depth 5))
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     while ([DateTime]::UtcNow -lt $deadline) {
-      while ($pipe.DataAvailable) {
-        $line = $reader.ReadLine()
-        if (-not $line) { continue }
-        try {
-          $obj = $line | ConvertFrom-Json -ErrorAction Stop
-          if ($obj.PSObject.Properties['request_id'] -and $obj.request_id -eq $script:MpvReqId) {
-            $pipe.Dispose()
-            return $obj
-          }
-        } catch {}
-      }
-      Start-Sleep -Milliseconds 20
+      $remaining = [int][math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+      $task = $script:MpvClient.Reader.ReadLineAsync()
+      if (-not $task.Wait($remaining)) { break }
+      $line = $task.Result
+      if (-not $line) { continue }
+      try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+      if ($obj.PSObject.Properties['request_id'] -and [int]$obj.request_id -eq $rid) { return $obj }
+      # otherwise it is an mpv event; ignore and keep reading
     }
-    $pipe.Dispose()
-  } catch {}
+  } catch {
+    Disconnect-MpvIpc
+  }
   return $null
 }
 
@@ -304,43 +351,41 @@ function Get-MpvStats {
   )
   $stats = @{}
   foreach ($p in $props) { $stats[$p.k] = $null; $stats[$p.k + 'Error'] = 'no-ipc-response' }
+  if (-not $script:MpvClient -or $script:MpvClient.Pipe -ne $PipeName) {
+    if (-not (Connect-MpvIpc -PipeName $PipeName)) {
+      foreach ($p in $props) { $stats[$p.k + 'Error'] = 'ipc-connect-failed' }
+      return $stats
+    }
+  }
   try {
-    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
-    $pipe.Connect(1000)
-    $writer = New-Object System.IO.StreamWriter($pipe)
-    $reader = New-Object System.IO.StreamReader($pipe)
-    $writer.AutoFlush = $true
     $reqIds = @{}
     foreach ($p in $props) {
       $script:MpvReqId++
       $rid = $script:MpvReqId
       $reqIds[[string]$rid] = $p.k
       $cmd = @{ command = @('get_property', $p.n); request_id = $rid } | ConvertTo-Json -Compress -Depth 5
-      $writer.WriteLine($cmd)
+      $script:MpvClient.Writer.WriteLine($cmd)
     }
     $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
     $pending = $reqIds.Count
-    while ([DateTime]::UtcNow -lt $deadline -and $pending -gt 0) {
-      while ($pipe.DataAvailable) {
-        $line = $reader.ReadLine()
-        if (-not $line) { continue }
-        try {
-          $obj = $line | ConvertFrom-Json -ErrorAction Stop
-          $ridKey = [string]$obj.request_id
-          if ($reqIds.ContainsKey($ridKey)) {
-            $k = $reqIds[$ridKey]
-            if ($obj.error -eq 'success') { $stats[$k] = $obj.data; $stats[$k + 'Error'] = $null }
-            else { $stats[$k + 'Error'] = [string]$obj.error }
-            $reqIds.Remove($ridKey)
-            $pending--
-          }
-        } catch {}
+    while ($pending -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+      $remaining = [int][math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+      $task = $script:MpvClient.Reader.ReadLineAsync()
+      if (-not $task.Wait($remaining)) { break }
+      $line = $task.Result
+      if (-not $line) { continue }
+      try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+      $ridKey = [string]$obj.request_id
+      if ($reqIds.ContainsKey($ridKey)) {
+        $k = $reqIds[$ridKey]
+        if ($obj.error -eq 'success') { $stats[$k] = $obj.data; $stats[$k + 'Error'] = $null }
+        else { $stats[$k + 'Error'] = [string]$obj.error }
+        $reqIds.Remove($ridKey)
+        $pending--
       }
-      if ($pending -gt 0) { Start-Sleep -Milliseconds 20 }
     }
-    $pipe.Dispose()
   } catch {
-    foreach ($p in $props) { if ($null -eq $stats[$p.k]) { $stats[$p.k + 'Error'] = 'ipc-connect-failed' } }
+    foreach ($p in $props) { if ($null -eq $stats[$p.k]) { $stats[$p.k + 'Error'] = 'ipc-read-failed' } }
   }
   return $stats
 }
@@ -443,7 +488,13 @@ function Invoke-BenchRun {
   $p = Start-Process -FilePath $Exe -ArgumentList $argString -PassThru -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog
   $rootPid = $p.Id
   $note = ''
+  $script:GpuSnapshotFile = Join-Path (Split-Path -Parent $StdoutLog) ("gpu-snapshot-$timestamp-$Player-r$run.json")
+  $gpuJob = Start-GpuSnapshotJob -RootPid $rootPid -Path $script:GpuSnapshotFile -Seconds ($DurationSeconds + 12)
   try {
+    if ($MpvPipeName) {
+      if (Connect-MpvIpc -PipeName $MpvPipeName) { $note += '; mpv IPC connected' }
+      else { $note += '; mpv IPC CONNECT FAILED' }
+    }
     Start-Sleep -Milliseconds 800
     $hwnd = Get-MainWindowHandle -TargetProcId $rootPid -TimeoutMs 15000
     if ($hwnd -ne [IntPtr]::Zero) {
@@ -630,7 +681,7 @@ function Invoke-BenchRun {
     $gComMax = if($gCom.Count){[double]($gCom|Measure-Object -Maximum).Maximum}else{$null}
     $g3dAvg = if($g3d.Count){[double]($g3d|Measure-Object -Average).Average}else{$null}
     $g3dMax = if($g3d.Count){[double]($g3d|Measure-Object -Maximum).Maximum}else{$null}
-    if (-not $gpuAvail) { $note += '; GPU perf counters unavailable or no matching PID samples' } else { $snapAt = if ($script:GpuCounterCacheAt -ne [DateTime]::MinValue) { $script:GpuCounterCacheAt.ToString('o') } else { 'unknown' }; $note += "; GPU perf counters snapshot@$snapAt reused across samples (per-tick Get-Counter too slow); nvidia-smi overall util/mem sampled per tick in raw samples" }
+    if (-not $gpuAvail) { $note += '; GPU perf counters unavailable or no matching PID samples' } else { $note += '; per-process GPU perf counters refreshed ~2s by background snapshot job with timestamp; nvidia-smi overall util/mem sampled each tick in raw samples' }
     $note += "; alive_samples=$($aliveSamples.Count)/$($samples.Count)"
     foreach ($samp in $samples) {
       $obj = [ordered]@{ player = $Player }
@@ -646,6 +697,8 @@ function Invoke-BenchRun {
       -Gpu3DAvgPct $g3dAvg -Gpu3DMaxPct $g3dMax `
       -PresentedFps $presentedFps -DroppedFrames $dropped -LateFrames $late -MetricsSource $MetricsSource
   } finally {
+    if ($gpuJob) { try { Stop-Job $gpuJob -ErrorAction SilentlyContinue } catch {}; try { Remove-Job $gpuJob -Force -ErrorAction SilentlyContinue } catch {} }
+    if ($MpvPipeName) { Disconnect-MpvIpc }
     if (-not $p.HasExited) { try { Stop-Process -Id $rootPid -Force -ErrorAction SilentlyContinue } catch {} }
   }
 }
@@ -669,109 +722,106 @@ $screenDesc = '{0} primary={1} bounds={2},{3},{4},{5}' -f $screen.DeviceName,$sc
 $notes.Add("target screen: $screenDesc")
 Write-Host "Target screen: $screenDesc"
 
-# mpv baseline
-if (-not $SkipMpv) {
-  $pipeName = "nova-bench-mpv-$timestamp"
-  $mpvArgs = @(
-    '--no-config',
-    '--hwdec=auto',
-    '--interpolation',
-    '--no-osc',
-    '--quiet',
-    '--idle=yes',
-    '--force-window=yes',
-    '--keep-open=yes',
-    '--pause=no',
-    "--input-ipc-server=\\.\pipe\$pipeName",
-    '--osd-level=0',
-    '--term-status-msg=STATUS t=${time-pos} fps=${estimated-vf-fps} drop=${frame-drop-count} mistimed=${mistimed-frame-count} vodrop=${vo-drop-frame-count}',
-    "--geometry=${WindowWidth}x${WindowHeight}"
-  )
-  $stdout = Join-Path $OutDir "gpu-compare-$timestamp-mpv.stdout.log"
-  $stderr = Join-Path $OutDir "gpu-compare-$timestamp-mpv.stderr.log"
-  Write-Host "Running mpv baseline: $mpv"
-  Write-Host "  args: $($mpvArgs -join ' ') (file loaded via IPC after start)"
-  $row = Invoke-BenchRun -Player 'mpv' -Exe $mpv -ArgList $mpvArgs -MpvPipeName $pipeName -MpvFile $File -StdoutLog $stdout -StderrLog $stderr -MetricsSource 'Get-Process/Win32_Process + nvidia-smi per-tick + GPU perf counters snapshot + mpv IPC (time-pos,estimated-vf-fps,frame-drop-count,mistimed-frame-count,vo-drop-frame-count)' -Screen $screen
-  $rows.Add($row) | Out-Null
-  Write-Host "mpv done: status=$($row.status) wall=$($row.wall_duration_s)s cpu_avg=$($row.cpu_avg_pct)% ws_avg=$($row.working_set_avg_mb)MB samples=$($row.samples)"
-}
-
-# Nova/render_probe
+# Nova build (once)
 if (-not $SkipNova) {
   $novaCrate = Join-Path $RepoRoot 'crates\nova-gpu-player'
-  $novaBuilt = $false
   if ($nova.Missing -and (Test-Path $novaCrate)) {
-    $notes.Add("crates/nova-gpu-player exists")
+    $notes.Add('crates/nova-gpu-player exists')
     if ($BuildNova) {
-      Write-Host "Building nova-gpu-player: cargo build --release -p nova-gpu-player"
-      & cargo build --release -p nova-gpu-player
-      if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p nova-gpu-player failed with exit code $LASTEXITCODE" }
+      Write-Host 'Building nova-gpu-player: cargo build --release -p nova-gpu-player --bin gpu_player'
+      & cargo build --release -p nova-gpu-player --bin gpu_player
+      if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
       $nova = Find-Nova
-      $novaBuilt = $true
     } else {
-      $notes.Add('crates/nova-gpu-player exists but -BuildNova not set; skipping build and reporting missing-binary')
+      $notes.Add('crates/nova-gpu-player exists but -BuildNova not set')
     }
   }
+}
 
-  if ($nova.Missing) {
-    $notes.Add('Nova GPU player binary missing; mpv baseline only. Harness is prepared for nova-gpu-player.exe or render_probe.exe.')
-    $missingNote = $nova.Note
-    if ((Test-Path $novaCrate) -and -not $BuildNova) { $missingNote += '; crates/nova-gpu-player exists, pass -BuildNova to build' }
-    $rows.Add([pscustomobject]@{
-      timestamp = (Get-Date).ToString('o')
-      player = 'nova-gpu-player'
-      binary = (Join-Path $RepoRoot 'target\release\nova-gpu-player.exe')
-      file = $File
-      display_target = $DisplayTarget
-      duration_target_s = $DurationSeconds
-      wall_duration_s = ''
-      samples = 0
-      cpu_avg_pct = ''
-      cpu_max_pct = ''
-      working_set_avg_mb = ''
-      working_set_max_mb = ''
-      private_avg_mb = ''
-      private_max_mb = ''
-      gpu_dedicated_avg_mb = ''
-      gpu_dedicated_max_mb = ''
-      gpu_committed_avg_mb = ''
-      gpu_committed_max_mb = ''
-      gpu_engine_3d_avg_pct = ''
-      gpu_engine_3d_max_pct = ''
-      presented_fps = ''
-      dropped_frames = ''
-      late_frames = ''
-      metrics_source = 'N/A'
-      status = 'missing-binary'
-      note = $missingNote
-    }) | Out-Null
-  } else {
-    $novaArgs = @()
-    $novaMetrics = 'Get-Process/Win32_Process + GPU Performance Counters'
-    if ($nova.Kind -eq 'render_probe') {
-      $novaArgs = @('--seconds', "$DurationSeconds", '--present-mode', 'fifo')
-      $novaMetrics += '; render_probe stdout summary'
-      $notes.Add('render_probe fallback renders synthetic YUV frames, not the media file; metrics are not directly comparable to mpv media playback.')
-    } else {
-      # nova-gpu-player: assumed CLI; adjust if binary uses different interface.
-      $novaArgs = @('--file', $File, '--seconds', "$DurationSeconds")
-      $notes.Add('nova-gpu-player args assumed: --file <file> --seconds <n>; adjust if binary uses different CLI.')
+$mpvArgs = @(
+  '--no-config',
+  '--hwdec=d3d11va',
+  '--video-sync=display-resample',
+  '--interpolation',
+  '--no-osc',
+  '--quiet',
+  '--idle=yes',
+  '--force-window=yes',
+  '--keep-open=yes',
+  '--pause=no',
+  '--osd-level=0',
+  '--term-status-msg=STATUS t=${time-pos} fps=${estimated-vf-fps} drop=${frame-drop-count} mistimed=${mistimed-frame-count} vodrop=${vo-drop-frame-count}',
+  "--geometry=${WindowWidth}x${WindowHeight}"
+)
+
+for ($run = 1; $run -le $Runs; $run++) {
+  $order = if ($run % 2 -eq 1) { @('mpv','nova') } else { @('nova','mpv') }
+  Write-Host "=== run $run/$Runs order: $($order -join ' -> ') ==="
+  foreach ($which in $order) {
+    if ($which -eq 'mpv' -and -not $SkipMpv) {
+      $pipeName = "nova-bench-mpv-$timestamp-r$run"
+      $margs = $mpvArgs + @("--input-ipc-server=\\.\pipe\$pipeName")
+      $stdout = Join-Path $OutDir "gpu-compare-$timestamp-mpv-r$run.stdout.log"
+      $stderr = Join-Path $OutDir "gpu-compare-$timestamp-mpv-r$run.stderr.log"
+      Write-Host "Running mpv (run $run): $mpv"
+      $row = Invoke-BenchRun -Player 'mpv' -Exe $mpv -ArgList $margs -MpvPipeName $pipeName -MpvFile $File -StdoutLog $stdout -StderrLog $stderr -MetricsSource 'Get-Process/Win32_Process + nvidia-smi per-tick + GPU perf counters snapshot + mpv IPC (time-pos,estimated-vf-fps,frame-drop-count,mistimed-frame-count,vo-drop-frame-count)' -Screen $screen
+      $row | Add-Member -NotePropertyName run_index -NotePropertyValue $run -Force
+      $rows.Add($row) | Out-Null
+      Write-Host "mpv done: status=$($row.status) wall=$($row.wall_duration_s)s samples=$($row.samples) fps=$($row.presented_fps)"
     }
-    $stdout = Join-Path $OutDir "gpu-compare-$timestamp-$($nova.Kind).stdout.log"
-    $stderr = Join-Path $OutDir "gpu-compare-$timestamp-$($nova.Kind).stderr.log"
-    Write-Host "Running $($nova.Kind): $($nova.Path)"
-    Write-Host "  args: $($novaArgs -join ' ')"
-    $row = Invoke-BenchRun -Player $nova.Kind -Exe $nova.Path -ArgList $novaArgs -MpvPipeName $null -StdoutLog $stdout -StderrLog $stderr -MetricsSource $novaMetrics -Screen $screen
-    # Parse render_probe summary if present
-    if ($nova.Kind -eq 'render_probe' -and (Test-Path $stdout)) {
-      $out = Get-Content $stdout -Raw -ErrorAction SilentlyContinue
-      if ($out -match 'achieved:\s*([0-9.]+)\s*fps') { $row.presented_fps = [math]::Round([double]$Matches[1], 3) }
-      if ($out -match 'late \(>[^\)]*\):\s*(\d+)') { $row.late_frames = [double]$Matches[1] }
-      if ($out -match 'dropped \(missed refresh slots\):\s*(\d+)') { $row.dropped_frames = [double]$Matches[1] }
-      $row.note += '; parsed render_probe summary'
+    if ($which -eq 'nova' -and -not $SkipNova) {
+      if ($nova.Missing) {
+        if ($run -eq 1) {
+          $missingNote = $nova.Note
+          $row = [pscustomobject]@{
+            timestamp=(Get-Date).ToString('o'); player='nova-gpu-player'; binary=(Join-Path $RepoRoot 'target\release\gpu_player.exe'); file=$File; display_target=$DisplayTarget
+            duration_target_s=$DurationSeconds; wall_duration_s=''; samples=0; cpu_avg_pct=''; cpu_max_pct=''; working_set_avg_mb=''; working_set_max_mb=''; private_avg_mb=''; private_max_mb=''
+            gpu_dedicated_avg_mb=''; gpu_dedicated_max_mb=''; gpu_committed_avg_mb=''; gpu_committed_max_mb=''; gpu_engine_3d_avg_pct=''; gpu_engine_3d_max_pct=''
+            presented_fps=''; dropped_frames=''; late_frames=''; metrics_source='N/A'; status='missing-binary'; note=$missingNote
+          }
+          $row | Add-Member -NotePropertyName run_index -NotePropertyValue $run -Force
+          $rows.Add($row) | Out-Null
+        }
+        continue
+      }
+      if ($nova.Kind -eq 'render_probe') {
+        $nargs = @('--seconds', "$DurationSeconds", '--present-mode', 'fifo')
+        $nm = 'Get-Process/Win32_Process + GPU Performance Counters; render_probe stdout summary'
+      } else {
+        # gpu_player CLI: <file> [--seconds N] [--width N] [--height N] [--x N] [--y N]
+        $nargs = @($File, '--seconds', "$DurationSeconds", '--width', "$WindowWidth", '--height', "$WindowHeight", '--x', "$($screen.Bounds.X)", '--y', "$($screen.Bounds.Y)")
+        $nm = 'Get-Process/Win32_Process + nvidia-smi per-tick + GPU perf counters snapshot + gpu_player stdout'
+      }
+      $stdout = Join-Path $OutDir "gpu-compare-$timestamp-$($nova.Kind)-r$run.stdout.log"
+      $stderr = Join-Path $OutDir "gpu-compare-$timestamp-$($nova.Kind)-r$run.stderr.log"
+      Write-Host "Running $($nova.Kind) (run $run): $($nova.Path)"
+      Write-Host "  args: $($nargs -join ' ')"
+      $row = Invoke-BenchRun -Player $nova.Kind -Exe $nova.Path -ArgList $nargs -MpvPipeName $null -StdoutLog $stdout -StderrLog $stderr -MetricsSource $nm -Screen $screen
+      $row | Add-Member -NotePropertyName run_index -NotePropertyValue $run -Force
+      if ($nova.Kind -eq 'render_probe' -and (Test-Path $stdout)) {
+        $out = Get-Content $stdout -Raw -ErrorAction SilentlyContinue
+        if ($out -match 'achieved:\s*([0-9.]+)\s*fps') { $row.presented_fps = [math]::Round([double]$Matches[1],3) }
+        if ($out -match 'late \(>[^\)]*\):\s*(\d+)') { $row.late_frames = [double]$Matches[1] }
+        if ($out -match 'dropped \(missed refresh slots\):\s*(\d+)') { $row.dropped_frames = [double]$Matches[1] }
+        $row.note += '; parsed render_probe summary'
+      }
+      if ($nova.Kind -ne 'render_probe' -and (Test-Path $stdout)) {
+        $out = Get-Content $stdout -Raw -ErrorAction SilentlyContinue
+        if ($out -match 'presented:\s*(\d+)\s*frames,\s*([0-9.]+)\s*fps') {
+          $row.presented_fps = [math]::Round([double]$Matches[2], 3)
+          $row.note += "; gpu_player presented_frames=$($Matches[1]) achieved=$($Matches[2]) fps"
+        }
+        if ($out -match 'late:\s*(\d+)[^\r\n]*dropped refresh slots:\s*(\d+)') {
+          $row.late_frames = [double]$Matches[1]
+          $row.dropped_frames = [double]$Matches[2]
+          $row.note += "; gpu_player late=$($Matches[1]) dropped=$($Matches[2])"
+        }
+        if ($out -match 'upload p50/p99:\s*([0-9.]+)\s*/\s*([0-9.]+)\s*ms') { $row.note += "; upload p50/p99=$($Matches[1])/$($Matches[2]) ms" }
+        $row.note += '; parsed gpu_player stdout summary'
+      }
+      $rows.Add($row) | Out-Null
+      Write-Host "$($nova.Kind) done: status=$($row.status) wall=$($row.wall_duration_s)s samples=$($row.samples) cpu_avg=$($row.cpu_avg_pct)%"
     }
-    $rows.Add($row) | Out-Null
-    Write-Host "$($nova.Kind) done: status=$($row.status) wall=$($row.wall_duration_s)s cpu_avg=$($row.cpu_avg_pct)% ws_avg=$($row.working_set_avg_mb)MB"
   }
 }
 
@@ -781,7 +831,7 @@ $columns = @(
   'cpu_avg_pct','cpu_max_pct','working_set_avg_mb','working_set_max_mb','private_avg_mb','private_max_mb',
   'gpu_dedicated_avg_mb','gpu_dedicated_max_mb','gpu_committed_avg_mb','gpu_committed_max_mb',
   'gpu_engine_3d_avg_pct','gpu_engine_3d_max_pct','presented_fps','dropped_frames','late_frames',
-  'metrics_source','status','note'
+  'metrics_source','status','note','run_index'
 )
 
 
@@ -804,6 +854,31 @@ $rows | Select-Object $columns | Export-Csv -Path $csvPath -NoTypeInformation -E
 $writtenHeader = (Get-Content -Path $csvPath -TotalCount 1)
 $writtenCols = @($writtenHeader -split ',')
 if ($writtenCols.Count -ne $colCount) { throw "Written CSV header count mismatch: got $($writtenCols.Count) expected $colCount" }
+
+# Percentile summary across runs (per player)
+function Get-Percentile {
+  param([object[]]$Values, [double]$Pct)
+  $v = @($Values | Where-Object { $null -ne $_ -and $_ -ne '' } | ForEach-Object { [double]$_ } | Sort-Object)
+  if ($v.Count -eq 0) { return $null }
+  $idx = [int][math]::Max(0, [math]::Min($v.Count - 1, [math]::Ceiling($Pct / 100.0 * $v.Count) - 1))
+  return [math]::Round([double]$v[$idx], 3)
+}
+
+$summaryCols = @('cpu_avg_pct','cpu_max_pct','working_set_avg_mb','working_set_max_mb','private_avg_mb','private_max_mb','gpu_dedicated_avg_mb','gpu_dedicated_max_mb','gpu_committed_avg_mb','gpu_committed_max_mb','gpu_engine_3d_avg_pct','gpu_engine_3d_max_pct','presented_fps','dropped_frames','late_frames')
+$summaryRows = @()
+foreach ($pl in @($rows | Select-Object -ExpandProperty player -Unique)) {
+  $pr = @($rows | Where-Object { $_.player -eq $pl })
+  $obj = [ordered]@{ player = $pl; runs = $pr.Count }
+  foreach ($c in $summaryCols) {
+    $vals = @($pr | ForEach-Object { $_.$c })
+    $obj[$c + '_p50'] = Get-Percentile -Values $vals -Pct 50
+    $obj[$c + '_p95'] = Get-Percentile -Values $vals -Pct 95
+  }
+  $summaryRows += [pscustomobject]$obj
+}
+$summaryPath = Join-Path $OutDir "gpu-compare-$timestamp-summary.csv"
+$summaryRows | Export-Csv -Path $summaryPath -NoTypeInformation -Encoding UTF8
+Write-Host "Summary CSV: $summaryPath"
 
 $md = @()
 $md += "# GPU Compare Benchmark"
@@ -836,6 +911,21 @@ foreach ($r in $rows) {
   }
   $md += '| ' + ($vals -join ' | ') + ' |'
 }
+$md += ""
+$md += "## Percentile summary (p50 / p95 across runs)"
+$md += ""
+$sumCols = @('cpu_avg_pct','working_set_avg_mb','private_avg_mb','gpu_dedicated_avg_mb','gpu_engine_3d_avg_pct','presented_fps','dropped_frames','late_frames')
+$md += '| player | runs | ' + (($sumCols | ForEach-Object { "$_ p50 / p95" }) -join ' | ') + ' |'
+$md += '| --- | --- | ' + (($sumCols | ForEach-Object { '---' }) -join ' | ') + ' |'
+foreach ($sr in $summaryRows) {
+  $vals = @($sumCols | ForEach-Object {
+    $a = $sr.($_ + '_p50'); $b = $sr.($_ + '_p95')
+    if ($null -eq $a -or $a -eq '') { 'N/A' } else { "$a / $(if($null -eq $b -or $b -eq ''){'N/A'}else{$b})" }
+  })
+  $md += '| ' + $sr.player + ' | ' + $sr.runs + ' | ' + ($vals -join ' | ') + ' |'
+}
+$md += ""
+$md += "Summary CSV: ``$summaryPath``"
 $md += ""
 $md += "## Raw logs"
 $md += ""
