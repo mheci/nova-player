@@ -48,6 +48,7 @@ struct App {
     intervals: Vec<Duration>,
     acquires: Vec<Duration>,
     presents: Vec<Duration>,
+    uploads: Vec<Duration>,
     presented_frames: u64,
     uploaded_frames: u64,
     refresh_hz: f64,
@@ -84,6 +85,7 @@ impl App {
             intervals: Vec::new(),
             acquires: Vec::new(),
             presents: Vec::new(),
+            uploads: Vec::new(),
             presented_frames: 0,
             uploaded_frames: 0,
             refresh_hz: 180.0,
@@ -128,8 +130,10 @@ impl App {
                 let Some(renderer) = self.renderer.as_mut() else {
                     return;
                 };
+                let upload_start = Instant::now();
                 match renderer.upload_frame(&frame) {
                     Ok(()) => {
+                        self.uploads.push(upload_start.elapsed());
                         self.current_pts = Some(frame.pts);
                         self.uploaded_frames += 1;
                     }
@@ -287,6 +291,7 @@ impl App {
             .unwrap_or_default();
         let (acquire_p50, acquire_p99, _) = duration_stats(&self.acquires);
         let (present_p50, present_p99, _) = duration_stats(&self.presents);
+        let (upload_p50, upload_p99, _) = duration_stats(&self.uploads);
 
         println!();
         println!("--- nova-gpu-player summary ---");
@@ -299,6 +304,26 @@ impl App {
             println!(
                 "surface: {}x{} {:?}, present {:?}",
                 info.surface_size.width, info.surface_size.height, info.format, info.present_mode
+            );
+            let stats = renderer.video_stats();
+            println!(
+                "video surface: {} uploads, {} plane rebuilds, {:.1} MB persistent",
+                stats.frames_uploaded,
+                stats.plane_rebuilds,
+                stats.allocated_bytes() as f64 / (1024.0 * 1024.0)
+            );
+            let geometry = renderer.video_geometry();
+            println!(
+                "geometry: target {}x{} video {}x{} viewport ({:.1},{:.1}) {:.1}x{:.1} full={}",
+                geometry.target.0,
+                geometry.target.1,
+                geometry.video.0,
+                geometry.video.1,
+                geometry.viewport.x,
+                geometry.viewport.y,
+                geometry.viewport.width,
+                geometry.viewport.height,
+                geometry.full
             );
         }
         if let Some(size) = self.monitor_size {
@@ -359,6 +384,11 @@ impl App {
             "acquire p50/p99: {:.3} / {:.3} ms",
             acquire_p50.as_secs_f64() * 1000.0,
             acquire_p99.as_secs_f64() * 1000.0
+        );
+        println!(
+            "upload p50/p99: {:.3} / {:.3} ms",
+            upload_p50.as_secs_f64() * 1000.0,
+            upload_p99.as_secs_f64() * 1000.0
         );
         println!(
             "submit+present p50/p99: {:.3} / {:.3} ms",

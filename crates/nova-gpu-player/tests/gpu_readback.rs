@@ -2,7 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nova_gpu_player::gpu::VideoPipeline;
+use nova_render::video_surface::GpuVideoSurface;
+use nova_render::Yuv420pPlanes;
 use wgpu::TextureFormat;
 
 const COPY_ALIGNMENT: u32 = 256;
@@ -10,7 +11,6 @@ const COPY_ALIGNMENT: u32 = 256;
 struct Harness {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: VideoPipeline,
 }
 
 impl Harness {
@@ -28,34 +28,21 @@ impl Harness {
             ..Default::default()
         }))
         .ok()?;
-        let pipeline = VideoPipeline::new(&device, TextureFormat::Rgba8Unorm);
-        Some(Self {
-            device,
-            queue,
-            pipeline,
-        })
+        Some(Self { device, queue })
     }
 
-    #[allow(clippy::too_many_arguments)] // test helper mirrors the plane layout
-    fn render(
-        &self,
-        width: u32,
-        height: u32,
-        y: &[u8],
-        y_stride: usize,
-        u: &[u8],
-        v: &[u8],
-        uv_stride: usize,
-    ) -> Vec<u8> {
-        let textures = self
-            .pipeline
-            .create_textures(&self.device, width, height)
-            .expect("textures");
-        textures
-            .upload(&self.queue, y, y_stride, u, v, uv_stride)
-            .expect("upload");
-        self.pipeline.set_rect(&self.queue, [-1.0, -1.0, 1.0, 1.0]);
+    fn surface(&self, width: u32, height: u32) -> GpuVideoSurface {
+        GpuVideoSurface::new(
+            &self.device,
+            &self.queue,
+            width,
+            height,
+            TextureFormat::Rgba8Unorm,
+        )
+        .expect("video surface")
+    }
 
+    fn readback(&self, surface: &GpuVideoSurface, width: u32, height: u32) -> Vec<u8> {
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("readback-target"),
             size: wgpu::Extent3d {
@@ -85,8 +72,7 @@ impl Harness {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("readback"),
             });
-        self.pipeline
-            .draw(&mut encoder, &view, &textures.bind_group);
+        surface.render(&mut encoder, &view);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -132,6 +118,31 @@ impl Harness {
         drop(mapped);
         buffer.unmap();
         out
+    }
+
+    #[allow(clippy::too_many_arguments)] // test helper mirrors the plane layout
+    fn render(
+        &self,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        y_stride: usize,
+        u: &[u8],
+        v: &[u8],
+        uv_stride: usize,
+    ) -> Vec<u8> {
+        let mut surface = self.surface(width, height);
+        surface
+            .upload(Yuv420pPlanes {
+                y,
+                u,
+                v,
+                y_stride,
+                u_stride: uv_stride,
+                v_stride: uv_stride,
+            })
+            .expect("upload");
+        self.readback(&surface, width, height)
     }
 }
 
@@ -220,19 +231,44 @@ fn odd_dimensions_and_padded_strides_upload_directly() {
 }
 
 #[test]
-fn resize_rebuilds_planes_without_reusing_the_old_size() {
+fn resize_rebuilds_the_persistent_surface_only_on_source_change() {
     let Some(harness) = Harness::new() else {
         eprintln!("SKIP: no GPU adapter for readback test");
         return;
     };
+    let mut surface = harness.surface(2, 2);
     let (y, u, v) = solid([63, 102, 240], 2, 2, 2, 1);
-    let out = harness.render(2, 2, &y, 2, &u, &v, 1);
+    surface
+        .upload(Yuv420pPlanes {
+            y: &y,
+            u: &u,
+            v: &v,
+            y_stride: 2,
+            u_stride: 1,
+            v_stride: 1,
+        })
+        .unwrap();
+    let out = harness.readback(&surface, 2, 2);
     assert_pixel(&out, 0, [255, 0, 0]);
+    assert_eq!(surface.stats().plane_rebuilds, 1);
 
+    surface.resize(6, 4).unwrap();
     let (y, u, v) = solid([32, 240, 118], 6, 4, 6, 3);
-    let out = harness.render(6, 4, &y, 6, &u, &v, 3);
+    surface
+        .upload(Yuv420pPlanes {
+            y: &y,
+            u: &u,
+            v: &v,
+            y_stride: 6,
+            u_stride: 3,
+            v_stride: 3,
+        })
+        .unwrap();
+    let out = harness.readback(&surface, 6, 4);
     assert_eq!(out.len(), 6 * 4 * 4);
     for pixel in 0..24 {
         assert_pixel(&out, pixel, [0, 0, 255]);
     }
+    assert_eq!(surface.stats().plane_rebuilds, 2);
+    assert_eq!(surface.stats().frames_uploaded, 2);
 }

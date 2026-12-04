@@ -1,14 +1,19 @@
-//! GPU video path: direct YUV plane upload, WGSL BT.709 and Fifo present.
+//! Surface-backed presenter built on `nova-render`'s persistent
+//! [`GpuVideoSurface`].
 //!
-//! The shader samples three R8 planes uploaded with their decoder row strides.
-//! There is no CPU pixel conversion, scaling or readback in this path.
+//! The surface owns the R8 luma and Rg8 chroma textures and is rebuilt only
+//! when the source resolution changes. Uploading writes the decoder planes
+//! through `Queue::write_texture`; rendering draws the surface's own WGSL pass
+//! into the acquired swapchain view. The player never converts, scales or
+//! reads back pixels on the CPU.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytemuck::cast_slice;
 use nova_playback::VideoFrame;
+use nova_render::video_surface::PoolStats;
+use nova_render::{GpuVideoSurface, Yuv420pPlanes};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
@@ -41,6 +46,12 @@ impl From<wgpu::RequestDeviceError> for GpuError {
     }
 }
 
+impl From<nova_render::gpu::RenderError> for GpuError {
+    fn from(value: nova_render::gpu::RenderError) -> Self {
+        Self(value.to_string())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RendererInfo {
     pub adapter: String,
@@ -58,367 +69,82 @@ pub struct FrameTiming {
     pub presented: bool,
 }
 
-/// Aspect-fit video rectangle in NDC, returned as `[min_x, min_y, max_x, max_y]`.
-pub fn fit_rect(
-    surface_width: u32,
-    surface_height: u32,
+/// Aspect-preserving destination rectangle in physical target pixels. The
+/// render pass clears the whole target black and draws the video only inside
+/// this viewport, so a non-matching window letterboxes or pillarboxes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Viewport {
+    pub fn is_zero(&self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+
+    pub fn fills(&self, width: u32, height: u32, tolerance: f32) -> bool {
+        self.x.abs() <= tolerance
+            && self.y.abs() <= tolerance
+            && (self.width - width as f32).abs() <= tolerance
+            && (self.height - height as f32).abs() <= tolerance
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoGeometry {
+    pub target: (u32, u32),
+    pub video: (u32, u32),
+    pub viewport: Viewport,
+    pub full: bool,
+}
+
+/// Fit `video` inside `target` without stretching. The returned rectangle is
+/// centred; the whole target is cleared black around it by the caller.
+fn fit_viewport(
+    target_width: u32,
+    target_height: u32,
     video_width: u32,
     video_height: u32,
-) -> [f32; 4] {
-    if surface_width == 0 || surface_height == 0 || video_width == 0 || video_height == 0 {
-        return [-1.0, -1.0, 1.0, 1.0];
+) -> Viewport {
+    if target_width == 0 || target_height == 0 {
+        return Viewport::default();
     }
-    let surface_aspect = f64::from(surface_width) / f64::from(surface_height);
+    if video_width == 0 || video_height == 0 {
+        return Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: target_width as f32,
+            height: target_height as f32,
+        };
+    }
+    let target_aspect = f64::from(target_width) / f64::from(target_height);
     let video_aspect = f64::from(video_width) / f64::from(video_height);
-    if video_aspect >= surface_aspect {
-        let scale_y = (surface_aspect / video_aspect) as f32;
-        [-1.0, -scale_y, 1.0, scale_y]
+    if video_aspect >= target_aspect {
+        // Full width; bars above and below.
+        let height = (f64::from(target_width) / video_aspect).clamp(1.0, f64::from(target_height));
+        Viewport {
+            x: 0.0,
+            y: ((f64::from(target_height) - height) / 2.0) as f32,
+            width: target_width as f32,
+            height: height as f32,
+        }
     } else {
-        let scale_x = (video_aspect / surface_aspect) as f32;
-        [-scale_x, -1.0, scale_x, 1.0]
-    }
-}
-
-pub fn chroma_dimension(value: u32) -> u32 {
-    value.div_ceil(2).max(1)
-}
-
-/// The YUV pipeline, surface-free so tests can render into an offscreen target.
-pub struct VideoPipeline {
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    uniform: wgpu::Buffer,
-}
-
-impl VideoPipeline {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuv-video"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("video.wgsl").into()),
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuv-video"),
-            entries: &[
-                plane_entry(0),
-                plane_entry(1),
-                plane_entry(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("yuv-video"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("video-rect"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuv-video"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuv-video"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self {
-            pipeline,
-            bind_group_layout,
-            sampler,
-            uniform,
+        // Full height; bars left and right.
+        let width = (f64::from(target_height) * video_aspect).clamp(1.0, f64::from(target_width));
+        Viewport {
+            x: ((f64::from(target_width) - width) / 2.0) as f32,
+            y: 0.0,
+            width: width as f32,
+            height: target_height as f32,
         }
     }
-
-    pub fn create_textures(
-        &self,
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-    ) -> Result<YuvTextures, GpuError> {
-        YuvTextures::new(
-            device,
-            &self.bind_group_layout,
-            &self.sampler,
-            &self.uniform,
-            width,
-            height,
-        )
-    }
-
-    pub fn set_rect(&self, queue: &wgpu::Queue, rect: [f32; 4]) {
-        queue.write_buffer(&self.uniform, 0, cast_slice(&rect));
-    }
-
-    /// Clear the target to black and draw the fitted quad.
-    pub fn draw(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        bind_group: &wgpu::BindGroup,
-    ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("video"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..4, 0..1);
-    }
 }
 
-fn plane_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-/// Three R8 planes and the bind group that samples them. YUV420p arrives as
-/// separate U/V planes, so R8 avoids the CPU U/V interleave an Rg8 chroma
-/// texture would require; an NV12 decoder can map its interleaved plane to Rg8
-/// later without changing the shader's sampling model.
-pub struct YuvTextures {
-    width: u32,
-    height: u32,
-    chroma_width: u32,
-    chroma_height: u32,
-    y: wgpu::Texture,
-    u: wgpu::Texture,
-    v: wgpu::Texture,
-    pub bind_group: wgpu::BindGroup,
-}
-
-impl YuvTextures {
-    fn new(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        uniform: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, GpuError> {
-        if width == 0 || height == 0 {
-            return Err(GpuError("video dimensions must be non-zero".into()));
-        }
-        let chroma_width = chroma_dimension(width);
-        let chroma_height = chroma_dimension(height);
-        let y = plane_texture(device, "y-plane", width, height);
-        let u = plane_texture(device, "u-plane", chroma_width, chroma_height);
-        let v = plane_texture(device, "v-plane", chroma_width, chroma_height);
-        let y_view = y.create_view(&wgpu::TextureViewDescriptor::default());
-        let u_view = u.create_view(&wgpu::TextureViewDescriptor::default());
-        let v_view = v.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuv-video"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&u_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&v_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: uniform.as_entire_binding(),
-                },
-            ],
-        });
-        Ok(Self {
-            width,
-            height,
-            chroma_width,
-            chroma_height,
-            y,
-            u,
-            v,
-            bind_group,
-        })
-    }
-
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    /// Upload the three planes directly. `y_stride` and `uv_stride` are the
-    /// decoder's row pitches; only the visible width is copied per row.
-    pub fn upload(
-        &self,
-        queue: &wgpu::Queue,
-        y: &[u8],
-        y_stride: usize,
-        u: &[u8],
-        v: &[u8],
-        uv_stride: usize,
-    ) -> Result<(), GpuError> {
-        write_plane(queue, &self.y, y, self.width, self.height, y_stride)?;
-        write_plane(
-            queue,
-            &self.u,
-            u,
-            self.chroma_width,
-            self.chroma_height,
-            uv_stride,
-        )?;
-        write_plane(
-            queue,
-            &self.v,
-            v,
-            self.chroma_width,
-            self.chroma_height,
-            uv_stride,
-        )?;
-        Ok(())
-    }
-}
-
-fn plane_texture(
-    device: &wgpu::Device,
-    label: &'static str,
-    width: u32,
-    height: u32,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-fn write_plane(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    data: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-) -> Result<(), GpuError> {
-    if stride < width as usize {
-        return Err(GpuError(format!(
-            "plane stride {stride} is smaller than width {width}"
-        )));
-    }
-    let needed = stride
-        .checked_mul(height as usize)
-        .ok_or_else(|| GpuError("plane size overflows usize".into()))?;
-    if data.len() < needed {
-        return Err(GpuError(format!(
-            "plane needs {needed} bytes, got {}",
-            data.len()
-        )));
-    }
-    let bytes_per_row =
-        u32::try_from(stride).map_err(|_| GpuError("plane stride does not fit in u32".into()))?;
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &data[..needed],
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bytes_per_row),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    Ok(())
-}
-
-/// Surface-backed presenter. It owns the swapchain, the YUV pipeline and the
-/// plane textures; uploading a frame only writes three plane textures.
+/// Surface-backed presenter. It owns the swapchain and the persistent video
+/// surface; a frame upload only writes the surface's plane textures.
 pub struct SurfaceRenderer {
     instance: wgpu::Instance,
     window: Arc<Window>,
@@ -426,10 +152,8 @@ pub struct SurfaceRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: VideoPipeline,
-    textures: YuvTextures,
+    video: GpuVideoSurface,
     info: RendererInfo,
-    video_size: Option<(u32, u32)>,
     needs_reconfigure: bool,
     device_lost: Arc<AtomicBool>,
 }
@@ -498,9 +222,17 @@ impl SurfaceRenderer {
         };
         surface.configure(&device, &config);
 
-        let pipeline = VideoPipeline::new(&device, format);
-        let textures = pipeline.create_textures(&device, 2, 2)?;
-        textures.upload(&queue, &[16, 16, 16, 16], 2, &[128], &[128], 1)?;
+        // Placeholder 2x2 black frame until the first decoded frame arrives;
+        // the first real frame resizes the persistent surface once.
+        let mut video = GpuVideoSurface::new(&device, &queue, 2, 2, format)?;
+        video.upload(Yuv420pPlanes {
+            y: &[16, 16, 16, 16],
+            u: &[128],
+            v: &[128],
+            y_stride: 2,
+            u_stride: 1,
+            v_stride: 1,
+        })?;
 
         let info = RendererInfo {
             adapter: adapter_info.name,
@@ -519,10 +251,8 @@ impl SurfaceRenderer {
             device,
             queue,
             config,
-            pipeline,
-            textures,
+            video,
             info,
-            video_size: None,
             needs_reconfigure: false,
             device_lost,
         })
@@ -532,10 +262,31 @@ impl SurfaceRenderer {
         &self.info
     }
 
+    /// Persistent video-surface counters: rebuilds only on source dimension
+    /// change, and one upload per accepted frame.
+    pub fn video_stats(&self) -> PoolStats {
+        self.video.stats()
+    }
+
+    /// Current aspect-fit geometry for the surface and decoded source.
+    pub fn video_geometry(&self) -> VideoGeometry {
+        let target = (self.config.width, self.config.height);
+        let video = (self.video.width(), self.video.height());
+        let viewport = fit_viewport(target.0, target.1, video.0, video.1);
+        VideoGeometry {
+            target,
+            video,
+            viewport,
+            full: viewport.fills(target.0, target.1, 0.5),
+        }
+    }
+
     pub fn is_device_lost(&self) -> bool {
         self.device_lost.load(Ordering::SeqCst)
     }
 
+    /// Reconfigure the swapchain only. The video surface is resized when the
+    /// decoded source resolution changes, not when the window changes.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
@@ -544,7 +295,6 @@ impl SurfaceRenderer {
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
         self.info.surface_size = size;
-        self.update_rect();
         self.needs_reconfigure = false;
     }
 
@@ -553,54 +303,18 @@ impl SurfaceRenderer {
             u32::try_from(frame.width).map_err(|_| GpuError("frame width overflows u32".into()))?;
         let height = u32::try_from(frame.height)
             .map_err(|_| GpuError("frame height overflows u32".into()))?;
-        self.upload_planes(
-            width,
-            height,
-            frame.stride,
-            &frame.y,
-            &frame.u,
-            &frame.v,
-            frame.width / 2,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)] // one frame: dims, three planes, two strides
-    fn upload_planes(
-        &mut self,
-        width: u32,
-        height: u32,
-        y_stride: usize,
-        y: &[u8],
-        u: &[u8],
-        v: &[u8],
-        uv_stride: usize,
-    ) -> Result<(), GpuError> {
-        let limit = self.device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > limit || height > limit {
-            return Err(GpuError(format!(
-                "video size {width}x{height} is outside 1..={limit}"
-            )));
+        if self.video.width() != width || self.video.height() != height {
+            self.video.resize(width, height)?;
         }
-        if self.textures.dimensions() != (width, height) {
-            self.textures = self.pipeline.create_textures(&self.device, width, height)?;
-            self.video_size = Some((width, height));
-            self.update_rect();
-        }
-        self.textures
-            .upload(&self.queue, y, y_stride, u, v, uv_stride)
-    }
-
-    fn update_rect(&self) {
-        let (video_width, video_height) = self.video_size.unwrap_or((0, 0));
-        self.pipeline.set_rect(
-            &self.queue,
-            fit_rect(
-                self.config.width,
-                self.config.height,
-                video_width,
-                video_height,
-            ),
-        );
+        self.video.upload(Yuv420pPlanes {
+            y: &frame.y,
+            u: &frame.u,
+            v: &frame.v,
+            y_stride: frame.stride,
+            u_stride: frame.width / 2,
+            v_stride: frame.width / 2,
+        })?;
+        Ok(())
     }
 
     pub fn render(&mut self) -> Result<FrameTiming, GpuError> {
@@ -658,8 +372,41 @@ impl SurfaceRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        self.pipeline
-            .draw(&mut encoder, &view, &self.textures.bind_group);
+        let geometry = self.video_geometry();
+        if geometry.full || geometry.viewport.is_zero() {
+            self.video.render(&mut encoder, &view);
+        } else {
+            // The surface's own pipeline/bind group, drawn into the fitted
+            // viewport. The pass clears the whole target black first, so the
+            // bars never contain stale pixels.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("video-letterbox"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(self.video.pipeline());
+            pass.set_bind_group(0, self.video.bind_group(), &[]);
+            pass.set_viewport(
+                geometry.viewport.x,
+                geometry.viewport.y,
+                geometry.viewport.width,
+                geometry.viewport.height,
+                0.0,
+                1.0,
+            );
+            pass.draw(0..3, 0..1);
+        }
         drop(view);
 
         let present_start = Instant::now();
@@ -674,67 +421,69 @@ impl SurfaceRenderer {
     }
 }
 
-/// Pad a row for a readback copy. Test-only helper; the player never reads back.
-#[cfg(test)]
-fn padded_row_bytes(width: u32) -> u32 {
-    (width * 4).div_ceil(256) * 256
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn fit_rect_keeps_aspect_and_letterboxes() {
-        assert_eq!(fit_rect(1920, 1080, 1920, 1080), [-1.0, -1.0, 1.0, 1.0]);
-        let square = fit_rect(1000, 1000, 1920, 1080);
-        assert_eq!(square[0], -1.0);
-        assert_eq!(square[2], 1.0);
-        assert!((square[1] + 0.5625).abs() < 1e-5, "{square:?}");
-        assert!((square[3] - 0.5625).abs() < 1e-5, "{square:?}");
-
-        let tall = fit_rect(1920, 1080, 1080, 1920);
-        assert_eq!(tall[1], -1.0);
-        assert_eq!(tall[3], 1.0);
-        assert!((tall[2] - 0.316_406_25).abs() < 1e-5, "{tall:?}");
+    fn close(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 1e-4
     }
 
     #[test]
-    fn fit_rect_handles_zero_and_resize() {
-        assert_eq!(fit_rect(0, 1080, 1920, 1080), [-1.0, -1.0, 1.0, 1.0]);
-        assert_eq!(fit_rect(1920, 1080, 0, 1080), [-1.0, -1.0, 1.0, 1.0]);
-        let first = fit_rect(1920, 1080, 1280, 720);
-        let resized = fit_rect(2560, 1440, 1280, 720);
-        assert_eq!(first, resized, "same aspect survives a resize");
+    fn aspect_fit_letterboxes_16_9_in_4_3() {
+        let viewport = fit_viewport(1024, 768, 1920, 1080);
+        assert!(close(viewport.x, 0.0));
+        assert!(close(viewport.y, 96.0));
+        assert!(close(viewport.width, 1024.0));
+        assert!(close(viewport.height, 576.0));
+        assert!(!viewport.fills(1024, 768, 0.5));
     }
 
     #[test]
-    fn chroma_dimensions_cover_odd_frames() {
-        assert_eq!(chroma_dimension(1920), 960);
-        assert_eq!(chroma_dimension(5), 3);
-        assert_eq!(chroma_dimension(1), 1);
-        assert_eq!(padded_row_bytes(1920), 7680);
-        assert_eq!(padded_row_bytes(1), 256);
+    fn aspect_fit_pillarboxes_4_3_in_16_9() {
+        let viewport = fit_viewport(1920, 1080, 1024, 768);
+        assert!(close(viewport.x, 240.0));
+        assert!(close(viewport.y, 0.0));
+        assert!(close(viewport.width, 1440.0));
+        assert!(close(viewport.height, 1080.0));
+        assert!(!viewport.fills(1920, 1080, 0.5));
     }
 
     #[test]
-    fn write_plane_rejects_bad_stride_and_short_data() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            }))
-        else {
-            eprintln!("SKIP: no GPU adapter for plane validation test");
-            return;
-        };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("device");
-        let texture = plane_texture(&device, "test", 4, 4);
-        assert!(write_plane(&queue, &texture, &[0; 16], 4, 4, 3).is_err());
-        assert!(write_plane(&queue, &texture, &[0; 15], 4, 4, 4).is_err());
-        assert!(write_plane(&queue, &texture, &[0; 24], 4, 4, 6).is_ok());
+    fn aspect_fit_same_aspect_uses_the_full_window() {
+        let viewport = fit_viewport(1280, 720, 1920, 1080);
+        assert!(viewport.fills(1280, 720, 0.5));
+        let exact = fit_viewport(1920, 1080, 1920, 1080);
+        assert!(exact.fills(1920, 1080, 0.5));
+
+        let square = fit_viewport(1000, 1000, 1920, 1080);
+        assert!(close(square.x, 0.0));
+        assert!(close(square.y, 218.75));
+        assert!(close(square.width, 1000.0));
+        assert!(close(square.height, 562.5));
+        assert!(!square.fills(1000, 1000, 0.5));
+    }
+
+    #[test]
+    fn aspect_fit_handles_zero_and_odd_dimensions() {
+        assert!(fit_viewport(0, 0, 1920, 1080).is_zero());
+        assert!(fit_viewport(1920, 0, 1920, 1080).is_zero());
+
+        // Zero video dimensions fall back to the full target rather than NaN.
+        let zero_video = fit_viewport(100, 100, 0, 1080);
+        assert!(zero_video.fills(100, 100, 0.5));
+
+        // 5x3 in 100x100: full width, 60 px high, 20 px bars.
+        let odd = fit_viewport(100, 100, 5, 3);
+        assert!(close(odd.x, 0.0));
+        assert!(close(odd.y, 20.0));
+        assert!(close(odd.width, 100.0));
+        assert!(close(odd.height, 60.0));
+
+        // An odd target keeps a finite rect inside the target.
+        let odd_target = fit_viewport(7, 5, 1920, 1080);
+        assert!(odd_target.x >= 0.0 && odd_target.y >= 0.0);
+        assert!(odd_target.x + odd_target.width <= 7.0 + 1e-4);
+        assert!(odd_target.y + odd_target.height <= 5.0 + 1e-4);
     }
 }

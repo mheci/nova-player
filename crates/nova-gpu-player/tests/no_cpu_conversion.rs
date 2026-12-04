@@ -9,7 +9,6 @@ fn player_sources_have_no_cpu_conversion_or_readback() {
         ("engine.rs", include_str!("../src/engine.rs")),
         ("pacing.rs", include_str!("../src/pacing.rs")),
         ("gpu_player.rs", include_str!("../src/bin/gpu_player.rs")),
-        ("video.wgsl", include_str!("../src/video.wgsl")),
     ];
     let forbidden = [
         "yuv420p_to_bgra",

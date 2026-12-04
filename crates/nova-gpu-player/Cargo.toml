@@ -3,7 +3,7 @@ name = "nova-gpu-player"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "GPU-only video path: direct YUV plane upload, WGSL BT.709 and Fifo present"
+description = "GPU-only video path on the persistent GpuVideoSurface with Fifo present"
 license = "MIT"
 publish = false
 
@@ -16,10 +16,10 @@ name = "gpu_player"
 path = "src/bin/gpu_player.rs"
 
 [dependencies]
-bytemuck = "1.25.2"
 nova-media = { path = "../nova-media" }
 nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }
+nova-render = { path = "../nova-render" }
 pollster = "1.0.3"
 wgpu = "30.0.2"
 winit = "0.30.13"
