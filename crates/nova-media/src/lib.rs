@@ -7,6 +7,7 @@ pub mod demux;
 pub mod error;
 pub mod frame;
 pub mod packet;
+pub mod subtitle;
 pub mod track;
 
 pub use bitstream::{
@@ -19,4 +20,5 @@ pub use demux::{MediaFile, SeekOutcome};
 pub use error::MediaError;
 pub use frame::{AudioBlock, MediaDecoders, MediaOutput, VideoFrame, VideoPicture};
 pub use packet::Packet;
+pub use subtitle::{extract_subtitles, SubtitleTrack};
 pub use track::{Track, TrackKind};

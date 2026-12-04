@@ -6,11 +6,17 @@ no FFmpeg/mpv, no display or device-specific code and no new codec dependency.
 ## API
 
 - `MediaSource::open(path)` opens a `nova_media::MediaFile` and selects the first
-  video and audio tracks. It decodes up to 64 outputs to find the first audio
+  video track and the first *decodable* audio track (`nova-media` skips e.g.
+  AC3 when AAC follows, so an unsupported first track cannot cause silence). It decodes up to 64 outputs to find the first audio
   block: MP4/AAC often declares `ch=None`, so `AudioBlock.channels` is
   authoritative for the source and the `Feeder`. A container that declares a
   different count is rejected instead of reinterpreting the interleaved stream;
   when the container omits the rate, the block supplies it too.
+- `MediaSource::audio_tracks()` lists audio tracks with language/channels/rate;
+  `MediaSource::select_audio_track(id)` switches which one feeds the audio
+  source. It drops queued audio from the old track, re-probes channels/rate from
+  the new track, and leaves video queues, seek outcome and video generation
+  unchanged.
 - `MediaSource::audio()` returns a `MediaAudioSource` (`nova_playback::AudioSource`).
   It pulls `AudioBlock`s, passes interleaved f32 through at the source rate and
   channels, and lets the `Feeder`/`to_output_channels` do 5.1/7.1 -> stereo

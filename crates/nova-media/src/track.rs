@@ -13,6 +13,8 @@ pub struct Track {
     pub id: u32,
     pub kind: TrackKind,
     pub codec: String,
+    /// Language tag declared by the container, when available.
+    pub language: Option<String>,
     pub width: Option<u16>,
     pub height: Option<u16>,
     pub sample_rate: Option<u32>,

@@ -4363,6 +4363,7 @@ dependencies = [
 name = "nova-media"
 version = "0.1.0"
 dependencies = [
+ "nova-subtitle",
  "rusty_aac",
  "rusty_h264-common",
  "rusty_h264-decoder",

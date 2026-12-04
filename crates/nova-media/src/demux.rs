@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
 
+use symphonia::core::codecs::subtitle::well_known as subtitle_ids;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -50,6 +51,8 @@ pub struct MediaFile {
     chapters: Vec<MediaChapter>,
     duration_seconds: Option<f64>,
     decoders: MediaDecoders,
+    /// Only this track's audio packets are decoded. Video is never filtered.
+    selected_audio_track: Option<u32>,
     pending_output: VecDeque<MediaOutput>,
     seek_target: Option<f64>,
     decoder_flushed: bool,
@@ -85,6 +88,10 @@ impl MediaFile {
             tracks.push(build_track(t));
         }
         let decoders = MediaDecoders::new(&tracks)?;
+        let selected_audio_track = tracks
+            .iter()
+            .find(|t| matches!(t.kind, TrackKind::Audio) && decoders.has_audio(t.id))
+            .map(|t| t.id);
         Ok(Self {
             path: path.to_owned(),
             format,
@@ -92,6 +99,7 @@ impl MediaFile {
             chapters,
             duration_seconds,
             decoders,
+            selected_audio_track,
             pending_output: VecDeque::new(),
             seek_target: None,
             decoder_flushed: false,
@@ -100,6 +108,42 @@ impl MediaFile {
 
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    /// All audio tracks with the container's language/channel/rate metadata.
+    pub fn audio_tracks(&self) -> Vec<Track> {
+        self.tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Audio))
+            .cloned()
+            .collect()
+    }
+
+    pub fn selected_audio_track(&self) -> Option<u32> {
+        self.selected_audio_track
+    }
+
+    /// Decode only `id`, dropping any already-buffered audio from the previous
+    /// track. The AAC decoder is reset so no overlap samples bleed into the new
+    /// track. Video, chapters, and seek state are left untouched.
+    pub fn select_audio_track(&mut self, id: u32) -> Result<(), MediaError> {
+        if !self
+            .tracks
+            .iter()
+            .any(|t| t.id == id && matches!(t.kind, TrackKind::Audio))
+        {
+            return Err(MediaError::Unsupported(format!("no audio track {id}")));
+        }
+        if !self.decoders.has_audio(id) {
+            return Err(MediaError::Unsupported(format!(
+                "audio track {id} has no supported decoder"
+            )));
+        }
+        self.decoders.reset_audio()?;
+        self.selected_audio_track = Some(id);
+        self.pending_output
+            .retain(|output| !matches!(output, MediaOutput::Audio(_)));
+        Ok(())
     }
 
     pub fn chapters(&self) -> &[MediaChapter] {
@@ -190,6 +234,9 @@ impl MediaFile {
                 }
                 Err(e) => return Err(map_container_error(&e)),
             };
+            if is_ignored_audio(packet.track_id, &self.tracks, self.selected_audio_track) {
+                continue;
+            }
             let packet = Packet {
                 track_id: packet.track_id,
                 pts: packet.pts.get(),
@@ -244,11 +291,19 @@ impl MediaFile {
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
+        let selected = self.selected_audio_track;
         let fresh = MediaFile::open(&self.path)?;
         self.format = fresh.format;
         self.tracks = fresh.tracks;
         self.duration_seconds = fresh.duration_seconds;
         self.decoders = fresh.decoders;
+        // A fresh reader means fresh decoders; keep the user's choice instead
+        // of silently reverting to the first track on every seek.
+        self.selected_audio_track = if selected.is_some_and(|id| self.decoders.has_audio(id)) {
+            selected
+        } else {
+            fresh.selected_audio_track
+        };
         self.pending_output.clear();
         self.decoder_flushed = false;
         Ok(())
@@ -384,6 +439,9 @@ impl MediaFile {
                 }
             }
             packets_after_seek += 1;
+            if is_ignored_audio(p.track_id, tracks, self.selected_audio_track) {
+                continue;
+            }
             let packet = Packet {
                 track_id: p.track_id,
                 pts: p.pts.get(),
@@ -451,6 +509,15 @@ impl MediaFile {
         self.pending_output.extend(collected);
         Ok(Some(outcome))
     }
+}
+
+/// Packets of an unselected audio track are never decoded; this is what keeps
+/// two audio tracks from being mixed into one output stream.
+fn is_ignored_audio(track_id: u32, tracks: &[Track], selected: Option<u32>) -> bool {
+    tracks
+        .iter()
+        .any(|t| t.id == track_id && matches!(t.kind, TrackKind::Audio))
+        && Some(track_id) != selected
 }
 
 fn set_track_id(output: &mut MediaOutput, track_id: u32) {
@@ -568,6 +635,26 @@ fn video_bitstream_format(
     ))
 }
 
+fn subtitle_codec(codec: symphonia::core::codecs::subtitle::SubtitleCodecId) -> &'static str {
+    let known = [
+        (subtitle_ids::CODEC_ID_MOV_TEXT, "mov_text"),
+        (subtitle_ids::CODEC_ID_SRT, "srt"),
+        (subtitle_ids::CODEC_ID_ASS, "ass"),
+        (subtitle_ids::CODEC_ID_SSA, "ssa"),
+        (subtitle_ids::CODEC_ID_TEXT_UTF8, "utf8"),
+        (subtitle_ids::CODEC_ID_WEBVTT, "webvtt"),
+        (subtitle_ids::CODEC_ID_BMP, "bmp"),
+        (subtitle_ids::CODEC_ID_VOBSUB, "vobsub"),
+        (subtitle_ids::CODEC_ID_DVBSUB, "dvbsub"),
+        (subtitle_ids::CODEC_ID_HDMV_PGS, "hdmv_pgs"),
+        (subtitle_ids::CODEC_ID_HDMV_TEXTST, "hdmv_textst"),
+    ];
+    known
+        .iter()
+        .find_map(|(id, name)| (*id == codec).then_some(*name))
+        .unwrap_or("subtitle")
+}
+
 fn build_track(t: &symphonia::core::formats::Track) -> Track {
     let mut kind = TrackKind::Other;
     let mut codec = String::new();
@@ -603,8 +690,11 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
             channels = a.channels.as_ref().map(|c| c.count() as u16);
             extra_data = a.extra_data.as_ref().map(|b| b.to_vec());
         }
-        Some(CodecParameters::Subtitle(_)) => {
+        Some(CodecParameters::Subtitle(s)) => {
             kind = TrackKind::Subtitle;
+            codec = subtitle_codec(s.codec).into();
+            // Matroska puts the ASS script header (including `Format:`) here.
+            extra_data = s.extra_data.as_ref().map(|data| data.to_vec());
         }
         None => {}
         _ => {}
@@ -622,6 +712,7 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
         id: t.id,
         kind,
         codec,
+        language: t.language.clone(),
         width,
         height,
         sample_rate,
