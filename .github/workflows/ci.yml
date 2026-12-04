@@ -68,6 +68,15 @@ jobs:
       - name: cargo check (nova-d3d11-wgpu, empty on Linux)
         run: cargo check --locked -p nova-d3d11-wgpu --all-targets
 
+      - name: cargo check (GPU player)
+        run: |
+          # nova-gpu-player is cross-platform; compile it on Linux too.
+          if [ -f crates/nova-gpu-player/Cargo.toml ]; then
+            cargo check --locked -p nova-gpu-player
+          else
+            echo "SKIP: nova-gpu-player is not in this tree"
+          fi
+
       - name: clippy (Wayland host)
         run: cargo clippy --locked --lib --bins -- -D warnings
 
@@ -120,6 +129,9 @@ jobs:
     runs-on: windows-latest
     env:
       NOVA_MUTE: "1"
+      # The nova-e2e probe is the GPU gate: with this set it fails instead of
+      # skipping when the runner has no usable adapter.
+      NOVA_E2E_REQUIRE_GPU: "1"
       # Smoke tests spawn FFmpeg and audio sinks; parallel execution makes
       # timing assertions flaky on the 4-core runner.
       RUST_TEST_THREADS: "1"
@@ -159,8 +171,6 @@ jobs:
 
       - name: e2e probe (nova-e2e)
         shell: pwsh
-        env:
-          NOVA_E2E_REQUIRE_GPU: "1"
         run: |
           cargo test --locked -p nova-e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -176,6 +186,49 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p nova-hdr --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: GPU crates (build/test)
+        shell: pwsh
+        run: |
+          $crates = @(
+            'nova-gpu-player',
+            'nova-render',
+            'nova-media-playback',
+            'nova-playback'
+          )
+          foreach ($crate in $crates) {
+            if (-not (Test-Path "crates/$crate/Cargo.toml")) {
+              Write-Host "SKIP: $crate is not in this tree"
+              continue
+            }
+            cargo test --locked -p $crate
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # D3D11VA tests may skip without a hardware decoder, but the crate
+          # and all of its targets must compile on Windows.
+          if (Test-Path 'crates/nova-hwdecode/Cargo.toml') {
+            cargo check --locked -p nova-hwdecode --all-targets
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "SKIP: nova-hwdecode is not in this tree"
+          }
+
+      - name: Release build GPU player binary
+        if: hashFiles('crates/nova-gpu-player/Cargo.toml') != ''
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p nova-gpu-player
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload GPU player artifact
+        if: hashFiles('crates/nova-gpu-player/Cargo.toml') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-gpu-player-windows
+          path: target/release/gpu_player.exe
+          if-no-files-found: error
+          retention-days: 7
 
       - name: cargo test
         shell: pwsh
