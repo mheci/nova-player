@@ -25,8 +25,7 @@ Install
 -------
 Distribution packages are preferred:
 
-  Ubuntu / Debian:
-    sudo apt install ./NovaPlayer-Ubuntu-<version>-amd64.deb
+  Debian:
     sudo apt install ./NovaPlayer-Debian-<version>-amd64.deb
 
   Fedora:

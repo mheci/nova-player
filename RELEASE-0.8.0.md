@@ -19,7 +19,7 @@ Branch: `engine/release-prep` (from `main` at `2d7c1ee`).
 - [ ] Verify unsupported local codecs error by default (no silent FFmpeg fallback for unsupported local codecs).
 - [ ] Run full release CI workflow in dry-run mode (`workflow_dispatch`, `dry_run=true`).
 - [ ] Validate Windows artifacts: `NovaPlayer-Portable-<version>.exe`, `NovaPlayer-Setup-<version>.exe`, `SHA256SUMS.txt`.
-- [ ] Validate Linux artifacts: generic tarball, Ubuntu/Debian `.deb`, Fedora `.rpm`, Arch `.pkg.tar.zst`.
+- [ ] Validate Linux artifacts: generic tarball, Debian stable `.deb`, Fedora `.rpm`, Arch `.pkg.tar.zst`.
 - [ ] Confirm no optional GPU player binary artifact is published for 0.8.0; track `nova-gpu-player` as future work.
 - [ ] Smoke-test install/launch/uninstall on Windows 11 and a Wayland/X11 Linux target.
 - [ ] Confirm SmartScreen/unsigned-package notes are present in release notes.
@@ -74,7 +74,6 @@ Branch: `engine/release-prep` (from `main` at `2d7c1ee`).
 
 - Distro package: install the previous package version with the package manager's downgrade/reinstall path.
 - Tarball: replace the installed `nova-player` binary with the previous release binary.
-- Nix: pin or roll back the flake input to the previous commit/tag and rebuild.
 
 ## Validation evidence (prep)
 

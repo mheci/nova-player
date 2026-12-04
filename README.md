@@ -31,7 +31,6 @@ Stable builds ship as:
 - `NovaPlayer-Portable-<version>.exe` (Windows portable)
 - `NovaPlayer-Setup-<version>.exe` (Windows installer)
 - `NovaPlayer-Linux-x86_64-<version>.tar.gz` (generic Linux tarball)
-- `NovaPlayer-Ubuntu-<version>-amd64.deb`
 - `NovaPlayer-Debian-<version>-amd64.deb`
 - `NovaPlayer-Fedora-<version>-x86_64.rpm`
 - `NovaPlayer-Arch-<version>-x86_64.pkg.tar.zst`
@@ -96,12 +95,11 @@ cargo build --locked --release --bin nova-player
 ```
 
 The binary is `target/release/nova-player`. Release CI packages it with the
-desktop file, icon and Linux README as a generic tarball and as native Ubuntu,
-Debian, Fedora and Arch packages. To build a package locally after a release
+desktop file, icon and Linux README as a generic tarball and as native Debian
+stable, Fedora and Arch packages. To build a package locally after a release
 build:
 
 ```bash
-bash packaging/linux/deb.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" Ubuntu dist
 bash packaging/linux/deb.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" Debian dist
 bash packaging/linux/rpm.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" dist
 bash packaging/linux/arch.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" dist
@@ -161,13 +159,13 @@ emit intent; the host performs the pick.
 Releases are built and published by `.github/workflows/release.yml`. Run
 **Actions -> Release -> Run workflow**, choose a version bump or set an explicit
 version, and disable the dry run. The workflow verifies the tree, builds the
-Windows portable EXE and Setup, the generic Linux tarball, Ubuntu/Debian `.deb`,
-Fedora `.rpm` and Arch `.pkg.tar.zst` packages, and the Nix flake, bumps
+Windows portable EXE and Setup, the generic Linux tarball, Debian `.deb`,
+Fedora `.rpm` and Arch `.pkg.tar.zst` packages, bumps
 `Cargo.toml`/`Cargo.lock`, tags the release and publishes every asset.
 `.github/workflows/ci.yml` runs format, check, clippy and tests on pushes and
 pull requests, including a Linux Wayland build job.
 `.github/workflows/packages.yml` builds the distro packages in native containers
-and evaluates/builds the Nix flake.
+(Debian stable, Fedora, Arch).
 
 ## Dependency updates
 

@@ -33,7 +33,6 @@ on:
       - packaging/linux/*.sh
       - packaging/linux/nova-player.desktop
       - packaging/linux/nova-player.png
-      - flake.nix
       - .github/workflows/packages.yml
   pull_request:
     paths:
@@ -42,7 +41,6 @@ on:
       - packaging/linux/*.sh
       - packaging/linux/nova-player.desktop
       - packaging/linux/nova-player.png
-      - flake.nix
       - .github/workflows/packages.yml
 
 permissions:
@@ -66,11 +64,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Ubuntu
-            image: ubuntu:latest
-            script: deb.sh
-            package_label: Ubuntu
-            artifact: ubuntu
           - label: Debian
             image: debian:stable
             script: deb.sh
@@ -190,23 +183,3 @@ jobs:
             dist/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 30
-
-  nix:
-    name: Nix flake build
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v30
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-
-      - name: Evaluate flake
-        run: nix flake check --no-build
-
-      - name: Build package
-        run: nix build .#default --print-build-logs

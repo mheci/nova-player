@@ -472,7 +472,7 @@ jobs:
           $rpms = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-Fedora-*.rpm')
           $arch = @(Get-ChildItem -LiteralPath 'dist/packages' -Filter 'NovaPlayer-Arch-*.pkg.tar.zst')
           if ($setup.Count -ne 1 -or $portable.Count -ne 1 -or $linux.Count -ne 1 -or
-              $debs.Count -ne 2 -or $rpms.Count -ne 1 -or $arch.Count -ne 1) {
+              $debs.Count -ne 1 -or $rpms.Count -ne 1 -or $arch.Count -ne 1) {
             throw 'Downloaded release assets are incomplete.'
           }
           $assets = @($setup[0].FullName, $portable[0].FullName, $linux[0].FullName)
@@ -492,7 +492,7 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Could not replace the release assets.' }
           } else {
-            $notes = 'Unsigned Windows x64 and Linux packages. Local playback uses the Rust engine with the GPU front end (CPU YUV->BGRA conversion today; dedicated GPU video path in progress). FFmpeg is used only for remote URLs and named gaps (speed != 1, audio disabled, or NOVA_ENGINE=auto); unsupported local codecs error by default. The Windows portable EXE needs FFmpeg/ffprobe on PATH for those fallback paths; the Setup bundles the playback tools. Linux ships a generic tarball plus Ubuntu/Debian .deb, Fedora .rpm and Arch .pkg.tar.zst packages; all need FFmpeg/ffprobe on PATH for fallback paths. The Nix flake is in flake.nix. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
+            $notes = 'Unsigned Windows x64 and Linux packages. Local playback uses the Rust engine with the GPU front end (CPU YUV->BGRA conversion today; dedicated GPU video path in progress). FFmpeg is used only for remote URLs and named gaps (speed != 1, audio disabled, or NOVA_ENGINE=auto); unsupported local codecs error by default. The Windows portable EXE needs FFmpeg/ffprobe on PATH for those fallback paths; the Setup bundles the playback tools. Linux ships a generic tarball plus Debian .deb, Fedora .rpm and Arch .pkg.tar.zst packages; all need FFmpeg/ffprobe on PATH for fallback paths. See README.md and packaging/linux/README-linux.txt for dependencies and notes.'
             $args = @(
               'release', 'create', $env:RELEASE_TAG,
               '--target', $env:RELEASE_TARGET,
