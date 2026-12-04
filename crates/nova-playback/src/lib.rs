@@ -13,7 +13,7 @@ mod source;
 mod video;
 
 pub use core::{AudioCounters, PlaybackCommand, PlaybackCore, PlaybackEvent, RunReport};
-pub use nova_audio::AudioError;
+pub use nova_audio::{AudioDsp, AudioError};
 pub use nova_engine::{PlaybackState, PresentAction, PresentationScheduler, PushOutcome};
 pub use source::{AudioSource, SineSource};
 pub use video::{

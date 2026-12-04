@@ -2430,9 +2430,11 @@ impl LinuxPlayer {
                     self.notice =
                         Some("Subtitle delay is not applied by the native engine.".into());
                 }
-                MediaToolsEvent::ApplyAudio(_) => {
-                    self.notice =
-                        Some("Audio processing is not supported by native playback.".into());
+                MediaToolsEvent::ApplyAudio(audio) => {
+                    self.settings.audio_processing = audio;
+                    if let Some(playback) = &mut self.playback {
+                        playback.set_audio_dsp(self.settings.audio_dsp());
+                    }
                 }
                 MediaToolsEvent::ScreenshotAction(plan) => match plan {
                     ScreenshotPlan::Open(plan) => {

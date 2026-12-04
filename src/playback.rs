@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use nova_app_engine::AudioDsp;
+
 use crate::platform::NativeWindow;
 
 use crate::engine::{self, Engine, EngineConfig, VideoFrame};
@@ -244,6 +246,13 @@ impl Playback {
     pub fn set_muted(&mut self, muted: bool) {
         match self {
             Playback::Native(e) => e.set_muted(muted),
+        }
+    }
+
+    /// Live-update the native EQ/processing chain.
+    pub fn set_audio_dsp(&mut self, dsp: AudioDsp) {
+        match self {
+            Playback::Native(e) => e.set_audio_dsp(dsp),
         }
     }
 

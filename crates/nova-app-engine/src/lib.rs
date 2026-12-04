@@ -26,6 +26,8 @@ use wide::{i16x16, u16x16, u8x16};
 
 use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
 use nova_media_playback::{MediaSource, MediaVideoSource};
+pub use nova_playback::AudioDsp;
+
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
     PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
@@ -408,6 +410,8 @@ pub enum Command {
     SetSpeed(f64),
     SetVolume(f64),
     SetMute(bool),
+    /// Live-update the native EQ/processing chain in the audio feeder.
+    SetAudioDsp(AudioDsp),
     Stop,
 }
 
@@ -807,6 +811,12 @@ impl RustPlayer {
         self.commands.clone()
     }
 
+    /// Apply a new EQ/processing config to the running feeder. The worker
+    /// picks it up on its next tick; filter history is preserved.
+    pub fn set_audio_dsp(&self, dsp: AudioDsp) -> Result<(), Error> {
+        self.commands.send(Command::SetAudioDsp(dsp))
+    }
+
     pub fn events(&self) -> &Receiver<Event> {
         &self.events
     }
@@ -1121,6 +1131,9 @@ impl Worker {
                 self.core.command(PlaybackCommand::SetMute(mute)),
                 self.generation,
             ),
+            Command::SetAudioDsp(dsp) => {
+                self.core.command(PlaybackCommand::SetAudioDsp(dsp));
+            }
         }
     }
 
