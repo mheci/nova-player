@@ -241,6 +241,139 @@ impl HdrOutputMode {
             Self::Hdr10Passthrough(_) => 1,
         }
     }
+
+    /// True when native HDR10 ST.2084 passthrough is active.
+    pub const fn is_hdr10_passthrough(self) -> bool {
+        matches!(self, Self::Hdr10Passthrough(_))
+    }
+
+    /// Choose an [`HdrOutputMode`] from display HDR state and content metadata.
+    pub fn select_for_display(
+        display_hdr_active: bool,
+        content_is_hdr: bool,
+        metadata: Option<Hdr10Metadata>,
+    ) -> Self {
+        if display_hdr_active && content_is_hdr {
+            Self::Hdr10Passthrough(metadata.unwrap_or_default())
+        } else {
+            Self::SdrToneMapped
+        }
+    }
+}
+
+/// Display luminance and Windows 11 SDR content white-level calibration helper.
+///
+/// Bridges `DisplayTimingInfo` (`sdr_white_level_nits`, `max_luminance_nits`,
+/// `min_luminance_nits`) into [`HdrRenderOptions`] and SDR-on-HDR canvas gain
+/// factors so SDR video, OSDs, and subtitles match the Windows HDR SDR content
+/// brightness slider cleanly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdrWhiteCalibration {
+    /// Target diffuse SDR white level in cd/m2 (Windows slider: `80..=480`,
+    /// ITU-R BT.2408 reference: `203.0`).
+    pub sdr_white_level_nits: f32,
+    /// Display peak luminance in cd/m2.
+    pub display_max_luminance_nits: f32,
+    /// Display minimum black level in cd/m2.
+    pub display_min_luminance_nits: f32,
+}
+
+impl Default for SdrWhiteCalibration {
+    fn default() -> Self {
+        Self::bt2408_reference()
+    }
+}
+
+impl SdrWhiteCalibration {
+    /// ITU-R BT.2408 reference SDR diffuse white (`203` nits) on a standard display.
+    pub const fn bt2408_reference() -> Self {
+        Self {
+            sdr_white_level_nits: 203.0,
+            display_max_luminance_nits: 250.0,
+            display_min_luminance_nits: 0.05,
+        }
+    }
+
+    /// Windows 11 baseline SDR white (`80` nits, corresponding to `SDRWhiteLevel == 1000`).
+    pub const fn windows_baseline() -> Self {
+        Self {
+            sdr_white_level_nits: 80.0,
+            display_max_luminance_nits: 250.0,
+            display_min_luminance_nits: 0.05,
+        }
+    }
+
+    /// Construct from explicit display luminance measurements (clamped to safe
+    /// finite ranges).
+    pub fn new(sdr_white_nits: f32, max_luminance_nits: f32, min_luminance_nits: f32) -> Self {
+        let sdr = if sdr_white_nits.is_finite() {
+            sdr_white_nits.clamp(80.0, 480.0)
+        } else {
+            203.0
+        };
+        let max_lum = if max_luminance_nits.is_finite() && max_luminance_nits > 0.0 {
+            max_luminance_nits.clamp(80.0, 10_000.0)
+        } else {
+            sdr.max(250.0)
+        };
+        let min_lum = if min_luminance_nits.is_finite() && min_luminance_nits >= 0.0 {
+            min_luminance_nits.clamp(0.0, 10.0)
+        } else {
+            0.05
+        };
+        Self {
+            sdr_white_level_nits: sdr,
+            display_max_luminance_nits: max_lum,
+            display_min_luminance_nits: min_lum,
+        }
+    }
+
+    /// Convert Windows `DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel`
+    /// (`1000 == 80 nits`, `2500 == 200 nits`, `6000 == 480 nits`) plus
+    /// `IDXGIOutput6` max/min luminance into a calibrated struct.
+    pub fn from_windows_sdr_white_level(
+        raw_sdr_white_level: u32,
+        max_luminance_nits: f32,
+        min_luminance_nits: f32,
+    ) -> Self {
+        let sdr_nits = if raw_sdr_white_level == 0 {
+            203.0
+        } else {
+            (raw_sdr_white_level as f32 / 1000.0) * 80.0
+        };
+        Self::new(sdr_nits, max_luminance_nits, min_luminance_nits)
+    }
+
+    /// Linear gain multiplier for placing 1.0-white SDR elements onto an 80-nit
+    /// reference scRGB HDR canvas (`sdr_white_level_nits / 80.0`).
+    pub fn scrgb_sdr_gain(&self) -> f32 {
+        self.sdr_white_level_nits.clamp(80.0, 480.0) / 80.0
+    }
+
+    /// ST.2084 PQ code value `[0, 1]` corresponding to the calibrated SDR diffuse
+    /// white level (for compositing SDR graphics/subtitles into a PQ10 target).
+    pub fn sdr_white_pq_signal(&self) -> f32 {
+        pq_oetf(self.sdr_white_level_nits.clamp(80.0, 480.0))
+    }
+
+    /// Target peak luminance in cd/m2 recommended when tone-mapping HDR content
+    /// to SDR on this display.
+    pub fn recommended_tone_map_target_nits(&self) -> f32 {
+        let base = self
+            .display_max_luminance_nits
+            .max(self.sdr_white_level_nits);
+        base.clamp(80.0, 1000.0)
+    }
+
+    /// Select the appropriate [`HdrOutputMode`] for this display and stream.
+    pub fn select_output_mode(
+        &self,
+        display_hdr_active: bool,
+        content_is_hdr: bool,
+        metadata: Option<Hdr10Metadata>,
+    ) -> HdrOutputMode {
+        HdrOutputMode::select_for_display(display_hdr_active, content_is_hdr, metadata)
+    }
 }
 
 /// Options controlling HDR tone-mapping, passthrough output, and peak luminance.
@@ -288,6 +421,30 @@ impl HdrRenderOptions {
             range: HdrColorRange::Limited,
             source_peak_nits: metadata.effective_peak_nits(),
             target_peak_nits: 203.0,
+        }
+    }
+
+    /// Build calibrated [`HdrRenderOptions`] from display luminance / Windows 11
+    /// SDR white-level calibration, HDR active state, and stream metadata.
+    pub fn calibrated_for_display(
+        calibration: SdrWhiteCalibration,
+        display_hdr_active: bool,
+        content_is_hdr: bool,
+        metadata: Option<Hdr10Metadata>,
+        tone_map: ToneMapAlgorithm,
+    ) -> Self {
+        let output_mode =
+            calibration.select_output_mode(display_hdr_active, content_is_hdr, metadata);
+        let source_peak_nits = metadata
+            .map(|m| m.effective_peak_nits())
+            .unwrap_or(1000.0)
+            .clamp(80.0, 10_000.0);
+        Self {
+            tone_map,
+            output_mode,
+            range: HdrColorRange::Limited,
+            source_peak_nits,
+            target_peak_nits: calibration.recommended_tone_map_target_nits(),
         }
     }
 }

@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
-type HttpResponse = ureq::http::Response<ureq::Body>;
+pub(crate) type HttpResponse = ureq::http::Response<ureq::Body>;
 
 #[derive(Clone, Copy)]
 enum RequestKind<'a> {
@@ -466,7 +466,7 @@ fn strip_bytes_unit(value: &str) -> Option<&str> {
     Some(value[5..].trim_start())
 }
 
-fn header<'a>(response: &'a HttpResponse, name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(response: &'a HttpResponse, name: &str) -> Option<&'a str> {
     response
         .headers()
         .get(name)
@@ -547,7 +547,7 @@ fn location_authority(location: &str) -> Option<&str> {
     }
 }
 
-fn parse_url(raw: &str) -> Result<Url, SourceError> {
+pub(crate) fn parse_url(raw: &str) -> Result<Url, SourceError> {
     if has_control_or_whitespace(raw) {
         return Err(SourceError::InvalidUrl);
     }
@@ -573,11 +573,11 @@ fn parse_url(raw: &str) -> Result<Url, SourceError> {
     Ok(url)
 }
 
-fn is_redirect(status: u16) -> bool {
+pub(crate) fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-fn resolve_redirect(base: &Url, location: &str) -> Result<Url, SourceError> {
+pub(crate) fn resolve_redirect(base: &Url, location: &str) -> Result<Url, SourceError> {
     if has_control_or_whitespace(location) {
         return Err(SourceError::RedirectRejected("control characters"));
     }
@@ -616,7 +616,7 @@ fn validate_redirect(base: &Url, next: &Url) -> Result<(), SourceError> {
     Ok(())
 }
 
-fn build_agent(config: &HttpConfig) -> ureq::Agent {
+pub(crate) fn build_agent(config: &HttpConfig) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)

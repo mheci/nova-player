@@ -249,6 +249,10 @@ impl HqVideoSurface {
         &self.queue
     }
 
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         validate_size(&self.device, width, height)?;
         if width == self.dims.y_width && height == self.dims.y_height {

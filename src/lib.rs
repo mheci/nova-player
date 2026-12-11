@@ -50,6 +50,7 @@ pub mod gpui_app;
 pub mod gpui_app_linux;
 pub mod health_check;
 pub mod hls;
+pub mod ipc_server;
 #[cfg(windows)]
 pub mod jump_list;
 pub mod keymap;

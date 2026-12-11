@@ -6,9 +6,11 @@
 //! and zero-allocation MPV-grade render telemetry.
 
 pub mod d3d11_native;
+pub mod display_timing;
 pub mod gpu;
 pub mod hq_surface;
 pub mod offscreen;
+pub mod post_process;
 pub mod quality;
 pub mod renderer;
 pub mod schedule;
@@ -26,7 +28,16 @@ pub use d3d11_native::{
     probe_d3d11_capabilities, D3D11Capabilities, D3D11NativeRenderer, D3D11VideoProcessorCaps,
     DxgiFlipModelInfo, DxgiSwapChainDescriptor,
 };
+pub use display_timing::{
+    probe_displays, probe_primary_display, sdr_white_level_from_windows_raw, DisplayTimingInfo,
+    PresentModePolicy, DEFAULT_SDR_WHITE_LEVEL_NITS, DXGI_PRESENT_ALLOW_TEARING_BITS,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING_BITS, WINDOWS_BASE_SDR_WHITE_NITS,
+};
 pub use hq_surface::HqVideoSurface;
+pub use post_process::{
+    CasConfig, CustomHookUniform, CustomShaderError, CustomShaderPass, CustomShaderValidation,
+    DeinterlaceMode, PostProcessPass, ShaderChain,
+};
 pub use quality::{
     ColorMatrix, ColorRange, DebandConfig, DitherMode, HdrMode, QualityConfig, ScalerKind, VideoEq,
 };

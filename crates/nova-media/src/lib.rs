@@ -7,6 +7,7 @@ pub mod demux;
 pub mod error;
 pub mod frame;
 pub mod packet;
+pub mod probe;
 pub mod subtitle;
 pub mod track;
 
@@ -16,10 +17,17 @@ pub use bitstream::{
 };
 pub use chapter::MediaChapter;
 pub use decode::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder};
-pub use demux::{MediaFile, SeekOutcome};
+pub use demux::{MediaFile, MediaSession, SeekOutcome};
 pub use error::MediaError;
 pub use frame::{AudioBlock, MediaDecoders, MediaOutput, VideoFrame, VideoPicture};
 pub use packet::Packet;
+pub use probe::{
+    media_info_from_file, parse_h264_sps, parse_h264_sps_from_extra_data, parse_hevc_sps,
+    parse_hevc_sps_from_extra_data, probe_media_info, probe_media_info_arc,
+    probe_media_info_source, AudioStreamInfo, ChromaSubsampling, ColorMetadata, ColorPrimaries,
+    MatrixCoefficients, MediaInfo, SpsInfo, SubtitleStreamInfo, TransferCharacteristics,
+    VideoStreamInfo,
+};
 pub use subtitle::{
     extract_subtitle_track, extract_subtitles, extract_text_subtitles, SubtitleTrack,
 };

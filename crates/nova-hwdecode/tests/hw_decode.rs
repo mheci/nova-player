@@ -365,3 +365,137 @@ fn exports_decoded_frame_zero_copy_with_fence_metadata() {
     assert_eq!(export1.fence_value, 2);
     assert_eq!(export1.shared_handle, export0.shared_handle);
 }
+
+#[test]
+fn hw_decode_session_live_zero_copy_and_monotonic_consumer_fence() {
+    let mut media = MediaFile::open("../nova-e2e/tests/data/hevc_1080p_3s.mp4").expect("open");
+    let track = media
+        .tracks()
+        .iter()
+        .find(|track| matches!(track.kind, TrackKind::Video))
+        .cloned()
+        .expect("video track");
+    let width = track.width.expect("width") as u32;
+    let height = track.height.expect("height") as u32;
+    if let Err(error) = HwDecoder::probe(Codec::Hevc, width, height) {
+        eprintln!("skipping HwDecodeSession test: {error}");
+        return;
+    }
+
+    let mut session = nova_hwdecode::HwDecodeSession::open(
+        Codec::Hevc,
+        width,
+        height,
+        track.extra_data.as_deref(),
+    )
+    .expect("HwDecodeSession::open");
+    let format = track.bitstream_format.expect("format");
+    let mut aus = Vec::new();
+    while aus.len() < 2 {
+        let packet = media.next_packet().expect("packet").expect("eof");
+        if packet.track_id == track.id {
+            aus.push(
+                to_annexb_with_format(&packet.data, format, nova_media::NalSyntax::H265)
+                    .expect("annex b"),
+            );
+        }
+    }
+
+    let zf0 = session
+        .decode_access_unit_zero_copy(&aus[0], 1000)
+        .expect("decode zero copy 0")
+        .expect("frame 0");
+    assert_eq!(zf0.pts(), 1000);
+    assert_eq!(zf0.format(), OutputFormat::Nv12);
+    assert!(!zf0.reconfigured());
+    assert_eq!(zf0.export().fence_value, 1);
+    let first_fence = zf0.export().fence_value;
+    drop(zf0);
+
+    session
+        .notify_consumer_released(first_fence)
+        .expect("notify consumer released");
+
+    let zf1 = session
+        .decode_access_unit_zero_copy(&aus[1], 2000)
+        .expect("decode zero copy 1")
+        .expect("frame 1");
+    assert_eq!(zf1.pts(), 2000);
+    assert_eq!(zf1.export().fence_value, 2);
+    assert_eq!(session.stats().frames_decoded, 2);
+    assert_eq!(session.fallback_reason(), None);
+}
+
+#[test]
+fn hw_decode_session_recovers_from_resolution_change_automatically() {
+    let mut main = MediaFile::open("../nova-e2e/tests/data/h264_1080p_3s.mp4").expect("open 1080p");
+    let track = main
+        .tracks()
+        .iter()
+        .find(|track| matches!(track.kind, TrackKind::Video))
+        .cloned()
+        .expect("video track");
+    let width = track.width.expect("width") as u32;
+    let height = track.height.expect("height") as u32;
+    if let Err(error) = HwDecoder::probe(Codec::H264, width, height) {
+        eprintln!("skipping H264 session reconfigure test: {error}");
+        return;
+    }
+
+    let mut session = nova_hwdecode::HwDecodeSession::open(
+        Codec::H264,
+        width,
+        height,
+        track.extra_data.as_deref(),
+    )
+    .expect("session");
+    let format = track.bitstream_format.expect("format");
+    let packet = loop {
+        let packet = main.next_packet().expect("packet").expect("eof");
+        if packet.track_id == track.id {
+            break packet;
+        }
+    };
+    let au =
+        to_annexb_with_format(&packet.data, format, nova_media::NalSyntax::H264).expect("annex b");
+    let f0 = session
+        .decode_access_unit_zero_copy(&au, 10)
+        .expect("first 1080p zero-copy")
+        .expect("1080p frame");
+    assert!(!f0.reconfigured());
+    assert_eq!(f0.display_size(), (1920, 1080));
+    drop(f0);
+
+    // Feed a 720p H.264 access unit with inline SPS/PPS; HwDecodeSession must
+    // automatically recover from ReconfigureRequired and export a 720p surface.
+    let mut small =
+        MediaFile::open("../nova-app-engine/tests/data/h264_aac_720p_3s.mp4").expect("open small");
+    let small_track = small
+        .tracks()
+        .iter()
+        .find(|track| matches!(track.kind, TrackKind::Video))
+        .cloned()
+        .expect("small video track");
+    let mut param_sets =
+        nova_media::avcc_param_sets(small_track.extra_data.as_deref().expect("avcC"))
+            .expect("param sets");
+    let small_format = small_track.bitstream_format.expect("format");
+    let packet = loop {
+        let packet = small.next_packet().expect("packet").expect("eof");
+        if packet.track_id == small_track.id {
+            break packet;
+        }
+    };
+    let small_au = to_annexb_with_format(&packet.data, small_format, nova_media::NalSyntax::H264)
+        .expect("annex b");
+    param_sets.extend_from_slice(&small_au);
+
+    let f1 = session
+        .decode_access_unit_zero_copy(&param_sets, 20)
+        .expect("auto-reconfigure 720p zero-copy")
+        .expect("720p frame");
+    assert!(f1.reconfigured());
+    assert_eq!(f1.display_size(), (1280, 720));
+    assert_eq!(session.reconfigure_count(), 1);
+    assert_eq!(session.stats().frames_decoded, 2);
+}

@@ -1,8 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
+use nova_source::ByteSource;
 use symphonia::core::codecs::audio::well_known as audio_ids;
 use symphonia::core::codecs::subtitle::well_known as subtitle_ids;
 use symphonia::core::codecs::video::well_known as video_ids;
@@ -11,7 +13,7 @@ use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{
     probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo, TrackFlags,
 };
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 
@@ -52,8 +54,82 @@ pub struct SeekOutcome {
     pub first_audio_pts: Option<i64>,
 }
 
+/// Alias for [`MediaFile`] supporting both local paths and seekable
+/// [`nova_source::ByteSource`] streams (`HttpRangeSource`, `GrowingFileSource`,
+/// `BufferedByteSource`, `HlsSegmentSource`, etc.).
+pub type MediaSession = MediaFile;
+
+/// Bridges any shared [`nova_source::ByteSource`] into Symphonia 0.6's
+/// [`MediaSource`] trait so network, growing-file, HLS, and buffered sources
+/// feed directly into the pure-Rust demuxer and decoders.
+struct ByteSourceMediaSource {
+    source: Arc<dyn ByteSource>,
+    position: u64,
+}
+
+impl ByteSourceMediaSource {
+    fn new(source: Arc<dyn ByteSource>) -> Self {
+        Self {
+            source,
+            position: 0,
+        }
+    }
+}
+
+impl Read for ByteSourceMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read_at(self.position, buf)?;
+        let advanced = u64::try_from(n).map_err(|_| io::Error::other("read length overflow"))?;
+        self.position = self
+            .position
+            .checked_add(advanced)
+            .ok_or_else(|| io::Error::other("offset overflow"))?;
+        Ok(n)
+    }
+}
+
+impl Seek for ByteSourceMediaSource {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let next = match target {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(delta) => self
+                .position
+                .checked_add_signed(delta)
+                .ok_or_else(|| io::Error::other("seek offset overflow"))?,
+            SeekFrom::End(delta) => {
+                let len = self.source.len().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "source length is unknown")
+                })?;
+                len.checked_add_signed(delta)
+                    .ok_or_else(|| io::Error::other("seek offset overflow"))?
+            }
+        };
+        self.position = next;
+        Ok(next)
+    }
+}
+
+impl MediaSource for ByteSourceMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.source.len()
+    }
+}
+
+#[derive(Clone)]
+enum MediaOrigin {
+    LocalPath(String),
+    ByteSource {
+        source: Arc<dyn ByteSource>,
+        hint: Option<String>,
+    },
+}
+
 pub struct MediaFile {
-    path: String,
+    origin: MediaOrigin,
     format: Box<dyn FormatReader>,
     tracks: Vec<Track>,
     chapters: Vec<MediaChapter>,
@@ -66,8 +142,10 @@ pub struct MediaFile {
     selected_audio_track: Option<u32>,
     /// Explicit user disable so `reopen` during seeks keeps audio disabled.
     audio_disabled: bool,
-    /// Active embedded subtitle track selection (if any).
+    /// Active primary embedded subtitle track selection (if any).
     selected_subtitle_track: Option<u32>,
+    /// Active secondary embedded subtitle track selection for dual subtitles.
+    selected_secondary_subtitle_track: Option<u32>,
     pending_output: VecDeque<MediaOutput>,
     seek_target: Option<f64>,
     decoder_flushed: bool,
@@ -75,10 +153,55 @@ pub struct MediaFile {
 
 impl MediaFile {
     pub fn open(path: &str) -> Result<Self, MediaError> {
-        let file = File::open(path)?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        Self::open_origin(MediaOrigin::LocalPath(path.to_owned()))
+    }
+
+    /// Open a pure-Rust demux/decode session from any seekable
+    /// [`nova_source::ByteSource`] (`HttpRangeSource`, `GrowingFileSource`,
+    /// `BufferedByteSource`, `HlsSegmentSource`, `FileSource`, etc.).
+    ///
+    /// `hint` is an optional container extension (e.g. `Some("mp4")` or
+    /// `Some("mkv")`) passed to Symphonia's format probe.
+    pub fn open_source(
+        source: Box<dyn ByteSource>,
+        hint: Option<&str>,
+    ) -> Result<Self, MediaError> {
+        Self::open_arc_source(Arc::from(source), hint)
+    }
+
+    /// Open a pure-Rust demux/decode session from a shared
+    /// `Arc<dyn nova_source::ByteSource>`.
+    pub fn open_arc_source(
+        source: Arc<dyn ByteSource>,
+        hint: Option<&str>,
+    ) -> Result<Self, MediaError> {
+        let normalized_hint = hint
+            .map(|h| h.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        Self::open_origin(MediaOrigin::ByteSource {
+            source,
+            hint: normalized_hint,
+        })
+    }
+
+    fn open_origin(origin: MediaOrigin) -> Result<Self, MediaError> {
+        let (media_source, hint_ext): (Box<dyn MediaSource>, Option<String>) = match &origin {
+            MediaOrigin::LocalPath(path) => {
+                let file = File::open(path)?;
+                let ext = Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_owned);
+                (Box::new(file), ext)
+            }
+            MediaOrigin::ByteSource { source, hint } => (
+                Box::new(ByteSourceMediaSource::new(Arc::clone(source))),
+                hint.clone(),
+            ),
+        };
+        let mss = MediaSourceStream::new(media_source, Default::default());
         let mut hint = Hint::new();
-        if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
+        if let Some(ext) = hint_ext.as_deref() {
             hint.with_extension(ext);
         }
         let format = symphonia::default::get_probe()
@@ -95,10 +218,31 @@ impl MediaFile {
             .map(chapter::from_group)
             .unwrap_or_default();
         if chapters.is_empty() {
-            chapters = chapter::mp4_chapters(Path::new(path));
+            chapters = match &origin {
+                MediaOrigin::LocalPath(path) => chapter::mp4_chapters(Path::new(path)),
+                MediaOrigin::ByteSource { source, hint } => {
+                    let looks_mp4 = hint
+                        .as_deref()
+                        .is_some_and(|h| matches!(h, "mp4" | "m4v" | "m4a" | "mov"))
+                        || byte_source_has_mp4_magic(source.as_ref());
+                    if looks_mp4 {
+                        if let Some(len) = source.len() {
+                            let mut reader = ByteSourceMediaSource::new(Arc::clone(source));
+                            chapter::mp4_chapters_from_reader(&mut reader, len)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
         }
         finalize_chapter_ends(&mut chapters, duration_seconds);
-        let mkv_titles = mkv_track_titles(Path::new(path));
+        let mkv_titles = match &origin {
+            MediaOrigin::LocalPath(path) => mkv_track_titles(Path::new(path)),
+            MediaOrigin::ByteSource { source, .. } => mkv_track_titles_from_source(source.as_ref()),
+        };
         let mut tracks = Vec::new();
         for t in format.tracks() {
             tracks.push(build_track(t, mkv_titles.get(&t.id).cloned()));
@@ -137,7 +281,7 @@ impl MediaFile {
             })
             .map(|t| t.id);
         Ok(Self {
-            path: path.to_owned(),
+            origin,
             format,
             tracks,
             chapters,
@@ -147,6 +291,7 @@ impl MediaFile {
             selected_audio_track,
             audio_disabled: false,
             selected_subtitle_track,
+            selected_secondary_subtitle_track: None,
             pending_output: VecDeque::new(),
             seek_target: None,
             decoder_flushed: false,
@@ -292,7 +437,7 @@ impl MediaFile {
         self.selected_subtitle_track
     }
 
-    /// Select an embedded subtitle track (or `None` to disable subtitles).
+    /// Select an embedded primary subtitle track (or `None` to disable subtitles).
     pub fn select_subtitle_track(&mut self, id: Option<u32>) -> Result<(), MediaError> {
         if let Some(track_id) = id {
             if !self
@@ -309,14 +454,57 @@ impl MediaFile {
         Ok(())
     }
 
+    /// Active secondary embedded subtitle track selection (for dual subtitles).
+    pub fn selected_secondary_subtitle_track(&self) -> Option<u32> {
+        self.selected_secondary_subtitle_track
+    }
+
+    /// Select a secondary embedded subtitle track (or `None` to disable).
+    pub fn select_secondary_subtitle_track(&mut self, id: Option<u32>) -> Result<(), MediaError> {
+        if let Some(track_id) = id {
+            if !self
+                .tracks
+                .iter()
+                .any(|t| t.id == track_id && matches!(t.kind, TrackKind::Subtitle))
+            {
+                return Err(MediaError::Unsupported(format!(
+                    "no subtitle track {track_id}"
+                )));
+            }
+        }
+        self.selected_secondary_subtitle_track = id;
+        Ok(())
+    }
+
     /// Extract one embedded text subtitle track by ID without disturbing playback state.
     pub fn extract_subtitle_track(&self, id: u32) -> Result<SubtitleTrack, MediaError> {
-        subtitle::extract_subtitle_track(&self.path, id)
+        match &self.origin {
+            MediaOrigin::LocalPath(path) => subtitle::extract_subtitle_track(path, id),
+            MediaOrigin::ByteSource { source, hint } => {
+                let mut tracks = subtitle::extract_subtitles_from_source(
+                    Arc::clone(source),
+                    hint.as_deref(),
+                    Some(id),
+                    false,
+                )?;
+                tracks
+                    .pop()
+                    .ok_or_else(|| MediaError::Unsupported(format!("no subtitle track {id}")))
+            }
+        }
     }
 
     /// Extract all embedded text subtitle tracks without disturbing playback state.
     pub fn extract_all_subtitles(&self) -> Result<Vec<SubtitleTrack>, MediaError> {
-        subtitle::extract_subtitles(&self.path)
+        match &self.origin {
+            MediaOrigin::LocalPath(path) => subtitle::extract_subtitles(path),
+            MediaOrigin::ByteSource { source, hint } => subtitle::extract_subtitles_from_source(
+                Arc::clone(source),
+                hint.as_deref(),
+                None,
+                false,
+            ),
+        }
     }
 
     pub fn chapters(&self) -> &[MediaChapter] {
@@ -465,7 +653,8 @@ impl MediaFile {
         let selected_audio = self.selected_audio_track;
         let audio_disabled = self.audio_disabled;
         let selected_subtitle = self.selected_subtitle_track;
-        let fresh = MediaFile::open(&self.path)?;
+        let selected_secondary_subtitle = self.selected_secondary_subtitle_track;
+        let fresh = MediaFile::open_origin(self.origin.clone())?;
         self.format = fresh.format;
         self.tracks = fresh.tracks;
         self.duration_seconds = fresh.duration_seconds;
@@ -490,6 +679,7 @@ impl MediaFile {
             fresh.selected_audio_track
         };
         self.selected_subtitle_track = selected_subtitle;
+        self.selected_secondary_subtitle_track = selected_secondary_subtitle;
         self.pending_output.clear();
         self.decoder_flushed = false;
         Ok(())
@@ -1018,6 +1208,43 @@ fn build_track(t: &symphonia::core::formats::Track, title: Option<String>) -> Tr
         is_hearing_impaired: t.flags.contains(TrackFlags::HEARING_IMPAIRED),
         audio_params,
     }
+}
+
+fn byte_source_has_mp4_magic(source: &dyn ByteSource) -> bool {
+    let mut header = [0u8; 12];
+    source
+        .read_at(0, &mut header)
+        .is_ok_and(|n| n >= 8 && &header[4..8] == b"ftyp")
+}
+
+/// Bounded EBML scanner over a [`ByteSource`] to read Matroska track titles
+/// without buffering the whole stream.
+fn mkv_track_titles_from_source(source: &dyn ByteSource) -> HashMap<u32, String> {
+    let mut titles = HashMap::new();
+    let mut magic = [0u8; 4];
+    if !source
+        .read_at(0, &mut magic)
+        .is_ok_and(|n| n == 4 && magic == [0x1A, 0x45, 0xDF, 0xA3])
+    {
+        return titles;
+    }
+    const MAX_HEADER_SCAN: usize = 2 * 1024 * 1024;
+    let max_bytes = source
+        .len()
+        .map(|len| usize::try_from(len.min(MAX_HEADER_SCAN as u64)).unwrap_or(MAX_HEADER_SCAN))
+        .unwrap_or(256 * 1024);
+    let mut buf = vec![0u8; max_bytes];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match source.read_at(filled as u64, &mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(filled);
+    scan_ebml_for_tracks(&buf, &mut titles);
+    titles
 }
 
 /// Bounded EBML scanner to read Matroska `TrackEntry -> (TrackNumber, Name)`

@@ -20,6 +20,7 @@
 //! math, shader constants, and stub surface/importer types returning
 //! [`BridgeError::Unsupported`].
 
+mod bridge;
 mod fence_state;
 mod types;
 
@@ -33,6 +34,9 @@ mod import;
 #[cfg(not(windows))]
 mod stub;
 
+pub use bridge::{
+    BridgeStats, HwVideoBridge, ImportedVideoFrame, ZeroCopyFrameDescriptor, ZeroCopyFrameImporter,
+};
 pub use fence_state::FenceState;
 pub use types::{
     pack_p010_sample, unpack_p010_sample, BridgeError, ColorRange, ColorSpace, Colorimetry,

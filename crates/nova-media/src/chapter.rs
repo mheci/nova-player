@@ -58,8 +58,16 @@ pub(crate) fn mp4_chapters(path: &Path) -> Vec<MediaChapter> {
     let Ok(len) = file.metadata().map(|meta| meta.len()) else {
         return Vec::new();
     };
+    mp4_chapters_from_reader(&mut file, len)
+}
+
+/// Read Nero `chpl` chapters from any seekable MP4/MOV reader.
+pub(crate) fn mp4_chapters_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+) -> Vec<MediaChapter> {
     let mut chapters = Vec::new();
-    let _ = scan_boxes(&mut file, 0, len, 0, &mut chapters);
+    let _ = scan_boxes(reader, 0, len, 0, &mut chapters);
     chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
     chapters
 }
@@ -79,8 +87,8 @@ const MAX_BOX_DEPTH: u8 = 4;
 const MAX_CHAPTERS: usize = 1024;
 const MAX_CHPL_BYTES: u64 = 1024 * 1024;
 
-fn scan_boxes(
-    file: &mut File,
+fn scan_boxes<R: Read + Seek>(
+    file: &mut R,
     mut position: u64,
     end: u64,
     depth: u8,
@@ -123,8 +131,8 @@ fn scan_boxes(
     Ok(())
 }
 
-fn parse_chpl(
-    file: &mut File,
+fn parse_chpl<R: Read + Seek>(
+    file: &mut R,
     start: u64,
     end: u64,
     chapters: &mut Vec<MediaChapter>,

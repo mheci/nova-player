@@ -1,14 +1,20 @@
 #![cfg(windows)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nova_d3d11_wgpu::{
     import_nv12, import_surface, pack_p010_sample, BridgeError, Colorimetry, D3d11Nv12Texture,
-    D3d11VideoSurface, Nv12Frame, Nv12Planes, SurfacePixelFormat, VideoPlanes, YuvShaderParams,
-    NV12_TO_RGBA_WGSL, YUV_TO_RGBA_WGSL,
+    D3d11VideoSurface, HwVideoBridge, Nv12Frame, Nv12Planes, SurfacePixelFormat, VideoPlanes,
+    YuvShaderParams, ZeroCopyFrameDescriptor, ZeroCopyFrameImporter, NV12_TO_RGBA_WGSL,
+    YUV_TO_RGBA_WGSL,
 };
+
+fn gpu_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 const SOLID_WIDTH: u32 = 64;
 const SOLID_HEIGHT: u32 = 64;
@@ -1046,4 +1052,165 @@ fn dx12_device(
     }))
     .ok()?;
     Some((device, queue))
+}
+
+fn readback_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let row_bytes = width * 4;
+    let padded = row_bytes.div_ceil(256) * 256;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("bridge-test-readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("bridge-test-copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    buf.map_async(wgpu::MapMode::Read, .., move |res| {
+        if res.is_ok() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_secs(10)),
+    });
+    assert!(done.load(Ordering::SeqCst), "readback timed out");
+    let mapped = buf.get_mapped_range(..).expect("mapped readback range");
+    let mut out = Vec::with_capacity((row_bytes * height) as usize);
+    for row in 0..height as usize {
+        let start = row * padded as usize;
+        out.extend_from_slice(&mapped[start..start + row_bytes as usize]);
+    }
+    drop(mapped);
+    buf.unmap();
+    out
+}
+
+#[test]
+fn hw_video_bridge_imports_cropped_nv12_caches_handle_and_tracks_fence() {
+    let _gpu = gpu_test_lock();
+    let Some((device, queue)) = dx12_device(false, wgpu::Features::empty()) else {
+        eprintln!("skip: no DX12 wgpu adapter");
+        return;
+    };
+    let Ok(surface) = D3d11VideoSurface::new(854, 480, SurfacePixelFormat::Nv12) else {
+        eprintln!("skip: D3D11 NV12 sharing unavailable");
+        return;
+    };
+    let Ok(mut bridge) = HwVideoBridge::new(device.clone(), queue.clone()) else {
+        eprintln!("skip: HwVideoBridge unsupported on this adapter");
+        return;
+    };
+
+    // Frame 1: solid NV12 color with cropped 854x480 visible inside 896x480 coded.
+    surface.fill_solid_nv12(SOLID_Y, SOLID_U, SOLID_V).unwrap();
+    let f1 = surface.signal_decode_done().unwrap();
+    let desc1 =
+        ZeroCopyFrameDescriptor::from_d3d11_surface(&surface, f1, 100, Colorimetry::BT709_LIMITED)
+            .unwrap();
+    let (tex1, consumer_fence1) = bridge.import_and_convert_rgba(&desc1).unwrap();
+    assert_eq!(tex1.width(), 854);
+    assert_eq!(tex1.height(), 480);
+    assert!(consumer_fence1 > f1);
+    let rgba1 = readback_rgba_texture(&device, &queue, tex1, 854, 480);
+    let expected1 = expected_rgba_bt709(SOLID_Y, SOLID_U, SOLID_V);
+    assert_rgba(&rgba1, 854, 480, |_, _| expected1);
+    assert_eq!(bridge.stats().imports, 1);
+    assert_eq!(bridge.stats().cache_hits, 0);
+    assert_eq!(bridge.stats().frames_converted, 1);
+
+    // Wait on GPU completion before updating the surface for frame 2 (reusing cached import).
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_secs(10)),
+    });
+    surface.fill_solid_nv12(200, 128, 128).unwrap();
+    let f2 = surface.debug_release_decode_signal().unwrap();
+    // Advance fence past consumer_fence1 so timeline stays strictly monotonic.
+    let f2 = if f2 <= consumer_fence1 {
+        surface.debug_release_decode_signal().unwrap()
+    } else {
+        f2
+    };
+    let desc2 =
+        ZeroCopyFrameDescriptor::from_d3d11_surface(&surface, f2, 200, Colorimetry::BT709_LIMITED)
+            .unwrap();
+    let (tex2, consumer_fence2) = bridge.import_and_convert_rgba(&desc2).unwrap();
+    assert!(consumer_fence2 > f2);
+    let rgba2 = readback_rgba_texture(&device, &queue, tex2, 854, 480);
+    let expected2 = expected_rgba_bt709(200, 128, 128);
+    assert_rgba(&rgba2, 854, 480, |_, _| expected2);
+    assert_eq!(bridge.stats().imports, 1);
+    assert_eq!(bridge.stats().cache_hits, 1);
+    assert_eq!(bridge.stats().frames_converted, 2);
+}
+
+#[test]
+fn hw_video_bridge_imports_cropped_p010_hdr_zero_copy() {
+    let _gpu = gpu_test_lock();
+    let Some((device, queue)) = dx12_device(false, wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    else {
+        eprintln!("skip: DX12 adapter lacks TEXTURE_FORMAT_16BIT_NORM");
+        return;
+    };
+    let Ok(surface) = D3d11VideoSurface::new(1366, 768, SurfacePixelFormat::P010) else {
+        eprintln!("skip: D3D11 P010 sharing unavailable");
+        return;
+    };
+    let Ok(mut importer) = ZeroCopyFrameImporter::new(device.clone(), queue.clone()) else {
+        eprintln!("skip: ZeroCopyFrameImporter unsupported on this adapter");
+        return;
+    };
+
+    let (y10, u10, v10) = (512u16, 512u16, 512u16);
+    surface.fill_solid_p010(y10, u10, v10).unwrap();
+    let fence_val = surface.signal_decode_done().unwrap();
+    let desc = ZeroCopyFrameDescriptor::from_d3d11_surface(
+        &surface,
+        fence_val,
+        300,
+        Colorimetry::BT2020_PQ,
+    )
+    .unwrap();
+    let (tex, consumer_fence) = importer.import_and_convert_rgba(&desc).unwrap();
+    assert_eq!(tex.width(), 1366);
+    assert_eq!(tex.height(), 768);
+    assert!(consumer_fence > fence_val);
+    let rgba = readback_rgba_texture(&device, &queue, tex, 1366, 768);
+    let expected = expected_rgba_10bit_bt2020_pq(y10, u10, v10);
+    assert_rgba(&rgba, 1366, 768, |_, _| expected);
+    assert_eq!(importer.stats().imports, 1);
+    assert_eq!(importer.stats().frames_converted, 1);
 }

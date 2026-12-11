@@ -27,13 +27,15 @@
 mod session;
 
 pub use session::{
-    AbLoop, ClockMode, MediaOpenOptions, MediaPlaybackSession, MonotonicClock, MAX_PLAYBACK_SPEED,
-    MIN_PLAYBACK_SPEED,
+    display_sync_ratio, AbLoop, ClockMode, DisplaySyncConfig, MediaOpenOptions,
+    MediaPlaybackSession, MediaSessionOptions, MonotonicClock, DEFAULT_DISPLAY_SYNC_MAX_DRIFT_PCT,
+    MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED,
 };
 
 use nova_media::{
-    AudioBlock, MediaChapter, MediaError, MediaFile, MediaOutput, SeekOutcome, SubtitleTrack,
-    Track, VideoFrame as MediaVideoFrame, VideoPicture,
+    parse_h264_sps_from_extra_data, parse_hevc_sps_from_extra_data, AudioBlock, MediaChapter,
+    MediaError, MediaFile, MediaOutput, SeekOutcome, SubtitleTrack, Track,
+    VideoFrame as MediaVideoFrame, VideoPicture,
 };
 use nova_playback::{
     AudioSource, PlaybackCore, PushOutcome, VideoFrame, VideoFrameError, VideoSource,
@@ -672,6 +674,55 @@ impl MediaSource {
 
     pub fn select_subtitle_track(&self, id: Option<u32>) -> Result<(), MediaError> {
         lock(&self.shared).media.select_subtitle_track(id)
+    }
+
+    /// Active secondary embedded subtitle track selection (for dual subtitles).
+    pub fn selected_secondary_subtitle_track(&self) -> Option<u32> {
+        lock(&self.shared).media.selected_secondary_subtitle_track()
+    }
+
+    /// Select a secondary embedded subtitle track (or `None` to disable).
+    pub fn select_secondary_subtitle_track(&self, id: Option<u32>) -> Result<(), MediaError> {
+        lock(&self.shared).media.select_secondary_subtitle_track(id)
+    }
+
+    /// Extract the selected primary and secondary embedded subtitle tracks.
+    pub fn extract_dual_subtitles(
+        &self,
+    ) -> Result<(Option<SubtitleTrack>, Option<SubtitleTrack>), MediaError> {
+        let shared = lock(&self.shared);
+        let primary = match shared.media.selected_subtitle_track() {
+            Some(id) => Some(shared.media.extract_subtitle_track(id)?),
+            None => None,
+        };
+        let secondary = match shared.media.selected_secondary_subtitle_track() {
+            Some(id) => Some(shared.media.extract_subtitle_track(id)?),
+            None => None,
+        };
+        Ok((primary, secondary))
+    }
+
+    /// Video frame rate parsed from the selected video track's SPS VUI timing
+    /// info, when available.
+    pub fn video_fps(&self) -> Option<f64> {
+        let shared = lock(&self.shared);
+        let track_id = shared.video_track?;
+        let track = shared.media.tracks().iter().find(|t| t.id == track_id)?;
+        let extra = track.extra_data.as_deref()?;
+        match track.codec.as_str() {
+            "h264" => parse_h264_sps_from_extra_data(extra).and_then(|s| s.fps),
+            "hevc" => parse_hevc_sps_from_extra_data(extra).and_then(|s| s.fps),
+            _ => None,
+        }
+    }
+
+    /// Compute the MPV-style `display-resample` ratio for this source's video
+    /// stream and `config`. Returns `1.0` when disabled or when FPS is unknown.
+    pub fn display_sync_ratio(&self, config: &DisplaySyncConfig) -> f64 {
+        let Some(fps) = self.video_fps() else {
+            return 1.0;
+        };
+        config.ratio_for_fps(fps)
     }
 
     pub fn extract_subtitles(&self) -> Result<Vec<SubtitleTrack>, MediaError> {

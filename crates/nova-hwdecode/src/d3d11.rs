@@ -185,7 +185,7 @@ impl Drop for FrameGuard<'_> {
 struct SharedFence {
     fence: ID3D11Fence,
     handle: HANDLE,
-    value: u64,
+    value: std::sync::atomic::AtomicU64,
 }
 
 impl SharedFence {
@@ -212,7 +212,7 @@ impl SharedFence {
         Ok(Self {
             fence,
             handle,
-            value: 0,
+            value: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -220,22 +220,29 @@ impl SharedFence {
         let context4 = context
             .cast::<ID3D11DeviceContext4>()
             .map_err(|e| Error::device(format!("ID3D11DeviceContext4 unavailable: {e}")))?;
-        self.value = self.value.saturating_add(1);
-        // SAFETY: `context4` and `self.fence` belong to the same D3D11 device; `self.value` is
-        // strictly monotonic. `Flush` publishes queued GPU copies/signals for D3D12 consumption.
+        let next = self
+            .value
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        // SAFETY: `context4` and `self.fence` belong to the same D3D11 device; `next` is
+        // strictly monotonic across both decoder and consumer signals. `Flush` publishes queued
+        // GPU copies/signals for D3D12 consumption.
         unsafe {
             context4
-                .Signal(&self.fence, self.value)
+                .Signal(&self.fence, next)
                 .map_err(|e| Error::device(format!("ID3D11DeviceContext4::Signal: {e}")))?;
             context.Flush();
         }
-        Ok(self.value)
+        Ok(next)
     }
 
     fn wait(&self, context: &ID3D11DeviceContext, value: u64) -> Result<()> {
         let context4 = context
             .cast::<ID3D11DeviceContext4>()
             .map_err(|e| Error::device(format!("ID3D11DeviceContext4 unavailable: {e}")))?;
+        // Advance timeline watermark so the next decoder signal strictly exceeds `value`.
+        self.value
+            .fetch_max(value, std::sync::atomic::Ordering::SeqCst);
         // SAFETY: `context4` and `self.fence` belong to the same D3D11 device.
         unsafe {
             context4

@@ -19,17 +19,29 @@
 
 #![forbid(unsafe_code)]
 
+mod buffered;
 mod error;
 mod file;
 mod growing;
+pub mod hls;
 mod http;
 mod reader;
 
 pub mod redact;
 
+pub use buffered::{
+    BufferedByteSource, BufferedCacheStats, BufferedConfig, DEFAULT_BUFFERED_CACHE_BYTES,
+    DEFAULT_BUFFERED_CHUNK_SIZE, MAX_BUFFERED_CACHE_BYTES, MIN_BUFFERED_CHUNK_SIZE,
+};
 pub use error::SourceError;
 pub use file::FileSource;
 pub use growing::{GrowingConfig, GrowingFileSource};
+pub use hls::{
+    parse_playlist, select_best_variant, select_best_variant_capped, HlsByteRange, HlsConfig,
+    HlsInitSegment, HlsMasterPlaylist, HlsMediaPlaylist, HlsPlaylist, HlsPlaylistType, HlsSegment,
+    HlsSegmentFetcher, HlsSegmentSource, HlsVariant, MAX_HLS_PLAYLIST_BYTES, MAX_HLS_SEGMENTS,
+    MAX_HLS_VARIANTS,
+};
 pub use http::{HttpConfig, HttpRangeSource};
 pub use reader::SeekableSourceReader;
 

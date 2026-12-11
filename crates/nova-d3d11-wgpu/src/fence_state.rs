@@ -42,7 +42,31 @@ impl FenceState {
     }
 
     pub fn publish_decode(&self, value: u64) {
+        self.next.fetch_max(value, Ordering::SeqCst);
         self.decode.store(value, Ordering::SeqCst);
+    }
+
+    /// Record an externally signalled decoder fence value (e.g. from
+    /// `nova-hwdecode::FrameExportMetadata::fence_value`) while preserving
+    /// strict monotonic timeline ordering for the next GPU signal.
+    pub fn record_external_decode(&self, value: u64) -> Result<u64, BridgeError> {
+        if value == 0 {
+            return Err(BridgeError::InvalidInput(
+                "external decode fence value must be non-zero",
+            ));
+        }
+        if self.gpu_active.load(Ordering::SeqCst) {
+            return Err(BridgeError::FrameInFlight);
+        }
+        self.next.fetch_max(value, Ordering::SeqCst);
+        self.decode.store(value, Ordering::SeqCst);
+        // Any prior GPU value strictly below `value` has already been waited on
+        // by the producer before advancing the timeline to `value`.
+        let last_gpu = self.gpu.load(Ordering::SeqCst);
+        if last_gpu > 0 && last_gpu < value {
+            self.released.fetch_max(last_gpu, Ordering::SeqCst);
+        }
+        Ok(value)
     }
 
     pub fn publish_gpu(&self, value: u64) {

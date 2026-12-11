@@ -53,6 +53,10 @@ pub enum SourceError {
     AlreadyFinalized { existing: u64, requested: u64 },
     /// The file was truncated or replaced while a read was in flight.
     FileChanged,
+    /// An HLS playlist could not be parsed or violated playlist rules.
+    InvalidPlaylist(&'static str),
+    /// An HLS playlist exceeded the maximum allowed byte size.
+    PlaylistTooLarge { max: usize },
 }
 
 impl fmt::Display for SourceError {
@@ -97,6 +101,10 @@ impl fmt::Display for SourceError {
                 write!(f, "already finalized at {existing}, requested {requested}")
             }
             Self::FileChanged => f.write_str("file was truncated or replaced while reading"),
+            Self::InvalidPlaylist(reason) => write!(f, "invalid hls playlist ({reason})"),
+            Self::PlaylistTooLarge { max } => {
+                write!(f, "hls playlist exceeds cap of {max} bytes")
+            }
         }
     }
 }

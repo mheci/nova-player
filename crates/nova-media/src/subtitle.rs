@@ -4,8 +4,10 @@
 //! packets into `nova_subtitle::Event`s using the container's own timing. It
 //! opens its own reader, so extraction never disturbs playback state.
 
+use nova_source::ByteSource;
 use nova_subtitle::{parse_srt, Event};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::demux::MediaFile;
 use crate::error::MediaError;
@@ -45,12 +47,30 @@ pub fn extract_subtitle_track(path: &str, track_id: u32) -> Result<SubtitleTrack
         .ok_or_else(|| MediaError::Unsupported(format!("no subtitle track {track_id}")))
 }
 
+pub(crate) fn extract_subtitles_from_source(
+    source: Arc<dyn ByteSource>,
+    hint: Option<&str>,
+    only_track: Option<u32>,
+    skip_unsupported: bool,
+) -> Result<Vec<SubtitleTrack>, MediaError> {
+    let media = MediaFile::open_arc_source(source, hint)?;
+    extract_subtitles_from_media(media, only_track, skip_unsupported)
+}
+
 fn extract_subtitles_inner(
     path: &str,
     only_track: Option<u32>,
     skip_unsupported: bool,
 ) -> Result<Vec<SubtitleTrack>, MediaError> {
-    let mut media = MediaFile::open(path)?;
+    let media = MediaFile::open(path)?;
+    extract_subtitles_from_media(media, only_track, skip_unsupported)
+}
+
+fn extract_subtitles_from_media(
+    mut media: MediaFile,
+    only_track: Option<u32>,
+    skip_unsupported: bool,
+) -> Result<Vec<SubtitleTrack>, MediaError> {
     let mut tracks: Vec<SubtitleTrack> = Vec::new();
     let mut ticks = HashMap::new();
     let mut formats = HashMap::new();

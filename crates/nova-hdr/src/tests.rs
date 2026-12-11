@@ -782,3 +782,42 @@ fn gpu_hdr10_passthrough_preserves_pq_bt2020_in_rgb10a2() {
         );
     }
 }
+
+#[test]
+fn sdr_white_calibration_and_output_mode_selection() {
+    let cal = SdrWhiteCalibration::from_windows_sdr_white_level(2500, 600.0, 0.01);
+    assert!((cal.sdr_white_level_nits - 200.0).abs() < 1e-3);
+    assert!((cal.scrgb_sdr_gain() - 2.5).abs() < 1e-3);
+    assert!((cal.sdr_white_pq_signal() - crate::pq_oetf(200.0)).abs() < 1e-5);
+    assert!((cal.recommended_tone_map_target_nits() - 600.0).abs() < 1e-3);
+
+    // HDR active + HDR content -> HDR10 passthrough
+    let meta = Hdr10Metadata::display_p3_d65(4000, 50, 1200, 350);
+    let opts = HdrRenderOptions::calibrated_for_display(
+        cal,
+        true,
+        true,
+        Some(meta),
+        ToneMapAlgorithm::Bt2390,
+    );
+    assert!(opts.output_mode.is_hdr10_passthrough());
+    assert_eq!(opts.output_mode.metadata(), Some(meta));
+    assert_eq!(
+        opts.output_mode.target_format(),
+        wgpu::TextureFormat::Rgb10a2Unorm
+    );
+    assert!((opts.source_peak_nits - 1200.0).abs() < 1e-3);
+
+    // SDR display + HDR content -> SDR tone-mapped
+    let sdr_opts = HdrRenderOptions::calibrated_for_display(
+        cal,
+        false,
+        true,
+        Some(meta),
+        ToneMapAlgorithm::Hable,
+    );
+    assert!(!sdr_opts.output_mode.is_hdr10_passthrough());
+    assert_eq!(sdr_opts.output_mode, HdrOutputMode::SdrToneMapped);
+    assert_eq!(sdr_opts.tone_map, ToneMapAlgorithm::Hable);
+    assert!((sdr_opts.target_peak_nits - 600.0).abs() < 1e-3);
+}

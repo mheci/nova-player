@@ -421,6 +421,9 @@ mod stub;
 #[cfg(not(windows))]
 pub use stub::HwDecoder;
 
+mod session;
+pub use session::{classify_fallback, HwDecodeSession, HwSessionStats, ZeroCopyDecodedFrame};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +518,33 @@ mod tests {
         assert!(caps.supports_hevc_main10());
         assert!(!caps.supports_vp9());
         assert!(caps.supports_av1());
+    }
+
+    #[test]
+    fn classify_fallback_distinguishes_reconfigure_and_unsupported_errors() {
+        let req = ReconfigureRequest {
+            codec: Codec::Hevc,
+            old_coded_width: 1280,
+            old_coded_height: 720,
+            new_coded_width: 1920,
+            new_coded_height: 1088,
+            new_display_width: 1920,
+            new_display_height: 1080,
+            old_format: OutputFormat::Nv12,
+            new_format: OutputFormat::P010,
+        };
+        assert_eq!(classify_fallback(&Error::reconfigure(req, "resize")), None);
+        assert_eq!(
+            classify_fallback(&Error::unsupported_with_reason(
+                FallbackReason::InterlacedVideo,
+                "interlaced"
+            )),
+            Some(FallbackReason::InterlacedVideo)
+        );
+        assert_eq!(
+            classify_fallback(&Error::unsupported("generic unsupported")),
+            Some(FallbackReason::UnsupportedBitstreamFeature)
+        );
+        assert_eq!(classify_fallback(&Error::decode("transient")), None);
     }
 }

@@ -112,6 +112,61 @@ impl Bitmap {
         self.pixels[index + 3] = out_alpha as u8;
     }
 
+    /// Crop a sub-rectangle `(x, y, width, height)` out of this bitmap.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        if x.checked_add(width)? > self.width || y.checked_add(height)? > self.height {
+            return None;
+        }
+        let mut out = Self::new(width, height, Rgba::TRANSPARENT)?;
+        let row_bytes = (width as usize).checked_mul(4)?;
+        for row in 0..height {
+            let src_off = (((y + row) as usize) * (self.width as usize) + (x as usize)) * 4;
+            let dst_off = (row as usize) * row_bytes;
+            out.pixels[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&self.pixels[src_off..src_off + row_bytes]);
+        }
+        Some(out)
+    }
+
+    /// Alpha-blend a straight-alpha RGBA8 source image onto this bitmap at `(dst_x, dst_y)`.
+    pub fn composite_rgba(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        src_width: u32,
+        src_height: u32,
+        src_rgba: &[u8],
+    ) {
+        let expected = (src_width as usize)
+            .saturating_mul(src_height as usize)
+            .saturating_mul(4);
+        if src_rgba.len() < expected {
+            return;
+        }
+        for sy in 0..src_height {
+            let py = dst_y + sy as i32;
+            if py < 0 || py >= self.height as i32 {
+                continue;
+            }
+            for sx in 0..src_width {
+                let px = dst_x + sx as i32;
+                if px < 0 || px >= self.width as i32 {
+                    continue;
+                }
+                let off = ((sy as usize) * (src_width as usize) + (sx as usize)) * 4;
+                let a = src_rgba[off + 3];
+                if a == 0 {
+                    continue;
+                }
+                self.blend(
+                    px,
+                    py,
+                    Rgba::with_alpha(src_rgba[off], src_rgba[off + 1], src_rgba[off + 2], a),
+                );
+            }
+        }
+    }
+
     /// Encode as 8-bit RGBA PNG using the pure-Rust `png` crate.
     pub fn write_png(&self, path: impl AsRef<Path>) -> Result<(), Box<dyn std::error::Error>> {
         let file = BufWriter::new(File::create(path)?);
