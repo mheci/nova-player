@@ -1,11 +1,11 @@
-//! Surface-backed presenter built on `nova-render`'s persistent
-//! [`GpuVideoSurface`].
+//! Surface-backed multi-renderer presenter built on `nova-render`
+//! (`WgpuHighQualityRenderer`, `WgpuFastRenderer`, `D3D11NativeRenderer`,
+//! `SoftwareFallbackRenderer`) with optional MPV-style `Shift+I` `egui`
+//! telemetry HUD.
 //!
-//! The surface owns the R8 luma and Rg8 chroma textures and is rebuilt only
-//! when the source resolution changes. Uploading writes the decoder planes
-//! through `Queue::write_texture`; rendering draws the surface's own WGSL pass
-//! into the acquired swapchain view. The player never converts, scales or
-//! reads back pixels on the CPU.
+//! The default `wgpu` paths (`WgpuHighQuality` / `WgpuFast`) upload YUV420p
+//! planes directly through `Queue::write_texture` and draw on the GPU into the
+//! acquired swapchain view with zero CPU conversion or readback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,9 +13,14 @@ use std::time::{Duration, Instant};
 
 use nova_playback::VideoFrame;
 use nova_render::video_surface::PoolStats;
-use nova_render::{GpuVideoSurface, Yuv420pPlanes};
+use nova_render::{
+    PresentModeLabel, QualityConfig, RenderTelemetry, RendererConfig, RendererFactory,
+    RendererKind, VideoRenderer, Yuv420pPlanes,
+};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
+
+use crate::hud::{draw_hud, HudSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuError(pub String);
@@ -69,9 +74,7 @@ pub struct FrameTiming {
     pub presented: bool,
 }
 
-/// Aspect-preserving destination rectangle in physical target pixels. The
-/// render pass clears the whole target black and draws the video only inside
-/// this viewport, so a non-matching window letterboxes or pillarboxes.
+/// Aspect-preserving destination rectangle in physical target pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Viewport {
     pub x: f32,
@@ -101,8 +104,7 @@ pub struct VideoGeometry {
     pub full: bool,
 }
 
-/// Fit `video` inside `target` without stretching. The returned rectangle is
-/// centred; the whole target is cleared black around it by the caller.
+/// Fit `video` inside `target` without stretching.
 fn fit_viewport(
     target_width: u32,
     target_height: u32,
@@ -123,7 +125,6 @@ fn fit_viewport(
     let target_aspect = f64::from(target_width) / f64::from(target_height);
     let video_aspect = f64::from(video_width) / f64::from(video_height);
     if video_aspect >= target_aspect {
-        // Full width; bars above and below.
         let height = (f64::from(target_width) / video_aspect).clamp(1.0, f64::from(target_height));
         Viewport {
             x: 0.0,
@@ -132,7 +133,6 @@ fn fit_viewport(
             height: height as f32,
         }
     } else {
-        // Full height; bars left and right.
         let width = (f64::from(target_height) * video_aspect).clamp(1.0, f64::from(target_width));
         Viewport {
             x: ((f64::from(target_width) - width) / 2.0) as f32,
@@ -143,8 +143,196 @@ fn fit_viewport(
     }
 }
 
-/// Surface-backed presenter. It owns the swapchain and the persistent video
-/// surface; a frame upload only writes the surface's plane textures.
+/// Minimal GPU blit helper used only when a non-wgpu backend (`D3D11Native` or
+/// `SoftwareFallback`) is selected at runtime so it still presents cleanly onto
+/// the `wgpu` window swapchain.
+struct RgbaBlitPass {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    texture: Option<(u32, u32, wgpu::Texture, wgpu::BindGroup)>,
+}
+
+impl RgbaBlitPass {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nova-gpu-player-rgba-blit"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    let uv = vec2<f32>(f32((idx << 1u) & 2u), f32(idx & 2u));
+    var out: VsOut;
+    out.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_samp, in.uv);
+}
+"#
+                .into(),
+            ),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rgba-blit-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rgba-blit-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rgba-blit-pipeline-layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rgba-blit-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+            texture: None,
+        }
+    }
+
+    fn upload_and_draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        rgba: &[u8],
+    ) {
+        let (width, height) = size;
+        let needs_new = self
+            .texture
+            .as_ref()
+            .is_none_or(|(w, h, _, _)| *w != width || *h != height);
+        if needs_new {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rgba-blit-tex"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rgba-blit-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.texture = Some((width, height, tex, bg));
+        }
+        let (_, _, tex, bg) = self.texture.as_ref().expect("blit texture created");
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rgba-blit-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// Surface-backed multi-renderer presenter with integrated `egui` `Shift+I` HUD.
 pub struct SurfaceRenderer {
     instance: wgpu::Instance,
     window: Arc<Window>,
@@ -152,14 +340,31 @@ pub struct SurfaceRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    video: GpuVideoSurface,
+    renderer: Box<dyn VideoRenderer>,
+    renderer_config: RendererConfig,
+    rgba_blit: RgbaBlitPass,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
     info: RendererInfo,
+    frames_uploaded: u64,
     needs_reconfigure: bool,
     device_lost: Arc<AtomicBool>,
 }
 
 impl SurfaceRenderer {
+    /// Create a presenter using `RendererKind::Auto` and high-quality defaults.
     pub fn new(window: Arc<Window>) -> Result<Self, GpuError> {
+        Self::with_config(window, RendererKind::Auto, QualityConfig::high_quality())
+    }
+
+    /// Create a presenter configured with an explicit [`RendererKind`] and
+    /// [`QualityConfig`].
+    pub fn with_config(
+        window: Arc<Window>,
+        preferred_renderer: RendererKind,
+        quality: QualityConfig,
+    ) -> Result<Self, GpuError> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())),
@@ -222,10 +427,23 @@ impl SurfaceRenderer {
         };
         surface.configure(&device, &config);
 
-        // Placeholder 2x2 black frame until the first decoded frame arrives;
-        // the first real frame resizes the persistent surface once.
-        let mut video = GpuVideoSurface::new(&device, &queue, 2, 2, format)?;
-        video.upload(Yuv420pPlanes {
+        let renderer_config = RendererConfig {
+            preferred: preferred_renderer,
+            allow_fallback: true,
+            quality,
+            target_format: format,
+            present_mode: PresentModeLabel::from_wgpu(config.present_mode),
+            width: 2,
+            height: 2,
+            allow_tearing: false,
+        };
+        let mut renderer = RendererFactory::create_with_wgpu_device(
+            renderer_config,
+            device.clone(),
+            queue.clone(),
+            adapter_info.name.clone(),
+        )?;
+        renderer.upload_yuv420p(Yuv420pPlanes {
             y: &[16, 16, 16, 16],
             u: &[128],
             v: &[128],
@@ -233,6 +451,19 @@ impl SurfaceRenderer {
             u_stride: 1,
             v_stride: 1,
         })?;
+
+        let rgba_blit = RgbaBlitPass::new(&device, format);
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            None,
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
 
         let info = RendererInfo {
             adapter: adapter_info.name,
@@ -251,8 +482,14 @@ impl SurfaceRenderer {
             device,
             queue,
             config,
-            video,
+            renderer,
+            renderer_config,
+            rgba_blit,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
             info,
+            frames_uploaded: 0,
             needs_reconfigure: false,
             device_lost,
         })
@@ -262,16 +499,69 @@ impl SurfaceRenderer {
         &self.info
     }
 
-    /// Persistent video-surface counters: rebuilds only on source dimension
-    /// change, and one upload per accepted frame.
+    pub fn active_renderer_kind(&self) -> RendererKind {
+        self.renderer.kind()
+    }
+
+    pub fn quality(&self) -> QualityConfig {
+        self.renderer.quality()
+    }
+
+    /// Update quality settings (`ScalerKind`, `VideoEq`, `DitherMode`,
+    /// `DebandConfig`, colorimetry) live without recreating swapchain planes.
+    pub fn set_quality(&mut self, quality: QualityConfig) -> Result<(), GpuError> {
+        self.renderer_config.quality = quality;
+        self.renderer.set_quality(quality)?;
+        Ok(())
+    }
+
+    /// Hot-switch the active [`VideoRenderer`] backend at runtime while
+    /// preserving cumulative telemetry counters and source dimensions.
+    pub fn switch_renderer(&mut self, kind: RendererKind) -> Result<RendererKind, GpuError> {
+        let (width, height) = self.renderer.source_size();
+        let prev = self.renderer.telemetry();
+        let next_config = RendererConfig {
+            preferred: kind,
+            width,
+            height,
+            ..self.renderer_config
+        };
+        let mut next = RendererFactory::create_with_wgpu_device(
+            next_config,
+            self.device.clone(),
+            self.queue.clone(),
+            self.info.adapter.clone(),
+        )?;
+        next.carry_telemetry_from(prev);
+        let active_kind = next.kind();
+        self.renderer_config = next_config;
+        self.renderer = next;
+        Ok(active_kind)
+    }
+
+    /// Zero-allocation live telemetry snapshot from the active renderer.
+    pub fn telemetry(&self) -> RenderTelemetry {
+        self.renderer.telemetry()
+    }
+
+    /// Persistent video-surface counters (for backwards compatibility).
     pub fn video_stats(&self) -> PoolStats {
-        self.video.stats()
+        let t = self.renderer.telemetry();
+        let (w, h) = self.renderer.source_size();
+        let y_bytes = u64::from(w) * u64::from(h);
+        let uv_bytes = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2)) * 2;
+        PoolStats {
+            plane_rebuilds: t.rebuilds.max(1),
+            frames_uploaded: self.frames_uploaded,
+            plane_texture_bytes: y_bytes + uv_bytes,
+            uv_buffer_bytes: uv_bytes,
+        }
     }
 
     /// Current aspect-fit geometry for the surface and decoded source.
     pub fn video_geometry(&self) -> VideoGeometry {
         let target = (self.config.width, self.config.height);
-        let video = (self.video.width(), self.video.height());
+        let video = self.renderer.source_size();
         let viewport = fit_viewport(target.0, target.1, video.0, video.1);
         VideoGeometry {
             target,
@@ -285,8 +575,6 @@ impl SurfaceRenderer {
         self.device_lost.load(Ordering::SeqCst)
     }
 
-    /// Reconfigure the swapchain only. The video surface is resized when the
-    /// decoded source resolution changes, not when the window changes.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
@@ -303,10 +591,10 @@ impl SurfaceRenderer {
             u32::try_from(frame.width).map_err(|_| GpuError("frame width overflows u32".into()))?;
         let height = u32::try_from(frame.height)
             .map_err(|_| GpuError("frame height overflows u32".into()))?;
-        if self.video.width() != width || self.video.height() != height {
-            self.video.resize(width, height)?;
+        if self.renderer.source_size() != (width, height) {
+            self.renderer.resize_source(width, height)?;
         }
-        self.video.upload(Yuv420pPlanes {
+        self.renderer.upload_yuv420p(Yuv420pPlanes {
             y: &frame.y,
             u: &frame.u,
             v: &frame.v,
@@ -314,10 +602,18 @@ impl SurfaceRenderer {
             u_stride: frame.width / 2,
             v_stride: frame.width / 2,
         })?;
+        self.frames_uploaded += 1;
         Ok(())
     }
 
+    /// Render one frame without an overlay (backwards-compatible entry point).
     pub fn render(&mut self) -> Result<FrameTiming, GpuError> {
+        self.render_with_hud(None)
+    }
+
+    /// Render one frame and optionally composite the MPV-style `Shift+I` `egui`
+    /// telemetry HUD on top in the same submission.
+    pub fn render_with_hud(&mut self, hud: Option<&HudSnapshot>) -> Result<FrameTiming, GpuError> {
         if self.is_device_lost() {
             return Err(GpuError("device lost".into()));
         }
@@ -325,6 +621,32 @@ impl SurfaceRenderer {
             self.surface.configure(&self.device, &self.config);
             self.needs_reconfigure = false;
         }
+
+        let egui_pass = hud.map(|snapshot| {
+            let raw_input = self.egui_state.take_egui_input(&self.window);
+            let full_output = self
+                .egui_ctx
+                .run_pass(raw_input, |ctx| draw_hud(ctx, snapshot));
+            self.egui_state
+                .handle_platform_output(&self.window, full_output.platform_output);
+            let paint_jobs = self
+                .egui_ctx
+                .tessellate(full_output.shapes, full_output.pixels_per_point);
+            for (id, deltas) in &full_output.textures_delta.set {
+                for delta in deltas {
+                    self.egui_renderer
+                        .update_texture(&self.device, &self.queue, *id, delta);
+                }
+            }
+            for id in &full_output.textures_delta.free {
+                self.egui_renderer.free_texture(id);
+            }
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [self.config.width, self.config.height],
+                pixels_per_point: full_output.pixels_per_point,
+            };
+            (paint_jobs, screen)
+        });
 
         let acquire_start = Instant::now();
         let acquired = self.surface.get_current_texture();
@@ -372,45 +694,64 @@ impl SurfaceRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        let geometry = self.video_geometry();
-        if geometry.full || geometry.viewport.is_zero() {
-            self.video.render(&mut encoder, &view);
-        } else {
-            // The surface's own pipeline/bind group, drawn into the fitted
-            // viewport. The pass clears the whole target black first, so the
-            // bars never contain stale pixels.
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("video-letterbox"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(self.video.pipeline());
-            pass.set_bind_group(0, self.video.bind_group(), &[]);
-            pass.set_viewport(
-                geometry.viewport.x,
-                geometry.viewport.y,
-                geometry.viewport.width,
-                geometry.viewport.height,
-                0.0,
-                1.0,
+
+        let target_w = self.config.width.max(1);
+        let target_h = self.config.height.max(1);
+        match self
+            .renderer
+            .render_wgpu(&mut encoder, &view, target_w, target_h)
+        {
+            Ok(()) => {}
+            Err(nova_render::gpu::RenderError::UnsupportedBackend(_)) => {
+                // Non-wgpu backend (D3D11Native or SoftwareFallback): render via
+                // backend and upload the output image into the swapchain blit pass.
+                let rgba = self.renderer.render_rgba(target_w, target_h)?;
+                self.rgba_blit.upload_and_draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &view,
+                    (target_w, target_h),
+                    &rgba,
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        let mut user_commands = Vec::new();
+        if let Some((paint_jobs, screen)) = egui_pass {
+            user_commands = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &paint_jobs,
+                &screen,
             );
-            pass.draw(0..3, 0..1);
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nova-shift-i-hud"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            self.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
         drop(view);
 
         let present_start = Instant::now();
-        self.queue.submit(Some(encoder.finish()));
+        user_commands.push(encoder.finish());
+        self.queue.submit(user_commands);
         self.queue.present(surface_texture);
         let present = present_start.elapsed();
         Ok(FrameTiming {
@@ -469,18 +810,15 @@ mod tests {
         assert!(fit_viewport(0, 0, 1920, 1080).is_zero());
         assert!(fit_viewport(1920, 0, 1920, 1080).is_zero());
 
-        // Zero video dimensions fall back to the full target rather than NaN.
         let zero_video = fit_viewport(100, 100, 0, 1080);
         assert!(zero_video.fills(100, 100, 0.5));
 
-        // 5x3 in 100x100: full width, 60 px high, 20 px bars.
         let odd = fit_viewport(100, 100, 5, 3);
         assert!(close(odd.x, 0.0));
         assert!(close(odd.y, 20.0));
         assert!(close(odd.width, 100.0));
         assert!(close(odd.height, 60.0));
 
-        // An odd target keeps a finite rect inside the target.
         let odd_target = fit_viewport(7, 5, 1920, 1080);
         assert!(odd_target.x >= 0.0 && odd_target.y >= 0.0);
         assert!(odd_target.x + odd_target.width <= 7.0 + 1e-4);

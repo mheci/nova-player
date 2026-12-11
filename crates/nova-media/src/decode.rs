@@ -6,6 +6,13 @@ use crate::frame::{AudioBlock, VideoFrame, VideoPicture};
 use crate::packet::Packet;
 use rusty_h264_common::YuvFrame;
 use rusty_h264_decoder::Sps;
+use symphonia::core::codecs::audio::{
+    well_known as audio_ids, AudioCodecId, AudioCodecParameters,
+    AudioDecoder as SymphoniaAudioDecoder, AudioDecoderOptions,
+};
+use symphonia::core::errors::Error as SymError;
+use symphonia::core::packet::{Packet as SymPacket, PacketRef};
+use symphonia::core::units::{Duration as SymDuration, Timestamp as SymTimestamp};
 
 /// H.264 DPB ceiling for the levels this spike targets. The actual buffer is
 /// derived from the SPS and never exceeds this.
@@ -303,50 +310,354 @@ impl VideoDecoder {
     }
 }
 
+/// High-level audio codec classification for pure-Rust audio decoders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCodec {
+    Aac,
+    Flac,
+    Mp1,
+    Mp2,
+    Mp3,
+    Vorbis,
+    Pcm,
+    Alac,
+    Adpcm,
+    Other,
+}
+
+impl AudioCodec {
+    pub fn from_codec_id(id: AudioCodecId) -> Self {
+        match id {
+            audio_ids::CODEC_ID_AAC => Self::Aac,
+            audio_ids::CODEC_ID_FLAC => Self::Flac,
+            audio_ids::CODEC_ID_MP1 => Self::Mp1,
+            audio_ids::CODEC_ID_MP2 => Self::Mp2,
+            audio_ids::CODEC_ID_MP3 => Self::Mp3,
+            audio_ids::CODEC_ID_VORBIS => Self::Vorbis,
+            audio_ids::CODEC_ID_ALAC => Self::Alac,
+            id if is_pcm_codec(id) => Self::Pcm,
+            id if is_adpcm_codec(id) => Self::Adpcm,
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(crate) fn is_pcm_codec(id: AudioCodecId) -> bool {
+    matches!(
+        id,
+        audio_ids::CODEC_ID_PCM_S32LE
+            | audio_ids::CODEC_ID_PCM_S32LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_S32BE
+            | audio_ids::CODEC_ID_PCM_S32BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_S24LE
+            | audio_ids::CODEC_ID_PCM_S24LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_S24BE
+            | audio_ids::CODEC_ID_PCM_S24BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_S16LE
+            | audio_ids::CODEC_ID_PCM_S16LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_S16BE
+            | audio_ids::CODEC_ID_PCM_S16BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_S8
+            | audio_ids::CODEC_ID_PCM_S8_PLANAR
+            | audio_ids::CODEC_ID_PCM_U32LE
+            | audio_ids::CODEC_ID_PCM_U32LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_U32BE
+            | audio_ids::CODEC_ID_PCM_U32BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_U24LE
+            | audio_ids::CODEC_ID_PCM_U24LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_U24BE
+            | audio_ids::CODEC_ID_PCM_U24BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_U16LE
+            | audio_ids::CODEC_ID_PCM_U16LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_U16BE
+            | audio_ids::CODEC_ID_PCM_U16BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_U8
+            | audio_ids::CODEC_ID_PCM_U8_PLANAR
+            | audio_ids::CODEC_ID_PCM_F32LE
+            | audio_ids::CODEC_ID_PCM_F32LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_F32BE
+            | audio_ids::CODEC_ID_PCM_F32BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_F64LE
+            | audio_ids::CODEC_ID_PCM_F64LE_PLANAR
+            | audio_ids::CODEC_ID_PCM_F64BE
+            | audio_ids::CODEC_ID_PCM_F64BE_PLANAR
+            | audio_ids::CODEC_ID_PCM_ALAW
+            | audio_ids::CODEC_ID_PCM_MULAW
+    )
+}
+
+pub(crate) fn is_adpcm_codec(id: AudioCodecId) -> bool {
+    matches!(
+        id,
+        audio_ids::CODEC_ID_ADPCM_G722
+            | audio_ids::CODEC_ID_ADPCM_G726
+            | audio_ids::CODEC_ID_ADPCM_G726LE
+            | audio_ids::CODEC_ID_ADPCM_MS
+            | audio_ids::CODEC_ID_ADPCM_IMA_WAV
+            | audio_ids::CODEC_ID_ADPCM_IMA_QT
+    )
+}
+
+enum AudioBackend {
+    RustyAac {
+        decoder: Box<rusty_aac::AacDecoder>,
+        extra_data: Option<Vec<u8>>,
+    },
+    Symphonia {
+        decoder: Box<dyn SymphoniaAudioDecoder>,
+        fallback_sample_rate: u32,
+        fallback_channels: u16,
+    },
+}
+
+/// Unified pure-Rust audio decoder dispatcher.
+///
+/// AAC streams use `rusty_aac` as the primary decoder (preserving 5.1/7.1
+/// surround support). All other pure-Rust codecs supported by Symphonia
+/// (FLAC, MP1/MP2/MP3, Vorbis, PCM, ALAC, ADPCM) are dispatched through
+/// Symphonia's codec registry and normalized to interleaved `f32` samples.
 pub struct AudioDecoder {
-    aac: rusty_aac::AacDecoder,
-    extra_data: Option<Vec<u8>>,
+    codec: AudioCodec,
+    backend: AudioBackend,
 }
 
 impl AudioDecoder {
+    /// Construct an AAC decoder backed by `rusty_aac` (backwards-compatible entry point).
     pub fn new(extra_data: Option<&[u8]>) -> Result<Self, MediaError> {
-        let aac = make_aac(extra_data)?;
+        let decoder = Box::new(make_aac(extra_data)?);
         Ok(Self {
-            aac,
-            extra_data: extra_data.map(|d| d.to_vec()),
+            codec: AudioCodec::Aac,
+            backend: AudioBackend::RustyAac {
+                decoder,
+                extra_data: extra_data.map(|d| d.to_vec()),
+            },
         })
     }
 
-    /// Drop decoder delay/overlap state after a demux seek.
+    /// Construct an audio decoder for any supported Symphonia codec parameters.
+    ///
+    /// Keeps `rusty_aac` as the primary AAC decoder (with Symphonia fallback
+    /// only if `rusty_aac` rejects the AudioSpecificConfig), and routes FLAC,
+    /// MP1/MP2/MP3, Vorbis, PCM, ALAC, and ADPCM through Symphonia.
+    pub fn from_codec_params(params: &AudioCodecParameters) -> Result<Self, MediaError> {
+        let codec = AudioCodec::from_codec_id(params.codec);
+        if params.codec == audio_ids::CODEC_ID_AAC {
+            match make_aac(params.extra_data.as_deref()) {
+                Ok(decoder) => {
+                    return Ok(Self {
+                        codec,
+                        backend: AudioBackend::RustyAac {
+                            decoder: Box::new(decoder),
+                            extra_data: params.extra_data.as_deref().map(|d| d.to_vec()),
+                        },
+                    });
+                }
+                Err(aac_err) => {
+                    // Fall back to Symphonia's AAC decoder only if rusty_aac
+                    // cannot parse the configuration.
+                    if let Ok(sym) = make_symphonia_audio(params) {
+                        return Ok(Self {
+                            codec,
+                            backend: sym,
+                        });
+                    }
+                    return Err(aac_err);
+                }
+            }
+        }
+        let backend = make_symphonia_audio(params)?;
+        Ok(Self { codec, backend })
+    }
+
+    /// Returns `true` when this crate has a pure-Rust decoder for `params`.
+    pub fn supports_codec_params(params: &AudioCodecParameters) -> bool {
+        if params.codec == audio_ids::CODEC_ID_AAC {
+            return true;
+        }
+        symphonia::default::get_codecs()
+            .get_audio_decoder(params.codec)
+            .is_some()
+    }
+
+    pub fn codec(&self) -> AudioCodec {
+        self.codec
+    }
+
+    /// Name of the active pure-Rust decoding backend (`"rusty_aac"` or `"symphonia"`).
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            AudioBackend::RustyAac { .. } => "rusty_aac",
+            AudioBackend::Symphonia { .. } => "symphonia",
+        }
+    }
+
+    /// Drop decoder delay/overlap state after a demux seek or track switch.
     pub fn reset(&mut self) -> Result<(), MediaError> {
-        self.aac = make_aac(self.extra_data.as_deref())?;
+        match &mut self.backend {
+            AudioBackend::RustyAac {
+                decoder,
+                extra_data,
+            } => {
+                **decoder = make_aac(extra_data.as_deref())?;
+            }
+            AudioBackend::Symphonia { decoder, .. } => {
+                decoder.reset();
+            }
+        }
         Ok(())
     }
 
     pub fn decode_block(&mut self, packet: &Packet) -> Result<Option<AudioBlock>, MediaError> {
-        match self.aac.decode(&packet.data, Some(packet.pts)) {
-            Ok(decoded) => {
-                let frames = decoded.frames();
-                if frames == 0 {
-                    return Ok(None);
-                }
-                Ok(Some(AudioBlock {
-                    track_id: 0,
-                    pts: decoded.pts.unwrap_or(packet.pts),
-                    frames,
-                    channels: decoded.channels,
-                    sample_rate: decoded.sample_rate,
-                    samples: decoded.samples,
-                }))
+        match &mut self.backend {
+            AudioBackend::RustyAac { decoder, .. } => {
+                decode_rusty_aac(decoder, &packet.data, packet.pts)
             }
-            Err(rusty_aac::Error::Again) => Ok(None),
-            Err(e) => Err(MediaError::Decode(e.to_string())),
+            AudioBackend::Symphonia {
+                decoder,
+                fallback_sample_rate,
+                fallback_channels,
+            } => {
+                let sym_pkt = PacketRef::new(
+                    packet.track_id,
+                    SymTimestamp::new(packet.pts),
+                    SymDuration::new(packet.duration),
+                    &packet.data,
+                );
+                decode_symphonia_ref(
+                    decoder.as_mut(),
+                    &sym_pkt,
+                    packet.pts,
+                    *fallback_sample_rate,
+                    *fallback_channels,
+                )
+            }
+        }
+    }
+
+    /// Decode directly from a Symphonia packet, preserving gapless `trim_start`
+    /// and `trim_end` metadata for Symphonia-backed codecs.
+    pub(crate) fn decode_symphonia_packet(
+        &mut self,
+        packet: &SymPacket,
+    ) -> Result<Option<AudioBlock>, MediaError> {
+        match &mut self.backend {
+            AudioBackend::RustyAac { decoder, .. } => {
+                decode_rusty_aac(decoder, &packet.data, packet.pts.get())
+            }
+            AudioBackend::Symphonia {
+                decoder,
+                fallback_sample_rate,
+                fallback_channels,
+            } => decode_symphonia_ref(
+                decoder.as_mut(),
+                &packet.as_packet_ref(),
+                packet.pts.get(),
+                *fallback_sample_rate,
+                *fallback_channels,
+            ),
         }
     }
 
     pub fn decode_packet(&mut self, packet: &Packet) -> Result<usize, MediaError> {
         Ok(self.decode_block(packet)?.map_or(0, |b| b.frames))
     }
+}
+
+fn decode_rusty_aac(
+    decoder: &mut rusty_aac::AacDecoder,
+    data: &[u8],
+    pts: i64,
+) -> Result<Option<AudioBlock>, MediaError> {
+    match decoder.decode(data, Some(pts)) {
+        Ok(decoded) => {
+            let frames = decoded.frames();
+            if frames == 0 {
+                return Ok(None);
+            }
+            Ok(Some(AudioBlock {
+                track_id: 0,
+                pts: decoded.pts.unwrap_or(pts),
+                frames,
+                channels: decoded.channels,
+                sample_rate: decoded.sample_rate,
+                samples: decoded.samples,
+            }))
+        }
+        Err(rusty_aac::Error::Again) => Ok(None),
+        Err(e) => Err(MediaError::Decode(e.to_string())),
+    }
+}
+
+fn decode_symphonia_ref(
+    decoder: &mut dyn SymphoniaAudioDecoder,
+    packet: &PacketRef<'_>,
+    pts: i64,
+    fallback_sample_rate: u32,
+    fallback_channels: u16,
+) -> Result<Option<AudioBlock>, MediaError> {
+    match decoder.decode_ref(packet) {
+        Ok(decoded) => {
+            let frames = decoded.frames();
+            if frames == 0 {
+                return Ok(None);
+            }
+            let spec = decoded.spec().clone();
+            let channels = (spec.channels().count() as u16)
+                .max(decoded.num_planes() as u16)
+                .max(fallback_channels)
+                .max(1);
+            let mut samples = Vec::with_capacity(frames * usize::from(channels));
+            decoded.copy_to_vec_interleaved::<f32>(&mut samples);
+            let sample_rate = if spec.rate() > 0 {
+                spec.rate()
+            } else {
+                decoder
+                    .codec_params()
+                    .sample_rate
+                    .unwrap_or(fallback_sample_rate)
+            };
+            let actual_channels = if frames > 0 && samples.len().is_multiple_of(frames) {
+                (samples.len() / frames).max(1) as u16
+            } else {
+                channels
+            };
+            Ok(Some(AudioBlock {
+                track_id: 0,
+                pts,
+                frames,
+                channels: actual_channels,
+                sample_rate,
+                samples,
+            }))
+        }
+        Err(SymError::ResetRequired) => {
+            decoder.reset();
+            Ok(None)
+        }
+        Err(SymError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(SymError::Unsupported(reason)) => Err(MediaError::Unsupported(reason.to_string())),
+        Err(e) => Err(MediaError::Decode(e.to_string())),
+    }
+}
+
+fn make_symphonia_audio(params: &AudioCodecParameters) -> Result<AudioBackend, MediaError> {
+    let decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
+        .map_err(|e| match e {
+            SymError::Unsupported(reason) => MediaError::Unsupported(reason.to_string()),
+            other => MediaError::Decode(other.to_string()),
+        })?;
+    let fallback_sample_rate = params.sample_rate.unwrap_or(0);
+    let fallback_channels = params
+        .channels
+        .as_ref()
+        .map(|c| c.count() as u16)
+        .unwrap_or(0);
+    Ok(AudioBackend::Symphonia {
+        decoder,
+        fallback_sample_rate,
+        fallback_channels,
+    })
 }
 
 fn make_aac(extra_data: Option<&[u8]>) -> Result<rusty_aac::AacDecoder, MediaError> {

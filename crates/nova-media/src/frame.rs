@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusty_h264_common::YuvFrame;
+use symphonia::core::packet::Packet as SymPacket;
 
 use crate::decode::{AudioDecoder, VideoCodec, VideoDecoder};
 use crate::error::MediaError;
@@ -90,8 +91,18 @@ impl MediaDecoders {
                         VideoDecoder::with_format(codec, track.extra_data.as_deref(), format)?,
                     );
                 }
-                TrackKind::Audio if track.codec == "aac" => {
-                    audio.insert(track.id, AudioDecoder::new(track.extra_data.as_deref())?);
+                TrackKind::Audio => {
+                    if let Some(params) = track.audio_params.as_ref() {
+                        match AudioDecoder::from_codec_params(params) {
+                            Ok(decoder) => {
+                                audio.insert(track.id, decoder);
+                            }
+                            Err(MediaError::Unsupported(_)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    } else if track.codec == "aac" {
+                        audio.insert(track.id, AudioDecoder::new(track.extra_data.as_deref())?);
+                    }
                 }
                 _ => {}
             }
@@ -99,8 +110,26 @@ impl MediaDecoders {
         Ok(Self { video, audio })
     }
 
+    pub fn has_video(&self, track_id: u32) -> bool {
+        self.video.contains_key(&track_id)
+    }
+
     pub fn has_audio(&self, track_id: u32) -> bool {
         self.audio.contains_key(&track_id)
+    }
+
+    pub fn supported_audio_track_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.audio.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Reset only video state.
+    pub fn reset_video(&mut self) -> Result<(), MediaError> {
+        for decoder in self.video.values_mut() {
+            decoder.reset()?;
+        }
+        Ok(())
     }
 
     /// Reset only audio state. Switching audio tracks must not drop video DPB
@@ -113,9 +142,7 @@ impl MediaDecoders {
     }
 
     pub fn reset_all(&mut self) -> Result<(), MediaError> {
-        for decoder in self.video.values_mut() {
-            decoder.reset()?;
-        }
+        self.reset_video()?;
         self.reset_audio()
     }
 
@@ -137,11 +164,41 @@ impl MediaDecoders {
         Ok(Vec::new())
     }
 
+    pub(crate) fn decode_symphonia_packet(
+        &mut self,
+        packet: &SymPacket,
+    ) -> Result<Vec<MediaOutput>, MediaError> {
+        if let Some(decoder) = self.audio.get_mut(&packet.track_id) {
+            return Ok(decoder
+                .decode_symphonia_packet(packet)?
+                .map(MediaOutput::Audio)
+                .into_iter()
+                .collect());
+        }
+        if let Some(decoder) = self.video.get_mut(&packet.track_id) {
+            let owned = Packet {
+                track_id: packet.track_id,
+                pts: packet.pts.get(),
+                duration: packet.dur.get(),
+                data: packet.data.to_vec(),
+            };
+            return Ok(decoder
+                .decode_video(&owned)?
+                .into_iter()
+                .map(MediaOutput::Video)
+                .collect());
+        }
+        Ok(Vec::new())
+    }
+
     /// Drain decoder delay/DPB at end of stream.
     pub fn flush(&mut self) -> Vec<MediaOutput> {
         let mut out = Vec::new();
-        for decoder in self.video.values_mut() {
-            out.extend(decoder.flush_video().into_iter().map(MediaOutput::Video));
+        for (&track_id, decoder) in &mut self.video {
+            out.extend(decoder.flush_video().into_iter().map(|mut frame| {
+                frame.track_id = track_id;
+                MediaOutput::Video(frame)
+            }));
         }
         out
     }

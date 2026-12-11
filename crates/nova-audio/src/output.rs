@@ -1,6 +1,12 @@
 use crate::buffer::RingBuffer;
+use crate::dsp::{DspControls, DspProcessor};
 use crate::error::AudioError;
+use crate::telemetry::{
+    AtomicAudioClock, AudioClockSample, AudioConfig, AudioOutputMode, AudioSampleFormat,
+    AudioTelemetry,
+};
 use crate::volume::Volume;
+use crate::wasapi::resolve_mode_sequence;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +58,12 @@ impl Default for BufferPolicy {
     }
 }
 
+enum OutputBackend {
+    Cpal(Option<cpal::Stream>),
+    #[cfg(windows)]
+    Wasapi(crate::wasapi::WasapiStream),
+}
+
 pub struct DeviceOutput {
     pub device_name: String,
     pub sample_rate: u32,
@@ -59,7 +71,14 @@ pub struct DeviceOutput {
     pub buffer_policy: BufferPolicy,
     ring: Arc<RingBuffer>,
     volume: Volume,
-    stream: Option<cpal::Stream>,
+    dsp: Arc<DspControls>,
+    clock: Arc<AtomicAudioClock>,
+    config: AudioConfig,
+    active_mode: AudioOutputMode,
+    exclusive_fallback: bool,
+    sample_format: AudioSampleFormat,
+    buffer_latency_ms: f64,
+    backend: Box<OutputBackend>,
     /// Prefill was reached at least once; the stream may be paused now.
     started: bool,
     playing: bool,
@@ -73,6 +92,9 @@ pub struct HeadlessOutput {
     pub buffer_policy: BufferPolicy,
     ring: Arc<RingBuffer>,
     volume: Volume,
+    dsp: Arc<DspControls>,
+    clock: Arc<AtomicAudioClock>,
+    requested_mode: AudioOutputMode,
     playing: bool,
 }
 
@@ -99,7 +121,20 @@ impl AudioOutput {
     }
 
     pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
-        policy.validate()?;
+        let mut config = AudioConfig::with_policy(policy);
+        if let Ok(mode_str) = std::env::var("NOVA_AUDIO_MODE") {
+            if let Some(mode) = AudioOutputMode::from_env_str(&mode_str) {
+                config.mode = mode;
+            }
+        }
+        Self::open_with_config(config)
+    }
+
+    /// Open an audio output with explicit backend mode, preferred format, and
+    /// buffer policy. Respects `NOVA_MUTE=1` headless mode before touching any
+    /// audio device.
+    pub fn open_with_config(config: AudioConfig) -> Result<Self, AudioError> {
+        config.buffer_policy.validate()?;
         // Integration tests use this to prove the caller's no-device fallback
         // without unplugging hardware. Debug builds only.
         #[cfg(debug_assertions)]
@@ -107,15 +142,51 @@ impl AudioOutput {
             return Err(AudioError::NoDevice);
         }
         if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
-            return Ok(Self::open_headless_with_policy(policy));
+            let mut h = HeadlessOutput::with_policy(config.buffer_policy);
+            h.requested_mode = config.mode;
+            return Ok(AudioOutput::Headless(h));
         }
-        DeviceOutput::open_with_policy(policy).map(AudioOutput::Device)
+        DeviceOutput::open_with_config(config).map(AudioOutput::Device)
     }
 
     pub fn ring(&self) -> Arc<RingBuffer> {
         match self {
             AudioOutput::Device(d) => d.ring.clone(),
             AudioOutput::Headless(h) => h.ring.clone(),
+        }
+    }
+
+    /// Access the shared lock-free real-time DSP parameter bank (10-band EQ,
+    /// ReplayGain/preamp, soft-knee peak limiter, A/V delay offset).
+    pub fn dsp(&self) -> Arc<DspControls> {
+        match self {
+            AudioOutput::Device(d) => d.dsp(),
+            AudioOutput::Headless(h) => h.dsp(),
+        }
+    }
+
+    /// Read the latest coherent hardware audio clock sample (`IAudioClock::GetPosition` + QPC).
+    pub fn clock_sample(&self) -> AudioClockSample {
+        match self {
+            AudioOutput::Device(d) => d.clock_sample(),
+            AudioOutput::Headless(h) => h.clock_sample(),
+        }
+    }
+
+    /// Snapshot live audio engine telemetry (backend, mode, sample format,
+    /// buffer latency, underruns, device recoveries, DSP bypass status).
+    pub fn telemetry(&self) -> AudioTelemetry {
+        match self {
+            AudioOutput::Device(d) => d.telemetry(),
+            AudioOutput::Headless(h) => h.telemetry(),
+        }
+    }
+
+    /// Active output backend mode (`WasapiShared`, `WasapiExclusive`, or `CpalFallback`).
+    pub fn output_mode(&self) -> AudioOutputMode {
+        match self {
+            AudioOutput::Device(d) => d.active_mode,
+            AudioOutput::Headless(_) => AudioOutputMode::CpalFallback,
         }
     }
 
@@ -246,8 +317,13 @@ impl AudioOutput {
 
     pub fn reopen(&mut self) -> Result<(), AudioError> {
         if let AudioOutput::Device(d) = self {
-            let policy = d.buffer_policy;
-            let new = DeviceOutput::open_with_policy(policy)?;
+            let config = d.config;
+            let dsp = d.dsp.clone();
+            let vol_gain = d.volume.gain();
+            let vol_mute = d.volume.is_mute();
+            let new = DeviceOutput::open_with_config_and_dsp(config, dsp)?;
+            new.volume.set_gain(vol_gain);
+            new.volume.set_mute(vol_mute);
             *d = new;
         }
         Ok(())
@@ -289,8 +365,108 @@ impl DeviceOutput {
     }
 
     pub fn open_with_policy(policy: BufferPolicy) -> Result<Self, AudioError> {
-        policy.validate()?;
+        let mut config = AudioConfig::with_policy(policy);
+        if let Ok(mode_str) = std::env::var("NOVA_AUDIO_MODE") {
+            if let Some(mode) = AudioOutputMode::from_env_str(&mode_str) {
+                config.mode = mode;
+            }
+        }
+        Self::open_with_config(config)
+    }
+
+    pub fn open_with_config(config: AudioConfig) -> Result<Self, AudioError> {
+        Self::open_with_config_and_dsp(config, DspControls::new_arc())
+    }
+
+    fn open_with_config_and_dsp(
+        config: AudioConfig,
+        dsp: Arc<DspControls>,
+    ) -> Result<Self, AudioError> {
+        config.buffer_policy.validate()?;
+        let sequence = resolve_mode_sequence(config.mode, cfg!(windows));
+        let mut last_err: Option<AudioError> = None;
+
+        for &candidate_mode in sequence {
+            match candidate_mode {
+                #[cfg(windows)]
+                AudioOutputMode::WasapiShared | AudioOutputMode::WasapiExclusive => {
+                    let mut attempt_cfg = config;
+                    attempt_cfg.mode = candidate_mode;
+                    match Self::open_wasapi(attempt_cfg, config.mode, dsp.clone()) {
+                        Ok(dev) => return Ok(dev),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                #[cfg(not(windows))]
+                AudioOutputMode::WasapiShared | AudioOutputMode::WasapiExclusive => {}
+                AudioOutputMode::CpalFallback => match Self::open_cpal(config, dsp.clone()) {
+                    Ok(dev) => return Ok(dev),
+                    Err(e) => last_err = Some(e),
+                },
+            }
+        }
+
+        Err(last_err.unwrap_or(AudioError::NoDevice))
+    }
+
+    #[cfg(windows)]
+    fn open_wasapi(
+        attempt_config: AudioConfig,
+        original_requested_mode: AudioOutputMode,
+        dsp: Arc<DspControls>,
+    ) -> Result<Self, AudioError> {
+        let policy = attempt_config.buffer_policy;
+        let volume = Volume::new();
+        let clock = Arc::new(AtomicAudioClock::new());
+        let lost = Arc::new(AtomicBool::new(false));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let (stream, ring) = crate::wasapi::WasapiStream::open(
+            attempt_config,
+            move |sr, ch| {
+                let cap = policy.capacity_samples(sr, usize::from(ch));
+                Arc::new(RingBuffer::with_channels(cap, usize::from(ch)))
+            },
+            volume.clone(),
+            dsp.clone(),
+            clock.clone(),
+            lost.clone(),
+            error.clone(),
+        )?;
+
+        let info = stream.info.clone();
+        let exclusive_fallback = info.exclusive_fallback
+            || (original_requested_mode == AudioOutputMode::WasapiExclusive
+                && info.active_mode != AudioOutputMode::WasapiExclusive);
+
+        let mut stored_config = attempt_config;
+        stored_config.mode = original_requested_mode;
+
+        Ok(DeviceOutput {
+            device_name: info.device_name,
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            buffer_policy: policy,
+            ring,
+            volume,
+            dsp,
+            clock,
+            config: stored_config,
+            active_mode: info.active_mode,
+            exclusive_fallback,
+            sample_format: info.sample_format,
+            buffer_latency_ms: info.buffer_latency_ms,
+            backend: Box::new(OutputBackend::Wasapi(stream)),
+            started: false,
+            playing: false,
+            lost,
+            error,
+        })
+    }
+
+    fn open_cpal(config: AudioConfig, dsp: Arc<DspControls>) -> Result<Self, AudioError> {
         use cpal::traits::{DeviceTrait, HostTrait};
+        let policy = config.buffer_policy;
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
         let device_name = device
@@ -298,14 +474,14 @@ impl DeviceOutput {
             .map(|d| d.to_string())
             .unwrap_or_else(|_| "unknown".to_string());
 
+        let target_rate = config.preferred_sample_rate.unwrap_or(48_000);
         // Find an F32 output config.
         let mut f32_range = None;
         let mut best_max = 0;
         if let Ok(configs) = device.supported_output_configs() {
             for r in configs {
                 if r.sample_format() == cpal::SampleFormat::F32 {
-                    // prefer a range that contains 48000
-                    if r.min_sample_rate() <= 48000 && 48000 <= r.max_sample_rate() {
+                    if r.min_sample_rate() <= target_rate && target_rate <= r.max_sample_rate() {
                         f32_range = Some(r);
                         break;
                     }
@@ -317,35 +493,43 @@ impl DeviceOutput {
             }
         }
         let range = f32_range.ok_or_else(|| AudioError::Format("no F32 output config".into()))?;
-        // Prefer 48000 if supported.
-        let sample_rate = if range.min_sample_rate() <= 48000 && 48000 <= range.max_sample_rate() {
-            48000
-        } else {
-            range.max_sample_rate()
-        };
+        let sample_rate =
+            if range.min_sample_rate() <= target_rate && target_rate <= range.max_sample_rate() {
+                target_rate
+            } else {
+                range.max_sample_rate()
+            };
         let supported = range.with_sample_rate(sample_rate);
-        let config: cpal::StreamConfig = supported.into();
-        let sample_rate_u32 = config.sample_rate;
-        let channels = config.channels;
+        let stream_config: cpal::StreamConfig = supported.into();
+        let sample_rate_u32 = stream_config.sample_rate;
+        let channels = stream_config.channels;
 
         let capacity = policy.capacity_samples(sample_rate_u32, channels as usize);
         let ring = Arc::new(RingBuffer::with_channels(capacity, channels as usize));
         let volume = Volume::new();
+        let clock = Arc::new(AtomicAudioClock::new());
         let lost = Arc::new(AtomicBool::new(false));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-        // Build stream.
+        // Pre-allocate real-time DSP processor BEFORE entering the cpal callback.
+        let mut dsp_proc = DspProcessor::new(dsp.clone(), sample_rate_u32, channels as usize);
+
         let ring_cb = ring.clone();
         let vol_gain = volume.gain_atomic();
         let vol_mute = volume.mute_atomic();
+        let clock_cb = clock.clone();
         let lost_cb = lost.clone();
         let err_store = error.clone();
+        let ch_usize = usize::from(channels).max(1);
+        let sr_u64 = u64::from(sample_rate_u32);
+        let mut played_frames_cb = 0u64;
 
         let stream = device
             .build_output_stream(
-                config,
+                stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     ring_cb.pop_into(data);
+                    dsp_proc.process_interleaved(data);
                     let gain = if vol_mute.load(Ordering::Relaxed) {
                         0.0f32
                     } else {
@@ -356,6 +540,9 @@ impl DeviceOutput {
                             *s *= gain;
                         }
                     }
+                    played_frames_cb =
+                        played_frames_cb.saturating_add((data.len() / ch_usize) as u64);
+                    clock_cb.publish(played_frames_cb, sr_u64, 0);
                 },
                 move |err| {
                     lost_cb.store(true, Ordering::Relaxed);
@@ -367,6 +554,9 @@ impl DeviceOutput {
             )
             .map_err(|e| AudioError::Device(e.to_string()))?;
 
+        let buffer_latency_ms = f64::from(policy.prefill_ms);
+        let exclusive_fallback = config.mode == AudioOutputMode::WasapiExclusive;
+
         Ok(DeviceOutput {
             device_name,
             sample_rate: sample_rate_u32,
@@ -374,12 +564,51 @@ impl DeviceOutput {
             buffer_policy: policy,
             ring,
             volume,
-            stream: Some(stream),
+            dsp,
+            clock,
+            config,
+            active_mode: AudioOutputMode::CpalFallback,
+            exclusive_fallback,
+            sample_format: AudioSampleFormat::F32,
+            buffer_latency_ms,
+            backend: Box::new(OutputBackend::Cpal(Some(stream))),
             started: false,
             playing: false,
             lost,
             error,
         })
+    }
+
+    pub fn dsp(&self) -> Arc<DspControls> {
+        self.dsp.clone()
+    }
+
+    pub fn clock_sample(&self) -> AudioClockSample {
+        self.clock.read()
+    }
+
+    pub fn telemetry(&self) -> AudioTelemetry {
+        let device_recoveries = match self.backend.as_ref() {
+            OutputBackend::Cpal(_) => 0,
+            #[cfg(windows)]
+            OutputBackend::Wasapi(w) => w.device_recoveries(),
+        };
+        AudioTelemetry {
+            backend_name: self.active_mode.backend_name().to_string(),
+            device_name: self.device_name.clone(),
+            requested_mode: self.config.mode,
+            active_mode: self.active_mode,
+            exclusive_fallback: self.exclusive_fallback,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            sample_format: self.sample_format,
+            bit_depth: self.sample_format.bit_depth(),
+            buffer_latency_ms: self.buffer_latency_ms,
+            underrun_count: self.ring.underruns(),
+            overrun_count: self.ring.overruns(),
+            device_recoveries,
+            dsp_bypassed: self.dsp.is_effectively_bypassed(),
+        }
     }
 }
 
@@ -406,7 +635,37 @@ impl HeadlessOutput {
                 channels as usize,
             )),
             volume: Volume::new(),
+            dsp: DspControls::new_arc(),
+            clock: Arc::new(AtomicAudioClock::new()),
+            requested_mode: AudioOutputMode::CpalFallback,
             playing: false,
+        }
+    }
+
+    pub fn dsp(&self) -> Arc<DspControls> {
+        self.dsp.clone()
+    }
+
+    pub fn clock_sample(&self) -> AudioClockSample {
+        self.clock.read()
+    }
+
+    pub fn telemetry(&self) -> AudioTelemetry {
+        AudioTelemetry {
+            backend_name: "headless".to_string(),
+            device_name: "headless".to_string(),
+            requested_mode: self.requested_mode,
+            active_mode: AudioOutputMode::CpalFallback,
+            exclusive_fallback: false,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            sample_format: AudioSampleFormat::F32,
+            bit_depth: AudioSampleFormat::F32.bit_depth(),
+            buffer_latency_ms: 0.0,
+            underrun_count: self.ring.underruns(),
+            overrun_count: self.ring.overruns(),
+            device_recoveries: 0,
+            dsp_bypassed: self.dsp.is_effectively_bypassed(),
         }
     }
 }
@@ -418,10 +677,17 @@ impl DeviceOutput {
         if self.playing {
             return Ok(());
         }
-        if let Some(stream) = &self.stream {
-            stream
-                .play()
-                .map_err(|e| AudioError::Device(e.to_string()))?;
+        match self.backend.as_ref() {
+            OutputBackend::Cpal(Some(stream)) => {
+                stream
+                    .play()
+                    .map_err(|e| AudioError::Device(e.to_string()))?;
+            }
+            OutputBackend::Cpal(None) => {}
+            #[cfg(windows)]
+            OutputBackend::Wasapi(stream) => {
+                stream.play()?;
+            }
         }
         self.started = true;
         self.playing = true;
@@ -431,8 +697,15 @@ impl DeviceOutput {
     pub fn pause(&mut self) {
         use cpal::traits::StreamTrait;
         if self.playing {
-            if let Some(stream) = &self.stream {
-                let _ = stream.pause();
+            match self.backend.as_ref() {
+                OutputBackend::Cpal(Some(stream)) => {
+                    let _ = stream.pause();
+                }
+                OutputBackend::Cpal(None) => {}
+                #[cfg(windows)]
+                OutputBackend::Wasapi(stream) => {
+                    stream.pause();
+                }
             }
             self.playing = false;
         }
@@ -448,14 +721,17 @@ impl DeviceOutput {
 
 impl Drop for DeviceOutput {
     fn drop(&mut self) {
-        // dropping stream stops playback
-        self.stream.take();
+        // Dropping backend stops playback and joins any render thread cleanly.
+        if let OutputBackend::Cpal(stream) = self.backend.as_mut() {
+            stream.take();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::LimiterConfig;
 
     #[test]
     fn headless_constructs() {
@@ -533,5 +809,43 @@ mod tests {
         let out = AudioOutput::open_headless_with_policy(policy);
         assert_eq!(out.buffer_policy(), policy);
         assert_eq!(out.ring().capacity(), policy.capacity_samples(48000, 2));
+    }
+
+    #[test]
+    fn headless_telemetry_and_dsp_controls_track_state() {
+        let out = AudioOutput::open_headless();
+        let t0 = out.telemetry();
+        assert_eq!(t0.backend_name, "headless");
+        assert_eq!(t0.sample_rate, 48_000);
+        assert_eq!(t0.channels, 2);
+        assert_eq!(t0.bit_depth, 32);
+        assert_eq!(t0.underrun_count, 0);
+        assert!(!t0.dsp_bypassed, "default limiter is enabled");
+
+        // Trigger an underrun and disable limiter to verify telemetry updates.
+        let mut empty = [0.0f32; 8];
+        out.ring().pop_into(&mut empty);
+        out.dsp().set_limiter(LimiterConfig {
+            enabled: false,
+            ..LimiterConfig::default()
+        });
+        let t1 = out.telemetry();
+        assert_eq!(t1.underrun_count, 8);
+        assert!(t1.dsp_bypassed);
+        assert!(!out.clock_sample().valid);
+    }
+
+    #[test]
+    fn open_with_config_respects_nova_mute_headless() {
+        if std::env::var("NOVA_MUTE").as_deref() == Ok("1") {
+            let cfg = AudioConfig::default()
+                .with_mode(AudioOutputMode::WasapiExclusive)
+                .with_preferred_format(96_000, 2);
+            let out = AudioOutput::open_with_config(cfg).expect("headless open should succeed");
+            assert!(out.is_headless());
+            let t = out.telemetry();
+            assert_eq!(t.backend_name, "headless");
+            assert_eq!(t.requested_mode, AudioOutputMode::WasapiExclusive);
+        }
     }
 }

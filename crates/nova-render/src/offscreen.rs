@@ -688,7 +688,7 @@ fn packed_plane(
 mod tests {
     use super::*;
     use crate::synthetic::rgb_to_yuv709;
-    use crate::test_support::require_offscreen;
+    use crate::test_support::{gpu_test_lock, require_offscreen};
 
     fn solid_planes(rgb: [u8; 3], width: u32, height: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let yuv = rgb_to_yuv709(rgb);
@@ -715,6 +715,7 @@ mod tests {
 
     #[test]
     fn known_bt709_colors_offscreen() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         for rgb in [
             [0, 0, 0],
@@ -735,6 +736,7 @@ mod tests {
 
     #[test]
     fn row_gradient_is_top_down() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         let (width, height) = (5u32, 4u32);
         let greys = [0u8, 80, 160, 240];
@@ -766,6 +768,7 @@ mod tests {
 
     #[test]
     fn odd_dimensions_and_stride_padding() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         let (y, u, v) = solid_planes([0, 0, 255], 5, 3);
         let out = renderer
@@ -802,6 +805,7 @@ mod tests {
 
     #[test]
     fn invalid_planes_return_errors() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         let (y, u, v) = solid_planes([255, 255, 255], 2, 2);
         assert!(renderer
@@ -832,6 +836,7 @@ mod tests {
 
     #[test]
     fn reused_output_buffer_receives_exact_frame() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         let mut out = vec![0u8; 16];
         let (y, u, v) = solid_planes([255, 0, 0], 2, 2);
@@ -851,6 +856,7 @@ mod tests {
 
     #[test]
     fn renders_1080p_with_exact_readback_length() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         let width = 1920u32;
         let height = 1080u32;
@@ -877,6 +883,7 @@ mod tests {
 
     #[test]
     fn no_readback_reuses_the_cached_target() {
+        let _gpu = gpu_test_lock();
         let renderer = require_offscreen();
         let (y, u, v) = solid_planes([0, 0, 255], 4, 4);
         for _ in 0..2 {

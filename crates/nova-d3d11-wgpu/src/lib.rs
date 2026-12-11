@@ -1,20 +1,27 @@
-//! Windows-only D3D11 NV12 -> wgpu bridge, zero-copy on the GPU.
+//! Windows D3D11 (`NV12` / `P010`) -> DX12 `wgpu` zero-copy bridge.
 //!
-//! [`D3d11Nv12Texture`] owns or wraps a shareable NV12 surface and exports an
-//! NT handle; [`import_nv12`] opens that handle on a DX12 wgpu device and wraps
-//! the two planes as sampled wgpu textures. No frame pixels travel through CPU
-//! memory.
+//! [`D3d11VideoSurface`] (and its backwards-compatible NV12 wrapper
+//! [`D3d11Nv12Texture`]) owns or wraps a shareable 4:2:0 semi-planar surface
+//! (`NV12` 8-bit or `P010` 10-bit) with arbitrary visible display dimensions
+//! backed by a 64-pixel-aligned coded allocation, and exports an NT handle plus
+//! a cross-API `ID3D11Fence`. [`import_surface`] (and [`import_nv12`]) opens
+//! both on a DX12 `wgpu::Device` and wraps plane 0 (`R8Unorm` / `R16Unorm`) and
+//! plane 1 (`Rg8Unorm` / `Rg16Unorm`) as sampled wgpu textures with zero CPU
+//! pixel copies.
 //!
-//! Cross-API ordering is part of the API, not a README convention:
-//! [`D3d11Nv12Texture::signal_decode_done`] publishes the decoder copy,
-//! [`Nv12Planes::wait_on_gpu`] makes the wgpu submission wait for it,
-//! [`Nv12Frame::release_to_decoder`] transitions the allocation back to
-//! `COMMON`, submits and signals, and [`D3d11Nv12Texture::wait_for_gpu`] gates
-//! the decoder's next write. [`Nv12Planes::sample_frame`] combines the wait,
-//! the single encoder and the release.
+//! Cross-API ordering is enforced by the type system and atomic [`FenceState`]:
+//! [`D3d11VideoSurface::signal_decode_done`] publishes the decoder write,
+//! [`VideoPlanes::wait_on_gpu`] makes the wgpu submission wait for it,
+//! [`VideoFrame::release_to_decoder`] transitions the allocation back to
+//! `COMMON`, submits and signals, and [`D3d11VideoSurface::wait_for_gpu`] gates
+//! the decoder's next write.
 //!
-//! See `README.md` for the exact wgpu 30 interop API, capability gates,
-//! decoder compatibility and the Vulkan-backend alternative.
+//! Non-Windows targets compile cleanly with cross-platform types, alignment/crop
+//! math, shader constants, and stub surface/importer types returning
+//! [`BridgeError::Unsupported`].
+
+mod fence_state;
+mod types;
 
 #[cfg(windows)]
 mod d3d11;
@@ -23,51 +30,32 @@ mod fence;
 #[cfg(windows)]
 mod import;
 
-#[cfg(windows)]
-pub use d3d11::D3d11Nv12Texture;
-#[cfg(windows)]
-pub use import::{import_nv12, Nv12Frame, Nv12Planes};
+#[cfg(not(windows))]
+mod stub;
 
-/// Minimal NV12 -> RGBA8 compute shader for sampling the imported planes.
-///
-/// BT.709 limited-range conversion, matching
-/// `crates/nova-gpu-player/src/video.wgsl`.
+pub use fence_state::FenceState;
+pub use types::{
+    pack_p010_sample, unpack_p010_sample, BridgeError, ColorRange, ColorSpace, Colorimetry,
+    CropUvBounds, SurfaceDimensions, SurfacePixelFormat, TransferFunction, YuvShaderParams,
+};
+
 #[cfg(windows)]
+pub use d3d11::{D3d11Nv12Texture, D3d11VideoSurface};
+#[cfg(windows)]
+pub use import::{import_nv12, import_surface, Nv12Frame, Nv12Planes, VideoFrame, VideoPlanes};
+
+#[cfg(not(windows))]
+pub use stub::{
+    D3d11Nv12Texture, D3d11VideoSurface, Nv12Frame, Nv12Planes, VideoFrame, VideoPlanes,
+};
+
+/// Minimal NV12 -> RGBA8 compute shader for sampling the imported planes
+/// (3-binding legacy interface, BT.709 limited-range, safely clamped to
+/// `min(luma_dims, out_dims)`).
 pub const NV12_TO_RGBA_WGSL: &str = include_str!("nv12_to_rgba.wgsl");
 
-#[cfg(windows)]
-#[derive(Debug)]
-pub enum BridgeError {
-    Win32(windows::core::Error),
-    Unsupported(&'static str),
-    InvalidDimensions,
-    InvalidInput(&'static str),
-    OutOfOrder(&'static str),
-    FrameInFlight,
-}
-
-#[cfg(windows)]
-impl From<windows::core::Error> for BridgeError {
-    fn from(error: windows::core::Error) -> Self {
-        Self::Win32(error)
-    }
-}
-
-#[cfg(windows)]
-impl std::fmt::Display for BridgeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Win32(error) => write!(f, "D3D11/D3D12 call failed: {error}"),
-            Self::Unsupported(reason) => write!(f, "unsupported bridge configuration: {reason}"),
-            Self::InvalidDimensions => write!(f, "NV12 dimensions must be nonzero and even"),
-            Self::InvalidInput(reason) => write!(f, "invalid bridge input: {reason}"),
-            Self::OutOfOrder(reason) => write!(f, "cross-API ordering violation: {reason}"),
-            Self::FrameInFlight => {
-                write!(f, "a frame is already sampling the NV12 surface")
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl std::error::Error for BridgeError {}
+/// Unified NV12 / P010 -> RGBA8 compute shader with explicit visible crop
+/// bounds (`display_width`, `display_height`) and configurable colorimetry
+/// (BT.601 / BT.709 / BT.2020, SDR / PQ / HLG, limited / full range) via a
+/// 32-byte [`YuvShaderParams`] uniform at `@group(0) @binding(3)`.
+pub const YUV_TO_RGBA_WGSL: &str = include_str!("yuv_to_rgba.wgsl");

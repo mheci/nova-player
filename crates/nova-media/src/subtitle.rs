@@ -16,14 +16,40 @@ use crate::track::TrackKind;
 pub struct SubtitleTrack {
     pub id: u32,
     pub language: Option<String>,
+    pub title: Option<String>,
     pub codec: String,
+    pub is_default: bool,
+    pub is_forced: bool,
     pub cues: Vec<Event>,
 }
 
 /// Extract every text subtitle track from a container (MP4 mov_text, Matroska
-/// SRT/ASS/UTF-8). Bitmap subtitle tracks are rejected with a clear error
-/// instead of being mistaken for text.
+/// SRT/ASS/SSA/WebVTT/UTF-8). Bitmap subtitle tracks are rejected with a clear
+/// error instead of being mistaken for text.
 pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
+    extract_subtitles_inner(path, None, false)
+}
+
+/// Extract all supported text subtitle tracks from a container, skipping bitmap
+/// subtitle tracks instead of failing when mixed text and bitmap tracks exist.
+pub fn extract_text_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
+    extract_subtitles_inner(path, None, true)
+}
+
+/// Extract a single embedded text subtitle track by `track_id` without
+/// disturbing playback state.
+pub fn extract_subtitle_track(path: &str, track_id: u32) -> Result<SubtitleTrack, MediaError> {
+    let mut tracks = extract_subtitles_inner(path, Some(track_id), false)?;
+    tracks
+        .pop()
+        .ok_or_else(|| MediaError::Unsupported(format!("no subtitle track {track_id}")))
+}
+
+fn extract_subtitles_inner(
+    path: &str,
+    only_track: Option<u32>,
+    skip_unsupported: bool,
+) -> Result<Vec<SubtitleTrack>, MediaError> {
     let mut media = MediaFile::open(path)?;
     let mut tracks: Vec<SubtitleTrack> = Vec::new();
     let mut ticks = HashMap::new();
@@ -32,7 +58,24 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
         if !matches!(track.kind, TrackKind::Subtitle) {
             continue;
         }
-        reject_bitmap(track.id, &track.codec)?;
+        if only_track.is_some_and(|id| id != track.id) {
+            continue;
+        }
+        if let Err(err) = reject_bitmap(track.id, &track.codec) {
+            if skip_unsupported {
+                continue;
+            }
+            return Err(err);
+        }
+        if !is_supported_text_subtitle(&track.codec) {
+            if skip_unsupported {
+                continue;
+            }
+            return Err(MediaError::Unsupported(format!(
+                "subtitle codec {} is not supported",
+                track.codec
+            )));
+        }
         ticks.insert(
             track.id,
             track
@@ -51,7 +94,10 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
         tracks.push(SubtitleTrack {
             id: track.id,
             language: track.language.clone(),
+            title: track.title.clone(),
             codec: track.codec.clone(),
+            is_default: track.is_default,
+            is_forced: track.is_forced,
             cues: Vec::new(),
         });
     }
@@ -67,10 +113,10 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
         let tick = ticks[&packet.track_id];
         let start = packet.pts as f64 * tick;
         let end = (packet.pts.saturating_add(packet.duration as i64)) as f64 * tick;
-        let cues = if matches!(tracks[index].codec.as_str(), "ass" | "ssa") {
-            cues_from_ass_packet(&text, &formats[&packet.track_id], start, end)
-        } else {
-            cues_from_packet(&text, start, end)
+        let cues = match tracks[index].codec.as_str() {
+            "ass" | "ssa" => cues_from_ass_packet(&text, &formats[&packet.track_id], start, end),
+            "webvtt" => cues_from_webvtt_packet(&text, start, end),
+            _ => cues_from_packet(&text, start, end),
         };
         tracks[index].cues.extend(cues);
     }
@@ -78,6 +124,13 @@ pub fn extract_subtitles(path: &str) -> Result<Vec<SubtitleTrack>, MediaError> {
         track.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
     Ok(tracks)
+}
+
+fn is_supported_text_subtitle(codec: &str) -> bool {
+    matches!(
+        codec,
+        "mov_text" | "srt" | "utf8" | "ass" | "ssa" | "webvtt"
+    )
 }
 
 fn reject_bitmap(id: u32, codec: &str) -> Result<(), MediaError> {
@@ -132,6 +185,96 @@ fn cues_from_packet(text: &str, start: f64, end: f64) -> Vec<Event> {
         margin_r: None,
         margin_v: None,
     }]
+}
+
+/// Parse a WebVTT packet: either a container-timed cue payload (as stored in
+/// Matroska `S_TEXT/WEBVTT` blocks) or an embedded cue with WebVTT timestamps
+/// (`HH:MM:SS.mmm --> HH:MM:SS.mmm` or `MM:SS.mmm --> MM:SS.mmm` plus optional
+/// cue settings).
+fn cues_from_webvtt_packet(text: &str, start: f64, end: f64) -> Vec<Event> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.contains("-->") {
+        return cues_from_packet(trimmed, start, end);
+    }
+    let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+    let mut events = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        if lines[0].starts_with("WEBVTT")
+            || lines[0].starts_with("NOTE")
+            || lines[0].starts_with("STYLE")
+            || lines[0].starts_with("REGION")
+        {
+            continue;
+        }
+        let Some(timing_idx) = lines.iter().position(|line| line.contains("-->")) else {
+            continue;
+        };
+        let Some((cue_start, cue_end)) = parse_webvtt_timing(lines[timing_idx]) else {
+            continue;
+        };
+        let body = lines[timing_idx + 1..].join("\n");
+        if body.is_empty() {
+            continue;
+        }
+        events.push(Event {
+            layer: 0,
+            start: cue_start,
+            end: cue_end.max(cue_start),
+            text: body,
+            style: "Default".into(),
+            margin_l: None,
+            margin_r: None,
+            margin_v: None,
+        });
+    }
+    if events.is_empty() {
+        cues_from_packet(trimmed, start, end)
+    } else {
+        events
+    }
+}
+
+fn parse_webvtt_timing(line: &str) -> Option<(f64, f64)> {
+    let (left, right) = line.split_once("-->")?;
+    let start = parse_webvtt_timestamp(left.trim())?;
+    let end_token = right.split_whitespace().next()?;
+    let end = parse_webvtt_timestamp(end_token)?;
+    Some((start, end))
+}
+
+fn parse_webvtt_timestamp(raw: &str) -> Option<f64> {
+    let normalized = raw.replace(',', ".");
+    let (time_part, millis_part) = normalized.split_once('.')?;
+    let millis_str = millis_part.get(..3).unwrap_or(millis_part);
+    let mut millis = millis_str.parse::<f64>().ok()?;
+    if millis_str.len() == 1 {
+        millis *= 100.0;
+    } else if millis_str.len() == 2 {
+        millis *= 10.0;
+    }
+    let parts: Vec<&str> = time_part.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [m, s] => (0.0, m.parse::<f64>().ok()?, s.parse::<f64>().ok()?),
+        [h, m, s] => (
+            h.parse::<f64>().ok()?,
+            m.parse::<f64>().ok()?,
+            s.parse::<f64>().ok()?,
+        ),
+        _ => return None,
+    };
+    let total = hours * 3600.0 + minutes * 60.0 + seconds + millis / 1000.0;
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 /// Matroska S_TEXT/ASS blocks carry 9 fields (no Start/End — timing comes from
@@ -456,5 +599,23 @@ mod tests {
         )[0]
         .text
         .contains('\n'));
+    }
+
+    #[test]
+    fn webvtt_embedded_and_container_timed_cues_parse_cleanly() {
+        let plain = cues_from_webvtt_packet("Plain WebVTT block", 1.5, 3.0);
+        assert_eq!(plain.len(), 1);
+        assert_eq!((plain[0].start, plain[0].end), (1.5, 3.0));
+        assert_eq!(plain[0].text, "Plain WebVTT block");
+
+        let vtt = "WEBVTT\n\n00:01.500 --> 00:03.250 align:start position:10%\nLine one\nLine two\n\n01:02:03.400 --> 01:02:05.000\nHour cue";
+        let cues = cues_from_webvtt_packet(vtt, 0.0, 0.0);
+        assert_eq!(cues.len(), 2);
+        assert!((cues[0].start - 1.5).abs() < 1e-6);
+        assert!((cues[0].end - 3.25).abs() < 1e-6);
+        assert_eq!(cues[0].text, "Line one\nLine two");
+        assert!((cues[1].start - 3723.4).abs() < 1e-6);
+        assert!((cues[1].end - 3725.0).abs() < 1e-6);
+        assert_eq!(cues[1].text, "Hour cue");
     }
 }

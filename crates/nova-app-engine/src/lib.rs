@@ -28,8 +28,16 @@ use std::time::{Duration, Instant};
 
 use wide::{i16x16, u16x16, u8x16};
 
+pub use nova_audio::{
+    AudioConfig, AudioOutputMode, AudioSampleFormat, AudioTelemetry, DownmixConfig, DspControls,
+    EqBandConfig, LimiterConfig, EQ_BAND_COUNT, EQ_BAND_FREQS,
+};
+pub use nova_media::SubtitleTrack;
+pub use nova_media_playback::{AbLoop, ClockMode};
+
+use nova_audio::DspProcessor;
 use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
-use nova_media_playback::{MediaSource, MediaVideoSource};
+use nova_media_playback::{MediaAudioSource, MediaOpenOptions, MediaSource, MediaVideoSource};
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
     PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
@@ -368,8 +376,9 @@ fn blend_chroma_row_even(plane: &[u8], row: usize, uv_width: usize, out: &mut [u
 }
 
 /// Explicit worker settings. 240/180 Hz are the supported high-refresh values;
-/// 60 Hz is the ordinary default. `audio` is required by the master clock;
-/// disabling it returns an explicit error so the host can choose FFmpeg.
+/// 60 Hz is the ordinary default. When `audio` is `false` (or the file is
+/// video-only), playback runs on the monotonic wall-clock fallback without
+/// opening an audio hardware device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub refresh_hz: u32,
@@ -377,6 +386,25 @@ pub struct Config {
     pub start_paused: bool,
     pub video: bool,
     pub audio: bool,
+}
+
+/// Extended audio backend and DSP configuration for [`RustPlayer::open_with_options`].
+#[derive(Debug, Clone)]
+pub struct PlayerOptions {
+    /// Audio output mode (Win11 WASAPI Shared / Exclusive / `cpal` fallback)
+    /// and buffer policy.
+    pub audio_config: AudioConfig,
+    /// ITU-R BS.775 5.1/7.1 -> 2.0 downmix configuration (LFE mix, dialogue boost).
+    pub downmix: DownmixConfig,
+}
+
+impl Default for PlayerOptions {
+    fn default() -> Self {
+        Self {
+            audio_config: AudioConfig::default(),
+            downmix: DownmixConfig::itu_bs775(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -416,6 +444,19 @@ pub enum Command {
     SetSpeed(f64),
     SetVolume(f64),
     SetMute(bool),
+    /// Switch to an audio track ID, or `None` to disable audio at runtime.
+    SelectAudioTrack(Option<u32>),
+    /// Select an embedded subtitle track ID, or `None` to disable subtitles.
+    SelectSubtitleTrack(Option<u32>),
+    /// Configure an active A-B loop range in seconds.
+    SetAbLoop {
+        start: f64,
+        end: f64,
+    },
+    /// Clear the active A-B loop.
+    ClearAbLoop,
+    /// Pause playback and advance by exactly one decoded video frame.
+    StepFrameForward,
     Stop,
 }
 
@@ -432,10 +473,14 @@ pub struct TrackInfo {
     pub id: u32,
     pub kind: TrackKind,
     pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
     pub width: Option<u16>,
     pub height: Option<u16>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
+    pub is_default: bool,
+    pub is_forced: bool,
 }
 
 impl From<MediaTrack> for TrackInfo {
@@ -450,10 +495,14 @@ impl From<MediaTrack> for TrackInfo {
             id: track.id,
             kind,
             codec: track.codec,
+            language: track.language,
+            title: track.title,
             width: track.width,
             height: track.height,
             sample_rate: track.sample_rate,
             channels: track.channels,
+            is_default: track.is_default,
+            is_forced: track.is_forced,
         }
     }
 }
@@ -704,6 +753,141 @@ impl Counters {
     }
 }
 
+/// Real-time `AudioSource` adapter that runs `nova-audio`'s lock-free
+/// `DspProcessor` (10-band EQ, ReplayGain/preamp, soft-knee limiter, A/V delay)
+/// and adapts channel count via ITU-R BS.775 downmix if a runtime audio track
+/// switch changes the stream's channel count relative to `PlaybackCore`'s
+/// initialized channel count.
+struct DspAudioSource {
+    inner: MediaAudioSource,
+    output_channels: usize,
+    dsp_controls: Arc<DspControls>,
+    dsp: DspProcessor,
+    downmix: Arc<Mutex<DownmixConfig>>,
+    scratch: Vec<f32>,
+}
+
+impl DspAudioSource {
+    fn new(
+        inner: MediaAudioSource,
+        dsp_controls: Arc<DspControls>,
+        downmix: Arc<Mutex<DownmixConfig>>,
+    ) -> Self {
+        let output_channels = inner.channels().max(1);
+        let sample_rate = inner.sample_rate().max(1);
+        let dsp = DspProcessor::new(dsp_controls.clone(), sample_rate, output_channels);
+        Self {
+            inner,
+            output_channels,
+            dsp_controls,
+            dsp,
+            downmix,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn ensure_dsp_format(&mut self, sample_rate: u32, channels: usize) {
+        let rate = sample_rate.max(1);
+        let ch = channels.max(1);
+        if self.dsp.sample_rate() != rate || self.dsp.channels() != ch {
+            self.dsp = DspProcessor::new(self.dsp_controls.clone(), rate, ch);
+        }
+    }
+}
+
+impl AudioSource for DspAudioSource {
+    fn channels(&self) -> usize {
+        self.output_channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn speed_range(&self) -> std::ops::RangeInclusive<f64> {
+        self.inner.speed_range()
+    }
+
+    fn produce(&mut self, out: &mut [f32]) -> usize {
+        let src_channels = self.inner.channels().max(1);
+        let src_rate = self.inner.sample_rate().max(1);
+        let out_ch = self.output_channels.max(1);
+        let req_frames = out.len() / out_ch;
+        if req_frames == 0 {
+            return 0;
+        }
+        if src_channels == out_ch {
+            let frames = self.inner.produce(out);
+            if frames > 0 {
+                self.ensure_dsp_format(src_rate, src_channels);
+                self.dsp.process_interleaved(&mut out[..frames * out_ch]);
+            }
+            return frames;
+        }
+        // Runtime audio track switch changed channel count (e.g., 2ch -> 6ch/8ch):
+        // decode into scratch, apply DSP, then adapt channels with BS.775 downmix.
+        let needed = req_frames * src_channels;
+        if self.scratch.len() < needed {
+            self.scratch.resize(needed, 0.0);
+        }
+        let frames = self.inner.produce(&mut self.scratch[..needed]);
+        if frames == 0 {
+            return 0;
+        }
+        let valid = frames * src_channels;
+        self.ensure_dsp_format(src_rate, src_channels);
+        self.dsp.process_interleaved(&mut self.scratch[..valid]);
+        let cfg = *self
+            .downmix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let adapted = nova_audio::to_output_channels_with_config(
+            &self.scratch[..valid],
+            src_channels,
+            out_ch,
+            cfg,
+        );
+        let copy_len = adapted.len().min(frames * out_ch);
+        out[..copy_len].copy_from_slice(&adapted[..copy_len]);
+        copy_len / out_ch
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        self.inner.set_speed(speed);
+    }
+
+    fn seek(&mut self, media_seconds: f64) {
+        self.inner.seek(media_seconds);
+        self.dsp.reset();
+    }
+
+    fn is_eof(&self) -> bool {
+        self.inner.is_eof()
+    }
+
+    fn speed(&self) -> f64 {
+        self.inner.speed()
+    }
+}
+
+/// Shared state read by `RustPlayer` handle methods without blocking the UI on
+/// the worker loop.
+struct SharedControlState {
+    tracks: Vec<TrackInfo>,
+    selected_audio_track: Mutex<Option<u32>>,
+    selected_subtitle_track: Mutex<Option<u32>>,
+    clock_mode: Mutex<ClockMode>,
+    ab_loop: Mutex<Option<AbLoop>>,
+    audio_telemetry: Mutex<AudioTelemetry>,
+    audio_config: AudioConfig,
+    downmix: Arc<Mutex<DownmixConfig>>,
+    dsp_controls: Arc<DspControls>,
+    path: String,
+    duration: Option<f64>,
+    is_video_only: bool,
+    is_audio_only: bool,
+}
+
 /// Owns the worker. Dropping requests shutdown; `shutdown` also joins.
 pub struct RustPlayer {
     commands: Commands,
@@ -711,6 +895,7 @@ pub struct RustPlayer {
     frames: FrameReceiver,
     join: Option<JoinHandle<()>>,
     counters: Arc<Counters>,
+    control: Arc<SharedControlState>,
     /// Set on drop/shutdown so a full command queue cannot keep the worker alive.
     stop: Arc<AtomicBool>,
     headless: bool,
@@ -719,17 +904,32 @@ pub struct RustPlayer {
 impl RustPlayer {
     /// Open a local file and start the decode worker.
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
+        Self::open_with_options(path, config, PlayerOptions::default())
+    }
+
+    /// Open a local file with explicit audio backend (`AudioConfig`) and
+    /// ITU-R BS.775 downmix (`DownmixConfig`) options.
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        config: Config,
+        options: PlayerOptions,
+    ) -> Result<Self, Error> {
         let config = config.validated()?;
-        if !config.audio {
+        options.audio_config.buffer_policy.validate()?;
+        if !config.video && !config.audio {
             return Err(Error::new(
-                "the Rust engine needs the audio clock; audio-disabled playback stays on FFmpeg",
+                "cannot start playback with both audio and video disabled",
             ));
         }
         let path: PathBuf = path.as_ref().to_owned();
         let source = path
             .to_str()
             .ok_or_else(|| Error::new("media path is not valid UTF-8"))?;
-        let media = MediaSource::open(source)?;
+        let open_opts = MediaOpenOptions {
+            audio_enabled: config.audio,
+            video_enabled: config.video,
+        };
+        let media = MediaSource::open_with_options(source, open_opts)?;
         let duration = media.duration_seconds();
         let tracks: Vec<TrackInfo> = media.tracks().into_iter().map(TrackInfo::from).collect();
         let chapters: Vec<ChapterInfo> = media
@@ -737,17 +937,66 @@ impl RustPlayer {
             .into_iter()
             .map(ChapterInfo::from)
             .collect();
-        let audio = Box::new(media.audio()) as Box<dyn AudioSource>;
+        let is_video_only = media.is_video_only();
+        let is_audio_only = media.is_audio_only();
+        let initial_clock_mode = media.clock_mode();
+        let initial_audio_track = media.selected_audio_track();
+        let initial_subtitle_track = media.selected_subtitle_track();
+
+        let dsp_controls = DspControls::new_arc();
+        let downmix = Arc::new(Mutex::new(options.downmix));
+        let audio = Box::new(DspAudioSource::new(
+            media.audio(),
+            dsp_controls.clone(),
+            downmix.clone(),
+        )) as Box<dyn AudioSource>;
         let video = media.video();
-        let mut core = PlaybackCore::new_with_video_limits_or_headless(
-            audio,
-            config.period(),
-            VideoQueueLimits::default(),
-        )?;
+        // Audio-disabled and video-only streams use the monotonic/silent clock
+        // fallback without touching any audio hardware device.
+        let mut core = if !config.audio || is_video_only {
+            PlaybackCore::headless_with_video_limits(
+                audio,
+                config.period(),
+                VideoQueueLimits::default(),
+            )?
+        } else {
+            PlaybackCore::new_with_video_limits_or_headless(
+                audio,
+                config.period(),
+                VideoQueueLimits::default(),
+            )?
+        };
         // One headless audio chunk moves the clock ~10.6 ms; 50 ms keeps a
         // 24 fps frame alive until its own due time instead of retiring it.
         core.set_late_drop(Duration::from_millis(50));
         let headless = core.is_headless();
+
+        let requested_mode = options.audio_config.mode;
+        let active_mode = if headless {
+            AudioOutputMode::CpalFallback
+        } else {
+            requested_mode
+        };
+        let initial_telemetry = AudioTelemetry {
+            backend_name: if headless {
+                "headless".into()
+            } else {
+                active_mode.backend_name().into()
+            },
+            device_name: core.device_name(),
+            requested_mode,
+            active_mode,
+            exclusive_fallback: false,
+            sample_rate: core.sample_rate(),
+            channels: core.channels(),
+            sample_format: AudioSampleFormat::F32,
+            bit_depth: AudioSampleFormat::F32.bit_depth(),
+            buffer_latency_ms: f64::from(options.audio_config.buffer_policy.prefill_ms),
+            underrun_count: 0,
+            overrun_count: 0,
+            device_recoveries: 0,
+            dsp_bypassed: dsp_controls.is_effectively_bypassed(),
+        };
 
         let (request_tx, request_rx) = sync_channel(COMMAND_CAPACITY);
         let (event_tx, event_rx) = sync_channel(EVENT_CAPACITY);
@@ -762,6 +1011,21 @@ impl RustPlayer {
         };
         let counters = Arc::new(Counters::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(SharedControlState {
+            tracks: tracks.clone(),
+            selected_audio_track: Mutex::new(initial_audio_track),
+            selected_subtitle_track: Mutex::new(initial_subtitle_track),
+            clock_mode: Mutex::new(initial_clock_mode),
+            ab_loop: Mutex::new(None),
+            audio_telemetry: Mutex::new(initial_telemetry),
+            audio_config: options.audio_config,
+            downmix,
+            dsp_controls,
+            path: source.to_owned(),
+            duration,
+            is_video_only,
+            is_audio_only,
+        });
 
         if config.start_paused {
             emit_playback_events(&event_tx, core.command(PlaybackCommand::Pause), 0);
@@ -784,6 +1048,7 @@ impl RustPlayer {
             generation: 0,
             pool: pool.clone(),
             counters: counters.clone(),
+            control: control.clone(),
             stop: stop.clone(),
             period: config.period(),
             next_position: Instant::now() + EVENT_POSITION_INTERVAL,
@@ -806,6 +1071,7 @@ impl RustPlayer {
             },
             join: Some(join),
             counters,
+            control,
             stop,
             headless,
         })
@@ -826,6 +1092,190 @@ impl RustPlayer {
     /// True when `nova-audio` is using its headless output (no device).
     pub fn is_headless(&self) -> bool {
         self.headless
+    }
+
+    /// Active clock mode (`AudioMaster` vs `MonotonicWall` for video-only or
+    /// audio-disabled playback).
+    pub fn clock_mode(&self) -> ClockMode {
+        *self
+            .control
+            .clock_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn is_video_only(&self) -> bool {
+        self.control.is_video_only
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        self.control.is_audio_only
+    }
+
+    /// Lock-free real-time audio DSP parameter bank (10-band graphic/parametric
+    /// EQ, ReplayGain/preamp, soft-knee peak limiter, A/V audio delay offset).
+    pub fn dsp_controls(&self) -> Arc<DspControls> {
+        self.control.dsp_controls.clone()
+    }
+
+    /// Update ITU-R BS.775 5.1/7.1 -> 2.0 downmix parameters at runtime.
+    pub fn set_downmix_config(&self, config: DownmixConfig) {
+        *self
+            .control
+            .downmix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
+    pub fn downmix_config(&self) -> DownmixConfig {
+        *self
+            .control
+            .downmix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn audio_config(&self) -> AudioConfig {
+        self.control.audio_config
+    }
+
+    /// Live snapshot of audio backend, output mode, sample rate, channels,
+    /// underrun/overrun counts, and DSP bypass state.
+    pub fn audio_telemetry(&self) -> AudioTelemetry {
+        let mut snap = self
+            .control
+            .audio_telemetry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        snap.dsp_bypassed = self.control.dsp_controls.is_effectively_bypassed();
+        snap
+    }
+
+    pub fn tracks(&self) -> Vec<TrackInfo> {
+        self.control.tracks.clone()
+    }
+
+    pub fn selected_audio_track(&self) -> Option<u32> {
+        *self
+            .control
+            .selected_audio_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Switch runtime audio track (`Some(id)`) or disable audio (`None`).
+    pub fn select_audio_track(&self, track_id: Option<u32>) -> Result<(), Error> {
+        if let Some(id) = track_id {
+            if !self
+                .control
+                .tracks
+                .iter()
+                .any(|t| t.id == id && t.kind == TrackKind::Audio)
+            {
+                return Err(Error::new(format!("audio track {id} does not exist")));
+            }
+        }
+        self.commands.send(Command::SelectAudioTrack(track_id))?;
+        *self
+            .control
+            .selected_audio_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = track_id;
+        *self
+            .control
+            .clock_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = if track_id.is_some() {
+            ClockMode::AudioMaster
+        } else {
+            ClockMode::MonotonicWall
+        };
+        Ok(())
+    }
+
+    pub fn selected_subtitle_track(&self) -> Option<u32> {
+        *self
+            .control
+            .selected_subtitle_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Select an embedded subtitle track (`Some(id)`) or disable subtitles (`None`).
+    pub fn select_subtitle_track(&self, track_id: Option<u32>) -> Result<(), Error> {
+        if let Some(id) = track_id {
+            if !self
+                .control
+                .tracks
+                .iter()
+                .any(|t| t.id == id && t.kind == TrackKind::Subtitle)
+            {
+                return Err(Error::new(format!("subtitle track {id} does not exist")));
+            }
+        }
+        self.commands.send(Command::SelectSubtitleTrack(track_id))?;
+        *self
+            .control
+            .selected_subtitle_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = track_id;
+        Ok(())
+    }
+
+    /// Extract all embedded text subtitle tracks in pure Rust without disturbing playback.
+    pub fn extract_subtitles(&self) -> Result<Vec<SubtitleTrack>, Error> {
+        Ok(nova_media::extract_subtitles(&self.control.path)?)
+    }
+
+    /// Extract one embedded text subtitle track by ID in pure Rust without disturbing playback.
+    pub fn extract_subtitle_track(&self, track_id: u32) -> Result<SubtitleTrack, Error> {
+        Ok(nova_media::extract_subtitle_track(
+            &self.control.path,
+            track_id,
+        )?)
+    }
+
+    /// Configure an A-B loop (`0.0 <= start < end`).
+    pub fn set_ab_loop(&self, start: f64, end: f64) -> Result<AbLoop, Error> {
+        let ab = AbLoop::new(start, end).map_err(|e| Error::new(e.to_string()))?;
+        if let Some(duration) = self.control.duration {
+            if duration.is_finite() && start >= duration {
+                return Err(Error::new(format!(
+                    "A-B loop start {start} exceeds duration {duration}"
+                )));
+            }
+        }
+        *self
+            .control
+            .ab_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ab);
+        self.commands.send(Command::SetAbLoop { start, end })?;
+        Ok(ab)
+    }
+
+    /// Clear the active A-B loop.
+    pub fn clear_ab_loop(&self) {
+        *self
+            .control
+            .ab_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let _ = self.commands.send(Command::ClearAbLoop);
+    }
+
+    pub fn ab_loop(&self) -> Option<AbLoop> {
+        *self
+            .control
+            .ab_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Pause playback and advance by exactly one decoded video frame.
+    pub fn step_frame_forward(&self) -> Result<(), Error> {
+        self.commands.send(Command::StepFrameForward)
     }
 
     pub fn stats(&self) -> Stats {
@@ -894,6 +1344,7 @@ struct Worker {
     generation: u64,
     pool: Pool,
     counters: Arc<Counters>,
+    control: Arc<SharedControlState>,
     stop: Arc<AtomicBool>,
     period: Duration,
     next_position: Instant,
@@ -964,6 +1415,27 @@ impl Worker {
                 self.counters
                     .audio_resyncs
                     .store(counters.resyncs, Ordering::Relaxed);
+                let mut telemetry = self
+                    .control
+                    .audio_telemetry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                telemetry.underrun_count = counters.underruns;
+                telemetry.overrun_count = counters.overruns;
+                telemetry.dsp_bypassed = self.control.dsp_controls.is_effectively_bypassed();
+            }
+
+            // Enforce A-B loop wrap before EOF check so looping near the end of
+            // a clip wraps smoothly back to A without prematurely ending.
+            if self.core.state() == PlaybackState::Playing {
+                if let Some(loop_start) = self.media.check_ab_loop(self.core.media_time()) {
+                    self.perform_seek(loop_start, false);
+                    emit_playback_events(
+                        &self.events,
+                        self.core.command(PlaybackCommand::Play),
+                        self.generation,
+                    );
+                }
             }
 
             // Wall pacing reaches the container duration before a headless
@@ -1076,6 +1548,36 @@ impl Worker {
         let _ = self.events.try_send(Event::Error(Error::new(message)));
     }
 
+    fn perform_seek(&mut self, position: f64, bump_generation: bool) {
+        if !position.is_finite() {
+            self.error("seek position is not finite");
+            return;
+        }
+        if bump_generation {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        let target = position.max(0.0);
+        let requested = self.core.command(PlaybackCommand::Seek(target));
+        let generation = requested.iter().find_map(|event| match event {
+            PlaybackEvent::SeekRequested(_, generation) => Some(*generation),
+            _ => None,
+        });
+        let completed = generation
+            .map(|generation| self.core.command(PlaybackCommand::CompleteSeek(generation)))
+            .unwrap_or_default();
+        emit_playback_events(&self.events, requested, self.generation);
+        emit_playback_events(&self.events, completed, self.generation);
+        if generation.is_none() {
+            self.error("seek was not accepted");
+        } else {
+            // Rebase the host's position immediately; the 10 Hz tick
+            // may still be one refresh away.
+            let _ = self
+                .events
+                .try_send(Event::Position(target, self.generation));
+        }
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
             Command::Stop => {}
@@ -1089,33 +1591,7 @@ impl Worker {
                 self.core.command(PlaybackCommand::Pause),
                 self.generation,
             ),
-            Command::Seek(position) => {
-                if !position.is_finite() {
-                    self.error("seek position is not finite");
-                    return;
-                }
-                self.generation = self.generation.wrapping_add(1);
-                let target = position.max(0.0);
-                let requested = self.core.command(PlaybackCommand::Seek(target));
-                let generation = requested.iter().find_map(|event| match event {
-                    PlaybackEvent::SeekRequested(_, generation) => Some(*generation),
-                    _ => None,
-                });
-                let completed = generation
-                    .map(|generation| self.core.command(PlaybackCommand::CompleteSeek(generation)))
-                    .unwrap_or_default();
-                emit_playback_events(&self.events, requested, self.generation);
-                emit_playback_events(&self.events, completed, self.generation);
-                if generation.is_none() {
-                    self.error("seek was not accepted");
-                } else {
-                    // Rebase the host's position immediately; the 10 Hz tick
-                    // may still be one refresh away.
-                    let _ = self
-                        .events
-                        .try_send(Event::Position(target, self.generation));
-                }
-            }
+            Command::Seek(position) => self.perform_seek(position, true),
             // The WSOLA stage and the clock are updated by the same core
             // command, so audio content, media time and frame deadlines share
             // one speed. Out-of-range values keep the current speed.
@@ -1142,6 +1618,100 @@ impl Worker {
                 self.core.command(PlaybackCommand::SetMute(mute)),
                 self.generation,
             ),
+            Command::SelectAudioTrack(track_id) => {
+                let result = match track_id {
+                    Some(id) => self.media.select_audio_track(id),
+                    None => self.media.set_audio_enabled(false),
+                };
+                match result {
+                    Ok(()) => {
+                        *self
+                            .control
+                            .selected_audio_track
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            self.media.selected_audio_track();
+                        *self
+                            .control
+                            .clock_mode
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            self.media.clock_mode();
+                    }
+                    Err(error) => self.error(error.to_string()),
+                }
+            }
+            Command::SelectSubtitleTrack(track_id) => {
+                match self.media.select_subtitle_track(track_id) {
+                    Ok(()) => {
+                        *self
+                            .control
+                            .selected_subtitle_track
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            self.media.selected_subtitle_track();
+                    }
+                    Err(error) => self.error(error.to_string()),
+                }
+            }
+            Command::SetAbLoop { start, end } => match self.media.set_ab_loop(start, end) {
+                Ok(ab) => {
+                    *self
+                        .control
+                        .ab_loop
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ab);
+                }
+                Err(error) => self.error(error.to_string()),
+            },
+            Command::ClearAbLoop => {
+                self.media.clear_ab_loop();
+                *self
+                    .control
+                    .ab_loop
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+            Command::StepFrameForward => {
+                if self.core.state() == PlaybackState::Playing {
+                    emit_playback_events(
+                        &self.events,
+                        self.core.command(PlaybackCommand::Pause),
+                        self.generation,
+                    );
+                }
+                if !self.video_enabled {
+                    return;
+                }
+                let next = match self.video.step_frame_forward() {
+                    Ok(Some(frame)) => {
+                        if let Some(loop_start) = self.media.check_ab_loop(frame.pts) {
+                            self.perform_seek(loop_start, false);
+                            self.video.step_frame_forward().ok().flatten()
+                        } else {
+                            Some(frame)
+                        }
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        self.error(error.to_string());
+                        None
+                    }
+                };
+                if let Some(frame) = next {
+                    let pts = frame.pts;
+                    let _ = self.events.try_send(Event::Position(pts, self.generation));
+                    match self.render_and_send(frame) {
+                        SendOutcome::Sent => {
+                            self.counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SendOutcome::Dropped => {
+                            self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SendOutcome::Stopped => {}
+                    }
+                }
+            }
         }
     }
 

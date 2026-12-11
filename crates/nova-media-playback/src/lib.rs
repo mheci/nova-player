@@ -24,9 +24,16 @@
 
 #![forbid(unsafe_code)]
 
+mod session;
+
+pub use session::{
+    AbLoop, ClockMode, MediaOpenOptions, MediaPlaybackSession, MonotonicClock, MAX_PLAYBACK_SPEED,
+    MIN_PLAYBACK_SPEED,
+};
+
 use nova_media::{
-    AudioBlock, MediaChapter, MediaError, MediaFile, MediaOutput, SeekOutcome, Track, TrackKind,
-    VideoFrame as MediaVideoFrame, VideoPicture,
+    AudioBlock, MediaChapter, MediaError, MediaFile, MediaOutput, SeekOutcome, SubtitleTrack,
+    Track, VideoFrame as MediaVideoFrame, VideoPicture,
 };
 use nova_playback::{
     AudioSource, PlaybackCore, PushOutcome, VideoFrame, VideoFrameError, VideoSource,
@@ -73,6 +80,7 @@ pub enum AdapterError {
     Demux(String),
     ContainerFatal(String),
     Seek(String),
+    InvalidLoop(String),
 }
 
 impl fmt::Display for AdapterError {
@@ -90,6 +98,7 @@ impl fmt::Display for AdapterError {
             Self::Demux(reason) => write!(f, "recoverable demux error: {reason}"),
             Self::ContainerFatal(reason) => write!(f, "fatal container error: {reason}"),
             Self::Seek(reason) => write!(f, "seek error: {reason}"),
+            Self::InvalidLoop(reason) => write!(f, "invalid A-B loop: {reason}"),
         }
     }
 }
@@ -128,6 +137,7 @@ struct Shared {
     media: MediaFile,
     video_track: Option<u32>,
     audio_track: Option<u32>,
+    preferred_audio_track: Option<u32>,
     video_tick: f64,
     audio_tick: f64,
     declared_channels: Option<u16>,
@@ -141,7 +151,19 @@ struct Shared {
     audio_offset: usize,
     /// True while the most recent seek's first video frame has not been seen.
     awaiting_seek_video: bool,
+    /// True when the container has no decodable audio track at all.
     no_audio: bool,
+    /// Runtime audio toggle (`false` => monotonic/silent clock fallback).
+    audio_enabled: bool,
+    /// Runtime video toggle (`false` => skip video routing).
+    video_enabled: bool,
+    /// Frame counter for silent-clock pacing when `uses_silent_clock()` is true.
+    silent_cursor_frames: u64,
+    /// Incremented on audio track switch / audio enable toggle so active WSOLA
+    /// stages rebuild for the new channel count / sample rate cleanly.
+    track_generation: u64,
+    /// Active A-B loop range, when configured.
+    ab_loop: Option<AbLoop>,
     eof: bool,
     video_error: Option<AdapterError>,
     last_error: Option<AdapterError>,
@@ -149,16 +171,21 @@ struct Shared {
 }
 
 impl Shared {
-    fn open(path: &str) -> Result<Self, MediaError> {
-        let media = MediaFile::open(path)?;
-        let video_track = media
-            .tracks()
-            .iter()
-            .find(|t| matches!(t.kind, TrackKind::Video))
-            .map(|t| t.id);
-        // nova-media picks the first audio track it can actually decode. Using
-        // the first container audio track here would select an unsupported
-        // codec (e.g. AC3) and leave the source silent.
+    fn open_with_options(path: &str, options: MediaOpenOptions) -> Result<Self, MediaError> {
+        let mut media = MediaFile::open(path)?;
+        let video_track = if options.video_enabled {
+            media.selected_video_track()
+        } else {
+            None
+        };
+        let preferred_audio_track = media.selected_audio_track();
+        let no_audio = preferred_audio_track.is_none();
+        if !options.audio_enabled {
+            media.disable_audio();
+        }
+        // nova-media picks the first decodable audio track. Using the first
+        // container audio track here would select an unsupported codec (e.g.
+        // AC3) and leave the source silent.
         let audio_track = media.selected_audio_track();
         let video_tick = video_track.map_or(0.0, |id| track_tick(&media, id));
         let audio_tick = audio_track.map_or(0.0, |id| track_tick(&media, id));
@@ -184,6 +211,7 @@ impl Shared {
             media,
             video_track,
             audio_track,
+            preferred_audio_track,
             video_tick,
             audio_tick,
             declared_channels,
@@ -196,7 +224,12 @@ impl Shared {
             audio_pending_bytes: 0,
             audio_offset: 0,
             awaiting_seek_video: false,
-            no_audio: audio_track.is_none(),
+            no_audio,
+            audio_enabled: options.audio_enabled,
+            video_enabled: options.video_enabled,
+            silent_cursor_frames: 0,
+            track_generation: 0,
+            ab_loop: None,
             eof: false,
             video_error: None,
             last_error: None,
@@ -204,6 +237,37 @@ impl Shared {
         };
         shared.probe_audio_config(true)?;
         Ok(shared)
+    }
+
+    /// True when playback should be paced by the monotonic wall / silent clock
+    /// fallback (video-only containers or explicitly audio-disabled playback).
+    fn uses_silent_clock(&self) -> bool {
+        (self.no_audio || !self.audio_enabled)
+            && (self.video_track.is_some()
+                || (!self.audio_enabled && self.media.duration_seconds().is_some()))
+    }
+
+    fn clock_mode(&self) -> ClockMode {
+        if self.audio_enabled && !self.no_audio && self.audio_track.is_some() {
+            ClockMode::AudioMaster
+        } else {
+            ClockMode::MonotonicWall
+        }
+    }
+
+    fn silent_total_frames(&self) -> Option<u64> {
+        let duration = self.media.duration_seconds()?;
+        if !duration.is_finite() || duration <= 0.0 {
+            return None;
+        }
+        Some((duration * f64::from(self.sample_rate)).ceil() as u64)
+    }
+
+    fn is_silent_eof(&self) -> bool {
+        match self.silent_total_frames() {
+            Some(total) => self.silent_cursor_frames >= total,
+            None => self.eof && self.video_pending.is_empty(),
+        }
     }
 
     /// Read the decoder's real audio config before `PlaybackCore::new` builds
@@ -245,6 +309,8 @@ impl Shared {
     fn select_audio_track(&mut self, id: u32) -> Result<(), MediaError> {
         self.media.select_audio_track(id)?;
         self.audio_track = Some(id);
+        self.preferred_audio_track = Some(id);
+        self.audio_enabled = true;
         self.audio_tick = track_tick(&self.media, id);
         let track = self.media.tracks().iter().find(|t| t.id == id);
         self.declared_channels = track.and_then(|t| t.channels);
@@ -255,7 +321,54 @@ impl Shared {
         self.audio_pending_bytes = 0;
         self.audio_offset = 0;
         self.no_audio = false;
+        self.track_generation = self.track_generation.wrapping_add(1);
         self.probe_audio_config(false)?;
+        Ok(())
+    }
+
+    /// Enable or disable audio decoding at runtime. Disabling audio switches
+    /// the timeline cleanly to monotonic/silent clock pacing without touching
+    /// video queues or seek state.
+    fn set_audio_enabled(&mut self, enabled: bool) -> Result<(), MediaError> {
+        if !enabled {
+            self.preferred_audio_track = self.audio_track.or(self.preferred_audio_track);
+            self.media.disable_audio();
+            self.audio_track = None;
+            self.audio_enabled = false;
+            self.audio_pending.clear();
+            self.audio_pending_bytes = 0;
+            self.audio_offset = 0;
+            if let Some(pos) = self.stats.last_audio_pts.or(self.stats.last_video_pts) {
+                if pos.is_finite() && pos >= 0.0 {
+                    self.silent_cursor_frames = (pos * f64::from(self.sample_rate)).round() as u64;
+                }
+            }
+            self.track_generation = self.track_generation.wrapping_add(1);
+            return Ok(());
+        }
+        if self.audio_enabled && self.audio_track.is_some() {
+            return Ok(());
+        }
+        let target = self
+            .preferred_audio_track
+            .or_else(|| self.media.decodable_audio_tracks().first().map(|t| t.id));
+        if let Some(id) = target {
+            self.select_audio_track(id)?;
+        } else {
+            self.audio_enabled = true;
+            self.no_audio = true;
+        }
+        Ok(())
+    }
+
+    fn select_video_track(&mut self, id: u32) -> Result<(), MediaError> {
+        self.media.select_video_track(id)?;
+        self.video_track = Some(id);
+        self.video_enabled = true;
+        self.video_tick = track_tick(&self.media, id);
+        self.video_pending.clear();
+        self.video_pending_bytes = 0;
+        self.video_error = None;
         Ok(())
     }
 
@@ -301,7 +414,7 @@ impl Shared {
     fn route(&mut self, output: MediaOutput) {
         match output {
             MediaOutput::Video(frame) => {
-                if self.video_track.is_some_and(|id| id != frame.track_id) {
+                if !self.video_enabled || self.video_track.is_some_and(|id| id != frame.track_id) {
                     return;
                 }
                 let pts = frame.pts as f64 * self.video_tick;
@@ -379,6 +492,11 @@ impl Shared {
         self.video_pending_bytes = 0;
         self.audio_pending_bytes = 0;
         self.audio_offset = 0;
+        self.silent_cursor_frames = if position.is_finite() && position >= 0.0 {
+            (position * f64::from(self.sample_rate)).round() as u64
+        } else {
+            0
+        };
         self.eof = false;
         self.video_error = None;
         self.awaiting_seek_video = true;
@@ -434,17 +552,25 @@ pub struct MediaSource {
 
 impl MediaSource {
     pub fn open(path: &str) -> Result<Self, MediaError> {
+        Self::open_with_options(path, MediaOpenOptions::default())
+    }
+
+    /// Open a local file with explicit audio/video toggles (e.g. audio-disabled
+    /// playback using the monotonic wall-clock fallback).
+    pub fn open_with_options(path: &str, options: MediaOpenOptions) -> Result<Self, MediaError> {
         Ok(Self {
-            shared: Arc::new(Mutex::new(Shared::open(path)?)),
+            shared: Arc::new(Mutex::new(Shared::open_with_options(path, options)?)),
         })
     }
 
     /// The `AudioSource` half. Its `seek` performs the real demux seek.
     pub fn audio(&self) -> MediaAudioSource {
+        let track_generation = lock(&self.shared).track_generation;
         MediaAudioSource {
             shared: Arc::clone(&self.shared),
             speed: 1.0,
             tempo: None,
+            seen_track_generation: track_generation,
         }
     }
 
@@ -470,15 +596,142 @@ impl MediaSource {
         lock(&self.shared).media.tracks().to_vec()
     }
 
+    /// Video tracks with codec, resolution, language, title and flag metadata.
+    pub fn video_tracks(&self) -> Vec<Track> {
+        lock(&self.shared).media.video_tracks()
+    }
+
     /// Audio tracks with language, channel and sample-rate metadata.
     pub fn audio_tracks(&self) -> Vec<Track> {
         lock(&self.shared).media.audio_tracks()
+    }
+
+    /// Audio tracks backed by an active pure-Rust decoder (`rusty_aac` or Symphonia).
+    pub fn decodable_audio_tracks(&self) -> Vec<Track> {
+        lock(&self.shared).media.decodable_audio_tracks()
+    }
+
+    /// Subtitle tracks declared by the container.
+    pub fn subtitle_tracks(&self) -> Vec<Track> {
+        lock(&self.shared).media.subtitle_tracks()
+    }
+
+    pub fn has_video(&self) -> bool {
+        lock(&self.shared).video_track.is_some()
+    }
+
+    pub fn has_audio(&self) -> bool {
+        lock(&self.shared).media.has_audio()
+    }
+
+    pub fn is_video_only(&self) -> bool {
+        lock(&self.shared).media.is_video_only()
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        lock(&self.shared).media.is_audio_only()
+    }
+
+    /// Active clock mode (`AudioMaster` when decoded audio is active,
+    /// `MonotonicWall` for video-only streams or audio-disabled playback).
+    pub fn clock_mode(&self) -> ClockMode {
+        lock(&self.shared).clock_mode()
+    }
+
+    pub fn selected_video_track(&self) -> Option<u32> {
+        lock(&self.shared).video_track
+    }
+
+    pub fn select_video_track(&self, id: u32) -> Result<(), MediaError> {
+        lock(&self.shared).select_video_track(id)
+    }
+
+    pub fn selected_audio_track(&self) -> Option<u32> {
+        lock(&self.shared).audio_track
     }
 
     /// Select which audio track feeds `MediaAudioSource`. Video and seek
     /// state are unaffected; queued audio from the old track is discarded.
     pub fn select_audio_track(&self, id: u32) -> Result<(), MediaError> {
         lock(&self.shared).select_audio_track(id)
+    }
+
+    /// Enable or disable audio decoding at runtime (switching cleanly to or
+    /// from monotonic/silent clock pacing without disturbing video).
+    pub fn set_audio_enabled(&self, enabled: bool) -> Result<(), MediaError> {
+        lock(&self.shared).set_audio_enabled(enabled)
+    }
+
+    pub fn is_audio_enabled(&self) -> bool {
+        lock(&self.shared).audio_enabled
+    }
+
+    pub fn selected_subtitle_track(&self) -> Option<u32> {
+        lock(&self.shared).media.selected_subtitle_track()
+    }
+
+    pub fn select_subtitle_track(&self, id: Option<u32>) -> Result<(), MediaError> {
+        lock(&self.shared).media.select_subtitle_track(id)
+    }
+
+    pub fn extract_subtitles(&self) -> Result<Vec<SubtitleTrack>, MediaError> {
+        lock(&self.shared).media.extract_all_subtitles()
+    }
+
+    pub fn extract_subtitle_track(&self, id: u32) -> Result<SubtitleTrack, MediaError> {
+        lock(&self.shared).media.extract_subtitle_track(id)
+    }
+
+    /// Configure an A-B loop (`0.0 <= start < end`, clamped against declared
+    /// duration when present if `start` exceeds duration).
+    pub fn set_ab_loop(&self, start: f64, end: f64) -> Result<AbLoop, AdapterError> {
+        let ab = AbLoop::new(start, end)?;
+        let mut shared = lock(&self.shared);
+        if let Some(duration) = shared.media.duration_seconds() {
+            if duration.is_finite() && start >= duration {
+                return Err(AdapterError::InvalidLoop(format!(
+                    "A-B loop start {start} exceeds duration {duration}"
+                )));
+            }
+        }
+        shared.ab_loop = Some(ab);
+        Ok(ab)
+    }
+
+    /// Disable the active A-B loop.
+    pub fn clear_ab_loop(&self) {
+        lock(&self.shared).ab_loop = None;
+    }
+
+    pub fn ab_loop(&self) -> Option<AbLoop> {
+        lock(&self.shared).ab_loop
+    }
+
+    /// Returns `Some(loop.start)` when an A-B loop is active and `position`
+    /// has reached or passed `loop.end`.
+    pub fn check_ab_loop(&self, position: f64) -> Option<f64> {
+        lock(&self.shared)
+            .ab_loop
+            .filter(|ab| ab.should_wrap(position))
+            .map(|ab| ab.start)
+    }
+
+    /// If an A-B loop is active and `position >= loop.end`, immediately seek
+    /// the shared demuxer back to `loop.start` and return `Some(loop.start)`.
+    pub fn apply_ab_loop_if_due(&self, position: f64) -> Option<f64> {
+        let mut shared = lock(&self.shared);
+        let start = shared
+            .ab_loop
+            .filter(|ab| ab.should_wrap(position))
+            .map(|ab| ab.start)?;
+        shared.seek(start);
+        Some(start)
+    }
+
+    /// Advance by exactly one decoded video frame in display order.
+    pub fn step_frame_forward(&self) -> Result<Option<VideoFrame>, AdapterError> {
+        let mut video = self.video();
+        video.step_frame_forward()
     }
 
     /// Container chapter metadata, copied for the app engine event stream.
@@ -553,6 +806,9 @@ pub struct MediaAudioSource {
     speed: f64,
     /// Present only while a non-1x speed (or a retiring 1x handoff) is active.
     tempo: Option<TempoStage>,
+    /// Tracks `Shared::track_generation` so WSOLA rebuilds when channels/rate
+    /// change on a runtime audio track switch.
+    seen_track_generation: u64,
 }
 
 impl AudioSource for MediaAudioSource {
@@ -569,12 +825,19 @@ impl AudioSource for MediaAudioSource {
     }
 
     fn produce(&mut self, out: &mut [f32]) -> usize {
-        let tempo = self.tempo.is_some();
         // Clone the Arc so the guard's borrow is local; `produce_tempo` also
         // mutates `self.tempo`.
-        let shared = Arc::clone(&self.shared);
-        let mut shared = lock(&shared);
-        if tempo {
+        let shared_arc = Arc::clone(&self.shared);
+        let mut shared = lock(&shared_arc);
+        if self.seen_track_generation != shared.track_generation {
+            self.seen_track_generation = shared.track_generation;
+            if (self.speed - 1.0).abs() <= 1e-9 {
+                self.tempo = None;
+            } else {
+                self.tempo = TempoStage::new(shared.sample_rate, shared.channels, self.speed);
+            }
+        }
+        if self.tempo.is_some() {
             self.produce_tempo(&mut shared, out)
         } else {
             fill_audio(&mut shared, out)
@@ -600,6 +863,7 @@ impl AudioSource for MediaAudioSource {
             Some(stage) => stage.retarget(speed),
             None => {
                 let shared = lock(&self.shared);
+                self.seen_track_generation = shared.track_generation;
                 self.tempo = TempoStage::new(shared.sample_rate, shared.channels, speed);
             }
         }
@@ -619,7 +883,11 @@ impl AudioSource for MediaAudioSource {
 
     fn is_eof(&self) -> bool {
         let shared = lock(&self.shared);
-        let upstream = shared.no_audio || (shared.eof && shared.audio_pending.is_empty());
+        let upstream = if shared.uses_silent_clock() {
+            shared.is_silent_eof()
+        } else {
+            shared.no_audio || (shared.eof && shared.audio_pending.is_empty())
+        };
         upstream && self.tempo.as_ref().is_none_or(|stage| stage.is_finished())
     }
 
@@ -663,7 +931,11 @@ impl MediaAudioSource {
                     let pushed = stage.refill(shared);
                     if pushed > 0 {
                         stage.feed(pushed);
-                    } else if shared.no_audio || (shared.eof && shared.audio_pending.is_empty()) {
+                    } else if if shared.uses_silent_clock() {
+                        shared.is_silent_eof()
+                    } else {
+                        shared.no_audio || (shared.eof && shared.audio_pending.is_empty())
+                    } {
                         stage.start_drain();
                     } else {
                         break;
@@ -794,13 +1066,39 @@ impl TempoStage {
 }
 
 /// Copy decoded frames from the shared queue into `out`, pulling the demuxer
-/// until the buffer is full or audio reaches EOF. Returns frames written.
+/// until the buffer is full or audio reaches EOF. When playing a video-only
+/// container or audio-disabled stream, synthesizes silent pacing frames so the
+/// playback clock continues advancing smoothly until duration/EOF. Returns
+/// frames written.
 fn fill_audio(shared: &mut Shared, out: &mut [f32]) -> usize {
+    let channels = shared.channels.max(1);
+    let capacity = out.len() / channels;
+    if capacity == 0 {
+        return 0;
+    }
+    if shared.uses_silent_clock() {
+        let frames = match shared.silent_total_frames() {
+            Some(total) => {
+                let remaining = total.saturating_sub(shared.silent_cursor_frames);
+                capacity.min(remaining as usize)
+            }
+            None => {
+                if shared.eof && shared.video_pending.is_empty() {
+                    0
+                } else {
+                    capacity
+                }
+            }
+        };
+        if frames > 0 {
+            out[..frames * channels].fill(0.0);
+            shared.silent_cursor_frames = shared.silent_cursor_frames.saturating_add(frames as u64);
+        }
+        return frames;
+    }
     if shared.no_audio {
         return 0;
     }
-    let channels = shared.channels;
-    let capacity = out.len() / channels;
     let mut written = 0usize;
     while written < capacity {
         if !shared.audio_pending.is_empty() {
@@ -900,6 +1198,17 @@ impl MediaVideoSource {
         } else {
             Ok(None)
         }
+    }
+
+    /// Advance by exactly one decoded video frame in display order.
+    ///
+    /// Returns `Ok(None)` immediately for audio-only containers without
+    /// draining or stalling the audio queue.
+    pub fn step_frame_forward(&mut self) -> Result<Option<VideoFrame>, AdapterError> {
+        if lock(&self.shared).video_track.is_none() {
+            return Ok(None);
+        }
+        self.next_frame_checked()
     }
 }
 

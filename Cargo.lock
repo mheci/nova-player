@@ -4310,6 +4310,7 @@ checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
 name = "nova-app-engine"
 version = "0.1.0"
 dependencies = [
+ "nova-audio",
  "nova-media",
  "nova-media-playback",
  "nova-playback",
@@ -4322,6 +4323,8 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "rubato",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -4350,6 +4353,12 @@ version = "0.1.0"
 name = "nova-gpu-player"
 version = "0.1.0"
 dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "nova-audio",
+ "nova-hdr",
+ "nova-hwdecode",
  "nova-media",
  "nova-media-playback",
  "nova-playback",
@@ -4446,6 +4455,7 @@ dependencies = [
  "egui-winit",
  "pollster 1.0.3",
  "wgpu",
+ "windows 0.62.2",
  "winit",
 ]
 

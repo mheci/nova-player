@@ -1,5 +1,5 @@
 use crate::buffer::RingBuffer;
-use crate::downmix::to_output_channels;
+use crate::downmix::{to_output_channels_with_config, DownmixConfig};
 use crate::output::{AudioOutput, BufferPolicy};
 use crate::resampler::Resampler;
 use crate::AudioError;
@@ -36,6 +36,7 @@ pub struct Feeder {
     out_channels: usize,
     chunk_frames: usize,
     policy: BufferPolicy,
+    downmix_config: DownmixConfig,
     /// `produce` reported EOF and the resampler tail was already queued.
     eof: bool,
 }
@@ -82,8 +83,18 @@ impl Feeder {
             out_channels,
             chunk_frames,
             policy,
+            downmix_config: DownmixConfig::itu_bs775(),
             eof: false,
         })
+    }
+
+    /// Configure ITU-R BS.775 downmix options (LFE mix, dialogue boost, normalization).
+    pub fn set_downmix_config(&mut self, config: DownmixConfig) {
+        self.downmix_config = config;
+    }
+
+    pub fn downmix_config(&self) -> DownmixConfig {
+        self.downmix_config
     }
 
     /// Samples the ring must hold before the device may start.
@@ -183,7 +194,12 @@ impl Feeder {
             if resampled.is_empty() {
                 continue;
             }
-            let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+            let buf = to_output_channels_with_config(
+                &resampled,
+                self.src_channels,
+                self.out_channels,
+                self.downmix_config,
+            );
             push_split(&ring, &buf, self.out_channels, None);
         }
 
@@ -193,7 +209,12 @@ impl Feeder {
             // prefill that will never happen.
             let tail = self.resampler.flush()?;
             if !tail.is_empty() {
-                let buf = to_output_channels(&tail, self.src_channels, self.out_channels);
+                let buf = to_output_channels_with_config(
+                    &tail,
+                    self.src_channels,
+                    self.out_channels,
+                    self.downmix_config,
+                );
                 push_split(&ring, &buf, self.out_channels, None);
             }
             self.output.start_partial()?;
@@ -223,7 +244,12 @@ impl Feeder {
                 produced += Duration::from_secs_f64(frames as f64 / f64::from(self.src_rate));
                 let resampled = self.resampler.push(&src)?;
                 if !resampled.is_empty() {
-                    let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                    let buf = to_output_channels_with_config(
+                        &resampled,
+                        self.src_channels,
+                        self.out_channels,
+                        self.downmix_config,
+                    );
                     push_split(&ring, &buf, self.out_channels, None);
                 }
             }
@@ -261,7 +287,12 @@ impl Feeder {
             played_frames += frames as u64;
             let resampled = self.resampler.push(&src)?;
             if !resampled.is_empty() {
-                let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                let buf = to_output_channels_with_config(
+                    &resampled,
+                    self.src_channels,
+                    self.out_channels,
+                    self.downmix_config,
+                );
                 // Wait briefly for a device callback to drain a full ring;
                 // if it does not, the ring drops the remainder as overruns.
                 let wait_until = Instant::now() + Duration::from_millis(5);
@@ -311,7 +342,12 @@ impl Feeder {
                 self.eof = true;
                 let tail = self.resampler.flush()?;
                 if !tail.is_empty() {
-                    let buf = to_output_channels(&tail, self.src_channels, self.out_channels);
+                    let buf = to_output_channels_with_config(
+                        &tail,
+                        self.src_channels,
+                        self.out_channels,
+                        self.downmix_config,
+                    );
                     // The device drains while we queue the tail; wait briefly
                     // so the real samples in front of the silence are kept.
                     push_split(
@@ -334,7 +370,12 @@ impl Feeder {
             }
             let resampled = self.resampler.push(&src)?;
             if !resampled.is_empty() {
-                let buf = to_output_channels(&resampled, self.src_channels, self.out_channels);
+                let buf = to_output_channels_with_config(
+                    &resampled,
+                    self.src_channels,
+                    self.out_channels,
+                    self.downmix_config,
+                );
                 push_fit(&ring, &buf, self.out_channels);
             }
             if !self.output.is_playing() && ring.available() >= prefill_target {
@@ -770,5 +811,32 @@ mod tests {
         let expected = std::f32::consts::FRAC_1_SQRT_2;
         assert!((frame[0] - expected).abs() < 0.05, "L={}", frame[0]);
         assert!(frame[1].abs() < 0.05, "R={}", frame[1]);
+    }
+
+    #[test]
+    fn downmix_config_lfe_fold_in_propagates_through_feeder() {
+        let mut feeder = headless(6);
+        feeder.set_downmix_config(DownmixConfig::itu_bs775().with_lfe(0.5));
+        assert_eq!(feeder.downmix_config().lfe_mix, 0.5);
+        feeder
+            .run_eof_unpaced(Duration::from_millis(150), || {
+                let mut b = vec![0.0f32; 512 * 6];
+                for f in 0..512 {
+                    b[f * 6 + 3] = 0.8; // LFE only
+                }
+                Some(b)
+            })
+            .unwrap();
+        let ring = feeder.output.ring();
+        let mut out = vec![0.0f32; 8192];
+        ring.pop_into(&mut out);
+        let frame = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find(|p| p[0].abs() > 0.3 && p[1].abs() > 0.3)
+            .expect("expected LFE energy folded into stereo output");
+        assert!((frame[0] - 0.4).abs() < 0.06, "L={}", frame[0]);
+        assert!((frame[1] - 0.4).abs() < 0.06, "R={}", frame[1]);
     }
 }

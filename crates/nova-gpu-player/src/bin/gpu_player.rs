@@ -1,20 +1,25 @@
 #![forbid(unsafe_code)]
-//! Minimal GPU-only player: decode worker + direct YUV upload + Fifo present.
-//!
-//! No fullscreen, display-mode, refresh or HDR changes are made. The window is
-//! created at a fixed position/size and the swapchain follows its size.
+//! GPU-native Nova player: multi-renderer (`WgpuHighQuality`, `WgpuFast`,
+//! `D3D11Native`, `SoftwareFallback`), selectable scalers/dither/EQ/tone-map,
+//! Windows 11 WASAPI Shared/Exclusive + real-time DSP, A-B loop, forward
+//! frame-step, audio track switching, and MPV-style `Shift+I` telemetry HUD.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nova_gpu_player::engine::{Command, Player, PlayerEvent, ReadyInfo};
+use nova_gpu_player::cli::{parse_args_from, usage, CliArgs, CliOutcome};
+use nova_gpu_player::controls::{ControlAction, ControlState, Hotkey};
+use nova_gpu_player::engine::{Command, Player, PlayerEvent, PlayerOpenConfig, ReadyInfo};
+use nova_gpu_player::hud::{format_hw_probe_report, HudSnapshot, HwProbeSummary};
 use nova_gpu_player::pacing::{latest_due, summarize};
 use nova_gpu_player::SurfaceRenderer;
+use nova_media_playback::MediaOpenOptions;
 use nova_playback::{PlaybackState, VideoFrame};
+use nova_render::RendererFactory;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
@@ -24,17 +29,11 @@ const MAX_PENDING_FRAMES: usize = 8;
 const OCCLUDED_RETRY: Duration = Duration::from_millis(250);
 const SKIPPED_RETRY: Duration = Duration::from_millis(8);
 
-struct Args {
-    path: String,
-    seconds: f64,
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-}
-
 struct App {
-    args: Args,
+    args: CliArgs,
+    controls: ControlState,
+    modifiers: Modifiers,
+    hw_caps: HwProbeSummary,
     name: String,
     window: Option<Arc<Window>>,
     renderer: Option<SurfaceRenderer>,
@@ -64,14 +63,21 @@ struct App {
 }
 
 impl App {
-    fn new(args: Args) -> Self {
-        let name = Path::new(&args.path)
-            .file_name()
+    fn new(args: CliArgs) -> Self {
+        let name = args
+            .path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
             .and_then(|name| name.to_str())
             .unwrap_or("<file>")
             .to_owned();
+        let controls = ControlState::from_cli(&args);
+        let hw_caps = HwProbeSummary::probe();
         Self {
             args,
+            controls,
+            modifiers: Modifiers::default(),
+            hw_caps,
             name,
             window: None,
             renderer: None,
@@ -101,6 +107,41 @@ impl App {
         }
     }
 
+    fn build_hud_snapshot(&self, media_time: f64) -> Option<HudSnapshot> {
+        if !self.controls.hud_visible {
+            return None;
+        }
+        let renderer = self.renderer.as_ref()?;
+        let player = self.player.as_ref()?;
+        let info = player.info();
+        let summary = summarize(&self.intervals, self.refresh_hz);
+        Some(HudSnapshot {
+            file_name: self.name.clone(),
+            media_time,
+            duration: info.duration_seconds,
+            paused: self.paused,
+            clock_mode: player.clock_mode(),
+            video_codec: info.video_codec.clone(),
+            video_size: info.video_size,
+            audio_codec: info.audio_codec.clone(),
+            active_audio_track: player.active_audio_track(),
+            audio_track_count: info.audio_tracks.len(),
+            render: renderer.telemetry(),
+            achieved_fps: summary.achieved_fps(),
+            display_refresh_hz: self.refresh_hz,
+            tone_map: self.controls.tone_map,
+            video_eq: self.controls.quality.video_eq,
+            audio: player.audio_telemetry(),
+            audio_delay_ms: self.controls.audio_delay_ms,
+            eq_preset: self.controls.eq_preset,
+            limiter_enabled: self.controls.limiter_enabled,
+            replay_gain_enabled: self.controls.replay_gain_enabled,
+            ab_loop: self.controls.ab_loop,
+            hw_caps: self.hw_caps.clone(),
+            osd_status: self.controls.last_status.clone(),
+        })
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else {
             return;
@@ -123,32 +164,40 @@ impl App {
             self.handle_event(event);
         }
 
-        if let Some(index) = latest_due(&self.pending, media_time, |frame| frame.pts) {
+        // When paused (e.g. after '.' frame-step), present newly arrived frame immediately.
+        let frame_to_upload = if self.paused {
+            self.pending.pop_back().inspect(|_| self.pending.clear())
+        } else if let Some(index) = latest_due(&self.pending, media_time, |frame| frame.pts) {
             let frame = self.pending.remove(index);
             self.pending.drain(..index);
-            if let Some(frame) = frame {
-                let Some(renderer) = self.renderer.as_mut() else {
+            frame
+        } else {
+            None
+        };
+
+        if let Some(frame) = frame_to_upload {
+            let Some(renderer) = self.renderer.as_mut() else {
+                return;
+            };
+            let upload_start = Instant::now();
+            match renderer.upload_frame(&frame) {
+                Ok(()) => {
+                    self.uploads.push(upload_start.elapsed());
+                    self.current_pts = Some(frame.pts);
+                    self.uploaded_frames += 1;
+                }
+                Err(error) => {
+                    eprintln!("upload error: {error}");
                     return;
-                };
-                let upload_start = Instant::now();
-                match renderer.upload_frame(&frame) {
-                    Ok(()) => {
-                        self.uploads.push(upload_start.elapsed());
-                        self.current_pts = Some(frame.pts);
-                        self.uploaded_frames += 1;
-                    }
-                    Err(error) => {
-                        eprintln!("upload error: {error}");
-                        return;
-                    }
                 }
             }
         }
 
+        let hud_snapshot = self.build_hud_snapshot(media_time);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let timing = match renderer.render() {
+        let timing = match renderer.render_with_hud(hud_snapshot.as_ref()) {
             Ok(timing) => timing,
             Err(error) => {
                 eprintln!("render error: {error}");
@@ -190,26 +239,27 @@ impl App {
         match event {
             PlayerEvent::Ready(info) => {
                 if let Some(player) = &self.player {
-                    let info_print = format!(
-                        "audio: {} ({} ch @ {} Hz){}",
+                    println!(
+                        "audio: {} [{}] ({} ch @ {} Hz){}",
                         info.device,
+                        info.audio_mode,
                         info.channels,
                         info.sample_rate,
                         if info.headless { " [headless]" } else { "" }
                     );
-                    println!("{info_print}");
                     let playback = player.info();
                     println!(
-                        "video: {}x{} {}  duration {}  audio {} ch @ {} Hz",
+                        "video: {}x{} {}  duration {}  audio {} ch @ {} Hz ({} tracks)",
                         playback.video_size.map_or(0, |size| size.0),
                         playback.video_size.map_or(0, |size| size.1),
-                        playback.video_codec.as_deref().unwrap_or("?"),
+                        playback.video_codec.as_deref().unwrap_or("none"),
                         playback
                             .duration_seconds
                             .map(|seconds| format!("{seconds:.3} s"))
                             .unwrap_or_else(|| "unknown".into()),
                         playback.audio_channels,
-                        playback.audio_sample_rate
+                        playback.audio_sample_rate,
+                        playback.audio_tracks.len(),
                     );
                 }
                 self.ready = Some(info);
@@ -233,14 +283,109 @@ impl App {
             PlayerEvent::State(state) => {
                 self.paused = matches!(state, PlaybackState::Paused);
             }
+            PlayerEvent::AudioTrackChanged(id) => {
+                self.controls.last_status = Some(format!("Audio track: #{id}"));
+            }
+            PlayerEvent::AbLoopWrapped(start) => {
+                self.controls.last_status = Some(format!("A-B loop wrapped -> {start:.2}s"));
+            }
             PlayerEvent::Ended => {}
             PlayerEvent::Error(message) => eprintln!("player error: {message}"),
         }
     }
 
+    fn dispatch_action(&mut self, action: ControlAction, event_loop: &ActiveEventLoop) {
+        match action {
+            ControlAction::None => {}
+            ControlAction::Quit => {
+                self.print_summary();
+                event_loop.exit();
+            }
+            ControlAction::TogglePause => {
+                if let Some(player) = &self.player {
+                    let cmd = if self.paused {
+                        Command::Play
+                    } else {
+                        Command::Pause
+                    };
+                    if let Err(error) = player.send(cmd) {
+                        eprintln!("transport failed: {error}");
+                    }
+                }
+            }
+            ControlAction::SeekRelative(delta) => {
+                if let Some(player) = &self.player {
+                    let target = (player.media_time() + delta).max(0.0);
+                    if let Err(error) = player.send(Command::Seek(target)) {
+                        eprintln!("seek failed: {error}");
+                    }
+                }
+            }
+            ControlAction::StepForward => {
+                if let Some(player) = &self.player {
+                    let _ = player.send(Command::StepForward);
+                }
+            }
+            ControlAction::ToggleHud(_) => {}
+            ControlAction::SwitchRenderer(kind) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    match renderer.switch_renderer(kind) {
+                        Ok(active) => {
+                            self.controls.renderer = active;
+                            self.controls.last_status =
+                                Some(format!("Renderer: {}", active.name()));
+                        }
+                        Err(error) => {
+                            self.controls.last_status =
+                                Some(format!("Renderer switch failed: {error}"));
+                        }
+                    }
+                }
+            }
+            ControlAction::UpdateQuality(quality) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    if let Err(error) = renderer.set_quality(quality) {
+                        self.controls.last_status = Some(format!("Quality error: {error}"));
+                    }
+                }
+            }
+            ControlAction::UpdateToneMap(_) => {}
+            ControlAction::ApplyDsp => {
+                if let Some(player) = &self.player {
+                    let dsp = player.dsp();
+                    self.controls.apply_dsp(&dsp);
+                }
+            }
+            ControlAction::SetAbLoop(ab) => {
+                if let Some(player) = &self.player {
+                    let _ = player.send(Command::SetAbLoop(ab.start, ab.end));
+                }
+            }
+            ControlAction::ClearAbLoop => {
+                if let Some(player) = &self.player {
+                    let _ = player.send(Command::ClearAbLoop);
+                }
+            }
+            ControlAction::MarkAbPointA(_) => {}
+            ControlAction::CycleAudioTrack => {
+                if let Some(player) = &self.player {
+                    let _ = player.send(Command::CycleAudioTrack);
+                }
+            }
+            ControlAction::SetVolume(vol) => {
+                if let Some(player) = &self.player {
+                    let _ = player.send(Command::SetVolume(vol));
+                }
+            }
+            ControlAction::SetMute(muted) => {
+                if let Some(player) = &self.player {
+                    let _ = player.send(Command::SetMute(muted));
+                }
+            }
+        }
+    }
+
     fn update_title(&mut self, window: &Window, media_time: f64) {
-        // Two updates per second keep the OS title useful without per-frame
-        // window-manager churn.
         let now = Instant::now();
         if self
             .last_title_update
@@ -250,32 +395,16 @@ impl App {
         }
         self.last_title_update = Some(now);
         let state = if self.paused { "paused" } else { "playing" };
-        let title = format!("{TITLE} — {} — {media_time:.2}s {state}", self.name);
+        let renderer_name = self
+            .renderer
+            .as_ref()
+            .map(|r| r.active_renderer_kind().name())
+            .unwrap_or("unknown");
+        let title = format!(
+            "{TITLE} — {} — {media_time:.2}s {state} [{renderer_name}]",
+            self.name
+        );
         window.set_title(&title);
-    }
-
-    fn seek(&self, delta: f64) {
-        let Some(player) = &self.player else {
-            return;
-        };
-        let target = (player.media_time() + delta).max(0.0);
-        if let Err(error) = player.send(Command::Seek(target)) {
-            eprintln!("seek failed: {error}");
-        }
-    }
-
-    fn toggle_pause(&mut self) {
-        let Some(player) = &self.player else {
-            return;
-        };
-        let command = if self.paused {
-            Command::Play
-        } else {
-            Command::Pause
-        };
-        if let Err(error) = player.send(command) {
-            eprintln!("transport failed: {error}");
-        }
     }
 
     fn print_summary(&mut self) {
@@ -297,13 +426,17 @@ impl App {
         println!("--- nova-gpu-player summary ---");
         if let Some(renderer) = &self.renderer {
             let info = renderer.info();
+            let t = renderer.telemetry();
             println!(
                 "adapter: {} ({}, driver {})",
                 info.adapter, info.backend, info.driver
             );
             println!(
-                "surface: {}x{} {:?}, present {:?}",
-                info.surface_size.width, info.surface_size.height, info.format, info.present_mode
+                "renderer: {}  scaler={}  dither={}  present={:?}",
+                t.renderer.name(),
+                t.scaler.name(),
+                t.dither.name(),
+                info.present_mode
             );
             let stats = renderer.video_stats();
             println!(
@@ -312,53 +445,17 @@ impl App {
                 stats.plane_rebuilds,
                 stats.allocated_bytes() as f64 / (1024.0 * 1024.0)
             );
-            let geometry = renderer.video_geometry();
-            println!(
-                "geometry: target {}x{} video {}x{} viewport ({:.1},{:.1}) {:.1}x{:.1} full={}",
-                geometry.target.0,
-                geometry.target.1,
-                geometry.video.0,
-                geometry.video.1,
-                geometry.viewport.x,
-                geometry.viewport.y,
-                geometry.viewport.width,
-                geometry.viewport.height,
-                geometry.full
-            );
         }
-        if let Some(size) = self.monitor_size {
-            println!(
-                "monitor: {} ({}x{})",
-                self.monitor_name.as_deref().unwrap_or("unnamed"),
-                size.width,
-                size.height
-            );
-        }
-        match self.refresh_millihertz {
-            Some(millihertz) => println!(
-                "display refresh: {:.3} Hz (monitor reported {millihertz} mHz)",
-                self.refresh_hz
-            ),
-            None => println!(
-                "display refresh: {:.3} Hz (monitor did not report a rate)",
-                self.refresh_hz
-            ),
-        }
-        if let Some((x, y)) = self.window_origin {
-            let (width, height) = self
-                .renderer
-                .as_ref()
-                .map(|renderer| {
-                    let size = renderer.info().surface_size;
-                    (size.width, size.height)
-                })
-                .unwrap_or((self.args.width, self.args.height));
-            println!("window: {width}x{height} at ({x}, {y}) borderless");
-        }
+        println!(
+            "hwdecode ({}): {}",
+            self.hw_caps.adapter,
+            self.hw_caps.codec_summary()
+        );
         if let Some(ready) = self.ready.take() {
             println!(
-                "audio: {} ({} ch @ {} Hz){}",
+                "audio: {} [{}] ({} ch @ {} Hz){}",
                 ready.device,
+                ready.audio_mode,
                 ready.channels,
                 ready.sample_rate,
                 if ready.headless { " [headless]" } else { "" }
@@ -371,27 +468,18 @@ impl App {
             self.presented_frames,
             summary.achieved_fps()
         );
-        println!("interval p50: {:.3} ms", summary.p50.as_secs_f64() * 1000.0);
-        println!("interval p99: {:.3} ms", summary.p99.as_secs_f64() * 1000.0);
-        println!("interval max: {:.3} ms", summary.max.as_secs_f64() * 1000.0);
         println!(
-            "late: {} (>1.5x {:.3} ms), dropped refresh slots: {}",
-            summary.late,
-            summary.expected.as_secs_f64() * 1500.0,
-            summary.dropped
+            "interval p50/p99/max: {:.3} / {:.3} / {:.3} ms",
+            summary.p50.as_secs_f64() * 1000.0,
+            summary.p99.as_secs_f64() * 1000.0,
+            summary.max.as_secs_f64() * 1000.0,
         );
         println!(
-            "acquire p50/p99: {:.3} / {:.3} ms",
+            "acquire p50/p99: {:.3} / {:.3} ms | upload p50/p99: {:.3} / {:.3} ms | present p50/p99: {:.3} / {:.3} ms",
             acquire_p50.as_secs_f64() * 1000.0,
-            acquire_p99.as_secs_f64() * 1000.0
-        );
-        println!(
-            "upload p50/p99: {:.3} / {:.3} ms",
+            acquire_p99.as_secs_f64() * 1000.0,
             upload_p50.as_secs_f64() * 1000.0,
-            upload_p99.as_secs_f64() * 1000.0
-        );
-        println!(
-            "submit+present p50/p99: {:.3} / {:.3} ms",
+            upload_p99.as_secs_f64() * 1000.0,
             present_p50.as_secs_f64() * 1000.0,
             present_p99.as_secs_f64() * 1000.0
         );
@@ -409,13 +497,12 @@ impl App {
                 counters.media_frames,
             );
             println!(
-                "decode: p50 {:.2} ms, p99 {:.2} ms ({} samples, software HEVC)",
+                "decode: p50 {:.2} ms, p99 {:.2} ms ({} samples)",
                 decode.p50_us as f64 / 1000.0,
                 decode.p99_us as f64 / 1000.0,
                 decode.samples
             );
         }
-        println!("display mode: unchanged (windowed, no fullscreen/resolution/HDR calls)");
     }
 }
 
@@ -424,9 +511,6 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        // Borderless windowed at the requested client rectangle: the title bar
-        // would make a 1920x1080 client larger than the DP-2 work area. This is
-        // a normal top-level window; set_fullscreen is never called.
         let attributes = Window::default_attributes()
             .with_title(TITLE)
             .with_inner_size(PhysicalSize::new(self.args.width, self.args.height))
@@ -441,7 +525,11 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        let renderer = match SurfaceRenderer::new(window.clone()) {
+        let renderer = match SurfaceRenderer::with_config(
+            window.clone(),
+            self.controls.renderer,
+            self.controls.quality,
+        ) {
             Ok(renderer) => renderer,
             Err(error) => {
                 eprintln!("could not initialize GPU renderer: {error}");
@@ -449,6 +537,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        self.controls.renderer = renderer.active_renderer_kind();
         let info = renderer.info().clone();
         println!("{TITLE}");
         println!(
@@ -456,8 +545,13 @@ impl ApplicationHandler for App {
             info.adapter, info.backend, info.driver
         );
         println!(
-            "surface: {}x{} {:?}, present {:?}",
-            info.surface_size.width, info.surface_size.height, info.format, info.present_mode
+            "renderer: {}  scaler={}  dither={}  surface={}x{} {:?}",
+            renderer.active_renderer_kind().name(),
+            self.controls.quality.scaler.name(),
+            self.controls.quality.dither.name(),
+            info.surface_size.width,
+            info.surface_size.height,
+            info.format,
         );
 
         let monitor = window.current_monitor();
@@ -475,26 +569,20 @@ impl ApplicationHandler for App {
             .outer_position()
             .ok()
             .map(|position| (position.x, position.y));
-        if let Some(size) = self.monitor_size {
-            println!(
-                "monitor: {} ({}x{})",
-                self.monitor_name.as_deref().unwrap_or("unnamed"),
-                size.width,
-                size.height
-            );
-        }
-        match self.refresh_millihertz {
-            Some(millihertz) => println!(
-                "display refresh: {:.3} Hz (monitor reported {millihertz} mHz)",
-                self.refresh_hz
-            ),
-            None => println!(
-                "display refresh: {:.3} Hz (monitor did not report a rate)",
-                self.refresh_hz
-            ),
-        }
 
-        let player = match Player::open(&self.args.path, self.refresh_hz) {
+        let mut open_cfg = PlayerOpenConfig::default_for_refresh(self.refresh_hz);
+        open_cfg.audio_mode = self.args.audio_mode;
+        open_cfg.open_options = if self.args.no_audio {
+            MediaOpenOptions::audio_disabled()
+        } else if self.args.audio_only {
+            MediaOpenOptions::audio_only()
+        } else {
+            MediaOpenOptions::default()
+        };
+        self.controls.apply_dsp(&open_cfg.dsp);
+
+        let path = self.args.path.as_deref().unwrap_or("");
+        let player = match Player::open_with_config(path, open_cfg) {
             Ok(player) => player,
             Err(error) => {
                 eprintln!("could not open playback: {error}");
@@ -528,6 +616,9 @@ impl ApplicationHandler for App {
                 self.print_summary();
                 event_loop.exit();
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers;
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size);
@@ -552,16 +643,15 @@ impl ApplicationHandler for App {
                         ..
                     },
                 ..
-            } => match logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.print_summary();
-                    event_loop.exit();
+            } => {
+                let shift = self.modifiers.state().shift_key();
+                if let Some(hotkey) = translate_key(&logical_key, shift) {
+                    let media_time = self.player.as_ref().map_or(0.0, Player::media_time);
+                    let action = self.controls.handle_hotkey(hotkey, media_time, self.paused);
+                    self.dispatch_action(action, event_loop);
+                    window.request_redraw();
                 }
-                Key::Named(NamedKey::Space) => self.toggle_pause(),
-                Key::Named(NamedKey::ArrowLeft) => self.seek(-5.0),
-                Key::Named(NamedKey::ArrowRight) => self.seek(5.0),
-                _ => {}
-            },
+            }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
         }
@@ -584,6 +674,20 @@ impl ApplicationHandler for App {
     }
 }
 
+fn translate_key(key: &Key, shift: bool) -> Option<Hotkey> {
+    match key {
+        Key::Named(NamedKey::Escape) => Some(Hotkey::Escape),
+        Key::Named(NamedKey::Space) => Some(Hotkey::Space),
+        Key::Named(NamedKey::ArrowLeft) => Some(Hotkey::ArrowLeft),
+        Key::Named(NamedKey::ArrowRight) => Some(Hotkey::ArrowRight),
+        Key::Named(NamedKey::ArrowUp) => Some(Hotkey::ArrowUp),
+        Key::Named(NamedKey::ArrowDown) => Some(Hotkey::ArrowDown),
+        Key::Named(NamedKey::Backspace) => Some(Hotkey::Backspace),
+        Key::Character(text) => text.chars().next().map(|ch| Hotkey::Char { ch, shift }),
+        _ => None,
+    }
+}
+
 fn duration_stats(values: &[Duration]) -> (Duration, Duration, Duration) {
     if values.is_empty() {
         return (Duration::ZERO, Duration::ZERO, Duration::ZERO);
@@ -594,92 +698,25 @@ fn duration_stats(values: &[Duration]) -> (Duration, Duration, Duration) {
     (rank(50), rank(99), *sorted.last().expect("non-empty"))
 }
 
-fn usage() -> &'static str {
-    "usage: gpu_player <file> [--seconds N] [--width N] [--height N] [--x N] [--y N]\n\
-     \n\
-     Defaults: --seconds 10 --width 1920 --height 1080 --x 2560 --y 217\n\
-     Windowed only: no fullscreen or display-mode changes are made.\n\
-     Controls: Space play/pause, Left/Right seek 5 s, Esc close."
-}
-
-fn parse_args() -> Result<Args, String> {
-    let mut args = Args {
-        path: String::new(),
-        seconds: 10.0,
-        width: 1920,
-        height: 1080,
-        x: 2560,
-        y: 217,
-    };
-    let mut path = None;
-    let mut input = std::env::args().skip(1);
-    while let Some(arg) = input.next() {
-        match arg.as_str() {
-            "--seconds" => {
-                let value = input.next().ok_or("--seconds needs a value")?;
-                let seconds: f64 = value
-                    .parse()
-                    .map_err(|_| format!("invalid --seconds value: {value}"))?;
-                if !seconds.is_finite() || seconds <= 0.0 {
-                    return Err("--seconds must be a positive finite number".into());
-                }
-                args.seconds = seconds;
-            }
-            "--width" => {
-                let value = input.next().ok_or("--width needs a value")?;
-                args.width = value
-                    .parse()
-                    .map_err(|_| format!("invalid --width value: {value}"))?;
-            }
-            "--height" => {
-                let value = input.next().ok_or("--height needs a value")?;
-                args.height = value
-                    .parse()
-                    .map_err(|_| format!("invalid --height value: {value}"))?;
-            }
-            "--x" => {
-                let value = input.next().ok_or("--x needs a value")?;
-                args.x = value
-                    .parse()
-                    .map_err(|_| format!("invalid --x value: {value}"))?;
-            }
-            "--y" => {
-                let value = input.next().ok_or("--y needs a value")?;
-                args.y = value
-                    .parse()
-                    .map_err(|_| format!("invalid --y value: {value}"))?;
-            }
-            "--help" | "-h" => return Err("help".into()),
-            other if other.starts_with('-') => {
-                return Err(format!("unknown argument: {other}"));
-            }
-            other => {
-                if path.is_some() {
-                    return Err(format!("unexpected extra file: {other}"));
-                }
-                path = Some(other.to_owned());
-            }
-        }
-    }
-    if args.width == 0 || args.height == 0 {
-        return Err("window dimensions must be non-zero".into());
-    }
-    args.path = path.ok_or("missing media file")?;
-    Ok(args)
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = match parse_args() {
+    let args = match parse_args_from(std::env::args().skip(1)) {
         Ok(args) => args,
-        Err(error) if error == "help" => {
+        Err(CliOutcome::Help) => {
             println!("{}", usage());
             return Ok(());
         }
-        Err(error) => {
+        Err(CliOutcome::Error(error)) => {
             eprintln!("error: {error}\n\n{}", usage());
             std::process::exit(2);
         }
     };
+
+    if args.probe_hw {
+        let hw = HwProbeSummary::probe();
+        let renderers = RendererFactory::probe_all();
+        print!("{}", format_hw_probe_report(&hw, &renderers));
+        return Ok(());
+    }
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);

@@ -15,10 +15,12 @@ pub use bitstream::{
     to_annexb_with_format, BitstreamFormat, NalLengthSize, NalSyntax,
 };
 pub use chapter::MediaChapter;
-pub use decode::{AudioDecoder, VideoCodec, VideoDecoder};
+pub use decode::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder};
 pub use demux::{MediaFile, SeekOutcome};
 pub use error::MediaError;
 pub use frame::{AudioBlock, MediaDecoders, MediaOutput, VideoFrame, VideoPicture};
 pub use packet::Packet;
-pub use subtitle::{extract_subtitles, SubtitleTrack};
+pub use subtitle::{
+    extract_subtitle_track, extract_subtitles, extract_text_subtitles, SubtitleTrack,
+};
 pub use track::{Track, TrackKind};

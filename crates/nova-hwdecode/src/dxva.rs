@@ -68,8 +68,8 @@ pub struct PicParamsH264 {
 
 impl Default for PicParamsH264 {
     fn default() -> Self {
-        // Every byte the driver may look at is written by the builder; start
-        // from zero so reserved fields are deterministic.
+        // SAFETY: `PicParamsH264` is a `#[repr(C)]` POD struct of integer primitives and fixed
+        // arrays; an all-zero bit pattern is valid and deterministic for every field.
         unsafe { core::mem::zeroed() }
     }
 }
@@ -155,8 +155,31 @@ pub struct PicParamsHevc {
     pub status_report_feedback_number: u32,
 }
 
+impl PicParamsHevc {
+    /// Encode `wFormatAndSequenceInfoFlags` per `DXVA_PicParams_HEVC`:
+    /// - bits 0..=1: `chroma_format_idc` (1 for 4:2:0)
+    /// - bit 2: `separate_colour_plane_flag` (0 for 4:2:0)
+    /// - bits 3..=5: `bit_depth_luma_minus8` (0 for Main 8-bit, 2 for Main10 10-bit)
+    /// - bits 6..=8: `bit_depth_chroma_minus8` (0 for Main 8-bit, 2 for Main10 10-bit)
+    /// - bits 9..=12: `log2_max_pic_order_cnt_lsb_minus4`
+    pub const fn encode_format_and_sequence_flags(
+        chroma_format_idc: u32,
+        bit_depth_luma: u32,
+        bit_depth_chroma: u32,
+        log2_max_poc_lsb: u32,
+    ) -> u16 {
+        let chroma = (chroma_format_idc as u16) & 0x03;
+        let luma_minus8 = (bit_depth_luma.saturating_sub(8) as u16) & 0x07;
+        let chroma_minus8 = (bit_depth_chroma.saturating_sub(8) as u16) & 0x07;
+        let poc_minus4 = (log2_max_poc_lsb.saturating_sub(4) as u16) & 0x0f;
+        chroma | (luma_minus8 << 3) | (chroma_minus8 << 6) | (poc_minus4 << 9)
+    }
+}
+
 impl Default for PicParamsHevc {
     fn default() -> Self {
+        // SAFETY: `PicParamsHevc` is a `#[repr(C)]` POD struct of integer primitives and fixed
+        // arrays; an all-zero bit pattern is valid and deterministic for every field.
         unsafe { core::mem::zeroed() }
     }
 }
@@ -205,4 +228,26 @@ pub fn guid_string(guid: &windows::core::GUID) -> String {
         guid.data4[6],
         guid.data4[7]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_hevc_main_and_main10_format_flags() {
+        // 8-bit 4:2:0, log2_max_poc_lsb = 8 (minus4 = 4)
+        let main8 = PicParamsHevc::encode_format_and_sequence_flags(1, 8, 8, 8);
+        assert_eq!(main8 & 0x03, 1); // chroma_format_idc = 1
+        assert_eq!((main8 >> 3) & 0x07, 0); // bit_depth_luma_minus8 = 0
+        assert_eq!((main8 >> 6) & 0x07, 0); // bit_depth_chroma_minus8 = 0
+        assert_eq!((main8 >> 9) & 0x0f, 4); // log2_max_poc_lsb_minus4 = 4
+
+        // 10-bit 4:2:0 Main10 (P010), log2_max_poc_lsb = 8 (minus4 = 4)
+        let main10 = PicParamsHevc::encode_format_and_sequence_flags(1, 10, 10, 8);
+        assert_eq!(main10 & 0x03, 1); // chroma_format_idc = 1
+        assert_eq!((main10 >> 3) & 0x07, 2); // bit_depth_luma_minus8 = 2
+        assert_eq!((main10 >> 6) & 0x07, 2); // bit_depth_chroma_minus8 = 2
+        assert_eq!((main10 >> 9) & 0x0f, 4); // log2_max_poc_lsb_minus4 = 4
+    }
 }

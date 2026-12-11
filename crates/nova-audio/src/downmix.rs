@@ -1,18 +1,19 @@
-//! Channel layout handling and downmix matrices.
+//! Channel layout handling and ITU-R BS.775-3 downmix matrices.
 //!
-//! Downmix matrix (5.1 -> stereo), coefficients clamped to [-1, 1] output:
+//! Default ITU-R BS.775 downmix matrix (5.1 -> stereo), coefficients clamped to [-1, 1] output:
 //! ```text
-//! L = 1.0*L + 0.7071*C + 0.7071*Ls
-//! R = 1.0*R + 0.7071*C + 0.7071*Rs
+//! L = 1.0*L + 0.7071*C + 0.7071*Ls (+ lfe_mix * LFE)
+//! R = 1.0*R + 0.7071*C + 0.7071*Rs (+ lfe_mix * LFE)
 //! ```
 //! 7.1 -> stereo:
 //! ```text
-//! L = 1.0*FL + 0.7071*FC + 0.5*SL + 0.5*BL
-//! R = 1.0*FR + 0.7071*FC + 0.5*SR + 0.5*BR
+//! L = 1.0*FL + 0.7071*FC + 0.5*SL + 0.5*BL (+ lfe_mix * LFE)
+//! R = 1.0*FR + 0.7071*FC + 0.5*SR + 0.5*BR (+ lfe_mix * LFE)
 //! ```
-//! LFE is excluded (coefficient 0), matching FFmpeg's default downmix and ITU
-//! guidance. The matrix is a simplified common form, not strictly
-//! energy-preserving; full-scale correlated input is hard-clamped to [-1, 1].
+//! By default LFE is excluded (`lfe_mix = 0.0`) and `dialogue_boost_db = 0.0`,
+//! matching FFmpeg's default downmix and ITU-R BS.775 guidance. Callers can
+//! customize LFE fold-in, center dialogue boost, and peak-preserving
+//! normalization via [`DownmixConfig`].
 
 /// Supported input channel layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,14 +35,137 @@ impl ChannelLayout {
     }
 }
 
+/// Configurable ITU-R BS.775 5.1/7.1 -> 2.0 downmix parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownmixConfig {
+    /// Base center channel coefficient (default `1/sqrt(2)` = -3.01 dB per ITU-R BS.775).
+    pub center_gain: f32,
+    /// Surround channel coefficient for 5.1 Ls/Rs (default `1/sqrt(2)` = -3.01 dB).
+    /// For 7.1, side and back channels each receive `surround_gain * FRAC_1_SQRT_2`
+    /// (= 0.5 when `surround_gain == FRAC_1_SQRT_2`) so total surround energy matches 5.1.
+    pub surround_gain: f32,
+    /// LFE channel fold-in coefficient applied equally to L and R (default `0.0`,
+    /// clamped to `[0.0, 1.0]`).
+    pub lfe_mix: f32,
+    /// Additional dialogue boost in dB applied to the center channel
+    /// (default `0.0` dB, clamped to `[-12.0, +12.0]` dB).
+    pub dialogue_boost_db: f32,
+    /// When `true`, divide each channel sum by the sum of active matrix weights
+    /// so correlated full-scale surround input never clips.
+    pub normalize: bool,
+}
+
+impl Default for DownmixConfig {
+    fn default() -> Self {
+        Self::itu_bs775()
+    }
+}
+
+impl DownmixConfig {
+    /// Standard ITU-R BS.775-3 downmix (center -3 dB, surround -3 dB, LFE excluded).
+    pub const fn itu_bs775() -> Self {
+        Self {
+            center_gain: std::f32::consts::FRAC_1_SQRT_2,
+            surround_gain: std::f32::consts::FRAC_1_SQRT_2,
+            lfe_mix: 0.0,
+            dialogue_boost_db: 0.0,
+            normalize: false,
+        }
+    }
+
+    /// ITU-R BS.775 downmix with LFE folded in at `lfe_mix` (clamped `[0.0, 1.0]`).
+    pub fn with_lfe(mut self, lfe_mix: f32) -> Self {
+        self.lfe_mix = if lfe_mix.is_finite() {
+            lfe_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Apply a center-channel dialogue boost in dB (clamped `[-12.0, +12.0]`).
+    pub fn with_dialogue_boost_db(mut self, boost_db: f32) -> Self {
+        self.dialogue_boost_db = if boost_db.is_finite() {
+            boost_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Enable or disable weight-sum normalization (prevents correlated full-scale clipping).
+    pub const fn with_normalize(mut self, normalize: bool) -> Self {
+        self.normalize = normalize;
+        self
+    }
+
+    /// Night / clear-dialogue preset: +3 dB center boost, LFE excluded, normalized.
+    pub const fn night_dialogue() -> Self {
+        Self {
+            center_gain: std::f32::consts::FRAC_1_SQRT_2,
+            surround_gain: std::f32::consts::FRAC_1_SQRT_2,
+            lfe_mix: 0.0,
+            dialogue_boost_db: 3.0,
+            normalize: true,
+        }
+    }
+
+    #[inline]
+    fn effective_center_gain(self) -> f32 {
+        let base = if self.center_gain.is_finite() {
+            self.center_gain.clamp(0.0, 2.0)
+        } else {
+            std::f32::consts::FRAC_1_SQRT_2
+        };
+        let boost_db = if self.dialogue_boost_db.is_finite() {
+            self.dialogue_boost_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        if boost_db.abs() < 1e-6 {
+            base
+        } else {
+            base * 10.0_f32.powf(boost_db / 20.0)
+        }
+    }
+
+    #[inline]
+    fn effective_surround_gain(self) -> f32 {
+        if self.surround_gain.is_finite() {
+            self.surround_gain.clamp(0.0, 2.0)
+        } else {
+            std::f32::consts::FRAC_1_SQRT_2
+        }
+    }
+
+    #[inline]
+    fn effective_lfe_mix(self) -> f32 {
+        if self.lfe_mix.is_finite() {
+            self.lfe_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Clamp a sample to [-1, 1].
 pub fn clamp_sample(x: f32) -> f32 {
     x.clamp(-1.0, 1.0)
 }
 
-/// Downmix a single frame (interleaved input slice of `in_ch` samples) to stereo.
-/// Coefficients are clamped to documented values and output is clamped.
+/// Downmix a single frame (interleaved input slice of `in_ch` samples) to stereo
+/// using the default ITU-R BS.775 matrix.
 pub fn downmix_frame(input: &[f32], layout: ChannelLayout) -> [f32; 2] {
+    downmix_frame_with_config(input, layout, DownmixConfig::itu_bs775())
+}
+
+/// Downmix a single frame (interleaved input slice of `in_ch` samples) to stereo
+/// using custom ITU-R BS.775 parameters (`lfe_mix`, `dialogue_boost_db`, `normalize`).
+pub fn downmix_frame_with_config(
+    input: &[f32],
+    layout: ChannelLayout,
+    config: DownmixConfig,
+) -> [f32; 2] {
     match layout {
         ChannelLayout::Mono => {
             let v = clamp_sample(input.first().copied().unwrap_or(0.0));
@@ -56,28 +180,46 @@ pub fn downmix_frame(input: &[f32], layout: ChannelLayout) -> [f32; 2] {
             let l = *input.first().unwrap_or(&0.0);
             let r = *input.get(1).unwrap_or(&0.0);
             let c = *input.get(2).unwrap_or(&0.0);
-            let _lfe = *input.get(3).unwrap_or(&0.0);
+            let lfe = *input.get(3).unwrap_or(&0.0);
             let ls = *input.get(4).unwrap_or(&0.0);
             let rs = *input.get(5).unwrap_or(&0.0);
-            // FFmpeg/ITU-style: center/surround at 1/sqrt(2), LFE excluded.
-            let left =
-                l + std::f32::consts::FRAC_1_SQRT_2 * c + std::f32::consts::FRAC_1_SQRT_2 * ls;
-            let right =
-                r + std::f32::consts::FRAC_1_SQRT_2 * c + std::f32::consts::FRAC_1_SQRT_2 * rs;
+
+            let cg = config.effective_center_gain();
+            let sg = config.effective_surround_gain();
+            let lg = config.effective_lfe_mix();
+            let norm = if config.normalize {
+                1.0 / (1.0 + cg + sg + lg)
+            } else {
+                1.0
+            };
+
+            let left = (l + cg * c + sg * ls + lg * lfe) * norm;
+            let right = (r + cg * c + sg * rs + lg * lfe) * norm;
             [clamp_sample(left), clamp_sample(right)]
         }
-        // FFmpeg 7.1 order: FL, FR, FC, LFE, BL, BR, SL, SR
+        // FFmpeg/SMPTE 7.1 order: FL, FR, FC, LFE, BL, BR, SL, SR
         ChannelLayout::Surround71 => {
             let fl = *input.first().unwrap_or(&0.0);
             let fr = *input.get(1).unwrap_or(&0.0);
             let fc = *input.get(2).unwrap_or(&0.0);
-            let _lfe = *input.get(3).unwrap_or(&0.0);
+            let lfe = *input.get(3).unwrap_or(&0.0);
             let bl = *input.get(4).unwrap_or(&0.0);
             let br = *input.get(5).unwrap_or(&0.0);
             let sl = *input.get(6).unwrap_or(&0.0);
             let sr = *input.get(7).unwrap_or(&0.0);
-            let left = fl + std::f32::consts::FRAC_1_SQRT_2 * fc + 0.5 * sl + 0.5 * bl;
-            let right = fr + std::f32::consts::FRAC_1_SQRT_2 * fc + 0.5 * sr + 0.5 * br;
+
+            let cg = config.effective_center_gain();
+            // Split surround gain equally in power across side + back (0.5 each when sg == 1/sqrt(2)).
+            let s_each = config.effective_surround_gain() * std::f32::consts::FRAC_1_SQRT_2;
+            let lg = config.effective_lfe_mix();
+            let norm = if config.normalize {
+                1.0 / (1.0 + cg + 2.0 * s_each + lg)
+            } else {
+                1.0
+            };
+
+            let left = (fl + cg * fc + s_each * sl + s_each * bl + lg * lfe) * norm;
+            let right = (fr + cg * fc + s_each * sr + s_each * br + lg * lfe) * norm;
             [clamp_sample(left), clamp_sample(right)]
         }
     }
@@ -85,6 +227,17 @@ pub fn downmix_frame(input: &[f32], layout: ChannelLayout) -> [f32; 2] {
 
 /// Downmix an interleaved buffer of `in_ch`-channel frames to stereo interleaved.
 pub fn downmix_interleaved(input: &[f32], in_ch: usize, layout: ChannelLayout) -> Vec<f32> {
+    downmix_interleaved_with_config(input, in_ch, layout, DownmixConfig::itu_bs775())
+}
+
+/// Downmix an interleaved buffer of `in_ch`-channel frames to stereo interleaved
+/// with custom ITU-R BS.775 parameters.
+pub fn downmix_interleaved_with_config(
+    input: &[f32],
+    in_ch: usize,
+    layout: ChannelLayout,
+    config: DownmixConfig,
+) -> Vec<f32> {
     if in_ch == 0 {
         return Vec::new();
     }
@@ -92,7 +245,7 @@ pub fn downmix_interleaved(input: &[f32], in_ch: usize, layout: ChannelLayout) -
     let mut out = Vec::with_capacity(frames * 2);
     for f in 0..frames {
         let frame = &input[f * in_ch..(f + 1) * in_ch];
-        let s = downmix_frame(frame, layout);
+        let s = downmix_frame_with_config(frame, layout, config);
         out.push(s[0]);
         out.push(s[1]);
     }
@@ -100,14 +253,19 @@ pub fn downmix_interleaved(input: &[f32], in_ch: usize, layout: ChannelLayout) -
 }
 
 /// Map interleaved input of `in_ch` channels to `out_ch` channels using the
-/// documented downmix matrices. This is the conversion the `Feeder` applies
-/// after resampling; it never duplicates front-left for surround input.
-///
-/// - Stereo output: 5.1/7.1 use the matrix above; mono is duplicated.
-/// - Mono output: the downmixed stereo pair is averaged (L+R)/2.
-/// - More than two output channels: L/R occupy the first two channels, the
-///   rest are zeroed (the spike does not upmix to surround).
+/// documented default ITU-R BS.775 downmix matrices.
 pub fn to_output_channels(input: &[f32], in_ch: usize, out_ch: usize) -> Vec<f32> {
+    to_output_channels_with_config(input, in_ch, out_ch, DownmixConfig::itu_bs775())
+}
+
+/// Map interleaved input of `in_ch` channels to `out_ch` channels using custom
+/// ITU-R BS.775 downmix settings.
+pub fn to_output_channels_with_config(
+    input: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    config: DownmixConfig,
+) -> Vec<f32> {
     if in_ch == 0 || out_ch == 0 {
         return Vec::new();
     }
@@ -115,10 +273,10 @@ pub fn to_output_channels(input: &[f32], in_ch: usize, out_ch: usize) -> Vec<f32
         return input.to_vec();
     }
     let stereo = match in_ch {
-        1 => downmix_interleaved(input, 1, ChannelLayout::Mono),
-        2 => downmix_interleaved(input, 2, ChannelLayout::Stereo),
-        6 => downmix_interleaved(input, 6, ChannelLayout::Surround51),
-        8 => downmix_interleaved(input, 8, ChannelLayout::Surround71),
+        1 => downmix_interleaved_with_config(input, 1, ChannelLayout::Mono, config),
+        2 => downmix_interleaved_with_config(input, 2, ChannelLayout::Stereo, config),
+        6 => downmix_interleaved_with_config(input, 6, ChannelLayout::Surround51, config),
+        8 => downmix_interleaved_with_config(input, 8, ChannelLayout::Surround71, config),
         _ => {
             // Unknown layout: treat the first two channels as L/R.
             let frames = input.len() / in_ch;
@@ -235,5 +393,75 @@ mod tests {
     fn to_mono_averages_stereo() {
         let out = to_output_channels(&[1.0, 0.0], 2, 1);
         assert_eq!(out, vec![0.5]);
+    }
+
+    #[test]
+    fn configurable_lfe_mix_adds_equally_to_left_and_right() {
+        // 5.1 with LFE-only signal
+        let mut frame = [0.0f32; 6];
+        frame[3] = 0.8;
+        let default_out = downmix_frame_with_config(
+            &frame,
+            ChannelLayout::Surround51,
+            DownmixConfig::itu_bs775(),
+        );
+        assert_eq!(default_out, [0.0, 0.0]);
+
+        let lfe_cfg = DownmixConfig::itu_bs775().with_lfe(0.5);
+        let lfe_out = downmix_frame_with_config(&frame, ChannelLayout::Surround51, lfe_cfg);
+        assert!((lfe_out[0] - 0.4).abs() < 1e-5);
+        assert!((lfe_out[1] - 0.4).abs() < 1e-5);
+
+        // 7.1 with LFE-only signal
+        let mut frame71 = [0.0f32; 8];
+        frame71[3] = 0.6;
+        let out71 = downmix_frame_with_config(&frame71, ChannelLayout::Surround71, lfe_cfg);
+        assert!((out71[0] - 0.3).abs() < 1e-5);
+        assert!((out71[1] - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dialogue_boost_increases_center_channel_gain() {
+        let mut frame = [0.0f32; 6];
+        frame[2] = 0.25; // center only
+        let base = downmix_frame_with_config(
+            &frame,
+            ChannelLayout::Surround51,
+            DownmixConfig::itu_bs775(),
+        );
+        let boosted = downmix_frame_with_config(
+            &frame,
+            ChannelLayout::Surround51,
+            DownmixConfig::itu_bs775().with_dialogue_boost_db(6.0),
+        );
+        // +6 dB is ~1.995x amplitude
+        let ratio = boosted[0] / base[0];
+        assert!(
+            (ratio - 1.995_26).abs() < 0.02,
+            "unexpected boost ratio {ratio}"
+        );
+        assert!((boosted[0] - boosted[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normalized_downmix_prevents_full_scale_correlated_clipping() {
+        let cfg = DownmixConfig::itu_bs775()
+            .with_lfe(0.5)
+            .with_normalize(true);
+        let full51 = [1.0f32; 6];
+        let out51 = downmix_frame_with_config(&full51, ChannelLayout::Surround51, cfg);
+        assert!((out51[0] - 1.0).abs() < 1e-5);
+        assert!((out51[1] - 1.0).abs() < 1e-5);
+
+        // Half-scale correlated input stays at 0.5 (linear, no hard-clip distortion).
+        let half51 = [0.5f32; 6];
+        let out_half = downmix_frame_with_config(&half51, ChannelLayout::Surround51, cfg);
+        assert!((out_half[0] - 0.5).abs() < 1e-5);
+        assert!((out_half[1] - 0.5).abs() < 1e-5);
+
+        let half71 = [0.5f32; 8];
+        let out71 = downmix_frame_with_config(&half71, ChannelLayout::Surround71, cfg);
+        assert!((out71[0] - 0.5).abs() < 1e-5);
+        assert!((out71[1] - 0.5).abs() < 1e-5);
     }
 }

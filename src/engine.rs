@@ -101,8 +101,7 @@ fn engine_preference(engine: Option<&str>) -> EnginePreference {
 
 /// Local sessions still served by FFmpeg until the Rust path reaches parity.
 /// Remove an entry only when nova-app-engine supports it end to end.
-pub const FFMPEG_GAPS: &[&str] = &["audio-disabled playback"];
-const GAP_AUDIO_DISABLED: &str = FFMPEG_GAPS[0];
+pub const FFMPEG_GAPS: &[&str] = &[];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BackendChoice {
@@ -116,21 +115,14 @@ impl BackendChoice {
     }
 }
 
-fn select_backend(engine: Option<&str>, path: &Path, audio: bool) -> BackendChoice {
+fn select_backend(engine: Option<&str>, path: &Path, _audio: bool) -> BackendChoice {
     if classify_source(path) != SourceProtocol::Local {
         return BackendChoice::Ffmpeg { gap: None };
     }
     match engine_preference(engine) {
         EnginePreference::Ffmpeg => BackendChoice::Ffmpeg { gap: None },
-        EnginePreference::Rust => BackendChoice::Rust,
-        EnginePreference::Default | EnginePreference::RustWithFallback => {
-            if !audio {
-                BackendChoice::Ffmpeg {
-                    gap: Some(GAP_AUDIO_DISABLED),
-                }
-            } else {
-                BackendChoice::Rust
-            }
+        EnginePreference::Rust | EnginePreference::Default | EnginePreference::RustWithFallback => {
+            BackendChoice::Rust
         }
     }
 }
@@ -1101,8 +1093,11 @@ fn rust_track_info(track: &RustTrackInfo) -> TrackInfo {
     TrackInfo {
         index: track.id,
         codec: track.codec.clone(),
-        language: None,
-        title: (!track.codec.is_empty()).then(|| track.codec.clone()),
+        language: track.language.clone(),
+        title: track
+            .title
+            .clone()
+            .or_else(|| (!track.codec.is_empty()).then(|| track.codec.clone())),
     }
 }
 
@@ -1313,6 +1308,18 @@ impl Engine {
             info.width = 0;
             info.height = 0;
         }
+        if !cfg.audio {
+            info.has_audio = false;
+        }
+        if !info.has_video && !info.has_audio {
+            return Err(EngineError::fatal(
+                EngineErrorKind::NoStreams,
+                format!(
+                    "no playable streams enabled in {} (audio/video may be disabled in Settings)",
+                    source_display(&source.path)
+                ),
+            ));
+        }
         if smooth_motion != SmoothMotion::Off {
             backend.notice(RUST_SMOOTH_MOTION_NOTICE);
         }
@@ -1416,11 +1423,36 @@ impl Engine {
     }
 
     pub fn select_audio_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
-        if self.rust.is_some() {
-            return Err(EngineError::recoverable(
-                EngineErrorKind::Unsupported,
-                "audio track selection is not available in the Rust engine yet",
-            ));
+        if let Some(rust) = &self.rust {
+            let (target_slot, track_id) = match selection {
+                TrackSelection::Auto => {
+                    let first = self.info.audio_tracks.first().map(|track| track.index);
+                    (None, first)
+                }
+                TrackSelection::Disabled => (Some(u32::MAX), None),
+                TrackSelection::Stream(index) => {
+                    if !self
+                        .info
+                        .audio_tracks
+                        .iter()
+                        .any(|track| track.index == index)
+                    {
+                        return Err(EngineError::recoverable(
+                            EngineErrorKind::Unsupported,
+                            format!(
+                                "audio stream {index} is not present in {}",
+                                source_display(&self.path)
+                            ),
+                        ));
+                    }
+                    (Some(index), Some(index))
+                }
+            };
+            rust.player.select_audio_track(track_id).map_err(|error| {
+                EngineError::recoverable(EngineErrorKind::Unsupported, error.to_string())
+            })?;
+            self.audio_track = target_slot;
+            return Ok(());
         }
         let target = match selection {
             TrackSelection::Auto => None,
@@ -1498,25 +1530,70 @@ impl Engine {
         chapter_state_at(self.chapter, self.info.chapters.len())
     }
 
-    /// Extract and select an embedded text track. Extraction runs ffmpeg on the
-    /// caller's thread, so UI callers tolerate a bounded pause (30 s hard cap).
-    pub(crate) fn select_subtitle_track(
-        &mut self,
-        selection: TrackSelection,
-    ) -> Result<(), EngineError> {
+    /// Extract and select an embedded text track. Uses pure-Rust extraction on
+    /// the Rust backend; FFmpeg performs extraction on the FFmpeg backend.
+    pub fn select_subtitle_track(&mut self, selection: TrackSelection) -> Result<(), EngineError> {
         if self.rust.is_some() {
-            return match selection {
-                TrackSelection::Auto | TrackSelection::Disabled => {
-                    self.subtitle_track =
-                        (selection == TrackSelection::Disabled).then_some(u32::MAX);
+            let index = match selection {
+                TrackSelection::Auto => {
+                    if let Some(rust) = &self.rust {
+                        let _ = rust.player.select_subtitle_track(None);
+                    }
+                    self.subtitle_track = None;
                     self.clear_subtitle_asset();
-                    Ok(())
+                    return Ok(());
                 }
-                TrackSelection::Stream(_) => Err(EngineError::recoverable(
-                    EngineErrorKind::Unsupported,
-                    "embedded subtitle decode is not available in the Rust engine yet",
-                )),
+                TrackSelection::Disabled => {
+                    if let Some(rust) = &self.rust {
+                        let _ = rust.player.select_subtitle_track(None);
+                    }
+                    self.subtitle_track = Some(u32::MAX);
+                    self.clear_subtitle_asset();
+                    return Ok(());
+                }
+                TrackSelection::Stream(index) => index,
             };
+            let Some(track) = self
+                .info
+                .subtitle_tracks
+                .iter()
+                .find(|track| track.index == index)
+            else {
+                return Err(EngineError::recoverable(
+                    EngineErrorKind::Unsupported,
+                    format!(
+                        "subtitle stream {index} is not present in {}",
+                        source_display(&self.path)
+                    ),
+                ));
+            };
+            if subtitle_asset_format(&track.codec).is_none() {
+                return Err(EngineError::recoverable(
+                    EngineErrorKind::Unsupported,
+                    format!(
+                        "subtitle stream {index} uses bitmap codec '{}'; the native engine can only extract text subtitles",
+                        track.codec
+                    ),
+                ));
+            }
+            let extracted = {
+                let rust = self.rust.as_ref().expect("rust backend");
+                rust.player
+                    .select_subtitle_track(Some(index))
+                    .map_err(|error| {
+                        EngineError::recoverable(EngineErrorKind::Unsupported, error.to_string())
+                    })?;
+                rust.player.extract_subtitle_track(index).map_err(|error| {
+                    EngineError::recoverable(EngineErrorKind::Unsupported, error.to_string())
+                })?
+            };
+            let path = self.write_rust_subtitle_asset(index, &extracted)?;
+            if self.subtitle_path.as_deref() != Some(path.as_path()) {
+                self.clear_subtitle_asset();
+            }
+            self.subtitle_track = Some(index);
+            self.subtitle_path = Some(path);
+            return Ok(());
         }
         let index = match selection {
             TrackSelection::Auto => {
@@ -1571,6 +1648,45 @@ impl Engine {
                 let _ = fs::remove_file(previous);
             }
         }
+    }
+
+    /// Write pure-Rust extracted embedded subtitle cues into the engine-owned
+    /// cache as a standard SRT asset under `MAX_SUBTITLE_ASSET_BYTES`.
+    fn write_rust_subtitle_asset(
+        &self,
+        index: u32,
+        track: &nova_app_engine::SubtitleTrack,
+    ) -> Result<PathBuf, EngineError> {
+        let mut content = String::new();
+        for (i, cue) in track.cues.iter().enumerate() {
+            let start = format_srt_timestamp(cue.start);
+            let end = format_srt_timestamp(cue.end.max(cue.start));
+            content.push_str(&format!("{}\n{start} --> {end}\n{}\n\n", i + 1, cue.text));
+            if content.len() as u64 > MAX_SUBTITLE_ASSET_BYTES {
+                return Err(EngineError::recoverable(
+                    EngineErrorKind::Pipeline,
+                    format!(
+                        "extracted subtitle stream {index} exceeds the {MAX_SUBTITLE_ASSET_BYTES}-byte limit"
+                    ),
+                ));
+            }
+        }
+        let target = self.subtitle_cache.join(format!("stream-{index}.srt"));
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                EngineError::recoverable(
+                    EngineErrorKind::Io,
+                    format!("could not create subtitle cache: {error}"),
+                )
+            })?;
+        }
+        fs::write(&target, content).map_err(|error| {
+            EngineError::recoverable(
+                EngineErrorKind::Io,
+                format!("could not write extracted subtitle stream {index}: {error}"),
+            )
+        })?;
+        Ok(target)
     }
 
     /// Extract a text subtitle stream into the engine-owned cache under a hard
@@ -2526,6 +2642,64 @@ impl Engine {
     /// Frame pool accounting for the Rust backend, if selected.
     pub fn frame_pool_stats(&self) -> Option<nova_app_engine::PoolStats> {
         self.rust.as_ref().map(|rust| rust.player.pool_stats())
+    }
+
+    /// Configure an A-B loop on the Rust engine (`0.0 <= start < end`).
+    pub fn set_ab_loop(
+        &mut self,
+        start: f64,
+        end: f64,
+    ) -> Result<nova_app_engine::AbLoop, EngineError> {
+        let Some(rust) = &self.rust else {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Unsupported,
+                "A-B loop control requires the Rust engine",
+            ));
+        };
+        rust.player.set_ab_loop(start, end).map_err(|error| {
+            EngineError::recoverable(EngineErrorKind::Unsupported, error.to_string())
+        })
+    }
+
+    /// Clear the active A-B loop on the Rust engine.
+    pub fn clear_ab_loop(&mut self) {
+        if let Some(rust) = &self.rust {
+            rust.player.clear_ab_loop();
+        }
+    }
+
+    pub fn ab_loop(&self) -> Option<nova_app_engine::AbLoop> {
+        self.rust.as_ref().and_then(|rust| rust.player.ab_loop())
+    }
+
+    /// Pause playback and advance by exactly one decoded video frame on the Rust engine.
+    pub fn step_frame_forward(&mut self) -> Result<(), EngineError> {
+        let Some(rust) = &self.rust else {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Unsupported,
+                "forward frame-step requires the Rust engine",
+            ));
+        };
+        self.paused = true;
+        rust.player
+            .step_frame_forward()
+            .map_err(|error| EngineError::recoverable(EngineErrorKind::Pipeline, error.to_string()))
+    }
+
+    /// Lock-free real-time audio DSP controls (10-band EQ, ReplayGain/preamp,
+    /// soft-knee limiter, A/V audio delay) when using the Rust engine.
+    pub fn dsp_controls(&self) -> Option<Arc<nova_app_engine::DspControls>> {
+        self.rust.as_ref().map(|rust| rust.player.dsp_controls())
+    }
+
+    /// Live audio engine telemetry snapshot when using the Rust engine.
+    pub fn audio_telemetry(&self) -> Option<nova_app_engine::AudioTelemetry> {
+        self.rust.as_ref().map(|rust| rust.player.audio_telemetry())
+    }
+
+    /// Active master clock mode (`AudioMaster` vs `MonotonicWall`) when using the Rust engine.
+    pub fn clock_mode(&self) -> Option<nova_app_engine::ClockMode> {
+        self.rust.as_ref().map(|rust| rust.player.clock_mode())
     }
 
     /// One-shot host notice from the Rust backend (unsupported speed, smoothing).
@@ -3637,9 +3811,26 @@ fn create_subtitle_cache_dir() -> PathBuf {
 fn subtitle_asset_format(codec: &str) -> Option<SubtitleAssetFormat> {
     match codec.trim().to_ascii_lowercase().as_str() {
         "ass" | "ssa" => Some(SubtitleAssetFormat::Ass),
-        "subrip" | "srt" | "text" | "mov_text" | "webvtt" => Some(SubtitleAssetFormat::Srt),
+        "subrip" | "srt" | "text" | "mov_text" | "webvtt" | "utf8" => {
+            Some(SubtitleAssetFormat::Srt)
+        }
         _ => None,
     }
+}
+
+fn format_srt_timestamp(seconds: f64) -> String {
+    let clamped = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
 fn generation_current(shared: &Shared, pipeline: Pipeline, generation: u64) -> bool {
@@ -3880,7 +4071,7 @@ mod tests {
         EngineCommand, EngineCommands, EngineError, EngineErrorKind, EngineErrorSeverity,
         EngineReply, EngineRequest, MediaInfo, NormalizedSource, Pipeline, RustTrackInfo,
         RustTrackKind, Shared, SourceProtocol, SpawnConfig, SubtitleAssetFormat, TrackInfo,
-        TrackSelection, VideoFormat, FFMPEG_GAPS, GAP_AUDIO_DISABLED,
+        TrackSelection, VideoFormat, FFMPEG_GAPS,
     };
     use std::io::{self, Cursor, Read};
     use std::path::{Path, PathBuf};
@@ -3979,27 +4170,23 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_serves_only_the_audio_disabled_rust_gap() {
+    fn audio_disabled_local_playback_routes_to_rust_with_no_ffmpeg_gaps() {
         let local = Path::new("movie.mkv");
-        // Speed is no longer a backend choice: the Rust engine handles it and
-        // the FFmpeg atempo restart gap is gone for local files.
         assert_eq!(select_backend(None, local, true), BackendChoice::Rust);
         assert_eq!(
             select_backend(Some("auto"), local, true),
             BackendChoice::Rust
         );
+        assert_eq!(select_backend(None, local, false), BackendChoice::Rust);
         assert_eq!(
-            select_backend(None, local, false),
-            BackendChoice::Ffmpeg {
-                gap: Some(GAP_AUDIO_DISABLED)
-            }
+            select_backend(Some("auto"), local, false),
+            BackendChoice::Rust
         );
         assert_eq!(
             select_backend(Some("rust"), local, false),
-            BackendChoice::Rust,
-            "an explicit Rust force keeps the existing reject-with-notice path"
+            BackendChoice::Rust
         );
-        assert_eq!(FFMPEG_GAPS.len(), 1);
+        assert!(FFMPEG_GAPS.is_empty());
     }
 
     #[test]
@@ -4031,28 +4218,40 @@ mod tests {
                 id: 0,
                 kind: RustTrackKind::Video,
                 codec: "h264".into(),
+                language: None,
+                title: None,
                 width: Some(1920),
                 height: Some(1080),
                 sample_rate: None,
                 channels: None,
+                is_default: true,
+                is_forced: false,
             },
             RustTrackInfo {
                 id: 1,
                 kind: RustTrackKind::Audio,
                 codec: "aac".into(),
+                language: Some("eng".into()),
+                title: Some("English 2.0".into()),
                 width: None,
                 height: None,
                 sample_rate: Some(48_000),
                 channels: Some(2),
+                is_default: true,
+                is_forced: false,
             },
             RustTrackInfo {
                 id: 2,
                 kind: RustTrackKind::Subtitle,
                 codec: "subrip".into(),
+                language: Some("eng".into()),
+                title: None,
                 width: None,
                 height: None,
                 sample_rate: None,
                 channels: None,
+                is_default: false,
+                is_forced: false,
             },
         ];
         let chapters = [

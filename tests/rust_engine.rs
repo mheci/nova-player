@@ -320,23 +320,13 @@ fn two_x_chaptered_session_stays_on_the_rust_backend() {
 }
 
 #[test]
-fn ffmpeg_serves_forced_and_audio_disabled_sessions() {
+fn forced_ffmpeg_and_audio_disabled_rust_sessions_route_correctly() {
     let _serial = serial();
     default_env();
-    if !playback::native_available() {
-        eprintln!("skipping FFmpeg selection checks: FFmpeg/ffprobe unavailable");
-        return;
-    }
     let path = fixture("h264_aac_720p_3s.mp4");
 
-    std::env::set_var("NOVA_ENGINE", "ffmpeg");
-    assert!(playback::backend_label().contains("FFmpeg"));
-    let forced = Playback::open(&path, &Settings::default(), None, None)
-        .expect("open forced-FFmpeg local playback");
-    assert_eq!(forced.backend(), "FFmpeg");
-    drop(forced);
-
-    default_env();
+    // Audio-disabled local playback now runs natively on Rust without FFmpeg.
+    let before = ffmpeg_processes();
     let audio_off = Engine::open(
         &path,
         EngineConfig {
@@ -345,12 +335,46 @@ fn ffmpeg_serves_forced_and_audio_disabled_sessions() {
             audio: false,
         },
     )
-    .expect("open audio-disabled local playback on FFmpeg");
+    .expect("open audio-disabled local playback on Rust");
+    assert_eq!(audio_off.backend_label(), "Rust");
+    assert!(audio_off.info.has_video);
+    assert!(!audio_off.info.has_audio);
     assert_eq!(
-        audio_off.backend_label(),
-        "FFmpeg",
-        "audio-disabled playback is a named Rust gap and must route to FFmpeg"
+        audio_off.clock_mode(),
+        Some(nova_app_engine::ClockMode::MonotonicWall)
     );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_frame = false;
+    while Instant::now() < deadline {
+        if let Some(frame) = audio_off.try_recv_frame() {
+            assert!(frame.width > 0 && frame.height > 0);
+            audio_off.recycle_frame(frame);
+            got_frame = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_frame,
+        "audio-disabled Rust playback delivered no frames"
+    );
+    assert!(
+        ffmpeg_processes() <= before,
+        "FFmpeg spawned during audio-disabled Rust playback"
+    );
+    drop(audio_off);
+
+    if !playback::native_available() {
+        eprintln!("skipping forced-FFmpeg check: FFmpeg/ffprobe unavailable");
+        return;
+    }
+    std::env::set_var("NOVA_ENGINE", "ffmpeg");
+    assert!(playback::backend_label().contains("FFmpeg"));
+    let forced = Playback::open(&path, &Settings::default(), None, None)
+        .expect("open forced-FFmpeg local playback");
+    assert_eq!(forced.backend(), "FFmpeg");
+    drop(forced);
+    default_env();
 }
 
 #[test]
@@ -391,4 +415,173 @@ fn rust_resume_guard_uses_the_container_duration() {
     );
     assert!(!playback::resume_allowed(&path, 9.5, &Settings::default()));
     assert!(!playback::resume_allowed(&path, 4.0, &Settings::default()));
+}
+
+#[test]
+fn rust_engine_supports_track_switching_embedded_subtitles_ab_loop_frame_step_and_dsp() {
+    let _serial = serial();
+    default_env();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/nova-media/tests/data/multi_audio_720p.mp4");
+    assert!(path.is_file(), "missing multi_audio_720p.mp4");
+
+    let before = ffmpeg_processes();
+    let mut engine = Engine::open(
+        &path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    )
+    .expect("open multi-track clip on Rust");
+    assert_eq!(engine.backend_label(), "Rust");
+    assert_eq!(engine.audio_tracks().len(), 2);
+    assert_eq!(engine.subtitle_tracks().len(), 2);
+
+    // Runtime audio track switch on Rust without FFmpeg.
+    let second_audio = engine.audio_tracks()[1].index;
+    engine
+        .select_audio_track(nova_player::engine::TrackSelection::Stream(second_audio))
+        .expect("select second audio track on Rust");
+    assert_eq!(
+        engine.selected_audio_track(),
+        nova_player::engine::TrackSelection::Stream(second_audio)
+    );
+
+    // Pure-Rust embedded subtitle extraction directly on Engine (zero FFmpeg).
+    let first_sub = engine.subtitle_tracks()[0].index;
+    engine
+        .select_subtitle_track(nova_player::engine::TrackSelection::Stream(first_sub))
+        .expect("select embedded subtitle track on Rust");
+    let sub_path = engine
+        .subtitle_asset_path()
+        .expect("pure-Rust subtitle extraction did not produce an asset path");
+    let content = std::fs::read_to_string(sub_path).expect("read extracted SRT");
+    assert!(
+        content.contains("First English cue"),
+        "unexpected SRT: {content}"
+    );
+    drop(engine);
+
+    // A-B loop, forward frame-step, DSP controls, and telemetry on Rust Engine.
+    let mut engine2 = Engine::open(
+        &fixture("h264_aac_720p_3s.mp4"),
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    )
+    .expect("open 3s clip on Rust");
+    let ab = engine2.set_ab_loop(0.2, 1.0).expect("set A-B loop");
+    assert_eq!(engine2.ab_loop(), Some(ab));
+    engine2.clear_ab_loop();
+    assert_eq!(engine2.ab_loop(), None);
+
+    let dsp = engine2.dsp_controls().expect("DSP controls on Rust");
+    dsp.set_eq_enabled(true);
+    dsp.set_eq_band_gain_db(2, 3.0);
+    let telemetry = engine2.audio_telemetry().expect("audio telemetry on Rust");
+    assert!(!telemetry.dsp_bypassed);
+
+    engine2.step_frame_forward().expect("step frame forward");
+    assert!(
+        ffmpeg_processes() <= before,
+        "FFmpeg spawned during pure-Rust track/subtitle/DSP/frame-step operations"
+    );
+}
+
+#[test]
+fn video_only_and_audio_only_wav_files_play_on_rust_without_ffmpeg() {
+    let _serial = serial();
+    default_env();
+    let before = ffmpeg_processes();
+
+    // 1. Video-only MP4 plays on Rust with MonotonicWall clock.
+    let video_only =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/nova-media/tests/data/small_b.mp4");
+    let engine = Engine::open(
+        &video_only,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    )
+    .expect("open video-only clip on Rust");
+    assert_eq!(engine.backend_label(), "Rust");
+    assert!(engine.info.has_video);
+    assert!(!engine.info.has_audio);
+    assert_eq!(
+        engine.clock_mode(),
+        Some(nova_app_engine::ClockMode::MonotonicWall)
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_frame = false;
+    while Instant::now() < deadline {
+        if let Some(frame) = engine.try_recv_frame() {
+            engine.recycle_frame(frame);
+            got_frame = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_frame, "video-only Rust playback delivered no frames");
+    drop(engine);
+
+    // 2. Audio-only WAV (PCM S16LE) plays on Rust without FFmpeg.
+    let sample_rate: u32 = 44_100;
+    let frames: usize = 22_050;
+    let data_bytes = (frames * 4) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let s = (((i as f64 / f64::from(sample_rate)) * 440.0 * std::f64::consts::TAU).sin()
+            * 0.4
+            * 32767.0)
+            .round() as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    let wav_path = std::env::temp_dir().join(format!(
+        "nova-rust-engine-audio-only-{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&wav_path, &wav).expect("write temp wav");
+    let audio_only = Engine::open(
+        &wav_path,
+        EngineConfig {
+            hwdec: false,
+            video: true,
+            audio: true,
+        },
+    )
+    .expect("open audio-only WAV on Rust");
+    assert_eq!(audio_only.backend_label(), "Rust");
+    assert!(!audio_only.info.has_video);
+    assert!(audio_only.info.has_audio);
+    assert_eq!(audio_only.info.audio_codec, "pcm_s16le");
+    assert_eq!(
+        audio_only.clock_mode(),
+        Some(nova_app_engine::ClockMode::AudioMaster)
+    );
+    drop(audio_only);
+    let _ = std::fs::remove_file(&wav_path);
+
+    assert!(
+        ffmpeg_processes() <= before,
+        "FFmpeg spawned during video-only / audio-only Rust playback"
+    );
 }

@@ -1,11 +1,16 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use symphonia::core::codecs::audio::well_known as audio_ids;
 use symphonia::core::codecs::subtitle::well_known as subtitle_ids;
+use symphonia::core::codecs::video::well_known as video_ids;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::{probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::{
+    probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo, TrackFlags,
+};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
@@ -15,10 +20,13 @@ use crate::chapter::{self, MediaChapter};
 use crate::error::MediaError;
 use crate::frame::{MediaDecoders, MediaOutput};
 use crate::packet::Packet;
+use crate::subtitle::{self, SubtitleTrack};
 use crate::track::{Track, TrackKind};
 
-/// GOP preroll window for finding a keyframe before the target.
+/// GOP preroll window for finding a keyframe before the target on video streams.
 const SEEK_PREROLL_SECONDS: f64 = 16.0;
+/// Smaller preroll window for compressed audio-only streams (MP3/Vorbis/AAC/FLAC).
+const AUDIO_ONLY_PREROLL_SECONDS: f64 = 0.5;
 /// Guard against a demuxer that keeps returning packets without advancing.
 const MAX_SEEK_PACKETS: usize = 200_000;
 const SEEK_EPSILON_SECONDS: f64 = 1e-4;
@@ -51,8 +59,15 @@ pub struct MediaFile {
     chapters: Vec<MediaChapter>,
     duration_seconds: Option<f64>,
     decoders: MediaDecoders,
-    /// Only this track's audio packets are decoded. Video is never filtered.
+    /// Only this track's video packets are decoded when multiple video tracks exist.
+    selected_video_track: Option<u32>,
+    /// Only this track's audio packets are decoded. `None` when no audio track
+    /// is decodable or audio has been explicitly disabled.
     selected_audio_track: Option<u32>,
+    /// Explicit user disable so `reopen` during seeks keeps audio disabled.
+    audio_disabled: bool,
+    /// Active embedded subtitle track selection (if any).
+    selected_subtitle_track: Option<u32>,
     pending_output: VecDeque<MediaOutput>,
     seek_target: Option<f64>,
     decoder_flushed: bool,
@@ -83,14 +98,43 @@ impl MediaFile {
             chapters = chapter::mp4_chapters(Path::new(path));
         }
         finalize_chapter_ends(&mut chapters, duration_seconds);
+        let mkv_titles = mkv_track_titles(Path::new(path));
         let mut tracks = Vec::new();
         for t in format.tracks() {
-            tracks.push(build_track(t));
+            tracks.push(build_track(t, mkv_titles.get(&t.id).cloned()));
         }
         let decoders = MediaDecoders::new(&tracks)?;
+        let selected_video_track = tracks
+            .iter()
+            .find(|t| {
+                matches!(t.kind, TrackKind::Video) && t.is_default && decoders.has_video(t.id)
+            })
+            .or_else(|| {
+                tracks
+                    .iter()
+                    .find(|t| matches!(t.kind, TrackKind::Video) && decoders.has_video(t.id))
+            })
+            .or_else(|| tracks.iter().find(|t| matches!(t.kind, TrackKind::Video)))
+            .map(|t| t.id);
         let selected_audio_track = tracks
             .iter()
-            .find(|t| matches!(t.kind, TrackKind::Audio) && decoders.has_audio(t.id))
+            .find(|t| {
+                matches!(t.kind, TrackKind::Audio) && t.is_default && decoders.has_audio(t.id)
+            })
+            .or_else(|| {
+                tracks
+                    .iter()
+                    .find(|t| matches!(t.kind, TrackKind::Audio) && decoders.has_audio(t.id))
+            })
+            .map(|t| t.id);
+        let selected_subtitle_track = tracks
+            .iter()
+            .find(|t| matches!(t.kind, TrackKind::Subtitle) && t.is_forced)
+            .or_else(|| {
+                tracks
+                    .iter()
+                    .find(|t| matches!(t.kind, TrackKind::Subtitle) && t.is_default)
+            })
             .map(|t| t.id);
         Ok(Self {
             path: path.to_owned(),
@@ -99,7 +143,10 @@ impl MediaFile {
             chapters,
             duration_seconds,
             decoders,
+            selected_video_track,
             selected_audio_track,
+            audio_disabled: false,
+            selected_subtitle_track,
             pending_output: VecDeque::new(),
             seek_target: None,
             decoder_flushed: false,
@@ -108,6 +155,15 @@ impl MediaFile {
 
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    /// All video tracks with resolution, codec, language, title and flag metadata.
+    pub fn video_tracks(&self) -> Vec<Track> {
+        self.tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Video))
+            .cloned()
+            .collect()
     }
 
     /// All audio tracks with the container's language/channel/rate metadata.
@@ -119,12 +175,82 @@ impl MediaFile {
             .collect()
     }
 
+    /// Audio tracks backed by an active pure-Rust decoder (`rusty_aac` or Symphonia).
+    pub fn decodable_audio_tracks(&self) -> Vec<Track> {
+        self.tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Audio) && self.decoders.has_audio(t.id))
+            .cloned()
+            .collect()
+    }
+
+    /// All subtitle tracks declared by the container.
+    pub fn subtitle_tracks(&self) -> Vec<Track> {
+        self.tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Subtitle))
+            .cloned()
+            .collect()
+    }
+
+    /// True when the container has at least one video track.
+    pub fn has_video(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| matches!(t.kind, TrackKind::Video))
+    }
+
+    /// True when the container has at least one decodable audio track.
+    pub fn has_audio(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| matches!(t.kind, TrackKind::Audio) && self.decoders.has_audio(t.id))
+    }
+
+    /// True for video-only containers (or containers whose audio tracks have no decoder).
+    pub fn is_video_only(&self) -> bool {
+        self.has_video() && !self.has_audio()
+    }
+
+    /// True for audio-only containers (FLAC, MP3, OGG, WAV, M4A, etc.).
+    pub fn is_audio_only(&self) -> bool {
+        !self.has_video() && self.has_audio()
+    }
+
+    pub fn selected_video_track(&self) -> Option<u32> {
+        self.selected_video_track
+    }
+
+    /// Select which video track is decoded when a container holds multiple video streams.
+    pub fn select_video_track(&mut self, id: u32) -> Result<(), MediaError> {
+        if !self
+            .tracks
+            .iter()
+            .any(|t| t.id == id && matches!(t.kind, TrackKind::Video))
+        {
+            return Err(MediaError::Unsupported(format!("no video track {id}")));
+        }
+        if !self.decoders.has_video(id) {
+            return Err(MediaError::Unsupported(format!(
+                "video track {id} has no supported decoder"
+            )));
+        }
+        if self.selected_video_track == Some(id) {
+            return Ok(());
+        }
+        self.decoders.reset_video()?;
+        self.selected_video_track = Some(id);
+        self.pending_output
+            .retain(|output| !matches!(output, MediaOutput::Video(_)));
+        Ok(())
+    }
+
     pub fn selected_audio_track(&self) -> Option<u32> {
         self.selected_audio_track
     }
 
     /// Decode only `id`, dropping any already-buffered audio from the previous
-    /// track. The AAC decoder is reset so no overlap samples bleed into the new
+    /// track. Audio decoders are reset so no overlap samples bleed into the new
     /// track. Video, chapters, and seek state are left untouched.
     pub fn select_audio_track(&mut self, id: u32) -> Result<(), MediaError> {
         if !self
@@ -139,11 +265,58 @@ impl MediaFile {
                 "audio track {id} has no supported decoder"
             )));
         }
+        self.audio_disabled = false;
+        if self.selected_audio_track == Some(id) {
+            return Ok(());
+        }
         self.decoders.reset_audio()?;
         self.selected_audio_track = Some(id);
         self.pending_output
             .retain(|output| !matches!(output, MediaOutput::Audio(_)));
         Ok(())
+    }
+
+    /// Disable audio decoding without disturbing video, chapters, or seek state.
+    pub fn disable_audio(&mut self) {
+        self.audio_disabled = true;
+        self.selected_audio_track = None;
+        self.pending_output
+            .retain(|output| !matches!(output, MediaOutput::Audio(_)));
+    }
+
+    pub fn is_audio_disabled(&self) -> bool {
+        self.audio_disabled
+    }
+
+    pub fn selected_subtitle_track(&self) -> Option<u32> {
+        self.selected_subtitle_track
+    }
+
+    /// Select an embedded subtitle track (or `None` to disable subtitles).
+    pub fn select_subtitle_track(&mut self, id: Option<u32>) -> Result<(), MediaError> {
+        if let Some(track_id) = id {
+            if !self
+                .tracks
+                .iter()
+                .any(|t| t.id == track_id && matches!(t.kind, TrackKind::Subtitle))
+            {
+                return Err(MediaError::Unsupported(format!(
+                    "no subtitle track {track_id}"
+                )));
+            }
+        }
+        self.selected_subtitle_track = id;
+        Ok(())
+    }
+
+    /// Extract one embedded text subtitle track by ID without disturbing playback state.
+    pub fn extract_subtitle_track(&self, id: u32) -> Result<SubtitleTrack, MediaError> {
+        subtitle::extract_subtitle_track(&self.path, id)
+    }
+
+    /// Extract all embedded text subtitle tracks without disturbing playback state.
+    pub fn extract_all_subtitles(&self) -> Result<Vec<SubtitleTrack>, MediaError> {
+        subtitle::extract_subtitles(&self.path)
     }
 
     pub fn chapters(&self) -> &[MediaChapter] {
@@ -234,18 +407,15 @@ impl MediaFile {
                 }
                 Err(e) => return Err(map_container_error(&e)),
             };
-            if is_ignored_audio(packet.track_id, &self.tracks, self.selected_audio_track) {
+            if is_ignored_audio(packet.track_id, &self.tracks, self.selected_audio_track)
+                || is_ignored_video(packet.track_id, &self.tracks, self.selected_video_track)
+            {
                 continue;
             }
-            let packet = Packet {
-                track_id: packet.track_id,
-                pts: packet.pts.get(),
-                duration: packet.dur.get(),
-                data: packet.data.into_vec(),
-            };
-            let mut outputs = self.decoders.decode_packet(&packet)?;
+            let track_id = packet.track_id;
+            let mut outputs = self.decoders.decode_symphonia_packet(&packet)?;
             for output in &mut outputs {
-                set_track_id(output, packet.track_id);
+                set_track_id(output, track_id);
             }
             for output in outputs {
                 if !self.is_before_seek_target(&output) {
@@ -291,19 +461,35 @@ impl MediaFile {
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
-        let selected = self.selected_audio_track;
+        let selected_video = self.selected_video_track;
+        let selected_audio = self.selected_audio_track;
+        let audio_disabled = self.audio_disabled;
+        let selected_subtitle = self.selected_subtitle_track;
         let fresh = MediaFile::open(&self.path)?;
         self.format = fresh.format;
         self.tracks = fresh.tracks;
         self.duration_seconds = fresh.duration_seconds;
         self.decoders = fresh.decoders;
+        self.selected_video_track = if selected_video.is_some_and(|id| {
+            self.tracks
+                .iter()
+                .any(|t| t.id == id && matches!(t.kind, TrackKind::Video))
+        }) {
+            selected_video
+        } else {
+            fresh.selected_video_track
+        };
         // A fresh reader means fresh decoders; keep the user's choice instead
         // of silently reverting to the first track on every seek.
-        self.selected_audio_track = if selected.is_some_and(|id| self.decoders.has_audio(id)) {
-            selected
+        self.audio_disabled = audio_disabled;
+        self.selected_audio_track = if audio_disabled {
+            None
+        } else if selected_audio.is_some_and(|id| self.decoders.has_audio(id)) {
+            selected_audio
         } else {
             fresh.selected_audio_track
         };
+        self.selected_subtitle_track = selected_subtitle;
         self.pending_output.clear();
         self.decoder_flushed = false;
         Ok(())
@@ -316,6 +502,8 @@ impl MediaFile {
         self.seek_target = Some(position_seconds);
         self.decoder_flushed = false;
 
+        let seek_track_hint = self.selected_video_track.or(self.selected_audio_track);
+
         // Accurate seek to the requested target, as required by the demuxer API.
         let target_seek = self
             .format
@@ -323,7 +511,7 @@ impl MediaFile {
                 SeekMode::Accurate,
                 SeekTo::Time {
                     time,
-                    track_id: None,
+                    track_id: seek_track_hint,
                 },
             )
             .map_err(|e| MediaError::Seek(e.to_string()))?;
@@ -332,7 +520,12 @@ impl MediaFile {
         // current read position. Rebuild the reader so the preroll seek always
         // starts at the beginning of the stream.
         self.reopen()?;
-        let preroll = (position_seconds - SEEK_PREROLL_SECONDS).max(0.0);
+        let preroll_window = if self.has_video() {
+            SEEK_PREROLL_SECONDS
+        } else {
+            AUDIO_ONLY_PREROLL_SECONDS
+        };
+        let preroll = (position_seconds - preroll_window).max(0.0);
         let preroll_time = Time::try_from_secs_f64(preroll)
             .ok_or_else(|| MediaError::Seek("preroll position out of range".into()))?;
         self.format
@@ -439,18 +632,15 @@ impl MediaFile {
                 }
             }
             packets_after_seek += 1;
-            if is_ignored_audio(p.track_id, tracks, self.selected_audio_track) {
+            if is_ignored_audio(p.track_id, tracks, self.selected_audio_track)
+                || is_ignored_video(p.track_id, tracks, self.selected_video_track)
+            {
                 continue;
             }
-            let packet = Packet {
-                track_id: p.track_id,
-                pts: p.pts.get(),
-                duration: p.dur.get(),
-                data: p.data.into_vec(),
-            };
-            let outputs = decoders.decode_packet(&packet)?;
+            let track_id = p.track_id;
+            let outputs = decoders.decode_symphonia_packet(&p)?;
             for mut output in outputs {
-                set_track_id(&mut output, packet.track_id);
+                set_track_id(&mut output, track_id);
                 keep(
                     output,
                     &mut collected,
@@ -467,8 +657,14 @@ impl MediaFile {
         }
 
         if eof && started {
+            self.decoder_flushed = true;
             for mut output in decoders.flush() {
-                set_track_id(&mut output, seek_track_id);
+                let flushed_track = if output.track_id() != 0 {
+                    output.track_id()
+                } else {
+                    seek_track_id
+                };
+                set_track_id(&mut output, flushed_track);
                 keep(
                     output,
                     &mut collected,
@@ -517,6 +713,15 @@ fn is_ignored_audio(track_id: u32, tracks: &[Track], selected: Option<u32>) -> b
     tracks
         .iter()
         .any(|t| t.id == track_id && matches!(t.kind, TrackKind::Audio))
+        && Some(track_id) != selected
+}
+
+/// Packets of an unselected video track are skipped when multiple video tracks exist.
+fn is_ignored_video(track_id: u32, tracks: &[Track], selected: Option<u32>) -> bool {
+    selected.is_some()
+        && tracks
+            .iter()
+            .any(|t| t.id == track_id && matches!(t.kind, TrackKind::Video))
         && Some(track_id) != selected
 }
 
@@ -655,24 +860,108 @@ fn subtitle_codec(codec: symphonia::core::codecs::subtitle::SubtitleCodecId) -> 
         .unwrap_or("subtitle")
 }
 
-fn build_track(t: &symphonia::core::formats::Track) -> Track {
+fn video_codec_name(codec: symphonia::core::codecs::video::VideoCodecId) -> String {
+    let known = [
+        (video_ids::CODEC_ID_H264, "h264"),
+        (video_ids::CODEC_ID_HEVC, "hevc"),
+        (video_ids::CODEC_ID_VP8, "vp8"),
+        (video_ids::CODEC_ID_VP9, "vp9"),
+        (video_ids::CODEC_ID_AV1, "av1"),
+        (video_ids::CODEC_ID_MPEG1, "mpeg1"),
+        (video_ids::CODEC_ID_MPEG2, "mpeg2"),
+        (video_ids::CODEC_ID_MPEG4, "mpeg4"),
+        (video_ids::CODEC_ID_MJPEG, "mjpeg"),
+        (video_ids::CODEC_ID_THEORA, "theora"),
+        (video_ids::CODEC_ID_VC1, "vc1"),
+        (video_ids::CODEC_ID_VVC, "vvc"),
+    ];
+    known
+        .iter()
+        .find_map(|(id, name)| (*id == codec).then(|| (*name).to_string()))
+        .unwrap_or_else(|| format!("{codec:?}"))
+}
+
+fn audio_codec_name(codec: symphonia::core::codecs::audio::AudioCodecId) -> String {
+    let known = [
+        (audio_ids::CODEC_ID_AAC, "aac"),
+        (audio_ids::CODEC_ID_FLAC, "flac"),
+        (audio_ids::CODEC_ID_MP1, "mp1"),
+        (audio_ids::CODEC_ID_MP2, "mp2"),
+        (audio_ids::CODEC_ID_MP3, "mp3"),
+        (audio_ids::CODEC_ID_VORBIS, "vorbis"),
+        (audio_ids::CODEC_ID_OPUS, "opus"),
+        (audio_ids::CODEC_ID_ALAC, "alac"),
+        (audio_ids::CODEC_ID_AC3, "ac3"),
+        (audio_ids::CODEC_ID_EAC3, "eac3"),
+        (audio_ids::CODEC_ID_DCA, "dts"),
+        (audio_ids::CODEC_ID_TRUEHD, "truehd"),
+        (audio_ids::CODEC_ID_WAVPACK, "wavpack"),
+        (audio_ids::CODEC_ID_MONKEYS_AUDIO, "ape"),
+        (audio_ids::CODEC_ID_PCM_S8, "pcm_s8"),
+        (audio_ids::CODEC_ID_PCM_S8_PLANAR, "pcm_s8"),
+        (audio_ids::CODEC_ID_PCM_U8, "pcm_u8"),
+        (audio_ids::CODEC_ID_PCM_U8_PLANAR, "pcm_u8"),
+        (audio_ids::CODEC_ID_PCM_S16LE, "pcm_s16le"),
+        (audio_ids::CODEC_ID_PCM_S16LE_PLANAR, "pcm_s16le"),
+        (audio_ids::CODEC_ID_PCM_S16BE, "pcm_s16be"),
+        (audio_ids::CODEC_ID_PCM_S16BE_PLANAR, "pcm_s16be"),
+        (audio_ids::CODEC_ID_PCM_U16LE, "pcm_u16le"),
+        (audio_ids::CODEC_ID_PCM_U16LE_PLANAR, "pcm_u16le"),
+        (audio_ids::CODEC_ID_PCM_U16BE, "pcm_u16be"),
+        (audio_ids::CODEC_ID_PCM_U16BE_PLANAR, "pcm_u16be"),
+        (audio_ids::CODEC_ID_PCM_S24LE, "pcm_s24le"),
+        (audio_ids::CODEC_ID_PCM_S24LE_PLANAR, "pcm_s24le"),
+        (audio_ids::CODEC_ID_PCM_S24BE, "pcm_s24be"),
+        (audio_ids::CODEC_ID_PCM_S24BE_PLANAR, "pcm_s24be"),
+        (audio_ids::CODEC_ID_PCM_U24LE, "pcm_u24le"),
+        (audio_ids::CODEC_ID_PCM_U24LE_PLANAR, "pcm_u24le"),
+        (audio_ids::CODEC_ID_PCM_U24BE, "pcm_u24be"),
+        (audio_ids::CODEC_ID_PCM_U24BE_PLANAR, "pcm_u24be"),
+        (audio_ids::CODEC_ID_PCM_S32LE, "pcm_s32le"),
+        (audio_ids::CODEC_ID_PCM_S32LE_PLANAR, "pcm_s32le"),
+        (audio_ids::CODEC_ID_PCM_S32BE, "pcm_s32be"),
+        (audio_ids::CODEC_ID_PCM_S32BE_PLANAR, "pcm_s32be"),
+        (audio_ids::CODEC_ID_PCM_U32LE, "pcm_u32le"),
+        (audio_ids::CODEC_ID_PCM_U32LE_PLANAR, "pcm_u32le"),
+        (audio_ids::CODEC_ID_PCM_U32BE, "pcm_u32be"),
+        (audio_ids::CODEC_ID_PCM_U32BE_PLANAR, "pcm_u32be"),
+        (audio_ids::CODEC_ID_PCM_F32LE, "pcm_f32le"),
+        (audio_ids::CODEC_ID_PCM_F32LE_PLANAR, "pcm_f32le"),
+        (audio_ids::CODEC_ID_PCM_F32BE, "pcm_f32be"),
+        (audio_ids::CODEC_ID_PCM_F32BE_PLANAR, "pcm_f32be"),
+        (audio_ids::CODEC_ID_PCM_F64LE, "pcm_f64le"),
+        (audio_ids::CODEC_ID_PCM_F64LE_PLANAR, "pcm_f64le"),
+        (audio_ids::CODEC_ID_PCM_F64BE, "pcm_f64be"),
+        (audio_ids::CODEC_ID_PCM_F64BE_PLANAR, "pcm_f64be"),
+        (audio_ids::CODEC_ID_PCM_ALAW, "pcm_alaw"),
+        (audio_ids::CODEC_ID_PCM_MULAW, "pcm_mulaw"),
+        (audio_ids::CODEC_ID_ADPCM_MS, "adpcm_ms"),
+        (audio_ids::CODEC_ID_ADPCM_IMA_WAV, "adpcm_ima_wav"),
+        (audio_ids::CODEC_ID_ADPCM_IMA_QT, "adpcm_ima_qt"),
+        (audio_ids::CODEC_ID_ADPCM_G722, "adpcm_g722"),
+        (audio_ids::CODEC_ID_ADPCM_G726, "adpcm_g726"),
+        (audio_ids::CODEC_ID_ADPCM_G726LE, "adpcm_g726"),
+    ];
+    known
+        .iter()
+        .find_map(|(id, name)| (*id == codec).then(|| (*name).to_string()))
+        .unwrap_or_else(|| format!("{codec:?}"))
+}
+
+fn build_track(t: &symphonia::core::formats::Track, title: Option<String>) -> Track {
     let mut kind = TrackKind::Other;
     let mut codec = String::new();
     let mut width = None;
     let mut height = None;
     let mut sample_rate = None;
     let mut channels = None;
+    let mut bits_per_sample = None;
     let mut extra_data = None;
+    let mut audio_params = None;
     match &t.codec_params {
         Some(CodecParameters::Video(v)) => {
             kind = TrackKind::Video;
-            codec = if v.codec == symphonia::core::codecs::video::well_known::CODEC_ID_H264 {
-                "h264".into()
-            } else if v.codec == symphonia::core::codecs::video::well_known::CODEC_ID_HEVC {
-                "hevc".into()
-            } else {
-                format!("{:?}", v.codec)
-            };
+            codec = video_codec_name(v.codec);
             width = v.width;
             height = v.height;
             if let Some(ed) = v.extra_data.first() {
@@ -681,14 +970,12 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
         }
         Some(CodecParameters::Audio(a)) => {
             kind = TrackKind::Audio;
-            codec = if a.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_AAC {
-                "aac".into()
-            } else {
-                format!("{:?}", a.codec)
-            };
+            codec = audio_codec_name(a.codec);
             sample_rate = a.sample_rate;
             channels = a.channels.as_ref().map(|c| c.count() as u16);
+            bits_per_sample = a.bits_per_sample.or(a.bits_per_coded_sample);
             extra_data = a.extra_data.as_ref().map(|b| b.to_vec());
+            audio_params = Some(a.clone());
         }
         Some(CodecParameters::Subtitle(s)) => {
             kind = TrackKind::Subtitle;
@@ -699,7 +986,10 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
         None => {}
         _ => {}
     }
-    let time_base = t.time_base.map(|tb| (tb.numer.get(), tb.denom.get()));
+    let time_base = t
+        .time_base
+        .map(|tb| (tb.numer.get(), tb.denom.get()))
+        .or_else(|| sample_rate.filter(|&sr| sr > 0).map(|sr| (1, sr)));
     let bitstream_format = if matches!(kind, TrackKind::Video) {
         match &t.codec_params {
             Some(CodecParameters::Video(v)) => video_bitstream_format(v, extra_data.as_deref()),
@@ -713,12 +1003,210 @@ fn build_track(t: &symphonia::core::formats::Track) -> Track {
         kind,
         codec,
         language: t.language.clone(),
+        title,
         width,
         height,
         sample_rate,
         channels,
+        bits_per_sample,
         time_base,
         extra_data,
         bitstream_format,
+        is_default: t.flags.contains(TrackFlags::DEFAULT),
+        is_forced: t.flags.contains(TrackFlags::FORCED),
+        is_commentary: t.flags.contains(TrackFlags::COMMENTARY),
+        is_hearing_impaired: t.flags.contains(TrackFlags::HEARING_IMPAIRED),
+        audio_params,
     }
+}
+
+/// Bounded EBML scanner to read Matroska `TrackEntry -> (TrackNumber, Name)`
+/// titles that Symphonia 0.6.1 does not expose on `Track`.
+fn mkv_track_titles(path: &Path) -> HashMap<u32, String> {
+    let mut titles = HashMap::new();
+    let is_mkv = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mkv" | "mka" | "mks" | "webm"
+            )
+        });
+    if !is_mkv {
+        return titles;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return titles;
+    };
+    // Read at most the first 2 MiB of header bytes; Matroska Tracks live near
+    // the beginning of the Segment before the first Cluster.
+    const MAX_HEADER_SCAN: u64 = 2 * 1024 * 1024;
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return titles;
+    };
+    let mut buf = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return titles;
+    }
+    if file
+        .take(file_len.min(MAX_HEADER_SCAN))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return titles;
+    }
+    scan_ebml_for_tracks(&buf, &mut titles);
+    titles
+}
+
+fn scan_ebml_for_tracks(buf: &[u8], out: &mut HashMap<u32, String>) {
+    // EBML header magic is 0x1A 0x45 0xDF 0xA3.
+    if buf.len() < 4 || buf[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return;
+    }
+    let mut pos = 0usize;
+    while let Some((id, size, payload_start)) = read_ebml_element(buf, pos) {
+        let payload_end = size
+            .and_then(|s| payload_start.checked_add(s))
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        match id {
+            // Segment (0x18538067): descend into children.
+            0x1853_8067 => {
+                scan_segment_children(&buf[payload_start..payload_end], out);
+                return;
+            }
+            _ => {
+                if payload_end <= pos {
+                    break;
+                }
+                pos = payload_end;
+            }
+        }
+    }
+}
+
+fn scan_segment_children(buf: &[u8], out: &mut HashMap<u32, String>) {
+    let mut pos = 0usize;
+    while let Some((id, size, payload_start)) = read_ebml_element(buf, pos) {
+        let payload_end = size
+            .and_then(|s| payload_start.checked_add(s))
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        match id {
+            // Tracks (0x1654AE6B)
+            0x1654_AE6B => {
+                parse_tracks_element(&buf[payload_start..payload_end], out);
+                return;
+            }
+            // Cluster (0x1F43B675): stop scanning media payload.
+            0x1F43_B675 => return,
+            _ => {
+                if payload_end <= pos {
+                    break;
+                }
+                pos = payload_end;
+            }
+        }
+    }
+}
+
+fn parse_tracks_element(buf: &[u8], out: &mut HashMap<u32, String>) {
+    let mut pos = 0usize;
+    while let Some((id, size, payload_start)) = read_ebml_element(buf, pos) {
+        let payload_end = size
+            .and_then(|s| payload_start.checked_add(s))
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        if id == 0xAE {
+            parse_track_entry(&buf[payload_start..payload_end], out);
+        }
+        if payload_end <= pos {
+            break;
+        }
+        pos = payload_end;
+    }
+}
+
+fn parse_track_entry(buf: &[u8], out: &mut HashMap<u32, String>) {
+    let mut pos = 0usize;
+    let mut track_num: Option<u32> = None;
+    let mut name: Option<String> = None;
+    while let Some((id, size, payload_start)) = read_ebml_element(buf, pos) {
+        let payload_end = size
+            .and_then(|s| payload_start.checked_add(s))
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        let payload = &buf[payload_start..payload_end];
+        match id {
+            // TrackNumber (0xD7)
+            0xD7 if !payload.is_empty() && payload.len() <= 8 => {
+                let mut value = 0u64;
+                for &b in payload {
+                    value = (value << 8) | u64::from(b);
+                }
+                track_num = u32::try_from(value).ok();
+            }
+            // Name (0x536E)
+            0x536E => {
+                let text = String::from_utf8_lossy(payload).trim().to_owned();
+                if !text.is_empty() {
+                    name = Some(text);
+                }
+            }
+            _ => {}
+        }
+        if payload_end <= pos {
+            break;
+        }
+        pos = payload_end;
+    }
+    if let (Some(id), Some(title)) = (track_num, name) {
+        out.insert(id, title);
+    }
+}
+
+fn read_ebml_element(buf: &[u8], pos: usize) -> Option<(u32, Option<usize>, usize)> {
+    if pos >= buf.len() {
+        return None;
+    }
+    let first = buf[pos];
+    if first == 0 {
+        return None;
+    }
+    let id_len = first.leading_zeros() as usize + 1;
+    if id_len > 4 || pos + id_len > buf.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &buf[pos..pos + id_len] {
+        id = (id << 8) | u32::from(b);
+    }
+    let size_pos = pos + id_len;
+    if size_pos >= buf.len() {
+        return None;
+    }
+    let size_first = buf[size_pos];
+    if size_first == 0 {
+        return None;
+    }
+    let size_len = size_first.leading_zeros() as usize + 1;
+    if size_len > 8 || size_pos + size_len > buf.len() {
+        return None;
+    }
+    let mask = if size_len >= 8 { 0 } else { 0xFFu8 >> size_len };
+    let mut size = u64::from(size_first & mask);
+    let mut all_ones = (size_first & mask) == mask;
+    for &b in &buf[size_pos + 1..size_pos + size_len] {
+        size = (size << 8) | u64::from(b);
+        all_ones &= b == 0xFF;
+    }
+    let payload_start = size_pos + size_len;
+    let resolved_size = if all_ones {
+        None
+    } else {
+        usize::try_from(size).ok()
+    };
+    Some((id, resolved_size, payload_start))
 }

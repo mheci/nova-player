@@ -16,6 +16,7 @@ name = "app_engine_probe"
 path = "src/bin/app_engine_probe.rs"
 
 [dependencies]
+nova-audio = { path = "../nova-audio" }
 nova-media = { path = "../nova-media" }
 nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }

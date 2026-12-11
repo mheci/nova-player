@@ -466,7 +466,7 @@ mod tests {
     use crate::offscreen::{readback_buffer, ColorSpace};
     use crate::schedule::{duration_stats, DurationStats};
     use crate::synthetic::rgb_to_yuv709;
-    use crate::test_support::{require_device, require_offscreen};
+    use crate::test_support::{gpu_test_lock, require_device, require_offscreen};
     use std::time::{Duration, Instant};
 
     const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -575,6 +575,7 @@ mod tests {
 
     #[test]
     fn render_before_first_upload_is_black() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 4, TARGET_FORMAT).unwrap();
         let rgba = render_readback(&device, &queue, &surface, 4, 4);
@@ -610,6 +611,7 @@ mod tests {
 
     #[test]
     fn known_bt709_colors_render_to_caller_target() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 4, TARGET_FORMAT).unwrap();
         for rgb in [
@@ -640,6 +642,7 @@ mod tests {
 
     #[test]
     fn row_gradient_is_top_down() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let (width, height) = (5u32, 4u32);
         let greys = [0u8, 80, 160, 240];
@@ -673,6 +676,7 @@ mod tests {
 
     #[test]
     fn odd_dimensions_and_stride_padding() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let (y, u, v) = solid_planes([0, 0, 255], 5, 3, 7, 4);
         let mut surface = GpuVideoSurface::new(&device, &queue, 5, 3, TARGET_FORMAT).unwrap();
@@ -695,6 +699,7 @@ mod tests {
 
     #[test]
     fn different_uv_strides_are_accepted() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let (width, height) = (4u32, 4u32);
         let yuv = rgb_to_yuv709([0, 0, 255]);
@@ -727,6 +732,7 @@ mod tests {
 
     #[test]
     fn tight_final_row_is_accepted() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let (y, u, v) = solid_planes([255, 255, 255], 4, 3, 8, 4);
         // Drop the padding after the last row in each plane.
@@ -763,6 +769,7 @@ mod tests {
 
     #[test]
     fn resize_rebuilds_planes_only_on_dimension_change() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 2, TARGET_FORMAT).unwrap();
         assert_eq!(surface.stats().plane_rebuilds, 1);
@@ -806,6 +813,7 @@ mod tests {
 
     #[test]
     fn steady_state_pool_does_not_grow() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let (width, height) = (64u32, 48u32);
         let mut surface =
@@ -873,6 +881,7 @@ mod tests {
 
     #[test]
     fn invalid_planes_and_sizes_are_rejected() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         assert_eq!(
             GpuVideoSurface::new(&device, &queue, 0, 4, TARGET_FORMAT).err(),
@@ -952,6 +961,7 @@ mod tests {
 
     #[test]
     fn scales_gpu_side_to_target_size() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let mut surface = GpuVideoSurface::new(&device, &queue, 4, 4, TARGET_FORMAT).unwrap();
         let (y, u, v) = solid_planes([0, 0, 255], 4, 4, 4, 2);
@@ -1103,6 +1113,7 @@ mod tests {
 
     #[test]
     fn upload_and_render_timing_1080p_4k() {
+        let _gpu = gpu_test_lock();
         let (device, queue) = require_device();
         let frames: usize = std::env::var("NOVA_BENCH_FRAMES")
             .ok()

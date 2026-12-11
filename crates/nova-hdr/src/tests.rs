@@ -606,3 +606,179 @@ fn renders_1080p_and_4k_offscreen() {
         assert_pixel(&pixels, (width * height - 1) as usize, [expected; 3], 3);
     }
 }
+
+#[test]
+fn pq_oetf_and_eotf_roundtrip() {
+    for nits in [0.0f32, 0.5, 10.0, 100.0, 203.0, 1000.0, 4000.0, 10_000.0] {
+        let encoded = crate::pq_oetf(nits);
+        assert!(
+            (0.0..=1.0).contains(&encoded),
+            "pq_oetf({nits}) out of range: {encoded}"
+        );
+        let decoded = crate::pq_eotf(encoded);
+        let tol = (nits * 1e-3).max(0.05);
+        assert!(
+            (decoded - nits).abs() <= tol,
+            "PQ roundtrip for {nits} nits: got {decoded}"
+        );
+    }
+}
+
+#[test]
+fn all_tone_mappers_are_bounded_and_monotonic() {
+    let algorithms = [
+        ToneMapAlgorithm::Bt2390,
+        ToneMapAlgorithm::Hable,
+        ToneMapAlgorithm::Reinhard,
+        ToneMapAlgorithm::Clip,
+        ToneMapAlgorithm::ExponentialShoulder,
+    ];
+    let nits_samples = [
+        0.0f32, 0.5, 5.0, 20.0, 80.0, 100.0, 203.0, 400.0, 1000.0, 4000.0, 10_000.0,
+    ];
+    for alg in algorithms {
+        let mut prev = -1.0f32;
+        for &nits in &nits_samples {
+            let v = tone_map_scalar(nits, alg, 1000.0, 203.0);
+            assert!(
+                (0.0..=1.0).contains(&v),
+                "{alg:?} at {nits} nits out of [0,1]: {v}"
+            );
+            assert!(
+                v >= prev - 1e-6,
+                "{alg:?} not monotonic at {nits} nits: {v} < {prev}"
+            );
+            prev = v;
+        }
+        assert!(
+            tone_map_scalar(0.0, alg, 1000.0, 203.0).abs() < 1e-5,
+            "{alg:?} must map 0 nits to 0"
+        );
+        assert!(
+            tone_map_scalar(1000.0, alg, 1000.0, 203.0) > 0.99,
+            "{alg:?} should reach peak near 1.0 at source peak"
+        );
+    }
+    // Clip specifically maps target peak to 1.0 and 50% target peak to 0.5.
+    assert!((tone_map_scalar(101.5, ToneMapAlgorithm::Clip, 1000.0, 203.0) - 0.5).abs() < 1e-4);
+    assert!((tone_map_scalar(203.0, ToneMapAlgorithm::Clip, 1000.0, 203.0) - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn hdr10_metadata_and_output_modes_match_dxgi_units() {
+    let bt2020 = Hdr10Metadata::default();
+    assert_eq!(bt2020.red_primary, [35_400, 14_600]);
+    assert_eq!(bt2020.white_point, [15_635, 16_450]);
+    assert_eq!(bt2020.max_mastering_luminance, 1000);
+    assert!((bt2020.min_mastering_nits() - 0.005).abs() < 1e-6);
+    assert_eq!(bt2020.effective_peak_nits(), 1000.0);
+
+    let p3 = Hdr10Metadata::display_p3_d65(4000, 10, 0, 0);
+    assert_eq!(p3.red_primary, [34_000, 16_000]);
+    assert_eq!(p3.effective_peak_nits(), 4000.0);
+
+    assert_eq!(
+        HdrOutputMode::SdrToneMapped.target_format(),
+        wgpu::TextureFormat::Rgba8Unorm
+    );
+    assert_eq!(HdrOutputMode::SdrToneMapped.metadata(), None);
+
+    let passthrough = HdrOutputMode::Hdr10Passthrough(bt2020);
+    assert_eq!(
+        passthrough.target_format(),
+        wgpu::TextureFormat::Rgb10a2Unorm
+    );
+    assert_eq!(passthrough.metadata(), Some(bt2020));
+}
+
+#[test]
+fn gamut_matrices_preserve_d65_white_and_roundtrip() {
+    let white_709 = bt2020_to_bt709([1.0, 1.0, 1.0]);
+    let white_2020 = bt709_to_bt2020([1.0, 1.0, 1.0]);
+    for c in white_709.into_iter().chain(white_2020) {
+        assert!((c - 1.0).abs() < 2e-3, "white drift: {c}");
+    }
+    let sample = [0.6, 0.35, 0.2];
+    let roundtrip = bt2020_to_bt709(bt709_to_bt2020(sample));
+    for i in 0..3 {
+        assert!(
+            (roundtrip[i] - sample[i]).abs() < 2e-3,
+            "channel {i}: got {}, expected {}",
+            roundtrip[i],
+            sample[i]
+        );
+    }
+}
+
+fn try_renderer() -> Option<MutexGuard<'static, HdrRenderer>> {
+    static OPTIONAL: OnceLock<Option<Mutex<HdrRenderer>>> = OnceLock::new();
+    let entry = OPTIONAL.get_or_init(|| HdrRenderer::new().ok().map(Mutex::new));
+    entry
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+#[test]
+fn gpu_tone_mapping_algorithms_match_cpu_reference() {
+    let Some(renderer) = try_renderer() else {
+        return;
+    };
+    let nits = 203.0f32;
+    let planes = encode_planar(2, 2, [crate::pq_oetf(nits); 3], Matrix::Bt2020);
+    let frame = planes.frame(2, 2, Transfer::Pq, Matrix::Bt2020);
+
+    for alg in [
+        ToneMapAlgorithm::Bt2390,
+        ToneMapAlgorithm::Hable,
+        ToneMapAlgorithm::Reinhard,
+        ToneMapAlgorithm::Clip,
+    ] {
+        let options = HdrRenderOptions {
+            tone_map: alg,
+            output_mode: HdrOutputMode::SdrToneMapped,
+            range: HdrColorRange::Limited,
+            source_peak_nits: 1000.0,
+            target_peak_nits: 203.0,
+        };
+        let texture = renderer
+            .render_with_options(&frame, &options)
+            .expect("render with tone-map");
+        assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+        let pixels = read_texture(&renderer, &texture, 2, 2);
+        let expected = srgb_byte(tone_map_scalar(nits, alg, 1000.0, 203.0));
+        assert_pixel(&pixels, 0, [expected; 3], 3);
+    }
+}
+
+#[test]
+fn gpu_hdr10_passthrough_preserves_pq_bt2020_in_rgb10a2() {
+    let Some(renderer) = try_renderer() else {
+        return;
+    };
+    let pq_203 = crate::pq_oetf(203.0);
+    let planes = encode_planar(2, 2, [pq_203; 3], Matrix::Bt2020);
+    let frame = planes.frame(2, 2, Transfer::Pq, Matrix::Bt2020);
+    let meta = Hdr10Metadata::default();
+    let options = HdrRenderOptions::hdr10_passthrough(meta);
+    assert_eq!(renderer.output_metadata(&options), Some(meta));
+
+    let texture = renderer
+        .render_with_options(&frame, &options)
+        .expect("HDR10 passthrough render");
+    assert_eq!(texture.format(), wgpu::TextureFormat::Rgb10a2Unorm);
+    let raw = read_texture(&renderer, &texture, 2, 2);
+    // Rgb10a2Unorm packs R in bits 0..10, G in 10..20, B in 20..30, A in 30..32.
+    let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let r10 = word & 0x3ff;
+    let g10 = (word >> 10) & 0x3ff;
+    let b10 = (word >> 20) & 0x3ff;
+    let a2 = (word >> 30) & 0x3;
+    let expected10 = (pq_203 * 1023.0).round() as u32;
+    assert_eq!(a2, 3, "alpha must be opaque (3 in 2-bit alpha)");
+    for (ch, got) in [("R", r10), ("G", g10), ("B", b10)] {
+        assert!(
+            got.abs_diff(expected10) <= 4,
+            "HDR10 passthrough {ch}: expected {expected10}, got {got}"
+        );
+    }
+}

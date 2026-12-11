@@ -2,19 +2,27 @@
 //! Headless HDR/10-bit GPU renderer.
 //!
 //! Uploads 10-bit P010 or yuv420p10le YCbCr planes as integer textures and
-//! renders BT.2020 PQ/HLG (or SDR BT.709/BT.2020) to a tone-mapped, sRGB
-//! encoded `Rgba8Unorm` texture. Color conversion and tone mapping run in
-//! WGSL; the Rust side only validates strides and schedules the uploads.
+//! renders BT.2020 PQ/HLG (or SDR BT.709/BT.2020) to either:
+//! - a tone-mapped, sRGB-encoded `Rgba8Unorm` SDR texture (with selectable
+//!   [`ToneMapAlgorithm`]: BT.2390, Hable, Reinhard, Clip, or legacy exponential
+//!   shoulder), or
+//! - an ST.2084 PQ / BT.2020 `Rgb10a2Unorm` passthrough texture paired with
+//!   [`Hdr10Metadata`] ready for a DXGI 1.6 HDR10 swapchain.
+//!
+//! Color conversion and tone mapping run in WGSL; the Rust side only validates
+//! strides and schedules the uploads.
 //!
 //! There is no window, surface or display handle. After [`HdrRenderer::render`]
-//! returns, the caller owns a texture it can bind or blit; the player path never
-//! reads pixels back to the CPU. Row 0 of every input plane and of the output
-//! texture is the top row.
+//! or [`HdrRenderer::render_with_options`] returns, the caller owns a texture
+//! it can bind or blit; the player path never reads pixels back to the CPU.
+//! Row 0 of every input plane and of the output texture is the top row.
 //!
 //! Colorimetry (checked 2026-12-03):
 //! - PQ constants: SMPTE ST 2084:2014 / ITU-R BT.2100.
 //! - HLG OETF inverse, OOTF and BT.2020 luminance weights: ITU-R BT.2100.
+//! - BT.2390 EETF Hermite spline: ITU-R BT.2390-10.
 //! - BT.2020 -> BT.709 primaries matrix: ITU-R BT.2407-0 section 2.2.
+//! - BT.709 -> BT.2020 primaries matrix: ITU-R BT.2087-0.
 //! - P010 packing: 10 bits in the high bits, low 6 zero (Microsoft P010 /
 //!   FFmpeg `AV_PIX_FMT_P010LE`); yuv420p10le uses the low 10 bits.
 
@@ -73,6 +81,217 @@ pub enum Matrix {
     Bt2020,
 }
 
+/// 10-bit YCbCr quantization range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrColorRange {
+    /// Limited/studio range: Y 64..940, Cb/Cr 64..960 centered at 512.
+    #[default]
+    Limited,
+    /// Full/PC range: Y 0..1023, Cb/Cr 0..1023 centered at 512.
+    Full,
+}
+
+/// Selectable HDR-to-SDR tone-mapping algorithm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapAlgorithm {
+    /// ITU-R BT.2390 EETF Hermite spline in PQ space.
+    #[default]
+    Bt2390,
+    /// John Hable / Uncharted 2 filmic tone-mapping curve.
+    Hable,
+    /// Extended Reinhard luminance tone-mapping with white point.
+    Reinhard,
+    /// Linear scale + hard clip at target peak luminance.
+    Clip,
+    /// Reference-white-anchored exponential shoulder (`1 - exp(-8 * nits / 1000)`),
+    /// preserved for backwards compatibility with [`HdrRenderer::render`].
+    ExponentialShoulder,
+}
+
+impl ToneMapAlgorithm {
+    fn shader_id(self) -> u32 {
+        match self {
+            Self::ExponentialShoulder => 0,
+            Self::Bt2390 => 1,
+            Self::Hable => 2,
+            Self::Reinhard => 3,
+            Self::Clip => 4,
+        }
+    }
+}
+
+/// SMPTE ST 2086 mastering display + CTA-861.3 content light level metadata,
+/// using the exact unit conventions of `DXGI_HDR_METADATA_HDR10` so a DXGI 1.6
+/// swapchain (`IDXGISwapChain4::SetHDRMetaData`) can consume it directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hdr10Metadata {
+    /// Red primary CIE 1931 (x, y) scaled by 50_000 (0.00002 increments).
+    pub red_primary: [u16; 2],
+    /// Green primary CIE 1931 (x, y) scaled by 50_000 (0.00002 increments).
+    pub green_primary: [u16; 2],
+    /// Blue primary CIE 1931 (x, y) scaled by 50_000 (0.00002 increments).
+    pub blue_primary: [u16; 2],
+    /// White point CIE 1931 (x, y) scaled by 50_000 (0.00002 increments).
+    pub white_point: [u16; 2],
+    /// Maximum mastering display luminance in 1 cd/m2 (nit) increments.
+    pub max_mastering_luminance: u32,
+    /// Minimum mastering display luminance in 0.0001 cd/m2 increments (e.g. 50 = 0.005 nits).
+    pub min_mastering_luminance: u32,
+    /// Maximum Content Light Level (MaxCLL) in cd/m2.
+    pub max_content_light_level: u16,
+    /// Maximum Frame-Average Light Level (MaxFALL) in cd/m2.
+    pub max_frame_average_light_level: u16,
+}
+
+impl Hdr10Metadata {
+    /// Standard BT.2020 primaries with D65 white point.
+    pub const fn bt2020_d65(
+        max_mastering_nits: u32,
+        min_mastering_ten_thousandths_nits: u32,
+        max_cll: u16,
+        max_fall: u16,
+    ) -> Self {
+        Self {
+            red_primary: [35_400, 14_600],  // (0.708, 0.292)
+            green_primary: [8_500, 39_850], // (0.170, 0.797)
+            blue_primary: [6_550, 2_300],   // (0.131, 0.046)
+            white_point: [15_635, 16_450],  // D65 (0.3127, 0.3290)
+            max_mastering_luminance: max_mastering_nits,
+            min_mastering_luminance: min_mastering_ten_thousandths_nits,
+            max_content_light_level: max_cll,
+            max_frame_average_light_level: max_fall,
+        }
+    }
+
+    /// Standard Display-P3 primaries with D65 white point (common in HDR10 masters).
+    pub const fn display_p3_d65(
+        max_mastering_nits: u32,
+        min_mastering_ten_thousandths_nits: u32,
+        max_cll: u16,
+        max_fall: u16,
+    ) -> Self {
+        Self {
+            red_primary: [34_000, 16_000],   // (0.680, 0.320)
+            green_primary: [13_250, 34_500], // (0.265, 0.690)
+            blue_primary: [7_500, 3_000],    // (0.150, 0.060)
+            white_point: [15_635, 16_450],   // D65 (0.3127, 0.3290)
+            max_mastering_luminance: max_mastering_nits,
+            min_mastering_luminance: min_mastering_ten_thousandths_nits,
+            max_content_light_level: max_cll,
+            max_frame_average_light_level: max_fall,
+        }
+    }
+
+    /// Best source peak luminance estimate in cd/m2 (MaxCLL if non-zero, else
+    /// mastering peak, falling back to 1000 cd/m2).
+    pub fn effective_peak_nits(&self) -> f32 {
+        if self.max_content_light_level > 0 {
+            f32::from(self.max_content_light_level)
+        } else if self.max_mastering_luminance > 0 {
+            self.max_mastering_luminance as f32
+        } else {
+            1000.0
+        }
+    }
+
+    /// Minimum mastering luminance in cd/m2.
+    pub fn min_mastering_nits(&self) -> f32 {
+        self.min_mastering_luminance as f32 / 10_000.0
+    }
+}
+
+impl Default for Hdr10Metadata {
+    fn default() -> Self {
+        Self::bt2020_d65(1000, 50, 1000, 400)
+    }
+}
+
+/// Output color space and target format mode for [`HdrRenderer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrOutputMode {
+    /// Tone-map HDR to SDR BT.709 / sRGB (`Rgba8Unorm`).
+    #[default]
+    SdrToneMapped,
+    /// Passthrough ST.2084 PQ / BT.2020 (`Rgb10a2Unorm`) with SMPTE ST 2086
+    /// metadata ready for a DXGI 1.6 HDR10 swapchain
+    /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+    Hdr10Passthrough(Hdr10Metadata),
+}
+
+impl HdrOutputMode {
+    /// Output `wgpu::TextureFormat` produced for this mode.
+    pub const fn target_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::SdrToneMapped => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Hdr10Passthrough(_) => wgpu::TextureFormat::Rgb10a2Unorm,
+        }
+    }
+
+    /// Mastering metadata if HDR10 passthrough is active.
+    pub const fn metadata(self) -> Option<Hdr10Metadata> {
+        match self {
+            Self::SdrToneMapped => None,
+            Self::Hdr10Passthrough(meta) => Some(meta),
+        }
+    }
+
+    const fn pipeline_variant(self) -> usize {
+        match self {
+            Self::SdrToneMapped => 0,
+            Self::Hdr10Passthrough(_) => 1,
+        }
+    }
+}
+
+/// Options controlling HDR tone-mapping, passthrough output, and peak luminance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrRenderOptions {
+    pub tone_map: ToneMapAlgorithm,
+    pub output_mode: HdrOutputMode,
+    pub range: HdrColorRange,
+    /// Source HDR peak luminance in cd/m2 (clamped to `[80.0, 10000.0]`).
+    pub source_peak_nits: f32,
+    /// Target SDR display peak luminance in cd/m2 (clamped to `[80.0, 1000.0]`).
+    pub target_peak_nits: f32,
+}
+
+impl Default for HdrRenderOptions {
+    fn default() -> Self {
+        Self {
+            tone_map: ToneMapAlgorithm::Bt2390,
+            output_mode: HdrOutputMode::SdrToneMapped,
+            range: HdrColorRange::Limited,
+            source_peak_nits: 1000.0,
+            target_peak_nits: 203.0,
+        }
+    }
+}
+
+impl HdrRenderOptions {
+    /// Backwards-compatible options matching the original [`HdrRenderer::render`]
+    /// exponential-shoulder SDR tone-mapper.
+    pub const fn legacy_sdr() -> Self {
+        Self {
+            tone_map: ToneMapAlgorithm::ExponentialShoulder,
+            output_mode: HdrOutputMode::SdrToneMapped,
+            range: HdrColorRange::Limited,
+            source_peak_nits: 1000.0,
+            target_peak_nits: 203.0,
+        }
+    }
+
+    /// Convenience constructor for HDR10 ST.2084 / BT.2020 passthrough.
+    pub fn hdr10_passthrough(metadata: Hdr10Metadata) -> Self {
+        Self {
+            tone_map: ToneMapAlgorithm::Bt2390,
+            output_mode: HdrOutputMode::Hdr10Passthrough(metadata),
+            range: HdrColorRange::Limited,
+            source_peak_nits: metadata.effective_peak_nits(),
+            target_peak_nits: 203.0,
+        }
+    }
+}
+
 /// One plane with a byte stride. Data may be padded; only `width * 2` bytes
 /// per row (four bytes per chroma pair for P010 UV) are read.
 #[derive(Clone, Copy, Debug)]
@@ -109,7 +328,7 @@ impl Planes<'_> {
     }
 }
 
-/// One 10-bit 4:2:0 frame, top-down, limited range.
+/// One 10-bit 4:2:0 frame, top-down, limited range by default.
 #[derive(Clone, Copy, Debug)]
 pub struct HdrFrame<'a> {
     pub width: u32,
@@ -117,6 +336,103 @@ pub struct HdrFrame<'a> {
     pub transfer: Transfer,
     pub matrix: Matrix,
     pub planes: Planes<'a>,
+}
+
+/// SMPTE ST 2084 / BT.2100 PQ EOTF (signal `[0, 1]` -> luminance in cd/m2).
+pub fn pq_eotf(signal: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.843_75;
+    const C1: f32 = 0.835_937_5;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 18.687_5;
+    let p = signal.clamp(0.0, 1.0).powf(1.0 / M2);
+    10_000.0 * ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
+}
+
+/// SMPTE ST 2084 / BT.2100 PQ OETF (luminance in cd/m2 -> signal `[0, 1]`).
+pub fn pq_oetf(nits: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.843_75;
+    const C1: f32 = 0.835_937_5;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 18.687_5;
+    let y = (nits / 10_000.0).clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
+}
+
+/// CPU reference implementation of [`ToneMapAlgorithm`] matching `color.wgsl`.
+/// Maps linear luminance in cd/m2 to display-referred linear SDR `[0, 1]`.
+pub fn tone_map_scalar(
+    nits: f32,
+    algorithm: ToneMapAlgorithm,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+) -> f32 {
+    let l = nits.max(0.0);
+    let dst_peak = target_peak_nits.max(1.0);
+    let src_peak = source_peak_nits.max(dst_peak);
+    match algorithm {
+        ToneMapAlgorithm::ExponentialShoulder => 1.0 - (-8.0 * l / 1000.0).exp(),
+        ToneMapAlgorithm::Bt2390 => {
+            if src_peak <= dst_peak + 1e-3 {
+                return (l / dst_peak).clamp(0.0, 1.0);
+            }
+            let max_lum = pq_oetf(src_peak);
+            let target_lum = pq_oetf(dst_peak);
+            let e1 = (pq_oetf(l) / max_lum.max(1e-6)).clamp(0.0, 1.0);
+            let max_e2 = target_lum / max_lum.max(1e-6);
+            let ks = (1.5 * max_e2 - 0.5).max(0.0);
+            let e2 = if e1 < ks {
+                e1
+            } else {
+                let t = (e1 - ks) / (1.0 - ks).max(1e-6);
+                let t2 = t * t;
+                let t3 = t2 * t;
+                (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                    + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                    + (-2.0 * t3 + 3.0 * t2) * max_e2
+            };
+            (pq_eotf(e2 * max_lum) / dst_peak).clamp(0.0, 1.0)
+        }
+        ToneMapAlgorithm::Hable => {
+            fn partial(x: f32) -> f32 {
+                const A: f32 = 0.15;
+                const B: f32 = 0.50;
+                const C: f32 = 0.10;
+                const D: f32 = 0.20;
+                const E: f32 = 0.02;
+                const F: f32 = 0.30;
+                ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F
+            }
+            let x = l / dst_peak;
+            let w = (src_peak / dst_peak).max(1.0);
+            (partial(x) / partial(w).max(1e-6)).clamp(0.0, 1.0)
+        }
+        ToneMapAlgorithm::Reinhard => {
+            let x = l / dst_peak;
+            let w = (src_peak / dst_peak).max(1.0);
+            (x * (1.0 + x / (w * w)) / (1.0 + x)).clamp(0.0, 1.0)
+        }
+        ToneMapAlgorithm::Clip => (l / dst_peak).clamp(0.0, 1.0),
+    }
+}
+
+/// Linear BT.2020 -> BT.709 primaries (ITU-R BT.2407-0).
+pub fn bt2020_to_bt709(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        1.6605 * rgb[0] - 0.5876 * rgb[1] - 0.0728 * rgb[2],
+        -0.1246 * rgb[0] + 1.1329 * rgb[1] - 0.0083 * rgb[2],
+        -0.0182 * rgb[0] - 0.1006 * rgb[1] + 1.1187 * rgb[2],
+    ]
+}
+
+/// Linear BT.709 -> BT.2020 primaries (ITU-R BT.2087-0).
+pub fn bt709_to_bt2020(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        0.627_404 * rgb[0] + 0.329_283 * rgb[1] + 0.043_313 * rgb[2],
+        0.069_097 * rgb[0] + 0.919_540 * rgb[1] + 0.011_362 * rgb[2],
+        0.016_391 * rgb[0] + 0.088_013 * rgb[1] + 0.895_595 * rgb[2],
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,14 +455,21 @@ impl PixelFormat {
 struct Config {
     transfer: u32,
     matrix: u32,
-    pad: [u32; 2],
+    tone_map: u32,
+    output_mode: u32,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+    range: u32,
+    _pad: u32,
 }
 
-/// A wgpu device/queue pair with both 10-bit input pipelines.
+/// A wgpu device/queue pair with both 10-bit input pipelines (SDR `Rgba8Unorm`
+/// and HDR10 passthrough `Rgb10a2Unorm`).
 pub struct HdrRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipelines: [wgpu::RenderPipeline; 2],
+    /// `[output_variant][pixel_format]`: 0 = SDR Rgba8Unorm, 1 = HDR10 Rgb10a2Unorm.
+    pipelines: [[wgpu::RenderPipeline; 2]; 2],
     layouts: [wgpu::BindGroupLayout; 2],
     uniform: wgpu::Buffer,
     cache: RefCell<Option<CachedFrame>>,
@@ -156,6 +479,7 @@ struct CachedFrame {
     width: u32,
     height: u32,
     format: PixelFormat,
+    target_format: wgpu::TextureFormat,
     planes: Vec<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
     target: wgpu::Texture,
@@ -191,19 +515,35 @@ impl HdrRenderer {
         let layouts = bounds.map(|(format, label)| build_layout(&device, format, label));
         let sources = [
             (
-                PixelFormat::Planar10,
                 concat!(include_str!("color.wgsl"), include_str!("planar.wgsl")),
-                "hdr-planar-pipeline",
+                "hdr-planar",
             ),
             (
-                PixelFormat::P010,
                 concat!(include_str!("color.wgsl"), include_str!("p010.wgsl")),
-                "hdr-p010-pipeline",
+                "hdr-p010",
             ),
         ];
-        let pipelines = std::array::from_fn(|index| {
-            let (_, source, label) = sources[index];
-            build_pipeline(&device, &layouts[index], source, label)
+        let sdr_pipelines = std::array::from_fn(|index| {
+            let (source, base_label) = sources[index];
+            let label = format!("{base_label}-sdr-pipeline");
+            build_pipeline(
+                &device,
+                &layouts[index],
+                source,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &label,
+            )
+        });
+        let hdr10_pipelines = std::array::from_fn(|index| {
+            let (source, base_label) = sources[index];
+            let label = format!("{base_label}-hdr10-pipeline");
+            build_pipeline(
+                &device,
+                &layouts[index],
+                source,
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                &label,
+            )
         });
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -216,21 +556,48 @@ impl HdrRenderer {
         Ok(Self {
             device,
             queue,
-            pipelines,
+            pipelines: [sdr_pipelines, hdr10_pipelines],
             layouts,
             uniform,
             cache: RefCell::new(None),
         })
     }
 
-    /// Render one frame into the cached `Rgba8Unorm` target and return it.
+    /// Render one frame into the cached `Rgba8Unorm` target using the
+    /// backwards-compatible SDR exponential-shoulder curve.
     ///
-    /// The texture is reused for the next frame of the same size and format,
-    /// so present or copy it before calling `render` again. No CPU readback
-    /// happens on this path.
+    /// For selectable tone-mapping algorithms (`Bt2390`, `Hable`, `Reinhard`,
+    /// `Clip`) or HDR10 passthrough (`Rgb10a2Unorm`), use
+    /// [`Self::render_with_options`].
     pub fn render(&self, frame: &HdrFrame<'_>) -> Result<wgpu::Texture, HdrError> {
+        self.render_with_options(frame, &HdrRenderOptions::legacy_sdr())
+    }
+
+    /// Render one frame using explicit [`HdrRenderOptions`] (tone-mapping
+    /// algorithm, SDR vs HDR10 passthrough output mode, and peak luminance).
+    ///
+    /// The returned texture is `Rgba8Unorm` for [`HdrOutputMode::SdrToneMapped`]
+    /// and `Rgb10a2Unorm` (ST.2084 PQ / BT.2020) for
+    /// [`HdrOutputMode::Hdr10Passthrough`]. No CPU readback happens on this path.
+    pub fn render_with_options(
+        &self,
+        frame: &HdrFrame<'_>,
+        options: &HdrRenderOptions,
+    ) -> Result<wgpu::Texture, HdrError> {
         self.validate(frame)?;
-        self.ensure_frame(frame);
+        let target_format = options.output_mode.target_format();
+        self.ensure_frame(frame, target_format);
+
+        let source_peak_nits = if options.source_peak_nits.is_finite() {
+            options.source_peak_nits.clamp(80.0, 10_000.0)
+        } else {
+            1000.0
+        };
+        let target_peak_nits = if options.target_peak_nits.is_finite() {
+            options.target_peak_nits.clamp(80.0, 1000.0)
+        } else {
+            203.0
+        };
 
         let config = Config {
             transfer: match frame.transfer {
@@ -242,7 +609,15 @@ impl HdrRenderer {
                 Matrix::Bt709 => 0,
                 Matrix::Bt2020 => 1,
             },
-            pad: [0; 2],
+            tone_map: options.tone_map.shader_id(),
+            output_mode: options.output_mode.pipeline_variant() as u32,
+            source_peak_nits,
+            target_peak_nits,
+            range: match options.range {
+                HdrColorRange::Limited => 0,
+                HdrColorRange::Full => 1,
+            },
+            _pad: 0,
         };
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&config));
@@ -307,7 +682,8 @@ impl HdrRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines[cached.format.index()]);
+            let variant = options.output_mode.pipeline_variant();
+            pass.set_pipeline(&self.pipelines[variant][cached.format.index()]);
             pass.set_bind_group(0, &cached.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -315,6 +691,12 @@ impl HdrRenderer {
         // returned texture directly, and only tests read pixels back.
         self.queue.submit(Some(encoder.finish()));
         Ok(cached.target.clone())
+    }
+
+    /// Return the mastering metadata associated with `options` when HDR10
+    /// passthrough is active (ready for DXGI 1.6 `SetHDRMetaData`).
+    pub fn output_metadata(&self, options: &HdrRenderOptions) -> Option<Hdr10Metadata> {
+        options.output_mode.metadata()
     }
 
     fn validate(&self, frame: &HdrFrame<'_>) -> Result<(), HdrError> {
@@ -349,11 +731,14 @@ impl HdrRenderer {
         Ok(())
     }
 
-    fn ensure_frame(&self, frame: &HdrFrame<'_>) {
+    fn ensure_frame(&self, frame: &HdrFrame<'_>, target_format: wgpu::TextureFormat) {
         let format = frame.planes.format();
         let mut cache = self.cache.borrow_mut();
         if cache.as_ref().is_some_and(|cached| {
-            cached.width == frame.width && cached.height == frame.height && cached.format == format
+            cached.width == frame.width
+                && cached.height == frame.height
+                && cached.format == format
+                && cached.target_format == target_format
         }) {
             return;
         }
@@ -433,7 +818,7 @@ impl HdrRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: target_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC,
@@ -444,6 +829,7 @@ impl HdrRenderer {
             width,
             height,
             format,
+            target_format,
             planes,
             bind_group,
             target,
@@ -511,6 +897,7 @@ fn build_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     source: &str,
+    target_format: wgpu::TextureFormat,
     label: &str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -536,7 +923,7 @@ fn build_pipeline(
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: target_format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],

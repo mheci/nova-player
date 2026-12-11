@@ -65,6 +65,8 @@ pub enum RenderError {
     NoAdapter,
     /// Plane sizes, strides or dimensions are invalid for offscreen rendering.
     InvalidPlane(String),
+    /// The requested renderer backend is unavailable or unsupported on this host.
+    UnsupportedBackend(String),
     /// A backend error that does not have a dedicated variant.
     Other(String),
 }
@@ -86,6 +88,7 @@ impl std::fmt::Display for RenderError {
             Self::NoFormats => write!(f, "surface reports no supported formats"),
             Self::NoAdapter => write!(f, "no GPU adapter is available"),
             Self::InvalidPlane(message) => write!(f, "invalid YUV plane: {message}"),
+            Self::UnsupportedBackend(message) => write!(f, "unsupported renderer backend: {message}"),
             Self::Other(message) => write!(f, "{message}"),
         }
     }

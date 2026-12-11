@@ -3,7 +3,7 @@ name = "nova-gpu-player"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "GPU-only video path on the persistent GpuVideoSurface with Fifo present"
+description = "GPU-only video path on the multi-renderer surface with Fifo present, WASAPI/DSP, and Shift+I telemetry HUD"
 license = "MIT"
 publish = false
 
@@ -16,6 +16,12 @@ name = "gpu_player"
 path = "src/bin/gpu_player.rs"
 
 [dependencies]
+egui = { version = "0.38.0", features = ["default_fonts"] }
+egui-wgpu = "0.38.0"
+egui-winit = "0.38.0"
+nova-audio = { path = "../nova-audio" }
+nova-hdr = { path = "../nova-hdr" }
+nova-hwdecode = { path = "../nova-hwdecode" }
 nova-media = { path = "../nova-media" }
 nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }

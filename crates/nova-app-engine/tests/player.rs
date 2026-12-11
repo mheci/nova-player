@@ -428,20 +428,27 @@ fn seek_after_end_clears_ended_and_returns_new_generation_frames() {
 }
 
 #[test]
-fn audio_disabled_is_rejected_and_video_disabled_skips_frames() {
+fn audio_disabled_uses_monotonic_clock_and_video_disabled_skips_frames() {
     let _serial = serial();
-    mute();
-    let error = match RustPlayer::open(
-        fixture("h264_aac_720p_3s.mp4"),
+    let audio_off = open(
+        &fixture("h264_aac_720p_3s.mp4"),
         Config {
             audio: false,
-            ..Config::default()
+            ..config(60)
         },
-    ) {
-        Ok(_) => panic!("audio-disabled playback must not pretend to work"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("audio"), "{error}");
+    );
+    assert!(audio_off.is_headless());
+    assert_eq!(
+        audio_off.clock_mode(),
+        nova_app_engine::ClockMode::MonotonicWall
+    );
+    let frame = audio_off
+        .frames()
+        .recv_timeout(Duration::from_secs(3))
+        .expect("audio-disabled playback must deliver video frames");
+    assert!(!frame.bgra.is_empty());
+    audio_off.frames().recycle(frame);
+    audio_off.shutdown();
 
     let player = open(
         &fixture("h264_aac_720p_3s.mp4"),

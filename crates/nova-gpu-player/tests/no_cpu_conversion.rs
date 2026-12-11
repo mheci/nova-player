@@ -5,6 +5,9 @@
 fn player_sources_have_no_cpu_conversion_or_readback() {
     let sources = [
         ("lib.rs", include_str!("../src/lib.rs")),
+        ("cli.rs", include_str!("../src/cli.rs")),
+        ("controls.rs", include_str!("../src/controls.rs")),
+        ("hud.rs", include_str!("../src/hud.rs")),
         ("gpu.rs", include_str!("../src/gpu.rs")),
         ("engine.rs", include_str!("../src/engine.rs")),
         ("pacing.rs", include_str!("../src/pacing.rs")),
