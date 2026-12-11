@@ -1,8 +1,13 @@
 //! Pure-Rust CLI argument parsing for `gpu_player`.
 
 use nova_audio::AudioOutputMode;
+use nova_engine::KeymapPreset;
 use nova_hdr::ToneMapAlgorithm;
-use nova_render::{DitherMode, QualityConfig, RendererKind, ScalerKind};
+use nova_render::{
+    DeinterlaceMode, DitherMode, PresentModePolicy, QualityConfig, RendererKind, ScalerKind,
+};
+
+use crate::hw_pipeline::HwDecodeMode;
 
 /// Parsed CLI configuration for `gpu_player`.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +27,26 @@ pub struct CliArgs {
     pub audio_only: bool,
     pub show_hud: bool,
     pub probe_hw: bool,
+    /// Custom WGSL post-processing shader hooks (`--shader <path>`, repeatable).
+    pub custom_shaders: Vec<String>,
+    /// AMD FidelityFX CAS-inspired sharpening strength (`0.0..=1.0`).
+    pub cas_sharpness: f32,
+    /// Deinterlace pass mode (`off | bob-top | bob-bottom | weave`).
+    pub deinterlace: DeinterlaceMode,
+    /// Present synchronization policy (`vsync | low-latency | vrr`).
+    pub present_mode: PresentModePolicy,
+    /// Enable MPV-style rational display-sync pacing (`--display-sync`).
+    pub display_sync: bool,
+    /// Windows D3D11VA hardware decode policy (`auto | off`).
+    pub hwdecode: HwDecodeMode,
+    /// Explicit external subtitle files (`--sub <path>`, repeatable for dual subs).
+    pub subtitle_paths: Vec<String>,
+    /// Initial subtitle timing offset in milliseconds (`--sub-delay <ms>`).
+    pub subtitle_delay_ms: i64,
+    /// Enable conditional auto-profiles from `MediaInfo` (`--auto-profiles`).
+    pub auto_profiles: bool,
+    /// Keyboard preset (`nova | mpc | vlc | mpv`).
+    pub keymap: KeymapPreset,
 }
 
 impl Default for CliArgs {
@@ -47,6 +72,16 @@ impl Default for CliArgs {
             audio_only: false,
             show_hud: false,
             probe_hw: false,
+            custom_shaders: Vec::new(),
+            cas_sharpness: 0.0,
+            deinterlace: DeinterlaceMode::Off,
+            present_mode: PresentModePolicy::VSync,
+            display_sync: false,
+            hwdecode: HwDecodeMode::Auto,
+            subtitle_paths: Vec::new(),
+            subtitle_delay_ms: 0,
+            auto_profiles: false,
+            keymap: KeymapPreset::Nova,
         }
     }
 }
@@ -68,32 +103,44 @@ pub enum CliOutcome {
 }
 
 pub fn usage() -> &'static str {
-    "usage: gpu_player [<file>] [OPTIONS]\n\
+    "usage: gpu_player [<file|url>] [OPTIONS]\n\
      \n\
      Options:\n\
-       --seconds <N>          Exit automatically after N seconds (default: 10)\n\
-       --width <N>            Window client width in pixels (default: 1920)\n\
-       --height <N>           Window client height in pixels (default: 1080)\n\
-       --x <N>                Window X origin (default: 2560)\n\
-       --y <N>                Window Y origin (default: 217)\n\
-       --renderer <MODE>      auto | hq | fast | d3d11 | sw (default: auto)\n\
-       --scaler <FILTER>      bilinear | bicubic | lanczos3 | spline36 (default: spline36)\n\
-       --dither <MODE>        none | bayer | triangular (default: bayer)\n\
-       --tone-map <ALGO>      bt2390 | hable | reinhard | clip | shoulder (default: bt2390)\n\
-       --audio-mode <MODE>    shared | exclusive | cpal (default: shared on Win11)\n\
-       --no-audio             Disable audio decoding (monotonic wall-clock playback)\n\
-       --audio-only           Disable video decoding (audio-only playback)\n\
-       --hud, --stats         Start with the MPV-style Shift+I telemetry HUD open\n\
-       --probe-hw             Probe Windows D3D11VA + renderer capabilities and exit\n\
-       -h, --help             Show this help text\n\
+       --seconds <N>              Exit automatically after N seconds (default: 10)\n\
+       --width <N>                Window client width in pixels (default: 1920)\n\
+       --height <N>               Window client height in pixels (default: 1080)\n\
+       --x <N>                    Window X origin (default: 2560)\n\
+       --y <N>                    Window Y origin (default: 217)\n\
+       --renderer <MODE>          auto | hq | fast | d3d11 | sw (default: auto)\n\
+       --scaler <FILTER>          bilinear | bicubic | lanczos3 | spline36 (default: spline36)\n\
+       --dither <MODE>            none | bayer | triangular (default: bayer)\n\
+       --tone-map <ALGO>          bt2390 | hable | reinhard | clip | shoulder (default: bt2390)\n\
+       --cas <0.0..=1.0>          Contrast Adaptive Sharpening strength (default: 0.0)\n\
+       --deinterlace <MODE>       off | bob-top | bob-bottom | weave (default: off)\n\
+       --shader <PATH>            Load custom WGSL post-processing hook (repeatable)\n\
+       --present-mode <MODE>      vsync | low-latency | vrr (default: vsync)\n\
+       --display-sync             Enable MPV-style rational display-sync pacing\n\
+       --hwdecode <MODE>          auto | off (D3D11VA zero-copy HW decode, default: auto)\n\
+       --sub <PATH>               Load external subtitle (.ass/.srt/.vtt/.sup, repeatable)\n\
+       --sub-delay <MS>           Initial subtitle timing delay in ms (default: 0)\n\
+       --auto-profiles            Evaluate conditional auto-profiles from MediaInfo\n\
+       --keymap <PRESET>          nova | mpc | vlc | mpv (default: nova)\n\
+       --audio-mode <MODE>        shared | exclusive | cpal (default: shared on Win11)\n\
+       --no-audio                 Disable audio decoding (monotonic wall-clock playback)\n\
+       --audio-only               Disable video decoding (audio-only playback)\n\
+       --hud, --stats             Start with the MPV-style Shift+I telemetry HUD open\n\
+       --probe-hw                 Probe Windows D3D11VA + DXGI display + renderer caps and exit\n\
+       -h, --help                 Show this help text\n\
      \n\
      Hotkeys (MPC-HC / VLC / MPV parity):\n\
        Space        Play / Pause              .            Step forward 1 frame (paused)\n\
        Left/Right   Seek -/+ 5 s              L            Cycle A-B loop (A -> B -> Off)\n\
        Shift+I      Toggle telemetry HUD      R            Cycle renderer backend\n\
        S            Cycle scaler kernel       D            Cycle dithering mode\n\
+       C            Cycle CAS sharpening      I            Cycle deinterlace mode\n\
        B            Toggle debanding          T            Cycle HDR tone-map algorithm\n\
-       1/2, 3/4     Brightness / Contrast     5/6, 7/8     Saturation / Gamma (0 resets EQ)\n\
+       V / J        Toggle / cycle subtitles  Z / X        Subtitle delay -/+ 100 ms\n\
+       F5/Shift+F5  PNG screenshot (ren/src)  1-8 / 0      Video EQ / reset\n\
        E            Cycle 10-band audio EQ    G            Toggle ReplayGain / limiter\n\
        [ / ]        Audio delay -/+ 25 ms     Backspace    Reset audio delay to 0 ms\n\
        A            Cycle audio track         M / Up / Dn  Mute / Volume\n\
@@ -152,6 +199,51 @@ pub fn parse_tone_map(value: &str) -> Result<ToneMapAlgorithm, String> {
 pub fn parse_audio_mode(value: &str) -> Result<AudioOutputMode, String> {
     AudioOutputMode::from_env_str(value)
         .ok_or_else(|| format!("invalid --audio-mode '{value}' (expected shared|exclusive|cpal)"))
+}
+
+pub fn parse_deinterlace_mode(value: &str) -> Result<DeinterlaceMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(DeinterlaceMode::Off),
+        "bob-top" | "bob_top" | "bob-top-field" | "top" => Ok(DeinterlaceMode::BobTopField),
+        "bob-bottom" | "bob_bottom" | "bob-bottom-field" | "bottom" => {
+            Ok(DeinterlaceMode::BobBottomField)
+        }
+        "weave" => Ok(DeinterlaceMode::Weave),
+        other => Err(format!(
+            "invalid --deinterlace '{other}' (expected off|bob-top|bob-bottom|weave)"
+        )),
+    }
+}
+
+pub fn parse_present_mode(value: &str) -> Result<PresentModePolicy, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vsync" | "fifo" => Ok(PresentModePolicy::VSync),
+        "low-latency" | "low_latency" | "mailbox" => Ok(PresentModePolicy::LowLatency),
+        "vrr" | "vrr-tearing" | "tearing" | "immediate" => Ok(PresentModePolicy::VrrTearing),
+        other => Err(format!(
+            "invalid --present-mode '{other}' (expected vsync|low-latency|vrr)"
+        )),
+    }
+}
+
+pub fn parse_hwdecode_mode(value: &str) -> Result<HwDecodeMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" | "on" | "d3d11va" => Ok(HwDecodeMode::Auto),
+        "off" | "none" | "sw" => Ok(HwDecodeMode::Off),
+        other => Err(format!("invalid --hwdecode '{other}' (expected auto|off)")),
+    }
+}
+
+pub fn parse_keymap_preset(value: &str) -> Result<KeymapPreset, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "nova" => Ok(KeymapPreset::Nova),
+        "mpc" | "mpc-hc" | "mpchc" => Ok(KeymapPreset::MpcHc),
+        "vlc" => Ok(KeymapPreset::Vlc),
+        "mpv" => Ok(KeymapPreset::Mpv),
+        other => Err(format!(
+            "invalid --keymap '{other}' (expected nova|mpc|vlc|mpv)"
+        )),
+    }
 }
 
 pub fn tone_map_name(algo: ToneMapAlgorithm) -> &'static str {
@@ -250,6 +342,68 @@ where
                     .next()
                     .ok_or_else(|| CliOutcome::Error("--audio-mode needs a value".into()))?;
                 args.audio_mode = parse_audio_mode(value.as_ref()).map_err(CliOutcome::Error)?;
+            }
+            "--shader" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--shader needs a path".into()))?;
+                args.custom_shaders.push(value.as_ref().to_owned());
+            }
+            "--cas" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--cas needs a value in 0.0..=1.0".into()))?;
+                let sharpness: f32 = value.as_ref().parse().map_err(|_| {
+                    CliOutcome::Error(format!("invalid --cas value: {}", value.as_ref()))
+                })?;
+                if !sharpness.is_finite() || !(0.0..=1.0).contains(&sharpness) {
+                    return Err(CliOutcome::Error(
+                        "--cas must be a finite number in 0.0..=1.0".into(),
+                    ));
+                }
+                args.cas_sharpness = sharpness;
+            }
+            "--deinterlace" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--deinterlace needs a value".into()))?;
+                args.deinterlace =
+                    parse_deinterlace_mode(value.as_ref()).map_err(CliOutcome::Error)?;
+            }
+            "--present-mode" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--present-mode needs a value".into()))?;
+                args.present_mode =
+                    parse_present_mode(value.as_ref()).map_err(CliOutcome::Error)?;
+            }
+            "--display-sync" => args.display_sync = true,
+            "--hwdecode" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--hwdecode needs a value".into()))?;
+                args.hwdecode = parse_hwdecode_mode(value.as_ref()).map_err(CliOutcome::Error)?;
+            }
+            "--sub" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--sub needs a path".into()))?;
+                args.subtitle_paths.push(value.as_ref().to_owned());
+            }
+            "--sub-delay" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--sub-delay needs a value in ms".into()))?;
+                args.subtitle_delay_ms = value.as_ref().parse().map_err(|_| {
+                    CliOutcome::Error(format!("invalid --sub-delay value: {}", value.as_ref()))
+                })?;
+            }
+            "--auto-profiles" => args.auto_profiles = true,
+            "--keymap" => {
+                let value = input
+                    .next()
+                    .ok_or_else(|| CliOutcome::Error("--keymap needs a preset".into()))?;
+                args.keymap = parse_keymap_preset(value.as_ref()).map_err(CliOutcome::Error)?;
             }
             "--no-audio" => args.no_audio = true,
             "--audio-only" => args.audio_only = true,

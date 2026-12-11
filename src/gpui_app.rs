@@ -567,6 +567,7 @@ pub struct GpuiPlayer {
     tool_install_rx: Option<Receiver<Result<Vec<String>, String>>>,
     engine_versions: EngineVersions,
     tool_check_manual: bool,
+    power: crate::app_power_features::AppPowerController,
 }
 
 impl Focusable for GpuiPlayer {
@@ -811,6 +812,7 @@ impl GpuiPlayer {
             tool_install_rx: None,
             engine_versions: EngineVersions::default(),
             tool_check_manual: false,
+            power: crate::app_power_features::AppPowerController::new(),
         };
         // The platform window already exists when the root view is built, so
         // display refresh detection is available before the first media open.
@@ -835,6 +837,20 @@ impl GpuiPlayer {
         }
         this.start_library(cx);
         this.start_tool_update_check(false);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    this.poll_power_features(cx);
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         // The service reports through a channel; poll it while the app is idle
         // so an automatic check still reaches the UI.
         cx.spawn(async move |this, cx| loop {
@@ -2496,6 +2512,7 @@ impl GpuiPlayer {
                 self.show_settings = false;
                 self.show_help = false;
                 self.show_media_info = false;
+                self.power.set_stats_hud(false);
                 self.show_queue = false;
                 self.show_library = false;
                 self.show_sources = false;
@@ -5273,6 +5290,10 @@ impl GpuiPlayer {
                 return;
             }
         }
+        if self.dispatch_power_key(event, window, cx) {
+            cx.notify();
+            return;
+        }
         let modifiers = crate::keymap::Modifiers::new(
             event.keystroke.modifiers.control,
             event.keystroke.modifiers.alt,
@@ -5344,6 +5365,7 @@ impl GpuiPlayer {
                 self.show_settings = false;
                 self.show_help = false;
                 self.show_media_info = false;
+                self.power.set_stats_hud(false);
                 self.show_queue = false;
                 self.show_track_menu = false;
                 self.show_media_tools = false;
@@ -6971,8 +6993,228 @@ impl GpuiPlayer {
             )
     }
 
+    fn power_host_state(&self) -> crate::app_power_features::PowerHostState {
+        let (position, duration, backend) = match self.playback.as_ref() {
+            Some(pb) => (pb.position(), pb.duration(), pb.backend()),
+            None => (0.0, 0.0, "idle"),
+        };
+        crate::app_power_features::PowerHostState {
+            paused: self.paused,
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            speed: self.settings.speed,
+            position,
+            duration,
+            backend,
+            video_size: self.video_size.map(|(w, h)| (w as u32, h as u32)),
+            media_label: self
+                .playing_source
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn poll_power_features(&mut self, cx: &mut Context<Self>) {
+        if let (Some(source), Some(Playback::Native(engine))) =
+            (self.playing_source.as_ref(), self.playback.as_ref())
+        {
+            let key = source.to_string_lossy();
+            self.power
+                .sync_auto_profiles_for_engine(&key, engine, false);
+        }
+        let host = self.power_host_state();
+        let effects = self
+            .power
+            .drain_ipc(&host, self.playback.as_mut().and_then(Playback::native_mut));
+        let mut changed = false;
+        for effect in effects {
+            changed = true;
+            self.apply_power_effect(effect, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn apply_power_effect(
+        &mut self,
+        effect: crate::app_power_features::PowerActionEffect,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app_power_features::PowerActionEffect;
+        match effect {
+            PowerActionEffect::SetPaused(paused) => {
+                self.paused = paused;
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_paused(paused);
+                }
+            }
+            PowerActionEffect::TogglePause => self.toggle_play(cx),
+            PowerActionEffect::SeekAbsolute(pos) => self.seek_absolute(pos, cx),
+            PowerActionEffect::SeekRelative(delta) => self.seek_by(delta, cx),
+            PowerActionEffect::SetVolume(vol) => {
+                self.settings.volume = vol.clamp(0.0, 2.0);
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_volume(self.settings.volume);
+                }
+            }
+            PowerActionEffect::SetMuted(muted) => {
+                self.settings.muted = muted;
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_muted(muted);
+                }
+            }
+            PowerActionEffect::SetSpeed(speed) => self.set_speed_value(speed, cx),
+            PowerActionEffect::StepFrameForward => {
+                self.paused = true;
+            }
+            PowerActionEffect::ToggleAbLoop => self.toggle_ab_loop(cx),
+            PowerActionEffect::ClearAbLoop => {
+                self.ab_loop_a = None;
+                self.ab_loop_b = None;
+                self.notice = Some("A-B loop cleared".into());
+            }
+            PowerActionEffect::AudioDelayChanged(ms) => {
+                self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+            }
+            PowerActionEffect::EqPresetChanged(preset) => {
+                self.notice = Some(format!("Audio EQ preset: {}", preset.name()).into());
+            }
+            PowerActionEffect::KeymapPresetChanged(preset) => {
+                self.notice = Some(format!("Keymap preset: {}", preset.name()).into());
+            }
+            PowerActionEffect::StatsHudToggled(_) => {}
+            PowerActionEffect::Notice(text) => {
+                self.notice = Some(text.into());
+            }
+            PowerActionEffect::Quit => {
+                self.remember_current();
+                cx.quit();
+            }
+        }
+    }
+
+    fn dispatch_power_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use nova_engine::keymap::{KeymapPreset, PlayerAction};
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
+        let shift = event.keystroke.modifiers.shift;
+
+        // Global power-user shortcuts that work in every preset.
+        if shift && !ctrl && !alt && key.eq_ignore_ascii_case("i") {
+            self.power.toggle_stats_hud();
+            return true;
+        }
+        if ctrl && shift && !alt && key.eq_ignore_ascii_case("k") {
+            let preset = self.power.cycle_keymap_preset();
+            self.notice = Some(format!("Keymap preset: {}", preset.name()).into());
+            return true;
+        }
+        if shift && !ctrl && !alt && key.eq_ignore_ascii_case("e") {
+            let preset = self
+                .power
+                .cycle_eq_preset(self.playback.as_ref().and_then(Playback::native));
+            self.notice = Some(format!("Audio EQ preset: {}", preset.name()).into());
+            return true;
+        }
+
+        // When the user selects an alternate preset (MPC-HC / VLC / MPV), route
+        // power actions directly through `nova_engine::Keymap`.
+        if self.power.keymap_preset() == KeymapPreset::Nova {
+            return false;
+        }
+        let Some(action) = self.power.resolve_key(key, ctrl, alt, shift) else {
+            return false;
+        };
+        match action {
+            PlayerAction::PlayPause => self.toggle_play(cx),
+            PlayerAction::SeekShortBack => self.seek_by(-5.0, cx),
+            PlayerAction::SeekShortForward => self.seek_by(5.0, cx),
+            PlayerAction::SeekMediumBack => self.seek_by(-15.0, cx),
+            PlayerAction::SeekMediumForward => self.seek_by(15.0, cx),
+            PlayerAction::SeekLongBack => self.seek_by(-60.0, cx),
+            PlayerAction::SeekLongForward => self.seek_by(60.0, cx),
+            PlayerAction::FrameStepForward => self.frame_step(cx),
+            PlayerAction::SpeedDecrease => self.nudge_speed(1.0 / 1.1, cx),
+            PlayerAction::SpeedIncrease => self.nudge_speed(1.1, cx),
+            PlayerAction::SpeedReset => self.set_speed_value(1.0, cx),
+            PlayerAction::AbLoopSet => self.toggle_ab_loop(cx),
+            PlayerAction::AbLoopClear => {
+                self.power
+                    .clear_ab_loop(self.playback.as_mut().and_then(Playback::native_mut));
+                self.ab_loop_a = None;
+                self.ab_loop_b = None;
+                self.notice = Some("A-B loop cleared".into());
+            }
+            PlayerAction::VolumeUp => self.set_volume(0.05, cx),
+            PlayerAction::VolumeDown => self.set_volume(-0.05, cx),
+            PlayerAction::MuteToggle => self.toggle_mute(cx),
+            PlayerAction::AudioDelayIncrease => self.adjust_delay(false, 0.05, cx),
+            PlayerAction::AudioDelayDecrease => self.adjust_delay(false, -0.05, cx),
+            PlayerAction::AudioDelayReset => self.reset_delay(false, cx),
+            PlayerAction::ToggleStatsHud => {
+                self.power.toggle_stats_hud();
+            }
+            PlayerAction::ToggleFullscreen => window.toggle_fullscreen(),
+            PlayerAction::TogglePip => self.toggle_pip(window, cx),
+            PlayerAction::PlaylistNext => self.next_media(cx),
+            PlayerAction::PlaylistPrev => self.prev_media(cx),
+            PlayerAction::OpenFile => self.open_file(window, cx),
+            PlayerAction::Quit => {
+                self.remember_current();
+                cx.quit();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn stats_hud_overlay(&self) -> impl IntoElement {
+        let host = self.power_host_state();
+        let lines = self
+            .power
+            .format_telemetry_hud(&host, self.playback.as_ref().and_then(Playback::native));
+        div()
+            .absolute()
+            .top(px(40.0))
+            .left(px(14.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded_md()
+            .bg(rgba(0x0b0f17dd))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(
+                lines
+                    .into_iter()
+                    .map(|line| div().text_size(px(11.5)).text_color(rgb(TEXT)).child(line)),
+            )
+    }
+
     fn frame_step(&mut self, cx: &mut Context<Self>) {
-        self.notice = Some("Frame stepping is not available in the native engine.".into());
+        if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+            match engine.step_frame_forward() {
+                Ok(()) => {
+                    self.paused = true;
+                    self.notice = Some("Stepped +1 frame".into());
+                }
+                Err(error) => {
+                    self.notice = Some(error.message.to_string().into());
+                }
+            }
+        } else {
+            self.notice = Some("No active playback for frame step.".into());
+        }
         cx.notify();
     }
 
@@ -6987,14 +7229,22 @@ impl GpuiPlayer {
             .as_ref()
             .map(Playback::position)
             .unwrap_or(0.0);
-        let (a, b) = match (self.ab_loop_a, self.ab_loop_b) {
-            (None, _) => (Some(at), None),
-            (Some(_), None) => (self.ab_loop_a, Some(at)),
-            _ => (None, None),
-        };
-        self.ab_loop_a = a;
-        self.ab_loop_b = b;
-        self.notice = Some("A-B loop is not available in the native engine.".into());
+        let msg = self
+            .power
+            .step_ab_loop(at, self.playback.as_mut().and_then(Playback::native_mut));
+        if let Some(ab) = self
+            .playback
+            .as_ref()
+            .and_then(Playback::native)
+            .and_then(crate::engine::Engine::ab_loop)
+        {
+            self.ab_loop_a = Some(ab.start);
+            self.ab_loop_b = Some(ab.end);
+        } else {
+            self.ab_loop_a = self.power.ab_mark_a();
+            self.ab_loop_b = None;
+        }
+        self.notice = Some(msg.into());
         cx.notify();
     }
 
@@ -7028,13 +7278,27 @@ impl GpuiPlayer {
         cx.notify();
     }
 
-    fn adjust_delay(&mut self, _subtitle: bool, _delta: f64, cx: &mut Context<Self>) {
-        self.notice = Some("Playback delay is not available in the native engine.".into());
+    fn adjust_delay(&mut self, subtitle: bool, delta: f64, cx: &mut Context<Self>) {
+        if subtitle {
+            self.notice = Some("Subtitle delay is adjusted in the Subtitle Sync panel.".into());
+        } else {
+            let ms = self.power.adjust_audio_delay(
+                (delta * 1000.0) as f32,
+                self.playback.as_ref().and_then(Playback::native),
+            );
+            self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+        }
         cx.notify();
     }
 
-    fn reset_delay(&mut self, _subtitle: bool, cx: &mut Context<Self>) {
-        self.notice = Some("Playback delay is not available in the native engine.".into());
+    fn reset_delay(&mut self, subtitle: bool, cx: &mut Context<Self>) {
+        if subtitle {
+            self.notice = Some("Subtitle delay is adjusted in the Subtitle Sync panel.".into());
+        } else {
+            self.power
+                .reset_audio_delay(self.playback.as_ref().and_then(Playback::native));
+            self.notice = Some("Audio delay reset to 0 ms".into());
+        }
         cx.notify();
     }
 
@@ -7325,6 +7589,7 @@ impl Render for GpuiPlayer {
         }
         self.poll_queue(window, cx);
         self.poll_network(window, cx);
+        self.poll_power_features(cx);
         if let Some(hwnd) = self.hwnd {
             if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
                 self.hwnd = None;
@@ -7753,6 +8018,9 @@ impl Render for GpuiPlayer {
                     .when(self.show_help, |this| this.child(self.help_modal(cx)))
                     .when(self.show_media_info, |this| {
                         this.child(self.media_info_modal(cx))
+                    })
+                    .when(self.power.show_stats_hud(), |this| {
+                        this.child(self.stats_hud_overlay())
                     })
                     .when(self.show_media_tools, |this| {
                         this.child(

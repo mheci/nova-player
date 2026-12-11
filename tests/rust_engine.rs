@@ -585,3 +585,169 @@ fn video_only_and_audio_only_wav_files_play_on_rust_without_ffmpeg() {
         "FFmpeg spawned during video-only / audio-only Rust playback"
     );
 }
+
+#[test]
+fn engine_pure_rust_http_streaming_probing_and_auto_profiles() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _serial = serial();
+    default_env();
+
+    let path = fixture("h264_aac_720p_3s.mp4");
+    let before = ffmpeg_processes();
+
+    // 1. Pure-Rust probe_rust_media_info without spawning ffprobe.
+    let probed = Engine::probe_rust_media_info(&path).expect("probe_rust_media_info");
+    assert_eq!(probed.container_format, "mp4");
+    assert!(probed.duration_seconds.unwrap_or(0.0) > 2.0);
+    assert_eq!(probed.video_streams.len(), 1);
+    assert_eq!(probed.video_streams[0].width, Some(1280));
+    assert_eq!(probed.video_streams[0].height, Some(720));
+
+    // 2. Local loopback HTTP range stream opens natively on Rust without FFmpeg.
+    let data = Arc::new(std::fs::read(&path).expect("read fixture"));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let served = Arc::clone(&data);
+    let server_thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let served = Arc::clone(&served);
+                    std::thread::spawn(move || {
+                        let Ok(clone) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(clone);
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let method = first.split_whitespace().next().unwrap_or("GET");
+                        let mut range = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                if k.eq_ignore_ascii_case("range") {
+                                    range = Some(v.trim().to_owned());
+                                }
+                            }
+                        }
+                        if method == "HEAD" {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                served.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
+                        if let Some(r) =
+                            range.and_then(|v| v.strip_prefix("bytes=").map(str::to_owned))
+                        {
+                            if let Some((s, e)) = r.split_once('-') {
+                                if let Ok(start) = s.trim().parse::<usize>() {
+                                    let end = e
+                                        .trim()
+                                        .parse::<usize>()
+                                        .unwrap_or_else(|_| served.len().saturating_sub(1))
+                                        .min(served.len().saturating_sub(1));
+                                    if start < served.len() && start <= end {
+                                        let slice = &served[start..=end];
+                                        let hdr = format!(
+                                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            served.len(),
+                                            slice.len()
+                                        );
+                                        let _ = stream.write_all(hdr.as_bytes());
+                                        let _ = stream.write_all(slice);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            served.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&served);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/private/movie.mp4?token=TOP_SECRET_ENGINE");
+    let mut engine = Engine::open_url(&url, EngineConfig::default()).expect("Engine::open_url");
+    assert_eq!(engine.backend_label(), "Rust");
+    assert!(engine.info.has_video);
+    assert!(
+        !engine
+            .info
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .contains("TOP_SECRET_ENGINE"),
+        "remote title leaked query token: {:?}",
+        engine.info.title
+    );
+
+    // Auto-profile & display-sync hooks work cleanly on Engine.
+    let profile_engine = nova_app_engine::AutoProfileEngine::with_builtins();
+    assert!(engine.evaluate_auto_profiles(&profile_engine).is_some());
+    engine.set_display_sync(nova_app_engine::DisplaySyncConfig::hz(120));
+    assert!(engine.display_sync().enabled);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut got_frame = false;
+    while Instant::now() < deadline {
+        if let Some(frame) = engine.try_recv_frame() {
+            engine.recycle_frame(frame);
+            got_frame = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_frame, "Engine::open_url delivered no BGRA frames");
+    drop(engine);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    // 3. URL credential redaction on Engine::open_url error.
+    let bad_err = Engine::open_url(
+        "https://bob:SECRET_PW@127.0.0.1:1/vault/secret.mp4?auth=TOKEN123",
+        EngineConfig::default(),
+    )
+    .err()
+    .expect("bad URL must fail");
+    for forbidden in ["bob", "SECRET_PW", "/vault/", "secret.mp4", "TOKEN123"] {
+        assert!(
+            !bad_err.contains(forbidden),
+            "Engine::open_url error leaked {forbidden:?}: {bad_err}"
+        );
+    }
+
+    assert!(
+        ffmpeg_processes() <= before,
+        "FFmpeg spawned during pure-Rust HTTP streaming/probing"
+    );
+}

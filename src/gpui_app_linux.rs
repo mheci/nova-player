@@ -202,6 +202,7 @@ pub struct LinuxPlayer {
     ass_overlay: Entity<AssOverlay>,
     smtc: Option<crate::smtc::Smtc>,
     last_smtc_sync: Instant,
+    power: crate::app_power_features::AppPowerController,
 }
 
 impl Focusable for LinuxPlayer {
@@ -368,6 +369,7 @@ impl LinuxPlayer {
             ass_overlay,
             smtc,
             last_smtc_sync: Instant::now(),
+            power: crate::app_power_features::AppPowerController::new(),
         };
         if let Ok(requests) = crate::desktop_core::parse_argv(std::env::args().skip(1)) {
             let paths: Vec<PathBuf> = requests
@@ -391,6 +393,7 @@ impl LinuxPlayer {
         self.subtitles = None;
         self.subtitle_choice = SubtitleChoice::Off;
         self.show_track_menu = false;
+        self.power.reset_media_state();
     }
 
     fn remember_current(&mut self) {
@@ -3358,6 +3361,262 @@ impl LinuxPlayer {
         self.window_state.save();
     }
 
+    fn power_host_state(&self) -> crate::app_power_features::PowerHostState {
+        let (position, duration, backend) = match self.playback.as_ref() {
+            Some(pb) => (pb.position(), pb.duration(), pb.backend()),
+            None => (0.0, 0.0, "idle"),
+        };
+        crate::app_power_features::PowerHostState {
+            paused: self.paused,
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            speed: self.settings.speed,
+            position,
+            duration,
+            backend,
+            video_size: self.video_size.map(|(w, h)| (w as u32, h as u32)),
+            media_label: self
+                .playing_source
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn poll_power_features(&mut self, cx: &mut Context<Self>) {
+        if let (Some(source), Some(Playback::Native(engine))) =
+            (self.playing_source.as_ref(), self.playback.as_ref())
+        {
+            let key = source.to_string_lossy();
+            self.power
+                .sync_auto_profiles_for_engine(&key, engine, false);
+        }
+        let host = self.power_host_state();
+        let effects = self
+            .power
+            .drain_ipc(&host, self.playback.as_mut().and_then(Playback::native_mut));
+        let mut changed = false;
+        for effect in effects {
+            changed = true;
+            self.apply_power_effect(effect, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn apply_power_effect(
+        &mut self,
+        effect: crate::app_power_features::PowerActionEffect,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app_power_features::PowerActionEffect;
+        match effect {
+            PowerActionEffect::SetPaused(paused) => {
+                self.paused = paused;
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_paused(paused);
+                }
+            }
+            PowerActionEffect::TogglePause => self.toggle_play(cx),
+            PowerActionEffect::SeekAbsolute(pos) => {
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.seek(pos.max(0.0));
+                }
+            }
+            PowerActionEffect::SeekRelative(delta) => self.seek_by(delta, cx),
+            PowerActionEffect::SetVolume(vol) => {
+                self.settings.volume = vol.clamp(0.0, 2.0);
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_volume(self.settings.volume);
+                }
+            }
+            PowerActionEffect::SetMuted(muted) => {
+                self.settings.muted = muted;
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_muted(muted);
+                }
+            }
+            PowerActionEffect::SetSpeed(speed) => self.set_speed_value(speed),
+            PowerActionEffect::StepFrameForward => {
+                self.paused = true;
+            }
+            PowerActionEffect::ToggleAbLoop => self.toggle_ab_loop(cx),
+            PowerActionEffect::ClearAbLoop => {
+                self.notice = Some("A-B loop cleared".into());
+            }
+            PowerActionEffect::AudioDelayChanged(ms) => {
+                self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+            }
+            PowerActionEffect::EqPresetChanged(preset) => {
+                self.notice = Some(format!("Audio EQ preset: {}", preset.name()).into());
+            }
+            PowerActionEffect::KeymapPresetChanged(preset) => {
+                self.notice = Some(format!("Keymap preset: {}", preset.name()).into());
+            }
+            PowerActionEffect::StatsHudToggled(_) => {}
+            PowerActionEffect::Notice(text) => {
+                self.notice = Some(text.into());
+            }
+            PowerActionEffect::Quit => {
+                self.remember_current();
+                cx.quit();
+            }
+        }
+    }
+
+    fn step_frame_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(Playback::Native(engine)) = self.playback.as_mut() {
+            match engine.step_frame_forward() {
+                Ok(()) => {
+                    self.paused = true;
+                    self.notice = Some("Stepped +1 frame".into());
+                }
+                Err(error) => {
+                    self.notice = Some(error.message.to_string().into());
+                }
+            }
+        } else {
+            self.notice = Some("No active playback for frame step.".into());
+        }
+        cx.notify();
+    }
+
+    fn toggle_ab_loop(&mut self, cx: &mut Context<Self>) {
+        let pos = self
+            .playback
+            .as_ref()
+            .map(Playback::position)
+            .unwrap_or(0.0);
+        let msg = self
+            .power
+            .step_ab_loop(pos, self.playback.as_mut().and_then(Playback::native_mut));
+        self.notice = Some(msg.into());
+        cx.notify();
+    }
+
+    fn dispatch_power_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use nova_engine::keymap::{KeymapPreset, PlayerAction};
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
+        let shift = event.keystroke.modifiers.shift;
+
+        if shift && !ctrl && !alt && key.eq_ignore_ascii_case("i") {
+            self.power.toggle_stats_hud();
+            return true;
+        }
+        if ctrl && shift && !alt && key.eq_ignore_ascii_case("k") {
+            let preset = self.power.cycle_keymap_preset();
+            self.notice = Some(format!("Keymap preset: {}", preset.name()).into());
+            return true;
+        }
+        if shift && !ctrl && !alt && key.eq_ignore_ascii_case("e") {
+            let preset = self
+                .power
+                .cycle_eq_preset(self.playback.as_ref().and_then(Playback::native));
+            self.notice = Some(format!("Audio EQ preset: {}", preset.name()).into());
+            return true;
+        }
+        if shift && !ctrl && !alt && key == "[" {
+            let ms = self
+                .power
+                .adjust_audio_delay(-50.0, self.playback.as_ref().and_then(Playback::native));
+            self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+            return true;
+        }
+        if shift && !ctrl && !alt && key == "]" {
+            let ms = self
+                .power
+                .adjust_audio_delay(50.0, self.playback.as_ref().and_then(Playback::native));
+            self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+            return true;
+        }
+        if self.power.keymap_preset() == KeymapPreset::Nova {
+            return false;
+        }
+        let Some(action) = self.power.resolve_key(key, ctrl, alt, shift) else {
+            return false;
+        };
+        match action {
+            PlayerAction::PlayPause => self.toggle_play(cx),
+            PlayerAction::SeekShortBack => self.seek_by(-5.0, cx),
+            PlayerAction::SeekShortForward => self.seek_by(5.0, cx),
+            PlayerAction::SeekMediumBack => self.seek_by(-15.0, cx),
+            PlayerAction::SeekMediumForward => self.seek_by(15.0, cx),
+            PlayerAction::SeekLongBack => self.seek_by(-60.0, cx),
+            PlayerAction::SeekLongForward => self.seek_by(60.0, cx),
+            PlayerAction::FrameStepForward => self.step_frame_forward(cx),
+            PlayerAction::AbLoopSet => self.toggle_ab_loop(cx),
+            PlayerAction::AbLoopClear => {
+                self.power
+                    .clear_ab_loop(self.playback.as_mut().and_then(Playback::native_mut));
+                self.notice = Some("A-B loop cleared".into());
+            }
+            PlayerAction::VolumeUp => self.set_volume(0.05, cx),
+            PlayerAction::VolumeDown => self.set_volume(-0.05, cx),
+            PlayerAction::MuteToggle => self.toggle_mute(cx),
+            PlayerAction::AudioDelayIncrease => {
+                let ms = self
+                    .power
+                    .adjust_audio_delay(50.0, self.playback.as_ref().and_then(Playback::native));
+                self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+            }
+            PlayerAction::AudioDelayDecrease => {
+                let ms = self
+                    .power
+                    .adjust_audio_delay(-50.0, self.playback.as_ref().and_then(Playback::native));
+                self.notice = Some(format!("Audio delay: {ms:+.0} ms").into());
+            }
+            PlayerAction::AudioDelayReset => {
+                self.power
+                    .reset_audio_delay(self.playback.as_ref().and_then(Playback::native));
+                self.notice = Some("Audio delay reset to 0 ms".into());
+            }
+            PlayerAction::ToggleStatsHud => {
+                self.power.toggle_stats_hud();
+            }
+            PlayerAction::ToggleFullscreen => window.toggle_fullscreen(),
+            PlayerAction::TogglePip => self.toggle_pip(window, cx),
+            PlayerAction::PlaylistNext => self.next_media(cx),
+            PlayerAction::PlaylistPrev => self.prev_media(cx),
+            PlayerAction::OpenFile => self.open_file(cx),
+            PlayerAction::Quit => self.quit(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn stats_hud_overlay(&self) -> impl IntoElement {
+        let host = self.power_host_state();
+        let lines = self
+            .power
+            .format_telemetry_hud(&host, self.playback.as_ref().and_then(Playback::native));
+        div()
+            .absolute()
+            .top(px(44.0))
+            .left(px(14.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded_md()
+            .bg(rgba(0x0b0f17dd))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(
+                lines
+                    .into_iter()
+                    .map(|line| div().text_size(px(11.5)).text_color(rgb(TEXT)).child(line)),
+            )
+    }
+
     fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_current();
         self.save_window(window);
@@ -3543,6 +3802,10 @@ impl LinuxPlayer {
             self.open_playlist_load_dialog(cx);
             return;
         }
+        if self.dispatch_power_key(event, window, cx) {
+            cx.notify();
+            return;
+        }
         if key.eq_ignore_ascii_case("p") && event.keystroke.modifiers.alt {
             self.toggle_pip(window, cx);
             return;
@@ -3599,8 +3862,10 @@ impl LinuxPlayer {
             "g" => self.open_smb_browser(cx),
             "u" => self.open_upnp_browser(cx),
             "v" => self.screenshot(cx),
+            "." => self.step_frame_forward(cx),
             "escape" => {
                 self.close_overlays();
+                self.power.set_stats_hud(false);
                 self.magnet_session.cancel();
                 self.magnet_fetch = None;
                 self.torrent_status = None;
@@ -3649,6 +3914,7 @@ impl LinuxPlayer {
         } else {
             self.frame_pump.detach();
         }
+        self.poll_power_features(cx);
         let finished = self
             .playback
             .as_ref()
@@ -4096,6 +4362,9 @@ impl Render for LinuxPlayer {
                 )
             })
             .child(self.bottom_bar(cx))
+            .when(self.power.show_stats_hud(), |this| {
+                this.child(self.stats_hud_overlay())
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()

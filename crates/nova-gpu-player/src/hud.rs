@@ -2,12 +2,17 @@
 //! hardware-decode telemetry HUD (plus `--probe-hw` report formatting).
 
 use nova_audio::AudioTelemetry;
+use nova_engine::KeymapPreset;
 use nova_hdr::ToneMapAlgorithm;
 use nova_media_playback::ClockMode;
-use nova_render::{RenderTelemetry, RendererCapabilities, VideoEq};
+use nova_render::{
+    DeinterlaceMode, DisplayTimingInfo, PresentModePolicy, RenderTelemetry, RendererCapabilities,
+    VideoEq,
+};
 
 use crate::cli::tone_map_name;
 use crate::controls::{AbLoopState, EqPreset};
+use crate::hw_pipeline::DecodeBackendStatus;
 
 /// Cross-platform summary of GPU hardware video decode capabilities probed via
 /// `nova-hwdecode` (`ID3D11VideoDevice` on Windows; clean N/A fallback on
@@ -135,6 +140,17 @@ pub struct HudSnapshot {
     pub replay_gain_enabled: bool,
     pub ab_loop: AbLoopState,
     pub hw_caps: HwProbeSummary,
+    pub decode_status: DecodeBackendStatus,
+    pub display_timing: DisplayTimingInfo,
+    pub present_policy: PresentModePolicy,
+    pub display_sync_enabled: bool,
+    pub display_sync_speed: f64,
+    pub cas_sharpness: f32,
+    pub deinterlace: DeinterlaceMode,
+    pub custom_shader_count: usize,
+    pub subtitle_status: String,
+    pub matched_profiles: Vec<String>,
+    pub keymap_preset: KeymapPreset,
     pub osd_status: Option<String>,
 }
 
@@ -167,12 +183,37 @@ pub fn format_hud_lines(s: &HudSnapshot) -> Vec<String> {
     ));
 
     lines.push(format!(
-        "Renderer: {}  scaler={}  dither={}  deband={}  present={}",
+        "Renderer: {}  scaler={}  dither={}  deband={}  present={} ({})",
         s.render.renderer.name(),
         s.render.scaler.name(),
         s.render.dither.name(),
         if s.render.deband_enabled { "on" } else { "off" },
         s.render.present_mode.name(),
+        s.present_policy.name(),
+    ));
+
+    lines.push(format!(
+        "Post-FX: CAS={:.2}  deinterlace={}  custom-shaders={}  display-sync={} ({:.5}x)",
+        s.cas_sharpness,
+        s.deinterlace.name(),
+        s.custom_shader_count,
+        if s.display_sync_enabled { "on" } else { "off" },
+        s.display_sync_speed,
+    ));
+
+    lines.push(format!(
+        "Display: {} {}x{} @ {:.3} Hz ({}/{})  HDR={} (active={})  peak={:.0} nits  SDR-white={:.0} nits  VRR={}",
+        s.display_timing.display_name,
+        s.display_timing.width,
+        s.display_timing.height,
+        s.display_timing.refresh_hz(),
+        s.display_timing.refresh_num,
+        s.display_timing.refresh_den,
+        if s.display_timing.hdr_supported { "yes" } else { "no" },
+        if s.display_timing.hdr_active { "yes" } else { "no" },
+        s.display_timing.max_luminance_nits,
+        s.display_timing.sdr_white_level_nits,
+        if s.display_timing.vrr_tearing_supported { "yes" } else { "no" },
     ));
 
     lines.push(format!(
@@ -260,9 +301,22 @@ pub fn format_hud_lines(s: &HudSnapshot) -> Vec<String> {
     lines.push(format!("A-B Loop: {loop_label}"));
 
     lines.push(format!(
-        "HW Decode ({}): {}",
+        "Decode Path: {}  |  HW Caps ({}): {}",
+        s.decode_status.hud_label(),
         s.hw_caps.adapter,
         s.hw_caps.codec_summary()
+    ));
+
+    lines.push(format!("Subtitles: {}", s.subtitle_status));
+
+    let profiles_str = if s.matched_profiles.is_empty() {
+        "none".to_owned()
+    } else {
+        s.matched_profiles.join(", ")
+    };
+    lines.push(format!(
+        "Profiles: {profiles_str}  |  Keymap: {}",
+        s.keymap_preset.name()
     ));
 
     if let Some(note) = &s.osd_status {
@@ -271,9 +325,19 @@ pub fn format_hud_lines(s: &HudSnapshot) -> Vec<String> {
     lines
 }
 
-/// Format the `--probe-hw` CLI capability report combining D3D11VA profiles
-/// and probed multi-renderer backends.
+/// Format the `--probe-hw` CLI capability report combining D3D11VA profiles,
+/// DXGI 1.6 display timing/HDR/VRR info, and probed multi-renderer backends.
 pub fn format_hw_probe_report(hw: &HwProbeSummary, renderers: &[RendererCapabilities]) -> String {
+    let display = nova_render::probe_primary_display();
+    format_hw_probe_report_with_display(hw, renderers, &display)
+}
+
+/// Format the `--probe-hw` report with an explicit [`DisplayTimingInfo`].
+pub fn format_hw_probe_report_with_display(
+    hw: &HwProbeSummary,
+    renderers: &[RendererCapabilities],
+    display: &DisplayTimingInfo,
+) -> String {
     let mut out = String::new();
     out.push_str("=== Nova GPU Player Hardware Probe ===\n");
     out.push_str(&format!(
@@ -281,6 +345,22 @@ pub fn format_hw_probe_report(hw: &HwProbeSummary, renderers: &[RendererCapabili
         hw.adapter, hw.reported_profiles, hw.status_note
     ));
     out.push_str(&format!("D3D11VA codecs:  {}\n", hw.codec_summary()));
+    out.push_str(&format!(
+        "Display (DXGI):  {} {}x{} @ {:.3} Hz ({}/{}) {}bpc | HDR supported={} active={} max={:.0} nits min={:.4} nits SDR-white={:.0} nits | VRR-tearing={}\n",
+        display.display_name,
+        display.width,
+        display.height,
+        display.refresh_hz(),
+        display.refresh_num,
+        display.refresh_den,
+        display.bits_per_color,
+        display.hdr_supported,
+        display.hdr_active,
+        display.max_luminance_nits,
+        display.min_luminance_nits,
+        display.sdr_white_level_nits,
+        display.vrr_tearing_supported,
+    ));
     out.push_str("Renderers:\n");
     for cap in renderers {
         out.push_str(&format!(
@@ -411,6 +491,21 @@ mod tests {
                 reported_profiles: 27,
                 status_note: "D3D11VA active".into(),
             },
+            decode_status: DecodeBackendStatus::HwD3d11VaZeroCopy {
+                codec: "HEVC",
+                format: "P010",
+                reconfigures: 0,
+            },
+            display_timing: DisplayTimingInfo::fallback_60hz(),
+            present_policy: PresentModePolicy::VSync,
+            display_sync_enabled: true,
+            display_sync_speed: 1.001,
+            cas_sharpness: 0.5,
+            deinterlace: DeinterlaceMode::BobTopField,
+            custom_shader_count: 1,
+            subtitle_status: "en.ass (1 tracks, delay=+0ms)".into(),
+            matched_profiles: vec!["hdr-cinema".into()],
+            keymap_preset: KeymapPreset::Mpv,
             osd_status: Some("Scaler: lanczos3".into()),
         }
     }

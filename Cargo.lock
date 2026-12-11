@@ -4311,9 +4311,12 @@ name = "nova-app-engine"
 version = "0.1.0"
 dependencies = [
  "nova-audio",
+ "nova-engine",
  "nova-media",
  "nova-media-playback",
  "nova-playback",
+ "nova-source",
+ "nova-subtitle",
  "wide",
 ]
 
@@ -4340,9 +4343,17 @@ dependencies = [
 name = "nova-e2e"
 version = "0.1.0"
 dependencies = [
+ "nova-audio",
+ "nova-d3d11-wgpu",
+ "nova-engine",
+ "nova-hdr",
+ "nova-hwdecode",
+ "nova-media",
  "nova-media-playback",
  "nova-playback",
  "nova-render",
+ "nova-source",
+ "nova-subtitle",
 ]
 
 [[package]]
@@ -4357,12 +4368,17 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "nova-audio",
+ "nova-d3d11-wgpu",
+ "nova-engine",
  "nova-hdr",
  "nova-hwdecode",
  "nova-media",
  "nova-media-playback",
  "nova-playback",
  "nova-render",
+ "nova-source",
+ "nova-subtitle",
+ "png 0.18.1",
  "pollster 1.0.3",
  "wgpu",
  "winit",

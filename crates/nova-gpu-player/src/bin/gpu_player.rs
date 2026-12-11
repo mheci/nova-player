@@ -8,15 +8,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nova_engine::{DisplaySyncConfig, DisplaySyncPacer, RefreshRate};
 use nova_gpu_player::cli::{parse_args_from, usage, CliArgs, CliOutcome};
 use nova_gpu_player::controls::{ControlAction, ControlState, Hotkey};
 use nova_gpu_player::engine::{Command, Player, PlayerEvent, PlayerOpenConfig, ReadyInfo};
-use nova_gpu_player::hud::{format_hw_probe_report, HudSnapshot, HwProbeSummary};
+use nova_gpu_player::hud::{format_hw_probe_report_with_display, HudSnapshot, HwProbeSummary};
+use nova_gpu_player::hw_pipeline::{DecodeBackendStatus, HwDecodePipeline};
 use nova_gpu_player::pacing::{latest_due, summarize};
-use nova_gpu_player::SurfaceRenderer;
+use nova_gpu_player::power::{
+    apply_profile_overrides, capture_hq_screenshot_png, evaluate_auto_profiles, is_remote_url,
+    open_remote_media_session, redacted_display_name,
+};
+use nova_gpu_player::subtitle_overlay::SubtitleController;
+use nova_gpu_player::{SurfaceOptions, SurfaceRenderer};
+use nova_media::probe_media_info;
 use nova_media_playback::MediaOpenOptions;
 use nova_playback::{PlaybackState, VideoFrame};
-use nova_render::RendererFactory;
+use nova_render::{probe_primary_display, DisplayTimingInfo, RendererFactory};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, Modifiers, WindowEvent};
@@ -34,6 +42,12 @@ struct App {
     controls: ControlState,
     modifiers: Modifiers,
     hw_caps: HwProbeSummary,
+    display_timing: DisplayTimingInfo,
+    hw_pipeline: HwDecodePipeline,
+    display_sync_pacer: Option<DisplaySyncPacer>,
+    subtitles: SubtitleController,
+    last_frame: Option<VideoFrame>,
+    screenshot_seq: u32,
     name: String,
     window: Option<Arc<Window>>,
     renderer: Option<SurfaceRenderer>,
@@ -67,17 +81,29 @@ impl App {
         let name = args
             .path
             .as_deref()
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|name| name.to_str())
-            .unwrap_or("<file>")
-            .to_owned();
+            .map(redacted_display_name)
+            .unwrap_or_else(|| "<file>".to_owned());
         let controls = ControlState::from_cli(&args);
         let hw_caps = HwProbeSummary::probe();
+        let display_timing = probe_primary_display();
+        let refresh_hz = display_timing.refresh_hz();
+        let mut subtitles = SubtitleController::new();
+        subtitles.set_delay_ms(args.subtitle_delay_ms);
+        subtitles.set_hdr_luminance(
+            display_timing.sdr_white_level_nits,
+            display_timing.max_luminance_nits.max(250.0),
+        );
         Self {
             args,
             controls,
             modifiers: Modifiers::default(),
             hw_caps,
+            display_timing,
+            hw_pipeline: HwDecodePipeline::disabled(None),
+            display_sync_pacer: None,
+            subtitles,
+            last_frame: None,
+            screenshot_seq: 0,
             name,
             window: None,
             renderer: None,
@@ -94,7 +120,7 @@ impl App {
             uploads: Vec::new(),
             presented_frames: 0,
             uploaded_frames: 0,
-            refresh_hz: 180.0,
+            refresh_hz,
             refresh_millihertz: None,
             monitor_name: None,
             monitor_size: None,
@@ -115,6 +141,10 @@ impl App {
         let player = self.player.as_ref()?;
         let info = player.info();
         let summary = summarize(&self.intervals, self.refresh_hz);
+        let sync_speed = self
+            .display_sync_pacer
+            .as_ref()
+            .map_or(1.0, |p| p.stats().active_speed_factor);
         Some(HudSnapshot {
             file_name: self.name.clone(),
             media_time,
@@ -138,6 +168,17 @@ impl App {
             replay_gain_enabled: self.controls.replay_gain_enabled,
             ab_loop: self.controls.ab_loop,
             hw_caps: self.hw_caps.clone(),
+            decode_status: self.hw_pipeline.status().clone(),
+            display_timing: self.display_timing.clone(),
+            present_policy: self.controls.present_mode,
+            display_sync_enabled: self.controls.display_sync,
+            display_sync_speed: sync_speed,
+            cas_sharpness: self.controls.cas_sharpness,
+            deinterlace: self.controls.deinterlace,
+            custom_shader_count: renderer.custom_shader_count(),
+            subtitle_status: self.subtitles.hud_summary(),
+            matched_profiles: self.controls.matched_profiles.clone(),
+            keymap_preset: self.controls.keymap_preset,
             osd_status: self.controls.last_status.clone(),
         })
     }
@@ -185,6 +226,7 @@ impl App {
                     self.uploads.push(upload_start.elapsed());
                     self.current_pts = Some(frame.pts);
                     self.uploaded_frames += 1;
+                    self.last_frame = Some(frame);
                 }
                 Err(error) => {
                     eprintln!("upload error: {error}");
@@ -194,10 +236,20 @@ impl App {
         }
 
         let hud_snapshot = self.build_hud_snapshot(media_time);
+        let (surf_w, surf_h) = self
+            .renderer
+            .as_ref()
+            .map(|r| (r.info().surface_size.width, r.info().surface_size.height))
+            .unwrap_or((self.args.width, self.args.height));
+        let sub_frame = self
+            .subtitles
+            .compose_at(media_time, surf_w, surf_h)
+            .cloned();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let timing = match renderer.render_with_hud(hud_snapshot.as_ref()) {
+        let timing = match renderer.render_with_overlays(sub_frame.as_ref(), hud_snapshot.as_ref())
+        {
             Ok(timing) => timing,
             Err(error) => {
                 eprintln!("render error: {error}");
@@ -321,6 +373,13 @@ impl App {
                     }
                 }
             }
+            ControlAction::SeekAbsolute(target) => {
+                if let Some(player) = &self.player {
+                    if let Err(error) = player.send(Command::Seek(target.max(0.0))) {
+                        eprintln!("seek failed: {error}");
+                    }
+                }
+            }
             ControlAction::StepForward => {
                 if let Some(player) = &self.player {
                     let _ = player.send(Command::StepForward);
@@ -350,6 +409,33 @@ impl App {
                 }
             }
             ControlAction::UpdateToneMap(_) => {}
+            ControlAction::UpdateCas(sharpness) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_cas_sharpness(sharpness);
+                }
+            }
+            ControlAction::UpdateDeinterlace(mode) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_deinterlace(mode);
+                }
+            }
+            ControlAction::ToggleSubtitles(visible) => {
+                self.subtitles.set_visible(visible);
+            }
+            ControlAction::CycleSubtitleTrack => {
+                let next = self.subtitles.cycle_primary_track();
+                self.controls.last_status = Some(match next {
+                    Some(label) => format!("Subtitle track: {label}"),
+                    None => "Subtitles: off".into(),
+                });
+            }
+            ControlAction::SetSubtitleDelay(ms) => {
+                self.subtitles.set_delay_ms(ms);
+            }
+            ControlAction::ScreenshotRendered | ControlAction::ScreenshotSource => {
+                let include_post = matches!(action, ControlAction::ScreenshotRendered);
+                self.capture_screenshot(include_post);
+            }
             ControlAction::ApplyDsp => {
                 if let Some(player) = &self.player {
                     let dsp = player.dsp();
@@ -381,6 +467,41 @@ impl App {
                 if let Some(player) = &self.player {
                     let _ = player.send(Command::SetMute(muted));
                 }
+            }
+        }
+    }
+
+    fn capture_screenshot(&mut self, include_post: bool) {
+        let Some(frame) = &self.last_frame else {
+            self.controls.last_status = Some("Screenshot skipped: no frame yet".into());
+            return;
+        };
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        self.screenshot_seq = self.screenshot_seq.wrapping_add(1);
+        let tag = if include_post { "rendered" } else { "source" };
+        let path = format!("nova_screenshot_{tag}_{:04}.png", self.screenshot_seq);
+        let size = (
+            renderer.info().surface_size.width,
+            renderer.info().surface_size.height,
+        );
+        match capture_hq_screenshot_png(
+            renderer.device(),
+            renderer.queue(),
+            frame,
+            self.controls.quality,
+            self.controls.cas_sharpness,
+            self.controls.deinterlace,
+            include_post,
+            size,
+            &path,
+        ) {
+            Ok((w, h)) => {
+                self.controls.last_status = Some(format!("Saved {path} ({w}x{h})"));
+            }
+            Err(err) => {
+                self.controls.last_status = Some(format!("Screenshot failed: {err}"));
             }
         }
     }
@@ -525,10 +646,38 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        let renderer = match SurfaceRenderer::with_config(
+        let path = self.args.path.as_deref().unwrap_or("");
+        let mut probed_fps: Option<f64> = None;
+        if is_remote_url(path) {
+            if let Err(err) = open_remote_media_session(path) {
+                eprintln!("remote stream probe notice: {err}");
+            }
+        } else if !path.is_empty() {
+            if let Ok(info) = probe_media_info(path) {
+                probed_fps = info.video_streams.first().and_then(|v| v.fps);
+                if self.controls.auto_profiles_enabled {
+                    let ext = Path::new(path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let eval = evaluate_auto_profiles(&info, false, ext);
+                    self.controls.matched_profiles = eval.matched_profiles;
+                    let _ = apply_profile_overrides(&mut self.controls, &eval.overrides);
+                }
+            }
+        }
+
+        let renderer = match SurfaceRenderer::with_options(
             window.clone(),
-            self.controls.renderer,
-            self.controls.quality,
+            SurfaceOptions {
+                preferred_renderer: self.controls.renderer,
+                quality: self.controls.quality,
+                present_policy: self.controls.present_mode,
+                supports_vrr_tearing: self.display_timing.vrr_tearing_supported,
+                cas_sharpness: self.controls.cas_sharpness,
+                deinterlace: self.controls.deinterlace,
+                custom_shaders: self.args.custom_shaders.clone(),
+            },
         ) {
             Ok(renderer) => renderer,
             Err(error) => {
@@ -545,24 +694,35 @@ impl ApplicationHandler for App {
             info.adapter, info.backend, info.driver
         );
         println!(
-            "renderer: {}  scaler={}  dither={}  surface={}x{} {:?}",
+            "renderer: {}  scaler={}  dither={}  present={:?} ({})  surface={}x{} {:?}",
             renderer.active_renderer_kind().name(),
             self.controls.quality.scaler.name(),
             self.controls.quality.dither.name(),
+            info.present_mode,
+            self.controls.present_mode.name(),
             info.surface_size.width,
             info.surface_size.height,
             info.format,
+        );
+        println!(
+            "display: {} {}x{} @ {:.3} Hz ({}/{})  HDR={} (active={})  SDR-white={:.0} nits  VRR={}",
+            self.display_timing.display_name,
+            self.display_timing.width,
+            self.display_timing.height,
+            self.display_timing.refresh_hz(),
+            self.display_timing.refresh_num,
+            self.display_timing.refresh_den,
+            self.display_timing.hdr_supported,
+            self.display_timing.hdr_active,
+            self.display_timing.sdr_white_level_nits,
+            self.display_timing.vrr_tearing_supported,
         );
 
         let monitor = window.current_monitor();
         self.refresh_millihertz = monitor
             .as_ref()
             .and_then(|monitor| monitor.refresh_rate_millihertz());
-        self.refresh_hz = self
-            .refresh_millihertz
-            .map(|millihertz| millihertz as f64 / 1000.0)
-            .filter(|hz| hz.is_finite() && *hz > 0.0)
-            .unwrap_or(180.0);
+        self.refresh_hz = self.display_timing.refresh_hz();
         self.monitor_name = monitor.as_ref().and_then(|monitor| monitor.name());
         self.monitor_size = monitor.as_ref().map(|monitor| monitor.size());
         self.window_origin = window
@@ -570,8 +730,31 @@ impl ApplicationHandler for App {
             .ok()
             .map(|position| (position.x, position.y));
 
+        if self.controls.display_sync {
+            if let (Some(disp_rate), Some(vid_rate)) = (
+                RefreshRate::new(
+                    self.display_timing.refresh_num,
+                    self.display_timing.refresh_den,
+                ),
+                RefreshRate::from_f64(probed_fps.unwrap_or(23.976)),
+            ) {
+                self.display_sync_pacer =
+                    DisplaySyncPacer::new(disp_rate, vid_rate, DisplaySyncConfig::default());
+            }
+        }
+
+        // Load explicit `--sub` files and auto-discover local sidecar subtitles.
+        for sub_path in &self.args.subtitle_paths {
+            if let Err(err) = self.subtitles.load_file(sub_path) {
+                eprintln!("subtitle load error: {err}");
+            }
+        }
+        if !is_remote_url(path) && !path.is_empty() {
+            let _ = self.subtitles.discover_for_media(path);
+        }
+
         let mut open_cfg = PlayerOpenConfig::default_for_refresh(self.refresh_hz);
-        open_cfg.audio_mode = self.args.audio_mode;
+        open_cfg.audio_mode = self.controls.audio_mode;
         open_cfg.open_options = if self.args.no_audio {
             MediaOpenOptions::audio_disabled()
         } else if self.args.audio_only {
@@ -581,7 +764,6 @@ impl ApplicationHandler for App {
         };
         self.controls.apply_dsp(&open_cfg.dsp);
 
-        let path = self.args.path.as_deref().unwrap_or("");
         let player = match Player::open_with_config(path, open_cfg) {
             Ok(player) => player,
             Err(error) => {
@@ -590,6 +772,19 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        let pinfo = player.info();
+        let (vw, vh) = pinfo.video_size.unwrap_or((1920, 1080));
+        self.hw_pipeline = HwDecodePipeline::open_for_stream(
+            self.controls.hwdecode,
+            pinfo.video_codec.as_deref(),
+            vw,
+            vh,
+            None,
+            renderer.device(),
+            renderer.queue(),
+        );
+        let _ = DecodeBackendStatus::default();
+        println!("decode path: {}", self.hw_pipeline.hud_label());
         println!("decode worker: started");
         self.renderer = Some(renderer);
         self.player = Some(player);
@@ -683,6 +878,7 @@ fn translate_key(key: &Key, shift: bool) -> Option<Hotkey> {
         Key::Named(NamedKey::ArrowUp) => Some(Hotkey::ArrowUp),
         Key::Named(NamedKey::ArrowDown) => Some(Hotkey::ArrowDown),
         Key::Named(NamedKey::Backspace) => Some(Hotkey::Backspace),
+        Key::Named(NamedKey::F5) => Some(Hotkey::F5 { shift }),
         Key::Character(text) => text.chars().next().map(|ch| Hotkey::Char { ch, shift }),
         _ => None,
     }
@@ -713,8 +909,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.probe_hw {
         let hw = HwProbeSummary::probe();
+        let display = probe_primary_display();
         let renderers = RendererFactory::probe_all();
-        print!("{}", format_hw_probe_report(&hw, &renderers));
+        print!(
+            "{}",
+            format_hw_probe_report_with_display(&hw, &renderers, &display)
+        );
         return Ok(());
     }
 

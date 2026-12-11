@@ -880,26 +880,86 @@ impl RustBackend {
         video: bool,
         audio: bool,
     ) -> Result<(Self, MediaInfo), EngineError> {
-        let refresh_hz = display_hz
-            .filter(|hz| hz.is_finite())
-            .map(|hz| hz.round().clamp(1.0, 1000.0) as u32)
-            .unwrap_or(60);
-        let player = RustPlayer::open(
-            &source.path,
-            RustConfig {
-                refresh_hz,
-                frame_capacity: 3,
-                start_paused: false,
-                video,
-                audio,
-            },
-        )
-        .map_err(|error| {
+        let player = RustPlayer::open(&source.path, rust_player_config(display_hz, video, audio))
+            .map_err(|error| {
             EngineError::fatal(
                 EngineErrorKind::Pipeline,
                 format!("Rust engine could not open: {error}"),
             )
         })?;
+        Ok(Self::from_player(source, player))
+    }
+
+    fn open_url(
+        source: &NormalizedSource,
+        display_hz: Option<f64>,
+        video: bool,
+        audio: bool,
+    ) -> Result<(Self, MediaInfo), EngineError> {
+        let raw = source.path.to_string_lossy();
+        let player = RustPlayer::open_url(&raw, rust_player_config(display_hz, video, audio))
+            .map_err(|error| {
+                EngineError::fatal(
+                    EngineErrorKind::Pipeline,
+                    format!(
+                        "Rust engine could not open remote stream: {}",
+                        redact_urls_in_text(&error.to_string())
+                    ),
+                )
+            })?;
+        Ok(Self::from_player(source, player))
+    }
+
+    fn open_growing_file(
+        source: &NormalizedSource,
+        growing: nova_app_engine::GrowingConfig,
+        display_hz: Option<f64>,
+        video: bool,
+        audio: bool,
+    ) -> Result<(Self, MediaInfo), EngineError> {
+        let player = RustPlayer::open_growing_file(
+            &source.path,
+            rust_player_config(display_hz, video, audio),
+            growing,
+        )
+        .map_err(|error| {
+            EngineError::fatal(
+                EngineErrorKind::Pipeline,
+                format!("Rust engine could not open growing file: {error}"),
+            )
+        })?;
+        Ok(Self::from_player(source, player))
+    }
+
+    fn open_source(
+        source_obj: Box<dyn nova_app_engine::ByteSource>,
+        hint: Option<&str>,
+        display_hz: Option<f64>,
+        video: bool,
+        audio: bool,
+    ) -> Result<(Self, MediaInfo), EngineError> {
+        let player = RustPlayer::open_source(
+            source_obj,
+            hint,
+            rust_player_config(display_hz, video, audio),
+        )
+        .map_err(|error| {
+            EngineError::fatal(
+                EngineErrorKind::Pipeline,
+                format!("Rust engine could not open byte source: {error}"),
+            )
+        })?;
+        let synthetic = NormalizedSource {
+            path: PathBuf::from("<byte-source>"),
+            protocol: SourceProtocol::Local,
+        };
+        Ok(Self::from_player(&synthetic, player))
+    }
+
+    fn from_player(source: &NormalizedSource, player: RustPlayer) -> (Self, MediaInfo) {
+        let probed_fps = player
+            .media_info()
+            .and_then(|info| info.primary_video().and_then(|v| v.fps));
         let backend = Self {
             player,
             position_bits: AtomicU64::new(0.0f64.to_bits()),
@@ -934,10 +994,11 @@ impl RustBackend {
                 RustEvent::State(_) => {}
             }
         }
-        Ok((
-            backend,
-            rust_media_info(source, duration, &tracks, &chapters),
-        ))
+        let mut info = rust_media_info(source, duration, &tracks, &chapters);
+        if let Some(fps) = probed_fps.filter(|fps| fps.is_finite() && *fps > 0.0) {
+            info.fps = fps;
+        }
+        (backend, info)
     }
 
     fn refresh(&self) {
@@ -1041,18 +1102,37 @@ impl RustBackend {
     }
 }
 
+fn rust_player_config(display_hz: Option<f64>, video: bool, audio: bool) -> RustConfig {
+    let refresh_hz = display_hz
+        .filter(|hz| hz.is_finite())
+        .map(|hz| hz.round().clamp(1.0, 1000.0) as u32)
+        .unwrap_or(60);
+    RustConfig {
+        refresh_hz,
+        frame_capacity: 3,
+        start_paused: false,
+        video,
+        audio,
+    }
+}
+
 fn rust_media_info(
     source: &NormalizedSource,
     duration: f64,
     tracks: &[RustTrackInfo],
     chapters: &[RustChapterInfo],
 ) -> MediaInfo {
-    let mut info = MediaInfo {
-        duration,
-        title: source
+    let title = if source.protocol.is_remote() {
+        Some(nova_app_engine::redact_url(&source.path.to_string_lossy()))
+    } else {
+        source
             .path
             .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned()),
+            .map(|stem| stem.to_string_lossy().into_owned())
+    };
+    let mut info = MediaInfo {
+        duration,
+        title,
         ..MediaInfo::default()
     };
     for track in tracks {
@@ -1102,6 +1182,75 @@ fn rust_track_info(track: &RustTrackInfo) -> TrackInfo {
 }
 
 impl Engine {
+    /// Open a remote HTTP/HTTPS or HLS (`.m3u8`) stream directly on the pure-Rust
+    /// engine (`HttpRangeSource` / `HlsSegmentSource` + `BufferedByteSource`),
+    /// strictly redacting full URLs and credentials in all errors and logs.
+    pub fn open_url(url: &str, cfg: EngineConfig) -> Result<Engine, String> {
+        let source = normalize_source(Path::new(url)).map_err(|error| error.to_string())?;
+        if !matches!(
+            source.protocol,
+            SourceProtocol::Http | SourceProtocol::Https
+        ) {
+            return Err("only http and https URLs are supported by Engine::open_url".into());
+        }
+        Self::open_rust_url(&source, cfg, None, SmoothMotion::Off, 1.0)
+            .map_err(|error| error.message.to_string())
+    }
+
+    /// Open a growing local file (such as an active magnet download) through
+    /// the pure-Rust engine with bounded-memory buffering.
+    pub fn open_growing_file(
+        path: &Path,
+        cfg: EngineConfig,
+        growing: nova_app_engine::GrowingConfig,
+    ) -> Result<Engine, String> {
+        let source = normalize_source(path).map_err(|error| error.to_string())?;
+        let (backend, info) =
+            RustBackend::open_growing_file(&source, growing, None, cfg.video, cfg.audio)
+                .map_err(|error| error.message.to_string())?;
+        Self::finish_rust_engine(&source, backend, info, cfg, None, SmoothMotion::Off, 1.0)
+            .map_err(|error| error.message.to_string())
+    }
+
+    /// Open any seekable pure-Rust [`nova_app_engine::ByteSource`] directly on
+    /// the Rust playback engine.
+    pub fn open_rust_source(
+        source_obj: Box<dyn nova_app_engine::ByteSource>,
+        hint: Option<&str>,
+        cfg: EngineConfig,
+    ) -> Result<Engine, String> {
+        let (backend, info) =
+            RustBackend::open_source(source_obj, hint, None, cfg.video, cfg.audio)
+                .map_err(|error| error.message.to_string())?;
+        let synthetic = NormalizedSource {
+            path: PathBuf::from("<byte-source>"),
+            protocol: SourceProtocol::Local,
+        };
+        Self::finish_rust_engine(&synthetic, backend, info, cfg, None, SmoothMotion::Off, 1.0)
+            .map_err(|error| error.message.to_string())
+    }
+
+    /// Probe full container, stream, chapter, and H.264/HEVC SPS/VUI HDR10
+    /// metadata from a local file in pure Rust without spawning `ffprobe`.
+    pub fn probe_rust_media_info(path: &Path) -> Result<nova_app_engine::RustMediaInfo, String> {
+        probe_rust_media_info(path)
+    }
+
+    /// Probe full pure-Rust metadata from any seekable [`nova_app_engine::ByteSource`].
+    pub fn probe_rust_media_info_source(
+        source: Box<dyn nova_app_engine::ByteSource>,
+        hint: Option<&str>,
+    ) -> Result<nova_app_engine::RustMediaInfo, String> {
+        nova_app_engine::probe_media_info_source(source, hint).map_err(|e| e.to_string())
+    }
+
+    /// Probe full pure-Rust metadata from a remote HTTP/HTTPS or HLS URL with
+    /// strict URL redaction in any error.
+    pub fn probe_rust_media_info_url(url: &str) -> Result<nova_app_engine::RustMediaInfo, String> {
+        nova_app_engine::probe_media_info_url(url)
+            .map_err(|e| redact_urls_in_text(&e.to_string()).into_owned())
+    }
+
     /// Opens media synchronously, including probe and decoder startup.
     /// Call this from a worker thread rather than directly from the UI paint loop.
     pub fn open(path: &Path, cfg: EngineConfig) -> Result<Engine, String> {
@@ -1157,6 +1306,7 @@ impl Engine {
         speed: f32,
     ) -> Result<Engine, EngineError> {
         let env_engine = std::env::var("NOVA_ENGINE").ok();
+        let pref = engine_preference(env_engine.as_deref());
         let backend = select_backend(env_engine.as_deref(), &source.path, cfg.audio);
         if backend.is_rust() {
             match Self::open_rust(&source, cfg, display_hz, smooth_motion, speed) {
@@ -1171,6 +1321,28 @@ impl Engine {
                     ));
                 }
                 Err(error) => return Err(error),
+            }
+        } else if matches!(
+            source.protocol,
+            SourceProtocol::Http | SourceProtocol::Https
+        ) && http_headers.is_empty()
+            && pref != EnginePreference::Ffmpeg
+        {
+            match Self::open_rust_url(&source, cfg, display_hz, smooth_motion, speed) {
+                Ok(engine) => {
+                    crate::diag::info(
+                        "playback backend: Rust (remote HTTP/HLS stream, no FFmpeg process)",
+                    );
+                    return Ok(engine);
+                }
+                Err(error) if pref == EnginePreference::Rust => return Err(error),
+                Err(error) => {
+                    crate::diag::warn(format_args!(
+                        "Rust streaming engine could not open {}; falling back to FFmpeg: {}",
+                        source_display(&source.path),
+                        redact_urls_in_text(&error.message)
+                    ));
+                }
             }
         } else if let BackendChoice::Ffmpeg { gap: Some(gap) } = backend {
             crate::diag::info(format_args!(
@@ -1298,7 +1470,47 @@ impl Engine {
         smooth_motion: SmoothMotion,
         requested_speed: f32,
     ) -> Result<Engine, EngineError> {
-        let (backend, mut info) = RustBackend::open(source, display_hz, cfg.video, cfg.audio)?;
+        let (backend, info) = RustBackend::open(source, display_hz, cfg.video, cfg.audio)?;
+        Self::finish_rust_engine(
+            source,
+            backend,
+            info,
+            cfg,
+            display_hz,
+            smooth_motion,
+            requested_speed,
+        )
+    }
+
+    fn open_rust_url(
+        source: &NormalizedSource,
+        cfg: EngineConfig,
+        display_hz: Option<f64>,
+        smooth_motion: SmoothMotion,
+        requested_speed: f32,
+    ) -> Result<Engine, EngineError> {
+        let (backend, info) = RustBackend::open_url(source, display_hz, cfg.video, cfg.audio)?;
+        Self::finish_rust_engine(
+            source,
+            backend,
+            info,
+            cfg,
+            display_hz,
+            smooth_motion,
+            requested_speed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_rust_engine(
+        source: &NormalizedSource,
+        backend: RustBackend,
+        mut info: MediaInfo,
+        cfg: EngineConfig,
+        display_hz: Option<f64>,
+        smooth_motion: SmoothMotion,
+        requested_speed: f32,
+    ) -> Result<Engine, EngineError> {
         let speed = clamp_rust_speed(requested_speed);
         if (speed - 1.0).abs() > 1e-6 {
             backend.send(RustCommand::SetSpeed(f64::from(speed)));
@@ -2702,6 +2914,95 @@ impl Engine {
         self.rust.as_ref().map(|rust| rust.player.clock_mode())
     }
 
+    /// Rich pure-Rust probed [`nova_app_engine::RustMediaInfo`] (including
+    /// H.264/HEVC SPS/VUI HDR10 metadata) when running on the Rust engine.
+    pub fn rust_media_info(&self) -> Option<nova_app_engine::RustMediaInfo> {
+        self.rust.as_ref().and_then(|rust| rust.player.media_info())
+    }
+
+    /// Evaluate conditional auto-profile rules against this engine's probed
+    /// media metadata.
+    pub fn evaluate_auto_profiles(
+        &self,
+        engine: &nova_app_engine::AutoProfileEngine,
+    ) -> Option<nova_app_engine::ProfileEvaluation> {
+        self.rust
+            .as_ref()
+            .map(|rust| rust.player.evaluate_auto_profiles(engine))
+    }
+
+    /// Update MPV-style display-resample configuration on the Rust engine.
+    pub fn set_display_sync(&mut self, config: nova_app_engine::DisplaySyncConfig) {
+        if let Some(rust) = &self.rust {
+            rust.player.set_display_sync(config);
+        }
+    }
+
+    /// Current display-sync configuration.
+    pub fn display_sync(&self) -> nova_app_engine::DisplaySyncConfig {
+        self.rust
+            .as_ref()
+            .map(|rust| rust.player.display_sync())
+            .unwrap_or_else(nova_app_engine::DisplaySyncConfig::disabled)
+    }
+
+    /// Active micro-resample ratio for the current video FPS and display-sync config.
+    pub fn display_sync_ratio(&self) -> f64 {
+        self.rust
+            .as_ref()
+            .map(|rust| rust.player.display_sync_ratio())
+            .unwrap_or(1.0)
+    }
+
+    /// Select a secondary embedded subtitle track for dual-subtitle display.
+    pub fn select_secondary_subtitle_track(
+        &mut self,
+        selection: TrackSelection,
+    ) -> Result<(), EngineError> {
+        let Some(rust) = &self.rust else {
+            return Err(EngineError::recoverable(
+                EngineErrorKind::Unsupported,
+                "dual subtitle selection requires the Rust engine",
+            ));
+        };
+        let target = match selection {
+            TrackSelection::Disabled | TrackSelection::Auto => None,
+            TrackSelection::Stream(id) => Some(id),
+        };
+        rust.player
+            .select_secondary_subtitle_track(target)
+            .map_err(|error| {
+                EngineError::recoverable(EngineErrorKind::Unsupported, error.to_string())
+            })
+    }
+
+    /// Currently selected secondary embedded subtitle track.
+    pub fn selected_secondary_subtitle_track(&self) -> TrackSelection {
+        match self
+            .rust
+            .as_ref()
+            .and_then(|rust| rust.player.selected_secondary_subtitle_track())
+        {
+            Some(id) => TrackSelection::Stream(id),
+            None => TrackSelection::Disabled,
+        }
+    }
+
+    /// Discover sidecar external subtitles (`.ass`/`.ssa`/`.srt`/`.vtt`/`.sup`)
+    /// next to a local media file.
+    pub fn discover_external_subtitles(&self) -> Vec<nova_app_engine::DiscoveredSubtitle> {
+        if self.source_protocol.is_remote() {
+            return Vec::new();
+        }
+        nova_app_engine::discover_external_subtitles(&self.path)
+    }
+
+    /// Construct a fresh pure-Rust [`nova_app_engine::SubtitleCompositor`] for
+    /// dual-subtitle and HDR-aware overlay compositing.
+    pub fn new_subtitle_compositor(&self) -> nova_app_engine::SubtitleCompositor {
+        nova_app_engine::SubtitleCompositor::new()
+    }
+
     /// One-shot host notice from the Rust backend (unsupported speed, smoothing).
     pub fn take_notice(&self) -> Option<String> {
         self.rust
@@ -4056,6 +4357,12 @@ fn terminate_child(slot: &ChildSlot) {
 }
 
 /// True when ffmpeg + ffprobe can be executed.
+/// Probe full container, track, chapter, and H.264/HEVC SPS/VUI HDR10
+/// metadata from a local file in pure Rust (zero `ffprobe`).
+pub fn probe_rust_media_info(path: &Path) -> Result<nova_app_engine::RustMediaInfo, String> {
+    nova_app_engine::probe_media_info(path).map_err(|e| e.to_string())
+}
+
 pub fn ffmpeg_available() -> bool {
     ffmpeg_tools_available()
 }

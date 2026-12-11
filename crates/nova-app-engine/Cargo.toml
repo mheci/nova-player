@@ -17,9 +17,12 @@ path = "src/bin/app_engine_probe.rs"
 
 [dependencies]
 nova-audio = { path = "../nova-audio" }
+nova-engine = { path = "../nova-engine" }
 nova-media = { path = "../nova-media" }
 nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }
+nova-source = { path = "../nova-source" }
+nova-subtitle = { path = "../nova-subtitle" }
 wide = "0.7.33"
 
 [lints.rust]

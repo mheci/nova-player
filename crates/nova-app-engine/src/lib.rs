@@ -15,6 +15,8 @@
 //! No FFmpeg, mpv, window, surface or display handle is involved. `NOVA_MUTE=1`
 //! selects `nova-audio`'s headless output; otherwise the device path is used.
 
+mod stream_source;
+
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,16 +34,33 @@ pub use nova_audio::{
     AudioConfig, AudioOutputMode, AudioSampleFormat, AudioTelemetry, DownmixConfig, DspControls,
     EqBandConfig, LimiterConfig, EQ_BAND_COUNT, EQ_BAND_FREQS,
 };
-pub use nova_media::SubtitleTrack;
-pub use nova_media_playback::{AbLoop, ClockMode};
+pub use nova_engine::auto_profiles::{
+    AutoProfile, AutoProfileEngine, MediaContext, ProfileEvaluation, ResolvedOverrides,
+};
+pub use nova_media::{
+    AudioStreamInfo, ChromaSubsampling, ColorMetadata, ColorPrimaries, MatrixCoefficients,
+    MediaInfo as RustMediaInfo, SpsInfo, SubtitleStreamInfo, SubtitleTrack,
+    TransferCharacteristics, VideoStreamInfo,
+};
+pub use nova_media_playback::{display_sync_ratio, AbLoop, ClockMode, DisplaySyncConfig};
+pub use nova_source::redact::redact_url;
+pub use nova_source::{
+    BufferedByteSource, BufferedConfig, ByteSource, FileSource, GrowingConfig, GrowingFileSource,
+    HlsConfig, HlsSegmentSource, HttpConfig, HttpRangeSource, SourceError,
+};
+pub use nova_subtitle::{
+    discover_external_subtitles, DiscoveredSubtitle, SubtitleAtlasFrame, SubtitleCompositor,
+    SubtitleDocument, SubtitleRenderOptions, SubtitleSlot,
+};
 
 use nova_audio::DspProcessor;
 use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
-use nova_media_playback::{MediaAudioSource, MediaOpenOptions, MediaSource, MediaVideoSource};
+use nova_media_playback::{MediaOpenOptions, MediaSource, MediaStats, MediaVideoSource};
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
     PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits,
 };
+use stream_source::{open_url_byte_source, url_extension_hint, StreamMedia, StreamVideoSource};
 
 const COMMAND_CAPACITY: usize = 16;
 const EVENT_CAPACITY: usize = 256;
@@ -93,6 +112,12 @@ impl From<AudioError> for Error {
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<SourceError> for Error {
+    fn from(error: SourceError) -> Self {
         Self::new(error.to_string())
     }
 }
@@ -448,6 +473,8 @@ pub enum Command {
     SelectAudioTrack(Option<u32>),
     /// Select an embedded subtitle track ID, or `None` to disable subtitles.
     SelectSubtitleTrack(Option<u32>),
+    /// Select a secondary embedded subtitle track ID for dual subtitles, or `None`.
+    SelectSecondarySubtitleTrack(Option<u32>),
     /// Configure an active A-B loop range in seconds.
     SetAbLoop {
         start: f64,
@@ -758,8 +785,8 @@ impl Counters {
 /// and adapts channel count via ITU-R BS.775 downmix if a runtime audio track
 /// switch changes the stream's channel count relative to `PlaybackCore`'s
 /// initialized channel count.
-struct DspAudioSource {
-    inner: MediaAudioSource,
+struct DspAudioSource<S: AudioSource> {
+    inner: S,
     output_channels: usize,
     dsp_controls: Arc<DspControls>,
     dsp: DspProcessor,
@@ -767,12 +794,8 @@ struct DspAudioSource {
     scratch: Vec<f32>,
 }
 
-impl DspAudioSource {
-    fn new(
-        inner: MediaAudioSource,
-        dsp_controls: Arc<DspControls>,
-        downmix: Arc<Mutex<DownmixConfig>>,
-    ) -> Self {
+impl<S: AudioSource> DspAudioSource<S> {
+    fn new(inner: S, dsp_controls: Arc<DspControls>, downmix: Arc<Mutex<DownmixConfig>>) -> Self {
         let output_channels = inner.channels().max(1);
         let sample_rate = inner.sample_rate().max(1);
         let dsp = DspProcessor::new(dsp_controls.clone(), sample_rate, output_channels);
@@ -795,7 +818,7 @@ impl DspAudioSource {
     }
 }
 
-impl AudioSource for DspAudioSource {
+impl<S: AudioSource> AudioSource for DspAudioSource<S> {
     fn channels(&self) -> usize {
         self.output_channels
     }
@@ -870,19 +893,196 @@ impl AudioSource for DspAudioSource {
     }
 }
 
+enum MediaBackend {
+    File(MediaSource),
+    Stream(StreamMedia),
+}
+
+enum VideoBackend {
+    File(MediaVideoSource),
+    Stream(StreamVideoSource),
+}
+
+impl MediaBackend {
+    fn duration_seconds(&self) -> Option<f64> {
+        match self {
+            Self::File(m) => m.duration_seconds(),
+            Self::Stream(m) => m.duration_seconds(),
+        }
+    }
+
+    fn tracks(&self) -> Vec<MediaTrack> {
+        match self {
+            Self::File(m) => m.tracks(),
+            Self::Stream(m) => m.tracks(),
+        }
+    }
+
+    fn chapters(&self) -> Vec<MediaChapter> {
+        match self {
+            Self::File(m) => m.chapters(),
+            Self::Stream(m) => m.chapters(),
+        }
+    }
+
+    fn is_video_only(&self) -> bool {
+        match self {
+            Self::File(m) => m.is_video_only(),
+            Self::Stream(m) => m.is_video_only(),
+        }
+    }
+
+    fn is_audio_only(&self) -> bool {
+        match self {
+            Self::File(m) => m.is_audio_only(),
+            Self::Stream(m) => m.is_audio_only(),
+        }
+    }
+
+    fn clock_mode(&self) -> ClockMode {
+        match self {
+            Self::File(m) => m.clock_mode(),
+            Self::Stream(m) => m.clock_mode(),
+        }
+    }
+
+    fn selected_audio_track(&self) -> Option<u32> {
+        match self {
+            Self::File(m) => m.selected_audio_track(),
+            Self::Stream(m) => m.selected_audio_track(),
+        }
+    }
+
+    fn selected_subtitle_track(&self) -> Option<u32> {
+        match self {
+            Self::File(m) => m.selected_subtitle_track(),
+            Self::Stream(m) => m.selected_subtitle_track(),
+        }
+    }
+
+    fn selected_secondary_subtitle_track(&self) -> Option<u32> {
+        match self {
+            Self::File(m) => m.selected_secondary_subtitle_track(),
+            Self::Stream(m) => m.selected_secondary_subtitle_track(),
+        }
+    }
+
+    fn select_audio_track(&self, id: u32) -> Result<(), MediaError> {
+        match self {
+            Self::File(m) => m.select_audio_track(id),
+            Self::Stream(m) => m.select_audio_track(id),
+        }
+    }
+
+    fn set_audio_enabled(&self, enabled: bool) -> Result<(), MediaError> {
+        match self {
+            Self::File(m) => m.set_audio_enabled(enabled),
+            Self::Stream(m) => m.set_audio_enabled(enabled),
+        }
+    }
+
+    fn select_subtitle_track(&self, id: Option<u32>) -> Result<(), MediaError> {
+        match self {
+            Self::File(m) => m.select_subtitle_track(id),
+            Self::Stream(m) => m.select_subtitle_track(id),
+        }
+    }
+
+    fn select_secondary_subtitle_track(&self, id: Option<u32>) -> Result<(), MediaError> {
+        match self {
+            Self::File(m) => m.select_secondary_subtitle_track(id),
+            Self::Stream(m) => m.select_secondary_subtitle_track(id),
+        }
+    }
+
+    fn set_ab_loop(&self, start: f64, end: f64) -> Result<AbLoop, Error> {
+        match self {
+            Self::File(m) => m
+                .set_ab_loop(start, end)
+                .map_err(|e| Error::new(e.to_string())),
+            Self::Stream(m) => m.set_ab_loop(start, end),
+        }
+    }
+
+    fn clear_ab_loop(&self) {
+        match self {
+            Self::File(m) => m.clear_ab_loop(),
+            Self::Stream(m) => m.clear_ab_loop(),
+        }
+    }
+
+    fn check_ab_loop(&self, position: f64) -> Option<f64> {
+        match self {
+            Self::File(m) => m.check_ab_loop(position),
+            Self::Stream(m) => m.check_ab_loop(position),
+        }
+    }
+
+    fn stats(&self) -> MediaStats {
+        match self {
+            Self::File(m) => m.stats(),
+            Self::Stream(m) => m.stats(),
+        }
+    }
+
+    fn video_fps(&self) -> Option<f64> {
+        match self {
+            Self::File(m) => m.video_fps(),
+            Self::Stream(m) => m.video_fps(),
+        }
+    }
+
+    fn cancel(&self) {
+        if let Self::Stream(m) = self {
+            m.cancel();
+        }
+    }
+}
+
+impl VideoBackend {
+    fn push_until(&mut self, core: &mut PlaybackCore, max_pts: f64) -> usize {
+        match self {
+            Self::File(v) => v.push_until(core, max_pts),
+            Self::Stream(v) => v.push_until(core, max_pts),
+        }
+    }
+
+    fn step_frame_forward(&mut self) -> Result<Option<VideoFrameYuv>, Error> {
+        match self {
+            Self::File(v) => v
+                .step_frame_forward()
+                .map_err(|e| Error::new(e.to_string())),
+            Self::Stream(v) => v.step_frame_forward(),
+        }
+    }
+}
+
+enum SourceOrigin {
+    LocalPath(String),
+    ByteSource {
+        source: Arc<dyn ByteSource>,
+        hint: Option<String>,
+        is_network: bool,
+    },
+}
+
 /// Shared state read by `RustPlayer` handle methods without blocking the UI on
 /// the worker loop.
 struct SharedControlState {
     tracks: Vec<TrackInfo>,
     selected_audio_track: Mutex<Option<u32>>,
     selected_subtitle_track: Mutex<Option<u32>>,
+    selected_secondary_subtitle_track: Mutex<Option<u32>>,
     clock_mode: Mutex<ClockMode>,
     ab_loop: Mutex<Option<AbLoop>>,
+    display_sync: Mutex<DisplaySyncConfig>,
+    video_fps: Option<f64>,
     audio_telemetry: Mutex<AudioTelemetry>,
     audio_config: AudioConfig,
     downmix: Arc<Mutex<DownmixConfig>>,
     dsp_controls: Arc<DspControls>,
-    path: String,
+    origin: SourceOrigin,
+    media_info: Option<RustMediaInfo>,
     duration: Option<f64>,
     is_video_only: bool,
     is_audio_only: bool,
@@ -930,6 +1130,181 @@ impl RustPlayer {
             video_enabled: config.video,
         };
         let media = MediaSource::open_with_options(source, open_opts)?;
+        let media_info = nova_media::probe_media_info(source).ok();
+        let dsp_controls = DspControls::new_arc();
+        let downmix = Arc::new(Mutex::new(options.downmix));
+        let audio = Box::new(DspAudioSource::new(
+            media.audio(),
+            dsp_controls.clone(),
+            downmix.clone(),
+        )) as Box<dyn AudioSource>;
+        let video = VideoBackend::File(media.video());
+        Self::start_worker(
+            MediaBackend::File(media),
+            video,
+            audio,
+            dsp_controls,
+            downmix,
+            SourceOrigin::LocalPath(source.to_owned()),
+            media_info,
+            config,
+            options,
+        )
+    }
+
+    /// Open a remote HTTP/HTTPS or HLS (`.m3u8`) URL in pure Rust with
+    /// bounded-memory buffering and strict URL redaction in all errors/logs.
+    pub fn open_url(url: &str, config: Config) -> Result<Self, Error> {
+        Self::open_url_with_options(
+            url,
+            config,
+            PlayerOptions::default(),
+            HttpConfig::default(),
+            HlsConfig::default(),
+            BufferedConfig::default(),
+        )
+    }
+
+    /// Open a remote HTTP/HTTPS or HLS (`.m3u8`) URL with explicit transport,
+    /// HLS, cache, and audio DSP options.
+    pub fn open_url_with_options(
+        url: &str,
+        config: Config,
+        options: PlayerOptions,
+        http: HttpConfig,
+        hls: HlsConfig,
+        buffered: BufferedConfig,
+    ) -> Result<Self, Error> {
+        let (byte_source, hint) = open_url_byte_source(url, http, hls, buffered)?;
+        Self::open_arc_source_inner(byte_source, hint.as_deref(), true, config, options)
+    }
+
+    /// Open an append-only growing file (such as an active torrent download).
+    ///
+    /// Uses `GrowingFileSource`'s built-in bounded sparse cache directly so
+    /// unfinalized growing tails do not trigger oversized read-ahead stalls.
+    pub fn open_growing_file(
+        path: impl AsRef<Path>,
+        config: Config,
+        growing: GrowingConfig,
+    ) -> Result<Self, Error> {
+        Self::open_growing_file_with_options(path, config, PlayerOptions::default(), growing)
+    }
+
+    /// Open an append-only growing file with explicit audio options.
+    pub fn open_growing_file_with_options(
+        path: impl AsRef<Path>,
+        config: Config,
+        options: PlayerOptions,
+        growing: GrowingConfig,
+    ) -> Result<Self, Error> {
+        let path_ref = path.as_ref();
+        let hint = path_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let source: Arc<dyn ByteSource> = Arc::new(GrowingFileSource::open(path_ref, growing)?);
+        Self::open_arc_source_inner(source, hint.as_deref(), false, config, options)
+    }
+
+    /// Open a caller-owned [`GrowingFileSource`] handle so a downloader thread
+    /// can continue appending bytes and call [`GrowingFileSource::finalize`] or
+    /// [`GrowingFileSource::finalize_at`] during playback.
+    pub fn open_growing_source(
+        source: Arc<GrowingFileSource>,
+        hint: Option<&str>,
+        config: Config,
+    ) -> Result<Self, Error> {
+        Self::open_arc_source_inner(source, hint, false, config, PlayerOptions::default())
+    }
+
+    /// Open any shared seekable [`nova_source::ByteSource`].
+    pub fn open_arc_source(
+        source: Arc<dyn ByteSource>,
+        hint: Option<&str>,
+        config: Config,
+    ) -> Result<Self, Error> {
+        Self::open_arc_source_inner(source, hint, false, config, PlayerOptions::default())
+    }
+
+    /// Open any seekable pure-Rust [`nova_source::ByteSource`]
+    /// (`HttpRangeSource`, `BufferedByteSource`, `GrowingFileSource`,
+    /// `HlsSegmentSource`, `FileSource`, or custom in-memory source).
+    pub fn open_source(
+        source: Box<dyn ByteSource>,
+        hint: Option<&str>,
+        config: Config,
+    ) -> Result<Self, Error> {
+        Self::open_source_with_options(source, hint, config, PlayerOptions::default())
+    }
+
+    /// Open any seekable [`nova_source::ByteSource`] with explicit audio options.
+    pub fn open_source_with_options(
+        source: Box<dyn ByteSource>,
+        hint: Option<&str>,
+        config: Config,
+        options: PlayerOptions,
+    ) -> Result<Self, Error> {
+        Self::open_arc_source_inner(Arc::from(source), hint, false, config, options)
+    }
+
+    fn open_arc_source_inner(
+        byte_source: Arc<dyn ByteSource>,
+        hint: Option<&str>,
+        is_network: bool,
+        config: Config,
+        options: PlayerOptions,
+    ) -> Result<Self, Error> {
+        let config = config.validated()?;
+        options.audio_config.buffer_policy.validate()?;
+        if !config.video && !config.audio {
+            return Err(Error::new(
+                "cannot start playback with both audio and video disabled",
+            ));
+        }
+        let open_opts = MediaOpenOptions {
+            audio_enabled: config.audio,
+            video_enabled: config.video,
+        };
+        let media = StreamMedia::open(Arc::clone(&byte_source), hint, open_opts)?;
+        let media_info = nova_media::probe_media_info_arc(Arc::clone(&byte_source), hint).ok();
+        let dsp_controls = DspControls::new_arc();
+        let downmix = Arc::new(Mutex::new(options.downmix));
+        let audio = Box::new(DspAudioSource::new(
+            media.audio(),
+            dsp_controls.clone(),
+            downmix.clone(),
+        )) as Box<dyn AudioSource>;
+        let video = VideoBackend::Stream(media.video());
+        Self::start_worker(
+            MediaBackend::Stream(media),
+            video,
+            audio,
+            dsp_controls,
+            downmix,
+            SourceOrigin::ByteSource {
+                source: byte_source,
+                hint: hint.map(str::to_owned),
+                is_network,
+            },
+            media_info,
+            config,
+            options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_worker(
+        media: MediaBackend,
+        video: VideoBackend,
+        audio: Box<dyn AudioSource>,
+        dsp_controls: Arc<DspControls>,
+        downmix: Arc<Mutex<DownmixConfig>>,
+        origin: SourceOrigin,
+        media_info: Option<RustMediaInfo>,
+        config: Config,
+        options: PlayerOptions,
+    ) -> Result<Self, Error> {
         let duration = media.duration_seconds();
         let tracks: Vec<TrackInfo> = media.tracks().into_iter().map(TrackInfo::from).collect();
         let chapters: Vec<ChapterInfo> = media
@@ -942,15 +1317,14 @@ impl RustPlayer {
         let initial_clock_mode = media.clock_mode();
         let initial_audio_track = media.selected_audio_track();
         let initial_subtitle_track = media.selected_subtitle_track();
+        let initial_secondary_subtitle_track = media.selected_secondary_subtitle_track();
+        let video_fps = media.video_fps().or_else(|| {
+            media_info
+                .as_ref()
+                .and_then(|i| i.primary_video())
+                .and_then(|v| v.fps)
+        });
 
-        let dsp_controls = DspControls::new_arc();
-        let downmix = Arc::new(Mutex::new(options.downmix));
-        let audio = Box::new(DspAudioSource::new(
-            media.audio(),
-            dsp_controls.clone(),
-            downmix.clone(),
-        )) as Box<dyn AudioSource>;
-        let video = media.video();
         // Audio-disabled and video-only streams use the monotonic/silent clock
         // fallback without touching any audio hardware device.
         let mut core = if !config.audio || is_video_only {
@@ -1015,13 +1389,17 @@ impl RustPlayer {
             tracks: tracks.clone(),
             selected_audio_track: Mutex::new(initial_audio_track),
             selected_subtitle_track: Mutex::new(initial_subtitle_track),
+            selected_secondary_subtitle_track: Mutex::new(initial_secondary_subtitle_track),
             clock_mode: Mutex::new(initial_clock_mode),
             ab_loop: Mutex::new(None),
+            display_sync: Mutex::new(DisplaySyncConfig::disabled()),
+            video_fps,
             audio_telemetry: Mutex::new(initial_telemetry),
             audio_config: options.audio_config,
             downmix,
             dsp_controls,
-            path: source.to_owned(),
+            origin,
+            media_info,
             duration,
             is_video_only,
             is_audio_only,
@@ -1223,17 +1601,127 @@ impl RustPlayer {
         Ok(())
     }
 
+    /// Active secondary embedded subtitle track selection (for dual subtitles).
+    pub fn selected_secondary_subtitle_track(&self) -> Option<u32> {
+        *self
+            .control
+            .selected_secondary_subtitle_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Select a secondary embedded subtitle track (`Some(id)`) for dual
+    /// subtitles, or `None` to disable it.
+    pub fn select_secondary_subtitle_track(&self, track_id: Option<u32>) -> Result<(), Error> {
+        if let Some(id) = track_id {
+            if !self
+                .control
+                .tracks
+                .iter()
+                .any(|t| t.id == id && t.kind == TrackKind::Subtitle)
+            {
+                return Err(Error::new(format!("subtitle track {id} does not exist")));
+            }
+        }
+        self.commands
+            .send(Command::SelectSecondarySubtitleTrack(track_id))?;
+        *self
+            .control
+            .selected_secondary_subtitle_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = track_id;
+        Ok(())
+    }
+
+    /// Pure-Rust probed [`RustMediaInfo`] (including H.264/HEVC SPS/VUI HDR
+    /// metadata) captured when this player opened.
+    pub fn media_info(&self) -> Option<RustMediaInfo> {
+        self.control.media_info.clone()
+    }
+
+    /// Current display-sync configuration.
+    pub fn display_sync(&self) -> DisplaySyncConfig {
+        *self
+            .control
+            .display_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Update display-sync configuration (used for MPV-style display-resample
+    /// cadence calculation).
+    pub fn set_display_sync(&self, config: DisplaySyncConfig) {
+        *self
+            .control
+            .display_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
+    /// Active display-sync micro-resample speed multiplier for this stream.
+    pub fn display_sync_ratio(&self) -> f64 {
+        let cfg = self.display_sync();
+        let Some(fps) = self.control.video_fps else {
+            return 1.0;
+        };
+        cfg.ratio_for_fps(fps)
+    }
+
+    /// Evaluate conditional [`AutoProfileEngine`] rules against this player's
+    /// probed media metadata.
+    pub fn evaluate_auto_profiles(&self, engine: &AutoProfileEngine) -> ProfileEvaluation {
+        let is_network = matches!(
+            self.control.origin,
+            SourceOrigin::ByteSource {
+                is_network: true,
+                ..
+            }
+        );
+        match self.control.media_info.as_ref() {
+            Some(info) => evaluate_auto_profiles(engine, info, is_network, false),
+            None => ProfileEvaluation::default(),
+        }
+    }
+
+    /// Discover matching external subtitle files (`.ass`/`.ssa`/`.srt`/`.vtt`/`.sup`)
+    /// next to the opened local file. Returns empty for remote/byte sources.
+    pub fn discover_external_subtitles(&self) -> Vec<DiscoveredSubtitle> {
+        match &self.control.origin {
+            SourceOrigin::LocalPath(path) => discover_external_subtitles(Path::new(path)),
+            SourceOrigin::ByteSource { .. } => Vec::new(),
+        }
+    }
+
+    /// Construct a fresh pure-Rust [`SubtitleCompositor`] for dual-subtitle and
+    /// HDR-scaled overlay rendering.
+    pub fn new_subtitle_compositor(&self) -> SubtitleCompositor {
+        SubtitleCompositor::new()
+    }
+
     /// Extract all embedded text subtitle tracks in pure Rust without disturbing playback.
     pub fn extract_subtitles(&self) -> Result<Vec<SubtitleTrack>, Error> {
-        Ok(nova_media::extract_subtitles(&self.control.path)?)
+        match &self.control.origin {
+            SourceOrigin::LocalPath(path) => Ok(nova_media::extract_subtitles(path)?),
+            SourceOrigin::ByteSource { source, hint, .. } => {
+                let session =
+                    nova_media::MediaSession::open_arc_source(Arc::clone(source), hint.as_deref())?;
+                Ok(session.extract_all_subtitles()?)
+            }
+        }
     }
 
     /// Extract one embedded text subtitle track by ID in pure Rust without disturbing playback.
     pub fn extract_subtitle_track(&self, track_id: u32) -> Result<SubtitleTrack, Error> {
-        Ok(nova_media::extract_subtitle_track(
-            &self.control.path,
-            track_id,
-        )?)
+        match &self.control.origin {
+            SourceOrigin::LocalPath(path) => {
+                Ok(nova_media::extract_subtitle_track(path, track_id)?)
+            }
+            SourceOrigin::ByteSource { source, hint, .. } => {
+                let session =
+                    nova_media::MediaSession::open_arc_source(Arc::clone(source), hint.as_deref())?;
+                Ok(session.extract_subtitle_track(track_id)?)
+            }
+        }
     }
 
     /// Configure an A-B loop (`0.0 <= start < end`).
@@ -1315,6 +1803,9 @@ impl RustPlayer {
     /// Request shutdown off the UI thread and join the worker.
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
+        if let SourceOrigin::ByteSource { source, .. } = &self.control.origin {
+            source.cancel();
+        }
         let _ = self.commands.requests.send(Command::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -1327,13 +1818,16 @@ impl Drop for RustPlayer {
         // The flag is authoritative: a full command queue must not leave a
         // worker decoding after the host dropped its handles.
         self.stop.store(true, Ordering::Release);
+        if let SourceOrigin::ByteSource { source, .. } = &self.control.origin {
+            source.cancel();
+        }
         let _ = self.commands.requests.try_send(Command::Stop);
     }
 }
 
 struct Worker {
-    media: MediaSource,
-    video: MediaVideoSource,
+    media: MediaBackend,
+    video: VideoBackend,
     core: PlaybackCore,
     requests: Receiver<Command>,
     events: SyncSender<Event>,
@@ -1580,7 +2074,9 @@ impl Worker {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Stop => {}
+            Command::Stop => {
+                self.media.cancel();
+            }
             Command::Play => emit_playback_events(
                 &self.events,
                 self.core.command(PlaybackCommand::Play),
@@ -1650,6 +2146,19 @@ impl Worker {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                             self.media.selected_subtitle_track();
+                    }
+                    Err(error) => self.error(error.to_string()),
+                }
+            }
+            Command::SelectSecondarySubtitleTrack(track_id) => {
+                match self.media.select_secondary_subtitle_track(track_id) {
+                    Ok(()) => {
+                        *self
+                            .control
+                            .selected_secondary_subtitle_track
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            self.media.selected_secondary_subtitle_track();
                     }
                     Err(error) => self.error(error.to_string()),
                 }
@@ -1787,6 +2296,83 @@ pub fn probe_duration(path: impl AsRef<Path>) -> Result<Option<f64>, Error> {
     Ok(media
         .duration_seconds()
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0))
+}
+
+/// Probe full container, track, chapter, and H.264/HEVC SPS/VUI HDR metadata
+/// from a local file in pure Rust (zero `ffprobe`).
+pub fn probe_media_info(path: impl AsRef<Path>) -> Result<RustMediaInfo, Error> {
+    let path = path.as_ref();
+    let source = path
+        .to_str()
+        .ok_or_else(|| Error::new("media path is not valid UTF-8"))?;
+    Ok(nova_media::probe_media_info(source)?)
+}
+
+/// Probe full container, track, chapter, and H.264/HEVC SPS/VUI HDR metadata
+/// from any seekable [`ByteSource`] in pure Rust.
+pub fn probe_media_info_source(
+    source: Box<dyn ByteSource>,
+    hint: Option<&str>,
+) -> Result<RustMediaInfo, Error> {
+    Ok(nova_media::probe_media_info_source(source, hint)?)
+}
+
+/// Probe full metadata from a remote HTTP/HTTPS or HLS (`.m3u8`) URL in pure
+/// Rust with strict URL redaction in all errors.
+pub fn probe_media_info_url(url: &str) -> Result<RustMediaInfo, Error> {
+    let (byte_source, hint) = open_url_byte_source(
+        url,
+        HttpConfig::default(),
+        HlsConfig::default(),
+        BufferedConfig::default(),
+    )?;
+    let label = redact_url(url);
+    nova_media::probe_media_info_arc(byte_source, hint.as_deref())
+        .map_err(|e| Error::new(format!("probe {label}: {e}")))
+}
+
+/// Build an [`AutoProfileEngine`] [`MediaContext`] from pure-Rust
+/// [`RustMediaInfo`].
+pub fn media_context_from_info(
+    info: &RustMediaInfo,
+    is_network: bool,
+    on_battery: bool,
+) -> MediaContext {
+    let video = info.primary_video();
+    let audio = info.primary_audio();
+    MediaContext {
+        width: video.and_then(|v| v.width).unwrap_or(0),
+        height: video.and_then(|v| v.height).unwrap_or(0),
+        fps: video.and_then(|v| v.fps).unwrap_or(0.0),
+        is_hdr: info.has_hdr(),
+        bit_depth: video.and_then(|v| v.bit_depth).unwrap_or(8),
+        codec: video.map(|v| v.codec.clone()).unwrap_or_default(),
+        audio_channels: audio
+            .and_then(|a| a.channels)
+            .map(|c| c.min(u16::from(u8::MAX)) as u8)
+            .unwrap_or(2),
+        file_ext: info.container_format.clone(),
+        is_network,
+        on_battery,
+    }
+}
+
+/// Evaluate [`AutoProfileEngine`] rules directly against pure-Rust
+/// [`RustMediaInfo`].
+pub fn evaluate_auto_profiles(
+    engine: &AutoProfileEngine,
+    info: &RustMediaInfo,
+    is_network: bool,
+    on_battery: bool,
+) -> ProfileEvaluation {
+    let ctx = media_context_from_info(info, is_network, on_battery);
+    engine.evaluate(&ctx)
+}
+
+/// Extract a container extension hint from a URL path without reading query
+/// parameters or fragments (never returns secrets).
+pub fn url_container_hint(url: &str) -> Option<String> {
+    url_extension_hint(url)
 }
 
 #[cfg(test)]

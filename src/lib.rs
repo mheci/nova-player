@@ -2,6 +2,7 @@
 //! the native player core with a GPUI front end.
 
 pub mod app_dirs;
+pub mod app_power_features;
 pub mod artwork;
 pub mod artwork_bridge;
 pub mod artwork_chooser;

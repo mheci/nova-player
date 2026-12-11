@@ -20,5 +20,15 @@ nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }
 nova-render = { path = "../nova-render" }
 
+[dev-dependencies]
+nova-audio = { path = "../nova-audio" }
+nova-d3d11-wgpu = { path = "../nova-d3d11-wgpu" }
+nova-engine = { path = "../nova-engine" }
+nova-hdr = { path = "../nova-hdr" }
+nova-hwdecode = { path = "../nova-hwdecode" }
+nova-media = { path = "../nova-media" }
+nova-source = { path = "../nova-source" }
+nova-subtitle = { path = "../nova-subtitle" }
+
 [lints.rust]
 unsafe_code = "forbid"

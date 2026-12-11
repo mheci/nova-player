@@ -7,6 +7,7 @@
 //! planes directly through `Queue::write_texture` and draw on the GPU into the
 //! acquired swapchain view with zero CPU conversion or readback.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,13 +15,15 @@ use std::time::{Duration, Instant};
 use nova_playback::VideoFrame;
 use nova_render::video_surface::PoolStats;
 use nova_render::{
-    PresentModeLabel, QualityConfig, RenderTelemetry, RendererConfig, RendererFactory,
-    RendererKind, VideoRenderer, Yuv420pPlanes,
+    CasConfig, DeinterlaceMode, PresentModePolicy, QualityConfig, RenderTelemetry, RendererConfig,
+    RendererFactory, RendererKind, ShaderChain, VideoRenderer, Yuv420pPlanes,
 };
+use nova_subtitle::SubtitleAtlasFrame;
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
 use crate::hud::{draw_hud, HudSnapshot};
+use crate::subtitle_overlay::SubtitleOverlayPass;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuError(pub String);
@@ -332,7 +335,34 @@ struct VsOut {
     }
 }
 
-/// Surface-backed multi-renderer presenter with integrated `egui` `Shift+I` HUD.
+/// Creation options for [`SurfaceRenderer::with_options`].
+#[derive(Clone, Debug)]
+pub struct SurfaceOptions {
+    pub preferred_renderer: RendererKind,
+    pub quality: QualityConfig,
+    pub present_policy: PresentModePolicy,
+    pub supports_vrr_tearing: bool,
+    pub cas_sharpness: f32,
+    pub deinterlace: DeinterlaceMode,
+    pub custom_shaders: Vec<String>,
+}
+
+impl Default for SurfaceOptions {
+    fn default() -> Self {
+        Self {
+            preferred_renderer: RendererKind::Auto,
+            quality: QualityConfig::high_quality(),
+            present_policy: PresentModePolicy::VSync,
+            supports_vrr_tearing: false,
+            cas_sharpness: 0.0,
+            deinterlace: DeinterlaceMode::Off,
+            custom_shaders: Vec::new(),
+        }
+    }
+}
+
+/// Surface-backed multi-renderer presenter with WGSL post-processing chain,
+/// GPU subtitle overlay, and integrated `egui` `Shift+I` HUD.
 pub struct SurfaceRenderer {
     instance: wgpu::Instance,
     window: Arc<Window>,
@@ -343,6 +373,10 @@ pub struct SurfaceRenderer {
     renderer: Box<dyn VideoRenderer>,
     renderer_config: RendererConfig,
     rgba_blit: RgbaBlitPass,
+    shader_chain: ShaderChain,
+    custom_shader_count: usize,
+    post_intermediate: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    subtitle_overlay: SubtitleOverlayPass,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -365,6 +399,19 @@ impl SurfaceRenderer {
         preferred_renderer: RendererKind,
         quality: QualityConfig,
     ) -> Result<Self, GpuError> {
+        Self::with_options(
+            window,
+            SurfaceOptions {
+                preferred_renderer,
+                quality,
+                ..SurfaceOptions::default()
+            },
+        )
+    }
+
+    /// Create a presenter configured with full Wave 4 options (present policy,
+    /// VRR tearing support, CAS sharpening, deinterlacing, and custom WGSL hooks).
+    pub fn with_options(window: Arc<Window>, options: SurfaceOptions) -> Result<Self, GpuError> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())),
@@ -404,19 +451,16 @@ impl SurfaceRenderer {
                     .find(|format| *format == wgpu::TextureFormat::Rgba8Unorm)
             })
             .ok_or_else(|| GpuError("surface reports no 8-bit unorm format".into()))?;
-        if !capabilities
-            .present_modes
-            .contains(&wgpu::PresentMode::Fifo)
-        {
-            return Err(GpuError("surface does not support Fifo".into()));
-        }
+        let present_mode = options
+            .present_policy
+            .select_wgpu_present_mode(&capabilities.present_modes, options.supports_vrr_tearing);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode: capabilities
                 .alpha_modes
@@ -428,14 +472,18 @@ impl SurfaceRenderer {
         surface.configure(&device, &config);
 
         let renderer_config = RendererConfig {
-            preferred: preferred_renderer,
+            preferred: options.preferred_renderer,
             allow_fallback: true,
-            quality,
+            quality: options.quality,
             target_format: format,
-            present_mode: PresentModeLabel::from_wgpu(config.present_mode),
+            present_mode: options
+                .present_policy
+                .to_telemetry_label(present_mode, cfg!(windows)),
             width: 2,
             height: 2,
-            allow_tearing: false,
+            allow_tearing: options
+                .present_policy
+                .allow_tearing(options.supports_vrr_tearing),
         };
         let mut renderer = RendererFactory::create_with_wgpu_device(
             renderer_config,
@@ -452,7 +500,19 @@ impl SurfaceRenderer {
             v_stride: 1,
         })?;
 
+        let mut shader_chain = ShaderChain::new(&device, &queue, format)?;
+        shader_chain.set_deinterlace(options.deinterlace);
+        shader_chain.set_cas(CasConfig::new(options.cas_sharpness));
+        let mut custom_shader_count = 0usize;
+        for shader_path in &options.custom_shaders {
+            shader_chain
+                .add_custom_wgsl_file(shader_path)
+                .map_err(|err| GpuError(format!("custom shader '{shader_path}': {err}")))?;
+            custom_shader_count += 1;
+        }
+
         let rgba_blit = RgbaBlitPass::new(&device, format);
+        let subtitle_overlay = SubtitleOverlayPass::new(&device, format);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -472,7 +532,7 @@ impl SurfaceRenderer {
                 .trim()
                 .to_owned(),
             format,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             surface_size: PhysicalSize::new(config.width, config.height),
         };
         Ok(Self {
@@ -485,6 +545,10 @@ impl SurfaceRenderer {
             renderer,
             renderer_config,
             rgba_blit,
+            shader_chain,
+            custom_shader_count,
+            post_intermediate: None,
+            subtitle_overlay,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -493,6 +557,34 @@ impl SurfaceRenderer {
             needs_reconfigure: false,
             device_lost,
         })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn set_cas_sharpness(&mut self, sharpness: f32) {
+        self.shader_chain.set_cas(CasConfig::new(sharpness));
+    }
+
+    pub fn set_deinterlace(&mut self, mode: DeinterlaceMode) {
+        self.shader_chain.set_deinterlace(mode);
+    }
+
+    pub fn add_custom_shader_file(&mut self, path: impl AsRef<Path>) -> Result<(), GpuError> {
+        self.shader_chain
+            .add_custom_wgsl_file(path)
+            .map_err(|err| GpuError(err.to_string()))?;
+        self.custom_shader_count += 1;
+        Ok(())
+    }
+
+    pub fn custom_shader_count(&self) -> usize {
+        self.custom_shader_count
     }
 
     pub fn info(&self) -> &RendererInfo {
@@ -608,12 +700,24 @@ impl SurfaceRenderer {
 
     /// Render one frame without an overlay (backwards-compatible entry point).
     pub fn render(&mut self) -> Result<FrameTiming, GpuError> {
-        self.render_with_hud(None)
+        self.render_with_overlays(None, None)
     }
 
     /// Render one frame and optionally composite the MPV-style `Shift+I` `egui`
     /// telemetry HUD on top in the same submission.
     pub fn render_with_hud(&mut self, hud: Option<&HudSnapshot>) -> Result<FrameTiming, GpuError> {
+        self.render_with_overlays(None, hud)
+    }
+
+    /// Render one frame through the active renderer + optional WGSL
+    /// [`ShaderChain`] post-processing passes + GPU alpha-blended
+    /// [`SubtitleAtlasFrame`] overlay + optional `Shift+I` `egui` HUD in one
+    /// GPU command submission.
+    pub fn render_with_overlays(
+        &mut self,
+        subtitle: Option<&SubtitleAtlasFrame>,
+        hud: Option<&HudSnapshot>,
+    ) -> Result<FrameTiming, GpuError> {
         if self.is_device_lost() {
             return Err(GpuError("device lost".into()));
         }
@@ -697,9 +801,23 @@ impl SurfaceRenderer {
 
         let target_w = self.config.width.max(1);
         let target_h = self.config.height.max(1);
+        let run_post_chain = self.shader_chain.active_pass_count() > 0;
+        if run_post_chain {
+            self.ensure_post_intermediate(target_w, target_h);
+        }
+        let video_target = if run_post_chain {
+            &self
+                .post_intermediate
+                .as_ref()
+                .expect("post intermediate allocated")
+                .3
+        } else {
+            &view
+        };
+
         match self
             .renderer
-            .render_wgpu(&mut encoder, &view, target_w, target_h)
+            .render_wgpu(&mut encoder, video_target, target_w, target_h)
         {
             Ok(()) => {}
             Err(nova_render::gpu::RenderError::UnsupportedBackend(_)) => {
@@ -710,12 +828,27 @@ impl SurfaceRenderer {
                     &self.device,
                     &self.queue,
                     &mut encoder,
-                    &view,
+                    video_target,
                     (target_w, target_h),
                     &rgba,
                 );
             }
             Err(error) => return Err(error.into()),
+        }
+
+        if run_post_chain {
+            let src_view = &self
+                .post_intermediate
+                .as_ref()
+                .expect("post intermediate allocated")
+                .3;
+            self.shader_chain
+                .execute(&mut encoder, src_view, &view, target_w, target_h)?;
+        }
+
+        if let Some(sub_frame) = subtitle {
+            self.subtitle_overlay
+                .draw(&self.device, &self.queue, &mut encoder, &view, sub_frame);
         }
 
         let mut user_commands = Vec::new();
@@ -759,6 +892,32 @@ impl SurfaceRenderer {
             present,
             presented: true,
         })
+    }
+
+    fn ensure_post_intermediate(&mut self, width: u32, height: u32) {
+        if self
+            .post_intermediate
+            .as_ref()
+            .is_some_and(|(w, h, _, _)| *w == width && *h == height)
+        {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nova-gpu-player-post-src"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.post_intermediate = Some((width, height, tex, view));
     }
 }
 

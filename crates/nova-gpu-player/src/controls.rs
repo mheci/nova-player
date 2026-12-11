@@ -3,11 +3,16 @@
 //! window).
 
 use nova_audio::{AudioOutputMode, DspControls, LimiterConfig, EQ_BAND_COUNT};
+use nova_engine::{KeyChord, KeyModifiers, Keymap, KeymapPreset, PlayerAction};
 use nova_hdr::ToneMapAlgorithm;
 use nova_media_playback::AbLoop;
-use nova_render::{DitherMode, QualityConfig, RendererKind, ScalerKind, VideoEq};
+use nova_render::{
+    DeinterlaceMode, DitherMode, PresentModePolicy, QualityConfig, RendererKind, ScalerKind,
+    VideoEq,
+};
 
 use crate::cli::{tone_map_name, CliArgs};
+use crate::hw_pipeline::HwDecodeMode;
 
 /// Built-in 10-band graphic EQ presets (ISO 31.25 Hz – 16 kHz).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -105,6 +110,7 @@ pub enum Hotkey {
     ArrowUp,
     ArrowDown,
     Backspace,
+    F5 { shift: bool },
     Char { ch: char, shift: bool },
 }
 
@@ -115,11 +121,19 @@ pub enum ControlAction {
     Quit,
     TogglePause,
     SeekRelative(f64),
+    SeekAbsolute(f64),
     StepForward,
     ToggleHud(bool),
     SwitchRenderer(RendererKind),
     UpdateQuality(QualityConfig),
     UpdateToneMap(ToneMapAlgorithm),
+    UpdateCas(f32),
+    UpdateDeinterlace(DeinterlaceMode),
+    ToggleSubtitles(bool),
+    CycleSubtitleTrack,
+    SetSubtitleDelay(i64),
+    ScreenshotRendered,
+    ScreenshotSource,
     ApplyDsp,
     SetAbLoop(AbLoop),
     ClearAbLoop,
@@ -129,13 +143,24 @@ pub enum ControlAction {
     SetMute(bool),
 }
 
-/// Live UI/player control state synced to renderer, DSP, and HUD.
+/// Live UI/player control state synced to renderer, DSP, subtitles, and HUD.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlState {
     pub hud_visible: bool,
     pub renderer: RendererKind,
     pub quality: QualityConfig,
     pub tone_map: ToneMapAlgorithm,
+    pub cas_sharpness: f32,
+    pub deinterlace: DeinterlaceMode,
+    pub present_mode: PresentModePolicy,
+    pub display_sync: bool,
+    pub hwdecode: HwDecodeMode,
+    pub subtitles_visible: bool,
+    pub subtitle_delay_ms: i64,
+    pub auto_profiles_enabled: bool,
+    pub matched_profiles: Vec<String>,
+    pub keymap_preset: KeymapPreset,
+    pub keymap: Keymap,
     pub audio_mode: AudioOutputMode,
     pub eq_preset: EqPreset,
     pub replay_gain_enabled: bool,
@@ -160,6 +185,17 @@ impl ControlState {
             renderer: args.renderer,
             quality: args.quality_config(),
             tone_map: args.tone_map,
+            cas_sharpness: args.cas_sharpness.clamp(0.0, 1.0),
+            deinterlace: args.deinterlace,
+            present_mode: args.present_mode,
+            display_sync: args.display_sync,
+            hwdecode: args.hwdecode,
+            subtitles_visible: true,
+            subtitle_delay_ms: args.subtitle_delay_ms,
+            auto_profiles_enabled: args.auto_profiles,
+            matched_profiles: Vec::new(),
+            keymap_preset: args.keymap,
+            keymap: Keymap::from_preset(args.keymap),
             audio_mode: args.audio_mode,
             eq_preset: EqPreset::Flat,
             replay_gain_enabled: false,
@@ -191,9 +227,121 @@ impl ControlState {
         dsp.set_delay_ms(self.audio_delay_ms);
     }
 
+    /// Switch the active [`KeymapPreset`] (`Nova`, `MpcHc`, `Vlc`, `Mpv`).
+    pub fn set_keymap_preset(&mut self, preset: KeymapPreset) {
+        self.keymap_preset = preset;
+        self.keymap = Keymap::from_preset(preset);
+        self.last_status = Some(format!("Keymap: {}", preset.name()));
+    }
+
+    /// Resolve a [`KeyChord`] through the active [`KeymapPreset`] and execute
+    /// the mapped [`PlayerAction`].
+    pub fn handle_key_chord(
+        &mut self,
+        chord: &KeyChord,
+        media_time: f64,
+        paused: bool,
+    ) -> ControlAction {
+        if let Some(action) = self.keymap.lookup(chord) {
+            return self.handle_player_action(action, media_time, paused);
+        }
+        ControlAction::None
+    }
+
+    /// Execute a normalized [`PlayerAction`] from `nova-engine::keymap`.
+    pub fn handle_player_action(
+        &mut self,
+        action: PlayerAction,
+        media_time: f64,
+        paused: bool,
+    ) -> ControlAction {
+        match action {
+            PlayerAction::PlayPause | PlayerAction::Play | PlayerAction::Pause => {
+                ControlAction::TogglePause
+            }
+            PlayerAction::Quit | PlayerAction::Stop => ControlAction::Quit,
+            PlayerAction::SeekShortBack => ControlAction::SeekRelative(-5.0),
+            PlayerAction::SeekShortForward => ControlAction::SeekRelative(5.0),
+            PlayerAction::SeekMediumBack => ControlAction::SeekRelative(-30.0),
+            PlayerAction::SeekMediumForward => ControlAction::SeekRelative(30.0),
+            PlayerAction::SeekLongBack => ControlAction::SeekRelative(-60.0),
+            PlayerAction::SeekLongForward => ControlAction::SeekRelative(60.0),
+            PlayerAction::FrameStepForward => {
+                self.last_status = Some(if paused {
+                    "Step forward 1 frame".into()
+                } else {
+                    "Paused + step forward 1 frame".into()
+                });
+                ControlAction::StepForward
+            }
+            PlayerAction::FrameStepBackward => ControlAction::SeekRelative(-0.04),
+            PlayerAction::AbLoopSet => self.handle_char('l', false, media_time, paused),
+            PlayerAction::AbLoopClear => {
+                self.ab_loop = AbLoopState::Off;
+                self.last_status = Some("A-B loop: cleared".into());
+                ControlAction::ClearAbLoop
+            }
+            PlayerAction::VolumeUp => self.handle_hotkey(Hotkey::ArrowUp, media_time, paused),
+            PlayerAction::VolumeDown => self.handle_hotkey(Hotkey::ArrowDown, media_time, paused),
+            PlayerAction::MuteToggle => self.handle_char('m', false, media_time, paused),
+            PlayerAction::AudioDelayIncrease => self.handle_char(']', false, media_time, paused),
+            PlayerAction::AudioDelayDecrease => self.handle_char('[', false, media_time, paused),
+            PlayerAction::AudioDelayReset => {
+                self.handle_hotkey(Hotkey::Backspace, media_time, paused)
+            }
+            PlayerAction::SubToggle => self.handle_char('v', false, media_time, paused),
+            PlayerAction::SubTrackNext | PlayerAction::SubTrackPrev => {
+                self.handle_char('j', false, media_time, paused)
+            }
+            PlayerAction::SubDelayDecrease => self.handle_char('z', false, media_time, paused),
+            PlayerAction::SubDelayIncrease => self.handle_char('x', false, media_time, paused),
+            PlayerAction::SubDelayReset => {
+                self.subtitle_delay_ms = 0;
+                self.last_status = Some("Subtitle delay: 0 ms".into());
+                ControlAction::SetSubtitleDelay(0)
+            }
+            PlayerAction::AudioTrackNext | PlayerAction::AudioTrackPrev => {
+                self.handle_char('a', false, media_time, paused)
+            }
+            PlayerAction::CycleRenderer => self.handle_char('r', false, media_time, paused),
+            PlayerAction::CycleScaler => self.handle_char('s', false, media_time, paused),
+            PlayerAction::CycleDither => self.handle_char('d', false, media_time, paused),
+            PlayerAction::ToggleDeband => self.handle_char('b', false, media_time, paused),
+            PlayerAction::CycleToneMap => self.handle_char('t', false, media_time, paused),
+            PlayerAction::BrightnessDown => self.handle_char('1', false, media_time, paused),
+            PlayerAction::BrightnessUp => self.handle_char('2', false, media_time, paused),
+            PlayerAction::ContrastDown => self.handle_char('3', false, media_time, paused),
+            PlayerAction::ContrastUp => self.handle_char('4', false, media_time, paused),
+            PlayerAction::SaturationDown => self.handle_char('5', false, media_time, paused),
+            PlayerAction::SaturationUp => self.handle_char('6', false, media_time, paused),
+            PlayerAction::GammaDown => self.handle_char('7', false, media_time, paused),
+            PlayerAction::GammaUp => self.handle_char('8', false, media_time, paused),
+            PlayerAction::VideoEqReset => self.handle_char('0', false, media_time, paused),
+            PlayerAction::ToggleStatsHud => self.handle_char('i', true, media_time, paused),
+            PlayerAction::ScreenshotRendered => {
+                self.last_status = Some("Screenshot (rendered)".into());
+                ControlAction::ScreenshotRendered
+            }
+            PlayerAction::ScreenshotSource => {
+                self.last_status = Some("Screenshot (source)".into());
+                ControlAction::ScreenshotSource
+            }
+            _ => ControlAction::None,
+        }
+    }
+
     /// Process a logical hotkey at `media_time` and `paused`, updating state
     /// and returning the action for the player/renderer to dispatch.
     pub fn handle_hotkey(&mut self, key: Hotkey, media_time: f64, paused: bool) -> ControlAction {
+        // When using a non-default preset (MPC-HC, VLC, MPV), consult the
+        // preset keymap first so preset-specific bindings take precedence.
+        if self.keymap_preset != KeymapPreset::Nova {
+            if let Some(chord) = hotkey_to_chord(key) {
+                if let Some(action) = self.keymap.lookup(&chord) {
+                    return self.handle_player_action(action, media_time, paused);
+                }
+            }
+        }
         match key {
             Hotkey::Escape => ControlAction::Quit,
             Hotkey::Space => ControlAction::TogglePause,
@@ -213,6 +361,14 @@ impl ControlState {
                 self.audio_delay_ms = 0.0;
                 self.last_status = Some("Audio delay: 0 ms".into());
                 ControlAction::ApplyDsp
+            }
+            Hotkey::F5 { shift: false } => {
+                self.last_status = Some("Screenshot (rendered)".into());
+                ControlAction::ScreenshotRendered
+            }
+            Hotkey::F5 { shift: true } => {
+                self.last_status = Some("Screenshot (source)".into());
+                ControlAction::ScreenshotSource
             }
             Hotkey::Char { ch, shift } => self.handle_char(ch, shift, media_time, paused),
         }
@@ -275,6 +431,38 @@ impl ControlState {
                 self.tone_map = next_tone_map(self.tone_map);
                 self.last_status = Some(format!("Tone-map: {}", tone_map_name(self.tone_map)));
                 ControlAction::UpdateToneMap(self.tone_map)
+            }
+            'c' => {
+                self.cas_sharpness = next_cas_sharpness(self.cas_sharpness);
+                self.last_status = Some(format!("CAS sharpening: {:.2}", self.cas_sharpness));
+                ControlAction::UpdateCas(self.cas_sharpness)
+            }
+            'i' => {
+                self.deinterlace = next_deinterlace(self.deinterlace);
+                self.last_status = Some(format!("Deinterlace: {}", self.deinterlace.name()));
+                ControlAction::UpdateDeinterlace(self.deinterlace)
+            }
+            'v' => {
+                self.subtitles_visible = !self.subtitles_visible;
+                self.last_status = Some(format!(
+                    "Subtitles: {}",
+                    if self.subtitles_visible { "on" } else { "off" }
+                ));
+                ControlAction::ToggleSubtitles(self.subtitles_visible)
+            }
+            'j' => {
+                self.last_status = Some("Cycling subtitle track".into());
+                ControlAction::CycleSubtitleTrack
+            }
+            'z' => {
+                self.subtitle_delay_ms = (self.subtitle_delay_ms - 100).clamp(-30_000, 30_000);
+                self.last_status = Some(format!("Subtitle delay: {:+} ms", self.subtitle_delay_ms));
+                ControlAction::SetSubtitleDelay(self.subtitle_delay_ms)
+            }
+            'x' => {
+                self.subtitle_delay_ms = (self.subtitle_delay_ms + 100).clamp(-30_000, 30_000);
+                self.last_status = Some(format!("Subtitle delay: {:+} ms", self.subtitle_delay_ms));
+                ControlAction::SetSubtitleDelay(self.subtitle_delay_ms)
             }
             '1' => self.adjust_eq(|eq| eq.brightness = (eq.brightness - 0.05).clamp(-1.0, 1.0)),
             '2' => self.adjust_eq(|eq| eq.brightness = (eq.brightness + 0.05).clamp(-1.0, 1.0)),
@@ -395,6 +583,55 @@ pub const fn next_tone_map(current: ToneMapAlgorithm) -> ToneMapAlgorithm {
     }
 }
 
+pub fn next_cas_sharpness(current: f32) -> f32 {
+    if current < 0.05 {
+        0.35
+    } else if current < 0.50 {
+        0.65
+    } else if current < 0.85 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+pub const fn next_deinterlace(current: DeinterlaceMode) -> DeinterlaceMode {
+    match current {
+        DeinterlaceMode::Off => DeinterlaceMode::BobTopField,
+        DeinterlaceMode::BobTopField => DeinterlaceMode::BobBottomField,
+        DeinterlaceMode::BobBottomField => DeinterlaceMode::Weave,
+        DeinterlaceMode::Weave => DeinterlaceMode::Off,
+    }
+}
+
+fn hotkey_to_chord(key: Hotkey) -> Option<KeyChord> {
+    match key {
+        Hotkey::Escape => KeyChord::new("Escape", KeyModifiers::NONE).ok(),
+        Hotkey::Space => KeyChord::new("Space", KeyModifiers::NONE).ok(),
+        Hotkey::ArrowLeft => KeyChord::new("Left", KeyModifiers::NONE).ok(),
+        Hotkey::ArrowRight => KeyChord::new("Right", KeyModifiers::NONE).ok(),
+        Hotkey::ArrowUp => KeyChord::new("Up", KeyModifiers::NONE).ok(),
+        Hotkey::ArrowDown => KeyChord::new("Down", KeyModifiers::NONE).ok(),
+        Hotkey::Backspace => KeyChord::new("Backspace", KeyModifiers::NONE).ok(),
+        Hotkey::F5 { shift } => KeyChord::new(
+            "F5",
+            KeyModifiers {
+                shift,
+                ..KeyModifiers::NONE
+            },
+        )
+        .ok(),
+        Hotkey::Char { ch, shift } => KeyChord::new(
+            ch.to_string(),
+            KeyModifiers {
+                shift,
+                ..KeyModifiers::NONE
+            },
+        )
+        .ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,7 +652,7 @@ mod tests {
             ControlAction::ToggleHud(true)
         );
         assert!(state.hud_visible);
-        // Unshifted 'i' does not toggle the Shift+I HUD.
+        // Unshifted 'i' cycles deinterlace instead of toggling the Shift+I HUD.
         assert_eq!(
             state.handle_hotkey(
                 Hotkey::Char {
@@ -425,7 +662,7 @@ mod tests {
                 0.0,
                 false
             ),
-            ControlAction::None
+            ControlAction::UpdateDeinterlace(DeinterlaceMode::BobTopField)
         );
         assert!(state.hud_visible);
         assert_eq!(

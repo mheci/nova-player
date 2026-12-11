@@ -20,12 +20,17 @@ egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = "0.38.0"
 egui-winit = "0.38.0"
 nova-audio = { path = "../nova-audio" }
+nova-d3d11-wgpu = { path = "../nova-d3d11-wgpu" }
+nova-engine = { path = "../nova-engine" }
 nova-hdr = { path = "../nova-hdr" }
 nova-hwdecode = { path = "../nova-hwdecode" }
 nova-media = { path = "../nova-media" }
 nova-media-playback = { path = "../nova-media-playback" }
 nova-playback = { path = "../nova-playback" }
 nova-render = { path = "../nova-render" }
+nova-source = { path = "../nova-source" }
+nova-subtitle = { path = "../nova-subtitle" }
+png = "0.18.1"
 pollster = "1.0.3"
 wgpu = "30.0.2"
 winit = "0.30.13"
