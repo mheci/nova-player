@@ -1,0 +1,20 @@
+[package]
+name = "nova-url-playback"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Pure-Rust HTTP/URL playback: nova-source range reads into nova-media demux/decode"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nova_url_playback"
+path = "src/lib.rs"
+
+[dependencies]
+nova-media = { path = "../nova-media" }
+nova-source = { path = "../nova-source" }
+url = "2.5.9"
+
+[lints.rust]
+unsafe_code = "forbid"

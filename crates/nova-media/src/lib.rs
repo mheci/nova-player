@@ -16,7 +16,9 @@ pub use bitstream::{
     to_annexb_with_format, BitstreamFormat, NalLengthSize, NalSyntax,
 };
 pub use chapter::MediaChapter;
-pub use decode::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder};
+pub use decode::{
+    AudioCodec, AudioDecoder, VideoCodec, VideoDecoder, MAX_VIDEO_DIMENSION, MAX_VIDEO_PIXELS,
+};
 pub use demux::{MediaFile, MediaSession, SeekOutcome};
 pub use error::MediaError;
 pub use frame::{AudioBlock, MediaDecoders, MediaOutput, VideoFrame, VideoPicture};
@@ -31,4 +33,5 @@ pub use probe::{
 pub use subtitle::{
     extract_subtitle_track, extract_subtitles, extract_text_subtitles, SubtitleTrack,
 };
+pub use symphonia::core::io::MediaSource;
 pub use track::{Track, TrackKind};

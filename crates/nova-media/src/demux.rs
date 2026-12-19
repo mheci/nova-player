@@ -78,7 +78,11 @@ impl ByteSourceMediaSource {
 
 impl Read for ByteSourceMediaSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.source.read_at(self.position, buf)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let chunk_len = buf.len().min(nova_source::MAX_READ);
+        let n = self.source.read_at(self.position, &mut buf[..chunk_len])?;
         let advanced = u64::try_from(n).map_err(|_| io::Error::other("read length overflow"))?;
         self.position = self
             .position
@@ -119,12 +123,19 @@ impl MediaSource for ByteSourceMediaSource {
     }
 }
 
+type CustomSourceFactory =
+    Arc<dyn Fn() -> Result<Box<dyn MediaSource>, MediaError> + Send + Sync + 'static>;
+
 #[derive(Clone)]
 enum MediaOrigin {
     LocalPath(String),
     ByteSource {
         source: Arc<dyn ByteSource>,
         hint: Option<String>,
+    },
+    Custom {
+        hint: Option<String>,
+        factory: CustomSourceFactory,
     },
 }
 
@@ -184,6 +195,24 @@ impl MediaFile {
         })
     }
 
+    /// Open from a caller-supplied seekable Symphonia [`MediaSource`] factory.
+    ///
+    /// `hint` is the container extension used for probing. `factory` is called
+    /// once at open and again on every accurate seek so the demuxer is rebuilt
+    /// from a fresh reader positioned at zero.
+    pub fn open_with_source<F>(hint: Option<String>, factory: F) -> Result<Self, MediaError>
+    where
+        F: Fn() -> Result<Box<dyn MediaSource>, MediaError> + Send + Sync + 'static,
+    {
+        let normalized_hint = hint
+            .map(|h| h.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        Self::open_origin(MediaOrigin::Custom {
+            hint: normalized_hint,
+            factory: Arc::new(factory),
+        })
+    }
+
     fn open_origin(origin: MediaOrigin) -> Result<Self, MediaError> {
         let (media_source, hint_ext): (Box<dyn MediaSource>, Option<String>) = match &origin {
             MediaOrigin::LocalPath(path) => {
@@ -198,6 +227,7 @@ impl MediaFile {
                 Box::new(ByteSourceMediaSource::new(Arc::clone(source))),
                 hint.clone(),
             ),
+            MediaOrigin::Custom { hint, factory } => ((factory)()?, hint.clone()),
         };
         let mss = MediaSourceStream::new(media_source, Default::default());
         let mut hint = Hint::new();
@@ -236,12 +266,14 @@ impl MediaFile {
                         Vec::new()
                     }
                 }
+                MediaOrigin::Custom { .. } => Vec::new(),
             };
         }
         finalize_chapter_ends(&mut chapters, duration_seconds);
         let mkv_titles = match &origin {
             MediaOrigin::LocalPath(path) => mkv_track_titles(Path::new(path)),
             MediaOrigin::ByteSource { source, .. } => mkv_track_titles_from_source(source.as_ref()),
+            MediaOrigin::Custom { .. } => HashMap::new(),
         };
         let mut tracks = Vec::new();
         for t in format.tracks() {
@@ -491,6 +523,9 @@ impl MediaFile {
                     .pop()
                     .ok_or_else(|| MediaError::Unsupported(format!("no subtitle track {id}")))
             }
+            MediaOrigin::Custom { .. } => Err(MediaError::Unsupported(
+                "embedded subtitle extraction requires a local path or ByteSource".into(),
+            )),
         }
     }
 
@@ -504,6 +539,9 @@ impl MediaFile {
                 None,
                 false,
             ),
+            MediaOrigin::Custom { .. } => Err(MediaError::Unsupported(
+                "embedded subtitle extraction requires a local path or ByteSource".into(),
+            )),
         }
     }
 
@@ -639,13 +677,37 @@ impl MediaFile {
                 )));
             }
         }
-        if let Ok(outcome) = self.seek_inner(position_seconds) {
-            return Ok(outcome);
+        // Perform the seek on an isolated candidate reader so a failed seek or
+        // range error leaves `self` (its demuxer, decoders, and pending outputs)
+        // completely untouched at the prior playback state.
+        let mut candidate = MediaFile::open_origin(self.origin.clone())?;
+        candidate.apply_track_selections_from(self);
+        let outcome = candidate.seek_inner(position_seconds)?;
+        *self = candidate;
+        Ok(outcome)
+    }
+
+    fn apply_track_selections_from(&mut self, prev: &Self) {
+        if prev.selected_video_track.is_some_and(|id| {
+            self.tracks
+                .iter()
+                .any(|t| t.id == id && matches!(t.kind, TrackKind::Video))
+        }) {
+            self.selected_video_track = prev.selected_video_track;
         }
-        // Symphonia's isomp4 reader can lose atom sync after end-of-stream.
-        // Rebuild the reader once, then repeat the same accurate seek.
-        self.reopen()?;
-        self.seek_inner(position_seconds)
+        self.audio_disabled = prev.audio_disabled;
+        self.selected_audio_track = if prev.audio_disabled {
+            None
+        } else if prev
+            .selected_audio_track
+            .is_some_and(|id| self.decoders.has_audio(id))
+        {
+            prev.selected_audio_track
+        } else {
+            self.selected_audio_track
+        };
+        self.selected_subtitle_track = prev.selected_subtitle_track;
+        self.selected_secondary_subtitle_track = prev.selected_secondary_subtitle_track;
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
