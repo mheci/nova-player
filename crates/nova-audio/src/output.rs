@@ -722,8 +722,12 @@ impl DeviceOutput {
 impl Drop for DeviceOutput {
     fn drop(&mut self) {
         // Dropping backend stops playback and joins any render thread cleanly.
-        if let OutputBackend::Cpal(stream) = self.backend.as_mut() {
-            stream.take();
+        match self.backend.as_mut() {
+            OutputBackend::Cpal(stream) => {
+                stream.take();
+            }
+            #[cfg(windows)]
+            OutputBackend::Wasapi(_) => {}
         }
     }
 }
