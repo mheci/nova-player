@@ -6,8 +6,10 @@
 //! execution). No window, no surface, no display-mode change, no admin.
 //! Present/acquire timings come from the target's own probe stdout instead.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, PartialEq)]
 struct Args {
     seconds: f64,
     width: u32,
@@ -26,7 +28,11 @@ fn usage() -> &'static str {
      Timings are CPU call durations; completion includes GPU execution via device.poll."
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args_from<I, S>(iter: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut args = Args {
         seconds: 10.0,
         width: 1920,
@@ -36,12 +42,14 @@ fn parse_args() -> Result<Args, String> {
         readback: false,
         help: false,
     };
-    let mut input = std::env::args().skip(1);
-    while let Some(arg) = input.next() {
-        match arg.as_str() {
+    let mut input = iter.into_iter();
+    while let Some(raw) = input.next() {
+        let arg = raw.as_ref();
+        match arg {
             "--seconds" | "--width" | "--height" | "--hz" | "--layers" => {
-                let value = input.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                match arg.as_str() {
+                let val_raw = input.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                let value = val_raw.as_ref();
+                match arg {
                     "--seconds" => args.seconds = value.parse().map_err(|_| "bad --seconds")?,
                     "--width" => args.width = value.parse().map_err(|_| "bad --width")?,
                     "--height" => args.height = value.parse().map_err(|_| "bad --height")?,
@@ -55,6 +63,9 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if args.help {
+        return Ok(args);
+    }
     if !(args.seconds > 0.0 && args.seconds.is_finite())
         || !(args.hz > 0.0 && args.hz.is_finite())
         || args.width == 0
@@ -64,6 +75,10 @@ fn parse_args() -> Result<Args, String> {
         return Err("invalid arguments".into());
     }
     Ok(args)
+}
+
+fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
 }
 
 fn plane(device: &wgpu::Device, label: &'static str, w: u32, h: u32, layers: u32) -> wgpu::Texture {
@@ -122,7 +137,10 @@ fn stats(values: &[Duration]) -> Stats {
         .map(|value| value.as_secs_f64() * 1000.0)
         .collect();
     sorted.sort_by(f64::total_cmp);
-    let rank = |p: f64| sorted[(p * sorted.len() as f64).ceil() as usize - 1];
+    let rank = |p: f64| {
+        let idx = ((p * sorted.len() as f64).ceil() as usize).saturating_sub(1);
+        sorted[idx.min(sorted.len() - 1)]
+    };
     Stats {
         p50: rank(0.50),
         p99: rank(0.99),
@@ -136,6 +154,16 @@ fn line(key: &str, value: &str) {
 
 fn ms(value: f64) -> String {
     format!("{value:.3} ms")
+}
+
+fn wait_for_gpu(device: &wgpu::Device, timeout: Duration) -> Result<(), String> {
+    match device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(timeout),
+    }) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("GPU device poll failed: {error}")),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -198,11 +226,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     queue.write_buffer(&uniform, 0, &[0u8; 16]);
 
+    // Append a valid single-layer entry point when `--layers 1` is selected so
+    // the fragment pass does not index out-of-bounds array layer 1.
+    let base_wgsl = include_str!("../../../../crates/nova-render/src/video.wgsl");
+    let wgsl_source = format!(
+        "{base_wgsl}\n\
+         @fragment\n\
+         fn fs_main_single(input: VsOut) -> @location(0) vec4<f32> {{\n\
+             let weight = clamp(blend.x, 0.0, 0.0);\n\
+             let rgb = mix(sample_frame(0, input.uv), sample_frame(0, input.uv), weight);\n\
+             return vec4<f32>(rgb, 1.0);\n\
+         }}\n"
+    );
+    let fragment_entry = if args.layers == 1 {
+        "fs_main_single"
+    } else {
+        "fs_main"
+    };
+
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("phase-shader"),
-        source: wgpu::ShaderSource::Wgsl(
-            include_str!("../../../../crates/nova-render/src/video.wgsl").into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("phase-pipeline-layout"),
@@ -220,7 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
@@ -406,29 +450,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         submits.push(submit_start.elapsed());
 
         let completion_start = Instant::now();
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(30)),
-        });
+        wait_for_gpu(&device, Duration::from_secs(30))?;
         completions.push(completion_start.elapsed());
 
         if args.readback {
             let readback_start = Instant::now();
-            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag = ready.clone();
+            let (tx, rx) = mpsc::channel();
             readback.map_async(wgpu::MapMode::Read, .., move |result| {
-                if result.is_ok() {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                let _ = tx.send(result);
             });
-            while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(Duration::from_secs(30)),
-                });
+            let map_deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(())) => break,
+                    Ok(Err(error)) => {
+                        return Err(format!("readback buffer map_async failed: {error}").into());
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("readback map_async channel disconnected".into());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if Instant::now() >= map_deadline {
+                            readback.unmap();
+                            return Err("readback map_async timed out after 30s".into());
+                        }
+                        wait_for_gpu(&device, Duration::from_millis(250))?;
+                    }
+                }
             }
             {
-                let view = readback.get_mapped_range(..).expect("mapped readback");
+                let view = readback.get_mapped_range(..).map_err(|error| {
+                    format!("failed to read mapped range from readback buffer: {error}")
+                })?;
                 for row in 0..args.height as usize {
                     let start = row * padded_bytes as usize;
                     let _ = &view[start..start + row_bytes as usize];
@@ -516,4 +569,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mute_env() {
+        std::env::set_var("NOVA_MUTE", "1");
+    }
+
+    #[test]
+    fn parse_args_defaults_and_custom_flags() {
+        mute_env();
+        let defaults = parse_args_from(std::iter::empty::<&str>()).expect("defaults");
+        assert_eq!(defaults.seconds, 10.0);
+        assert_eq!(defaults.width, 1920);
+        assert_eq!(defaults.height, 1080);
+        assert_eq!(defaults.hz, 180.0);
+        assert_eq!(defaults.layers, 1);
+        assert!(!defaults.readback);
+        assert!(!defaults.help);
+
+        let custom = parse_args_from([
+            "--seconds",
+            "2.5",
+            "--width",
+            "1280",
+            "--height",
+            "720",
+            "--hz",
+            "60",
+            "--layers",
+            "2",
+            "--readback",
+        ])
+        .expect("custom");
+        assert_eq!(custom.seconds, 2.5);
+        assert_eq!(custom.width, 1280);
+        assert_eq!(custom.height, 720);
+        assert_eq!(custom.hz, 60.0);
+        assert_eq!(custom.layers, 2);
+        assert!(custom.readback);
+    }
+
+    #[test]
+    fn parse_args_help_bypasses_validation_and_rejects_bad_inputs() {
+        mute_env();
+        let help = parse_args_from(["--layers", "0", "--help"]).expect("help");
+        assert!(help.help);
+
+        assert!(parse_args_from(["--layers", "0"]).is_err());
+        assert!(parse_args_from(["--layers", "3"]).is_err());
+        assert!(parse_args_from(["--seconds", "0"]).is_err());
+        assert!(parse_args_from(["--seconds", "-1"]).is_err());
+        assert!(parse_args_from(["--seconds", "NaN"]).is_err());
+        assert!(parse_args_from(["--width", "0"]).is_err());
+        assert!(parse_args_from(["--height", "0"]).is_err());
+        assert!(parse_args_from(["--hz", "inf"]).is_err());
+        assert!(parse_args_from(["--seconds"]).is_err());
+        assert!(parse_args_from(["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn stats_handles_empty_and_nearest_rank_percentiles() {
+        mute_env();
+        let empty = stats(&[]);
+        assert_eq!((empty.p50, empty.p99, empty.max), (0.0, 0.0, 0.0));
+
+        let samples: Vec<Duration> = (1..=100).map(Duration::from_millis).collect();
+        let computed = stats(&samples);
+        assert!((computed.p50 - 50.0).abs() < 1e-6);
+        assert!((computed.p99 - 99.0).abs() < 1e-6);
+        assert!((computed.max - 100.0).abs() < 1e-6);
+    }
 }
