@@ -1,0 +1,15 @@
+{
+  "_type": "playlist",
+  "id": "playlist-1",
+  "title": "A Playlist",
+  "entries": [
+    {
+      "id": "one",
+      "title": "One"
+    },
+    {
+      "id": "two",
+      "title": "Two"
+    }
+  ]
+}
