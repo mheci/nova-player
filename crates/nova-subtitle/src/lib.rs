@@ -26,6 +26,7 @@
 //! ```
 
 mod ass;
+mod atlas;
 mod bitmap;
 mod compositor;
 mod discovery;
@@ -37,6 +38,10 @@ mod tags;
 mod vtt;
 
 pub use ass::parse_ass;
+pub use atlas::{
+    AtlasCommand, AtlasDecoration, AtlasFrame, AtlasGlyph, AtlasKey, GlyphAtlas, GlyphRect,
+    DEFAULT_ATLAS_SIZE, MAX_ATLAS_SIZE,
+};
 pub use bitmap::Bitmap;
 pub use compositor::{
     SubtitleAtlasFrame, SubtitleCompositor, SubtitleDocument, SubtitleOverlayRect, SubtitleSlot,

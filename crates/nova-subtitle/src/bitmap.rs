@@ -32,6 +32,18 @@ impl Bitmap {
         })
     }
 
+    /// Wrap an existing RGBA8 buffer (for example, a GPU atlas snapshot).
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (pixels.len() == byte_len).then_some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
     pub fn rgba(&self) -> &[u8] {
         &self.pixels
     }

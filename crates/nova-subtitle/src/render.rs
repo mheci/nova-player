@@ -6,10 +6,15 @@
 //! scaling all run in pure Rust.
 
 use cosmic_text::{
-    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache,
-    SwashContent, SwashImage, UnderlineStyle, Weight, Wrap,
+    render_decoration, Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph,
+    Renderer as DecorationRenderer, Shaping, Style as FontStyle, SwashCache, SwashContent,
+    SwashImage, UnderlineStyle, Weight, Wrap,
 };
 
+use crate::atlas::{
+    AtlasCommand, AtlasDecoration, AtlasFrame, AtlasGlyph, AtlasKey, GlyphAtlas, GlyphRect,
+    InsertError,
+};
 use crate::bitmap::Bitmap;
 use crate::model::{
     scale_rgba_for_hdr, Event, HorizontalAlignment, Rgba, Style, SubtitleFormat,
@@ -46,10 +51,11 @@ pub struct RenderedOverlay {
     pub rgba: Vec<u8>,
 }
 
-/// Owns the system font database and the glyph cache. Create once, reuse.
+/// Owns the system font database, glyph cache and GPU glyph atlas. Create once, reuse.
 pub struct Renderer {
     font_system: FontSystem,
     cache: SwashCache,
+    atlas: GlyphAtlas,
 }
 
 impl Default for Renderer {
@@ -63,6 +69,139 @@ impl Renderer {
         Self {
             font_system: FontSystem::new(),
             cache: SwashCache::new(),
+            atlas: GlyphAtlas::default(),
+        }
+    }
+
+    /// Create a renderer with an explicit initial GPU glyph atlas edge size (`64..=MAX_ATLAS_SIZE`).
+    pub fn with_atlas_size(atlas_size: u32) -> Self {
+        Self {
+            font_system: FontSystem::new(),
+            cache: SwashCache::new(),
+            atlas: GlyphAtlas::new(atlas_size),
+        }
+    }
+
+    /// Packed RGBA glyph masks. Upload when `generation()` changes.
+    pub fn atlas(&self) -> &GlyphAtlas {
+        &self.atlas
+    }
+
+    /// Drop all atlas entries (the next frame repacks them).
+    pub fn clear_atlas(&mut self) {
+        self.atlas.clear();
+    }
+
+    /// GPU draw commands for every cue active at `seconds`, with glyph masks baked
+    /// into [`Self::atlas`]. No full-canvas RGBA buffer is allocated.
+    pub fn atlas_track_at(
+        &mut self,
+        track: &Track,
+        seconds: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<AtlasFrame> {
+        self.atlas_track_at_with_options(
+            track,
+            seconds,
+            width,
+            height,
+            &SubtitleRenderOptions::default(),
+        )
+    }
+
+    /// GPU draw commands for every active cue at `seconds` with [`SubtitleRenderOptions`].
+    pub fn atlas_track_at_with_options(
+        &mut self,
+        track: &Track,
+        seconds: f64,
+        width: u32,
+        height: u32,
+        options: &SubtitleRenderOptions,
+    ) -> Option<AtlasFrame> {
+        validate_canvas_dimensions(width, height)?;
+        let track_time = options.track_time(seconds);
+        let active: Vec<&Event> = track.active_at(track_time);
+        self.build_atlas_events(track, &active, track_time, width, height, options)
+    }
+
+    /// GPU draw commands for one cue (evaluated at the cue's midpoint).
+    pub fn atlas_frame(
+        &mut self,
+        track: &Track,
+        event: &Event,
+        width: u32,
+        height: u32,
+    ) -> Option<AtlasFrame> {
+        let eval_time = if event.end > event.start {
+            (event.start + event.end) * 0.5
+        } else {
+            event.start
+        };
+        self.atlas_frame_at(
+            track,
+            event,
+            eval_time,
+            width,
+            height,
+            &SubtitleRenderOptions::default(),
+        )
+    }
+
+    /// GPU draw commands for one cue at an explicit `seconds` timestamp.
+    pub fn atlas_frame_at(
+        &mut self,
+        track: &Track,
+        event: &Event,
+        seconds: f64,
+        width: u32,
+        height: u32,
+        options: &SubtitleRenderOptions,
+    ) -> Option<AtlasFrame> {
+        validate_canvas_dimensions(width, height)?;
+        self.build_atlas_events(track, &[event], seconds, width, height, options)
+    }
+
+    fn build_atlas_events(
+        &mut self,
+        track: &Track,
+        events: &[&Event],
+        seconds: f64,
+        width: u32,
+        height: u32,
+        options: &SubtitleRenderOptions,
+    ) -> Option<AtlasFrame> {
+        if width == 0 || height == 0 || events.is_empty() {
+            return Some(AtlasFrame::default());
+        }
+        let mut cleared_this_frame = false;
+        loop {
+            let mut frame = AtlasFrame::default();
+            let mut attempt_result = Ok(());
+            for &event in events {
+                if let Err(err) = self
+                    .append_atlas_event(track, event, seconds, width, height, options, &mut frame)
+                {
+                    attempt_result = Err(err);
+                    break;
+                }
+            }
+            match attempt_result {
+                Ok(()) => return Some(frame),
+                Err(InsertError::UnsupportedContent) => return Some(frame),
+                Err(InsertError::GlyphTooLarge) => return None,
+                Err(InsertError::AtlasFull) => {
+                    if !cleared_this_frame && !self.atlas.is_empty() {
+                        self.atlas.clear();
+                        cleared_this_frame = true;
+                        continue;
+                    }
+                    cleared_this_frame = true;
+                    if !self.atlas.grow() {
+                        return None;
+                    }
+                }
+            }
         }
     }
 
@@ -266,22 +405,22 @@ impl Renderer {
             .map(|eval| {
                 if track.format() == SubtitleFormat::Srt || eval.font_name.trim().is_empty() {
                     None
-                } else if self.font_available(&eval.font_name) {
-                    Some(eval.font_name.trim().to_string())
                 } else {
-                    None
+                    resolve_family_name(&self.font_system, &eval.font_name)
                 }
             })
             .collect();
 
-        let base_family = if track.format() == SubtitleFormat::Srt
-            || style.font_name.trim().is_empty()
-            || !self.font_available(&style.font_name)
-        {
-            Family::SansSerif
-        } else {
-            Family::Name(style.font_name.trim())
-        };
+        let base_family_name =
+            if track.format() == SubtitleFormat::Srt || style.font_name.trim().is_empty() {
+                None
+            } else {
+                resolve_family_name(&self.font_system, &style.font_name)
+            };
+        let base_family = base_family_name
+            .as_deref()
+            .map(Family::Name)
+            .unwrap_or(Family::SansSerif);
         let base_attrs = Attrs::new().family(base_family);
 
         let rich_spans: Vec<(&str, Attrs)> = text_indices
@@ -294,10 +433,12 @@ impl Renderer {
                     .map(Family::Name)
                     .unwrap_or(Family::SansSerif);
                 let font_size = (eval.font_size * size_scale).max(1.0);
+                let scaled_colour =
+                    scale_rgba_for_hdr(eval.primary_colour.scale_alpha(fade_opacity), options);
 
                 let mut attrs = Attrs::new()
                     .family(family)
-                    .color(to_cosmic(eval.primary_colour))
+                    .color(to_cosmic(scaled_colour))
                     .weight(Weight(eval.font_weight))
                     .style(if eval.italic {
                         FontStyle::Italic
@@ -320,16 +461,23 @@ impl Renderer {
         let metrics = Metrics::new(base_size, base_size * 1.2);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(Some(max_width), None);
-        buffer.set_wrap(Wrap::Word);
+        buffer.set_wrap(if effective_pos.is_some() {
+            Wrap::Word
+        } else {
+            Wrap::WordOrGlyph
+        });
         buffer.set_rich_text(rich_spans, &base_attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let mut max_line_width = 0.0f32;
-        let mut block_height = 0.0f32;
         for run in buffer.layout_runs() {
             max_line_width = max_line_width.max(run.line_w);
-            block_height = block_height.max(run.line_top + run.line_height);
         }
+        let block_height = buffer
+            .layout_runs()
+            .last()
+            .map(|run| run.line_top + run.line_height)
+            .unwrap_or(0.0);
         if max_line_width <= 0.0 && block_height <= 0.0 {
             return;
         }
@@ -337,7 +485,7 @@ impl Renderer {
         let horizontal = alignment.horizontal();
         let vertical = alignment.vertical();
 
-        let (block_x, block_y, block_width) = if let Some((x, y)) = effective_pos {
+        let (raw_block_x, raw_block_y, block_width) = if let Some((x, y)) = effective_pos {
             let x = x * scale_x;
             let y = y * scale_y;
             let block_width = max_line_width;
@@ -361,6 +509,15 @@ impl Renderer {
                 VerticalAlignment::Bottom => canvas_height - margin_v - block_height,
             };
             (block_x, block_y, block_width)
+        };
+        // ASS allows offscreen `\pos`/`\move`; ordinary cues stay clamped inside the canvas.
+        let (block_x, block_y) = if effective_pos.is_some() {
+            (raw_block_x, raw_block_y)
+        } else {
+            (
+                raw_block_x.clamp(0.0, (canvas_width - max_line_width).max(0.0)),
+                raw_block_y.clamp(0.0, (canvas_height - block_height).max(0.0)),
+            )
         };
 
         // Compute per-span horizontal bounds for `\kf` karaoke sweeps.
@@ -421,6 +578,11 @@ impl Renderer {
         let mut baked_glyphs: Vec<BakedGlyph> = Vec::new();
         let mut baked_decorations: Vec<BakedDecoration> = Vec::new();
 
+        let default_cosmic_colour = to_cosmic(scale_rgba_for_hdr(
+            style.primary_colour.scale_alpha(fade_opacity),
+            options,
+        ));
+
         for run in buffer.layout_runs() {
             let line_x = block_x
                 + match horizontal {
@@ -428,6 +590,48 @@ impl Renderer {
                     HorizontalAlignment::Center => (block_width - run.line_w) / 2.0,
                     HorizontalAlignment::Right => block_width - run.line_w,
                 };
+
+            // Emit underline / strikeout decorations from cosmic-text font metrics.
+            let mut dec_style = None;
+            for glyph in run.glyphs {
+                let s_idx = glyph.metadata.min(parsed.spans.len().saturating_sub(1));
+                let ev = &evaluated_spans[s_idx];
+                if ev.underline || ev.strikeout {
+                    dec_style = Some(ev);
+                    break;
+                }
+            }
+            if let Some(ev) = dec_style {
+                let dec_border_x = (ev.border_x * size_scale).clamp(0.0, 16.0);
+                let dec_border_y = (ev.border_y * size_scale).clamp(0.0, 16.0);
+                let dec_shadow_dx = (ev.shadow_x * size_scale).round().clamp(-32.0, 32.0) as i32;
+                let dec_shadow_dy = (ev.shadow_y * size_scale).round().clamp(-32.0, 32.0) as i32;
+                let dec_outline_col =
+                    scale_rgba_for_hdr(ev.outline_colour.scale_alpha(fade_opacity), options);
+                let dec_shadow_col =
+                    scale_rgba_for_hdr(ev.shadow_colour.scale_alpha(fade_opacity), options);
+                let mut collector = RunDecorationCollector {
+                    origin_x: line_x.round() as i32,
+                    origin_y: block_y.round() as i32,
+                    rects: Vec::new(),
+                };
+                render_decoration(&mut collector, &run, default_cosmic_colour);
+                for (dx, dy, dw, dh, dcol) in collector.rects {
+                    baked_decorations.push(BakedDecoration {
+                        x: dx,
+                        y: dy,
+                        width: dw,
+                        height: dh,
+                        border_x: dec_border_x,
+                        border_y: dec_border_y,
+                        shadow_dx: dec_shadow_dx,
+                        shadow_dy: dec_shadow_dy,
+                        colour: dcol,
+                        outline_colour: dec_outline_col,
+                        shadow_colour: dec_shadow_col,
+                    });
+                }
+            }
 
             for glyph in run.glyphs {
                 let span_idx = glyph.metadata.min(parsed.spans.len().saturating_sub(1));
@@ -457,45 +661,6 @@ impl Renderer {
                 let shadow_dy = (eval.shadow_y * size_scale).round().clamp(-32.0, 32.0) as i32;
                 let blur_sigma = ((eval.blur + eval.edge_blur * 0.5) * size_scale).clamp(0.0, 12.0);
 
-                // Collect underline / strikeout decorations per glyph advance.
-                if (eval.underline || eval.strikeout) && glyph.w > 0.5 {
-                    let gx = (line_x + glyph.x).round() as i32;
-                    let gw = glyph.w.ceil().max(1.0) as u32;
-                    let thickness = (glyph.font_size * 0.065).round().max(1.0) as u32;
-                    if eval.underline {
-                        let uy = (block_y + run.line_y + glyph.font_size * 0.12).round() as i32;
-                        baked_decorations.push(BakedDecoration {
-                            x: gx,
-                            y: uy,
-                            width: gw,
-                            height: thickness,
-                            border_x,
-                            border_y,
-                            shadow_dx,
-                            shadow_dy,
-                            colour: primary_colour,
-                            outline_colour,
-                            shadow_colour,
-                        });
-                    }
-                    if eval.strikeout {
-                        let sy = (block_y + run.line_y - glyph.font_size * 0.30).round() as i32;
-                        baked_decorations.push(BakedDecoration {
-                            x: gx,
-                            y: sy,
-                            width: gw,
-                            height: thickness,
-                            border_x,
-                            border_y,
-                            shadow_dx,
-                            shadow_dy,
-                            colour: primary_colour,
-                            outline_colour,
-                            shadow_colour,
-                        });
-                    }
-                }
-
                 let Some(image) = self
                     .cache
                     .get_image(&mut self.font_system, physical.cache_key)
@@ -510,15 +675,16 @@ impl Renderer {
                 let gy = block_y.round() as i32 + physical.y - image.placement.top;
 
                 let (body_mask, color_image) = extract_glyph_surface(image);
-                let has_outline = (border_x > 0.05 || border_y > 0.05) && outline_colour.a > 0;
+                let has_border = border_x > 0.05 || border_y > 0.05;
+                let has_outline = has_border && outline_colour.a > 0;
                 let has_shadow = (shadow_dx != 0 || shadow_dy != 0) && shadow_colour.a > 0;
 
-                let mut outline_mask = None;
+                let mut silhouette_mask = None;
                 let mut outline_dx = 0i32;
                 let mut outline_dy = 0i32;
 
                 if let Some(ref body) = body_mask {
-                    if has_outline {
+                    if has_outline || (has_border && has_shadow) {
                         let (mut dilated, pad_x, pad_y) =
                             dilate_elliptical_mask(body, border_x, border_y);
                         if blur_sigma > 0.05 {
@@ -530,7 +696,7 @@ impl Renderer {
                             outline_dx = -(pad_x as i32);
                             outline_dy = -(pad_y as i32);
                         }
-                        outline_mask = Some(dilated);
+                        silhouette_mask = Some(dilated);
                     }
                 }
 
@@ -539,11 +705,11 @@ impl Renderer {
                 let mut eff_shadow_dy = shadow_dy;
 
                 if has_shadow {
-                    let source = outline_mask.as_ref().or(body_mask.as_ref());
+                    let source = silhouette_mask.as_ref().or(body_mask.as_ref());
                     if let Some(src) = source {
                         let shadow_sigma = blur_sigma.max(0.75);
                         let (blurred, bx, by) = gaussian_blur_mask(src, shadow_sigma);
-                        if outline_mask.is_some() {
+                        if silhouette_mask.is_some() {
                             eff_shadow_dx = shadow_dx + outline_dx - bx as i32;
                             eff_shadow_dy = shadow_dy + outline_dy - by as i32;
                         } else {
@@ -553,6 +719,24 @@ impl Renderer {
                         shadow_mask = Some(blurred);
                     }
                 }
+
+                // Subtract body coverage from the outline mask to form an exterior ring,
+                // preventing outline colour from bleeding inside translucent glyph fills.
+                let outline_mask = if has_outline {
+                    silhouette_mask.map(|mut ring| {
+                        if let Some(ref body) = body_mask {
+                            subtract_interior_mask(
+                                &mut ring,
+                                body,
+                                (-outline_dx).max(0) as usize,
+                                (-outline_dy).max(0) as usize,
+                            );
+                        }
+                        ring
+                    })
+                } else {
+                    None
+                };
 
                 // If `\blur` is set without an outline, softly blur the fill mask too.
                 let body_mask = if !has_outline && blur_sigma > 0.05 {
@@ -699,12 +883,419 @@ impl Renderer {
         }
     }
 
-    fn font_available(&self, name: &str) -> bool {
-        self.font_system.db().faces().any(|face| {
+    #[allow(clippy::too_many_arguments)]
+    fn append_atlas_event(
+        &mut self,
+        track: &Track,
+        event: &Event,
+        seconds: f64,
+        width: u32,
+        height: u32,
+        options: &SubtitleRenderOptions,
+        frame: &mut AtlasFrame,
+    ) -> Result<(), InsertError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let style = track.style_for(event);
+        let parsed = match track.format() {
+            SubtitleFormat::Srt => StyledText::plain(&event.text),
+            SubtitleFormat::Ass | SubtitleFormat::WebVtt => {
+                parse_ass_text(&event.text, style, track.styles())
+            }
+        };
+        let text_indices: Vec<usize> = parsed
+            .spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, span)| (!span.text.is_empty()).then_some(i))
+            .collect();
+        if text_indices.is_empty() {
+            return Ok(());
+        }
+
+        let t_ms = ((seconds - event.start).max(0.0)) * 1000.0;
+        let duration_ms = ((event.end - event.start).max(0.0)) * 1000.0;
+        let fade_opacity = parsed.fade_opacity(t_ms, duration_ms);
+        if fade_opacity <= 0.001 {
+            return Ok(());
+        }
+
+        let canvas_width = width as f32;
+        let canvas_height = height as f32;
+        let (play_res_x, play_res_y) = track.play_res();
+        let scale_x = canvas_width / play_res_x.max(1.0);
+        let scale_y = canvas_height / play_res_y.max(1.0);
+        let size_scale = scale_y * options.effective_scale();
+
+        let effective_pos = parsed.effective_position(t_ms, duration_ms);
+        let alignment = parsed.alignment.unwrap_or(style.alignment);
+
+        let evaluated_spans: Vec<EvaluatedSpanStyle> = parsed
+            .spans
+            .iter()
+            .map(|span| span.evaluate_style(style, t_ms, duration_ms))
+            .collect();
+
+        let base_size = (style.font_size * size_scale).max(1.0);
+        let margin_l = event.margin_l.unwrap_or(style.margin_l) * scale_x;
+        let margin_r = event.margin_r.unwrap_or(style.margin_r) * scale_x;
+        let margin_v = event.margin_v.unwrap_or(style.margin_v) * scale_y;
+
+        let resolved_families: Vec<Option<String>> = evaluated_spans
+            .iter()
+            .map(|eval| {
+                if track.format() == SubtitleFormat::Srt || eval.font_name.trim().is_empty() {
+                    None
+                } else {
+                    resolve_family_name(&self.font_system, &eval.font_name)
+                }
+            })
+            .collect();
+
+        let base_family_name =
+            if track.format() == SubtitleFormat::Srt || style.font_name.trim().is_empty() {
+                None
+            } else {
+                resolve_family_name(&self.font_system, &style.font_name)
+            };
+        let base_family = base_family_name
+            .as_deref()
+            .map(Family::Name)
+            .unwrap_or(Family::SansSerif);
+        let base_attrs = Attrs::new().family(base_family);
+
+        let rich_spans: Vec<(&str, Attrs)> = text_indices
+            .iter()
+            .map(|&span_idx| {
+                let span = &parsed.spans[span_idx];
+                let eval = &evaluated_spans[span_idx];
+                let family = resolved_families[span_idx]
+                    .as_deref()
+                    .map(Family::Name)
+                    .unwrap_or(Family::SansSerif);
+                let font_size = (eval.font_size * size_scale).max(1.0);
+                let scaled_colour =
+                    scale_rgba_for_hdr(eval.primary_colour.scale_alpha(fade_opacity), options);
+
+                let mut attrs = Attrs::new()
+                    .family(family)
+                    .color(to_cosmic(scaled_colour))
+                    .weight(Weight(eval.font_weight))
+                    .style(if eval.italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    })
+                    .metrics(Metrics::new(font_size, font_size * 1.2))
+                    .metadata(span_idx);
+                if eval.underline {
+                    attrs = attrs.underline(UnderlineStyle::Single);
+                }
+                if eval.strikeout {
+                    attrs = attrs.strikethrough();
+                }
+                (span.text.as_str(), attrs)
+            })
+            .collect();
+
+        let max_width = (canvas_width - margin_l - margin_r).max(1.0);
+        let metrics = Metrics::new(base_size, base_size * 1.2);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(Some(max_width), None);
+        buffer.set_wrap(if effective_pos.is_some() {
+            Wrap::Word
+        } else {
+            Wrap::WordOrGlyph
+        });
+        buffer.set_rich_text(rich_spans, &base_attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut max_line_width = 0.0f32;
+        for run in buffer.layout_runs() {
+            max_line_width = max_line_width.max(run.line_w);
+        }
+        let block_height = buffer
+            .layout_runs()
+            .last()
+            .map(|run| run.line_top + run.line_height)
+            .unwrap_or(0.0);
+        if max_line_width <= 0.0 && block_height <= 0.0 {
+            return Ok(());
+        }
+
+        let horizontal = alignment.horizontal();
+        let vertical = alignment.vertical();
+        let (raw_block_x, raw_block_y, block_width) = if let Some((x, y)) = effective_pos {
+            let x = x * scale_x;
+            let y = y * scale_y;
+            let block_width = max_line_width;
+            let block_x = match horizontal {
+                HorizontalAlignment::Left => x,
+                HorizontalAlignment::Center => x - block_width / 2.0,
+                HorizontalAlignment::Right => x - block_width,
+            };
+            let block_y = match vertical {
+                VerticalAlignment::Top => y,
+                VerticalAlignment::Middle => y - block_height / 2.0,
+                VerticalAlignment::Bottom => y - block_height,
+            };
+            (block_x, block_y, block_width)
+        } else {
+            let block_x = margin_l;
+            let block_y = match vertical {
+                VerticalAlignment::Top => margin_v,
+                VerticalAlignment::Middle => (canvas_height - block_height) / 2.0,
+                VerticalAlignment::Bottom => canvas_height - margin_v - block_height,
+            };
+            (block_x, block_y, max_width)
+        };
+        let (block_x, block_y) = if effective_pos.is_some() {
+            (raw_block_x, raw_block_y)
+        } else {
+            (
+                raw_block_x.clamp(0.0, (canvas_width - max_line_width).max(0.0)),
+                raw_block_y.clamp(0.0, (canvas_height - block_height).max(0.0)),
+            )
+        };
+
+        let mut span_x_bounds: Vec<Option<(f32, f32)>> = vec![None; parsed.spans.len()];
+        for run in buffer.layout_runs() {
+            let line_x = block_x
+                + match horizontal {
+                    HorizontalAlignment::Left => 0.0,
+                    HorizontalAlignment::Center => (block_width - run.line_w) / 2.0,
+                    HorizontalAlignment::Right => block_width - run.line_w,
+                };
+            for glyph in run.glyphs {
+                let idx = glyph.metadata;
+                if idx < span_x_bounds.len() {
+                    let gx0 = line_x + glyph.x;
+                    let gx1 = gx0 + glyph.w;
+                    span_x_bounds[idx] = Some(match span_x_bounds[idx] {
+                        Some((lo, hi)) => (lo.min(gx0), hi.max(gx1)),
+                        None => (gx0, gx1),
+                    });
+                }
+            }
+        }
+
+        let default_cosmic_colour = to_cosmic(scale_rgba_for_hdr(
+            style.primary_colour.scale_alpha(fade_opacity),
+            options,
+        ));
+
+        for run in buffer.layout_runs() {
+            let line_x = block_x
+                + match horizontal {
+                    HorizontalAlignment::Left => 0.0,
+                    HorizontalAlignment::Center => (block_width - run.line_w) / 2.0,
+                    HorizontalAlignment::Right => block_width - run.line_w,
+                };
+
+            for glyph in run.glyphs {
+                let span_idx = glyph.metadata.min(parsed.spans.len().saturating_sub(1));
+                let span = &parsed.spans[span_idx];
+                let eval = &evaluated_spans[span_idx];
+                let physical = glyph.physical((0.0, run.line_y), 1.0);
+
+                let (fill_primary, _fill_secondary, _sweep_split_x, outline_active) =
+                    resolve_karaoke(span.karaoke, eval, t_ms, span_x_bounds[span_idx]);
+
+                let colour = scale_rgba_for_hdr(fill_primary.scale_alpha(fade_opacity), options);
+                let outline_colour = if outline_active {
+                    scale_rgba_for_hdr(eval.outline_colour.scale_alpha(fade_opacity), options)
+                } else {
+                    Rgba::TRANSPARENT
+                };
+                let shadow_colour =
+                    scale_rgba_for_hdr(eval.shadow_colour.scale_alpha(fade_opacity), options);
+
+                let outline = ((eval.border_x.max(eval.border_y)) * size_scale)
+                    .round()
+                    .clamp(0.0, 16.0) as u16;
+                let shadow_dx = (eval.shadow_x * size_scale).round().clamp(-32.0, 32.0) as i32;
+                let shadow_dy = (eval.shadow_y * size_scale).round().clamp(-32.0, 32.0) as i32;
+
+                let Some(image) = self
+                    .cache
+                    .get_image(&mut self.font_system, physical.cache_key)
+                else {
+                    continue;
+                };
+                if image.placement.width == 0 || image.placement.height == 0 {
+                    continue;
+                }
+
+                let key = AtlasKey::new(physical.cache_key, outline);
+                let packed = match self.atlas.try_insert_no_evict(key, image, outline) {
+                    Ok(p) => p,
+                    Err(InsertError::UnsupportedContent) => continue,
+                    Err(err @ (InsertError::AtlasFull | InsertError::GlyphTooLarge)) => {
+                        return Err(err);
+                    }
+                };
+
+                let origin_x = line_x.round() as i32 + physical.x;
+                let origin_y = block_y.round() as i32 + physical.y;
+
+                let clipped_body = packed
+                    .body
+                    .clip_to_canvas(origin_x, origin_y, width, height);
+                let clipped_outline = packed
+                    .outline
+                    .and_then(|r| r.clip_to_canvas(origin_x, origin_y, width, height));
+                let has_shadow = (shadow_dx != 0 || shadow_dy != 0) && shadow_colour.a > 0;
+                let clipped_shadow = if has_shadow {
+                    let shadow_src = packed.silhouette.unwrap_or(packed.body);
+                    shadow_src.clip_to_canvas(
+                        origin_x + shadow_dx,
+                        origin_y + shadow_dy,
+                        width,
+                        height,
+                    )
+                } else {
+                    None
+                };
+
+                if clipped_body.is_none() && clipped_outline.is_none() && clipped_shadow.is_none() {
+                    continue;
+                }
+
+                let body_rect = clipped_body.unwrap_or(GlyphRect {
+                    x: packed.body.x,
+                    y: packed.body.y,
+                    width: 0,
+                    height: 0,
+                    offset_x: 0,
+                    offset_y: 0,
+                });
+
+                let cmd_glyph = AtlasGlyph {
+                    body: body_rect,
+                    outline: clipped_outline,
+                    shadow: clipped_shadow,
+                    x: origin_x,
+                    y: origin_y,
+                    shadow_dx,
+                    shadow_dy,
+                    colour,
+                    outline_colour,
+                    shadow_colour,
+                };
+                frame.glyphs.push(cmd_glyph);
+                frame.commands.push(AtlasCommand::Glyph(cmd_glyph));
+            }
+
+            let mut collector = RunDecorationCollector {
+                origin_x: line_x.round() as i32,
+                origin_y: block_y.round() as i32,
+                rects: Vec::new(),
+            };
+            render_decoration(&mut collector, &run, default_cosmic_colour);
+            for (dx, dy, dw, dh, dcol) in collector.rects {
+                let raw_dec = AtlasDecoration {
+                    x: dx,
+                    y: dy,
+                    width: dw,
+                    height: dh,
+                    colour: dcol,
+                };
+                if let Some(clipped) = raw_dec.clip_to_canvas(width, height) {
+                    frame.decorations.push(clipped);
+                    frame.commands.push(AtlasCommand::Decoration(clipped));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_canvas_dimensions(width: u32, height: u32) -> Option<()> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    Some(())
+}
+
+struct RunDecorationCollector {
+    origin_x: i32,
+    origin_y: i32,
+    rects: Vec<(i32, i32, u32, u32, Rgba)>,
+}
+
+impl DecorationRenderer for RunDecorationCollector {
+    fn rectangle(&mut self, x: i32, y: i32, width: u32, height: u32, colour: Color) {
+        self.rects.push((
+            self.origin_x + x,
+            self.origin_y + y,
+            width,
+            height,
+            from_cosmic(colour),
+        ));
+    }
+
+    fn glyph(&mut self, _: PhysicalGlyph, _: Color) {}
+}
+
+/// Resolve the first installed font family from an ASS comma-separated font list,
+/// using Unicode-aware case-insensitive matching and returning the matched face's
+/// canonical family name on exact, PostScript, or prefix matches.
+fn resolve_family_name(font_system: &FontSystem, requested: &str) -> Option<String> {
+    let db = font_system.db();
+    for token in requested
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let lower = token.to_lowercase();
+        if let Some(exact) = db.faces().find_map(|face| {
             face.families
                 .iter()
-                .any(|(family, _)| family.eq_ignore_ascii_case(name.trim()))
-        })
+                .find(|(family, _)| family.to_lowercase() == lower)
+                .map(|(family, _)| family.clone())
+        }) {
+            return Some(exact);
+        }
+        if let Some(canonical) = db.faces().find_map(|face| {
+            if face.post_script_name.to_lowercase() == lower {
+                return face.families.first().map(|(family, _)| family.clone());
+            }
+            face.families
+                .iter()
+                .find(|(family, _)| family.to_lowercase().starts_with(&lower))
+                .map(|(family, _)| family.clone())
+        }) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+/// Subtract interior glyph body coverage from a dilated silhouette mask so outline
+/// colour does not bleed through translucent primary fills.
+fn subtract_interior_mask(
+    ring: &mut CoverageMask,
+    body: &CoverageMask,
+    offset_x: usize,
+    offset_y: usize,
+) {
+    let rw = ring.width as usize;
+    let rh = ring.height as usize;
+    let bw = body.width as usize;
+    let bh = body.height as usize;
+    for by in 0..bh {
+        let ry = by + offset_y;
+        if ry >= rh {
+            break;
+        }
+        for bx in 0..bw {
+            let rx = bx + offset_x;
+            if rx < rw {
+                let idx = ry * rw + rx;
+                ring.data[idx] = ring.data[idx].saturating_sub(body.data[by * bw + bx]);
+            }
+        }
     }
 }
 
@@ -1104,10 +1695,11 @@ fn draw_vector_span(
         );
     }
 
-    if let Some((ref out_mask, px, py)) = outline {
+    if let Some((mut out_mask, px, py)) = outline {
+        subtract_interior_mask(&mut out_mask, &body, px as usize, py as usize);
         blit_mask_clipped(
             bitmap,
-            out_mask,
+            &out_mask,
             ox - px as i32,
             oy - py as i32,
             outline_col,
@@ -1122,6 +1714,11 @@ fn draw_vector_span(
 
 fn to_cosmic(colour: Rgba) -> Color {
     Color::rgba(colour.r, colour.g, colour.b, colour.a)
+}
+
+fn from_cosmic(colour: Color) -> Rgba {
+    let [r, g, b, a] = colour.as_rgba();
+    Rgba::with_alpha(r, g, b, a)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1341,5 +1938,34 @@ mod tests {
         assert!(center > 0 && center < 255, "center should soften: {center}");
         let neighbor = blurred.data[center_idx + 1];
         assert!(neighbor > 0 && neighbor < center);
+    }
+
+    #[test]
+    fn family_resolution_accepts_comma_list_unicode_case_and_returns_canonical_name() {
+        std::env::set_var("NOVA_MUTE", "1");
+        let font_system = FontSystem::new();
+        assert_eq!(resolve_family_name(&font_system, ""), None);
+        let sample = font_system
+            .db()
+            .faces()
+            .find(|face| !face.families.is_empty())
+            .map(|face| (face.families[0].0.clone(), face.post_script_name.clone()));
+        if let Some((canonical, ps_name)) = sample {
+            let list = format!("No Such Font Anywhere, {}", canonical.to_uppercase());
+            let resolved = resolve_family_name(&font_system, &list);
+            assert!(
+                resolved.is_some(),
+                "expected installed face {canonical:?} to resolve"
+            );
+            if !ps_name.is_empty() {
+                let ps_resolved = resolve_family_name(&font_system, &ps_name.to_lowercase())
+                    .expect("postscript lookup");
+                let exists = font_system
+                    .db()
+                    .faces()
+                    .any(|f| f.families.iter().any(|(fam, _)| fam == &ps_resolved));
+                assert!(exists, "resolved name {ps_resolved:?} must be canonical");
+            }
+        }
     }
 }
