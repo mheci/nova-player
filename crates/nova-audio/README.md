@@ -2,6 +2,19 @@
 
 Pure-Rust audio output spike for Nova Player.
 
+## Native DSP
+
+- `AudioDsp` — `Copy` handoff config: 10-band EQ gains (31..16000 Hz), preamp,
+  bass/treble shelves, stereo balance, normalization gain, compressor and a
+  peak limiter. NaN/out-of-range values are sanitized at the DSP boundary.
+- `DspProcessor::new(config, sample_rate, channels)` / `set_config(...)` /
+  `process(&mut interleaved_f32)` / `reset()` — RBJ peaking/shelf biquads with
+  per-channel state. Live coefficient changes keep the delay lines, so a
+  settings change does not click.
+- `Feeder::new_with_dsp(...)` applies the chain to resampled and downmixed
+  frames before the ring; `Feeder::set_dsp(...)` updates it while playing.
+  This is the native replacement for mpv `--af=equalizer,...` options.
+
 ## API
 
 - `AudioOutput::open()` — opens the default output device, or headless mode when `NOVA_MUTE=1`.

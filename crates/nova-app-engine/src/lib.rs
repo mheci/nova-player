@@ -56,6 +56,7 @@ pub use nova_subtitle::{
 use nova_audio::DspProcessor;
 use nova_media::{MediaChapter, MediaError, Track as MediaTrack, TrackKind as MediaTrackKind};
 use nova_media_playback::{MediaOpenOptions, MediaSource, MediaStats, MediaVideoSource};
+pub use nova_playback::AudioDsp;
 use nova_playback::{
     AudioError, AudioSource, PlaybackCommand, PlaybackCore, PlaybackEvent, PlaybackState,
     PresentAction, VideoFrame as VideoFrameYuv, VideoQueueLimits, VideoSource,
@@ -484,6 +485,8 @@ pub enum Command {
     ClearAbLoop,
     /// Pause playback and advance by exactly one decoded video frame.
     StepFrameForward,
+    /// Live-update the native EQ/processing chain in the audio feeder.
+    SetAudioDsp(AudioDsp),
     Stop,
 }
 
@@ -1459,6 +1462,12 @@ impl RustPlayer {
         self.commands.clone()
     }
 
+    /// Apply a new EQ/processing config to the running feeder. The worker
+    /// picks it up on its next tick; filter history is preserved.
+    pub fn set_audio_dsp(&self, dsp: AudioDsp) -> Result<(), Error> {
+        self.commands.send(Command::SetAudioDsp(dsp))
+    }
+
     pub fn events(&self) -> &Receiver<Event> {
         &self.events
     }
@@ -2220,6 +2229,9 @@ impl Worker {
                         SendOutcome::Stopped => {}
                     }
                 }
+            }
+            Command::SetAudioDsp(dsp) => {
+                self.core.command(PlaybackCommand::SetAudioDsp(dsp));
             }
         }
     }
