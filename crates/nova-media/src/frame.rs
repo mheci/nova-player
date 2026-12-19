@@ -78,6 +78,9 @@ impl MediaDecoders {
         for track in tracks {
             match track.kind {
                 TrackKind::Video => {
+                    if let (Some(w), Some(h)) = (track.width, track.height) {
+                        crate::decode::validate_video_dimensions(u32::from(w), u32::from(h))?;
+                    }
                     let codec = match track.codec.as_str() {
                         "h264" => VideoCodec::H264,
                         "hevc" => VideoCodec::H265,

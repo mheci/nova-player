@@ -12,14 +12,21 @@ use symphonia_core::io::MediaSource;
 pub struct SeekableSourceReader {
     source: Arc<dyn ByteSource>,
     position: u64,
+    max_chunk: usize,
 }
 
 impl SeekableSourceReader {
-    /// Create a reader at position zero.
+    /// Create a reader at position zero, chunking reads to [`crate::MAX_READ`].
     pub fn new(source: Arc<dyn ByteSource>) -> Self {
+        Self::with_max_read(source, crate::MAX_READ)
+    }
+
+    /// Create a reader at position zero that splits reads into chunks of at most `max_chunk` bytes.
+    pub fn with_max_read(source: Arc<dyn ByteSource>, max_chunk: usize) -> Self {
         Self {
             source,
             position: 0,
+            max_chunk: max_chunk.clamp(1, crate::MAX_READ),
         }
     }
 
@@ -45,7 +52,11 @@ impl std::fmt::Debug for SeekableSourceReader {
 
 impl Read for SeekableSourceReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.source.read_at(self.position, buf)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let chunk_len = buf.len().min(self.max_chunk);
+        let read = self.source.read_at(self.position, &mut buf[..chunk_len])?;
         let advanced = u64::try_from(read).map_err(|_| io::Error::other("read length overflow"))?;
         self.position = self
             .position

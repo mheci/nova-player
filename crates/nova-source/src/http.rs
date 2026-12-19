@@ -10,6 +10,8 @@ use crate::error::SourceError;
 use crate::redact::redact_url;
 use crate::{ByteSource, HTTP_MAX_REDIRECTS, MAX_READ};
 use std::io::{self, Read};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -57,17 +59,27 @@ impl Default for HttpConfig {
     }
 }
 
+#[derive(Default)]
+struct EntityValidator {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
 /// A seekable byte source backed by HTTP range requests.
 ///
 /// Memory use is one caller buffer per read plus ureq's bounded connection
 /// buffers. No response body is ever collected into an unbounded `Vec`.
 pub struct HttpRangeSource {
     url: Url,
+    effective_url: Mutex<Url>,
     label: String,
     agent: ureq::Agent,
     length: Mutex<Option<u64>>,
+    validator: Mutex<EntityValidator>,
     cancel: AtomicBool,
     config: HttpConfig,
+    public_only: bool,
+    initial_is_public: bool,
 }
 
 impl HttpRangeSource {
@@ -76,13 +88,39 @@ impl HttpRangeSource {
         Self::open_with_config(url, HttpConfig::default())
     }
 
-    /// Open with explicit limits. `max_read` is clamped to [`MAX_READ`].
+    /// Open restricting initial and redirected destinations strictly to public/global IP addresses.
+    pub fn open_public(url: impl Into<String>) -> Result<Self, SourceError> {
+        Self::open_public_with_config(url, HttpConfig::default())
+    }
+
+    /// Open with explicit limits, rejecting all private, loopback, and link-local destinations.
+    pub fn open_public_with_config(
+        url: impl Into<String>,
+        config: HttpConfig,
+    ) -> Result<Self, SourceError> {
+        Self::open_inner(url, config, true)
+    }
+
+    /// Open with explicit limits. `max_read` must be non-zero and is clamped to [`MAX_READ`].
     pub fn open_with_config(
         url: impl Into<String>,
         config: HttpConfig,
     ) -> Result<Self, SourceError> {
+        Self::open_inner(url, config, false)
+    }
+
+    fn open_inner(
+        url: impl Into<String>,
+        config: HttpConfig,
+        public_only: bool,
+    ) -> Result<Self, SourceError> {
+        if config.max_read == 0 {
+            return Err(SourceError::ReadTooLarge { max: 0 });
+        }
         let raw_url = url.into();
         let url = parse_url(&raw_url)?;
+        let initial_ips = resolve_and_validate_url_ips(&url, public_only, false)?;
+        let initial_is_public = initial_ips.iter().all(|ip| !is_private_or_local_ip(*ip));
         let config = HttpConfig {
             max_read: config.max_read.min(MAX_READ),
             ..config
@@ -90,11 +128,15 @@ impl HttpRangeSource {
         let agent = build_agent(&config);
         let source = Self {
             label: redact_url(url.as_str()),
+            effective_url: Mutex::new(url.clone()),
             url,
             agent,
             length: Mutex::new(None),
+            validator: Mutex::new(EntityValidator::default()),
             cancel: AtomicBool::new(false),
             config,
+            public_only,
+            initial_is_public,
         };
         let length = source.probe()?;
         *source.length.lock().map_err(|_| SourceError::Poisoned)? = length;
@@ -104,6 +146,30 @@ impl HttpRangeSource {
     /// Redacted `scheme://host` label, safe for logs.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Configured maximum bytes accepted per `read_at` call.
+    pub fn max_read(&self) -> usize {
+        self.config.max_read
+    }
+
+    /// Whether [`ByteSource::cancel`] has been invoked on this source.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled()
+    }
+
+    /// Lowercase file extension of the post-redirect effective URL path (ignoring
+    /// query and fragment), or `None` when the effective path has no extension.
+    /// Safe to pass to container probes without exposing the URL.
+    pub fn path_extension(&self) -> Option<String> {
+        let guard = self.effective_url.lock().ok()?;
+        let name = guard.path_segments()?.next_back()?;
+        let ext = Path::new(name).extension()?.to_str()?;
+        if ext.is_empty() {
+            None
+        } else {
+            Some(ext.to_ascii_lowercase())
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -132,6 +198,42 @@ impl HttpRangeSource {
         }
     }
 
+    /// Pin strong `ETag` or `Last-Modified` validators and reject representation swaps.
+    fn note_validator(&self, response: &HttpResponse) -> Result<(), SourceError> {
+        let resp_etag = header(response, "etag")
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let resp_last_mod = header(response, "last-modified")
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if resp_etag.is_none() && resp_last_mod.is_none() {
+            return Ok(());
+        }
+        let mut guard = self.validator.lock().map_err(|_| SourceError::Poisoned)?;
+        if let Some(etag) = resp_etag {
+            let is_weak = etag.starts_with("W/") || etag.starts_with("w/");
+            if let Some(expected) = guard.etag.as_deref() {
+                if is_weak || expected != etag {
+                    return Err(SourceError::FileChanged);
+                }
+            } else if !is_weak {
+                guard.etag = Some(etag.to_owned());
+            }
+        }
+        if guard.etag.is_none() {
+            if let Some(last_mod) = resp_last_mod {
+                if let Some(expected) = guard.last_modified.as_deref() {
+                    if expected != last_mod {
+                        return Err(SourceError::FileChanged);
+                    }
+                } else {
+                    guard.last_modified = Some(last_mod.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute one request, following validated redirects up to the cap.
     fn send(&self, kind: RequestKind<'_>) -> Result<HttpResponse, SourceError> {
         let mut current = self.url.clone();
@@ -140,18 +242,56 @@ impl HttpRangeSource {
             if self.cancelled() {
                 return Err(SourceError::Cancelled);
             }
+            let forbid_private = self.public_only || (redirects > 0 && self.initial_is_public);
+            let resolved_ips =
+                resolve_and_validate_url_ips(&current, forbid_private, redirects > 0)?;
+
+            // Pin the validated IP on plain-HTTP domain requests so ureq cannot
+            // perform a second DNS lookup (preventing DNS rebinding).
+            let (request_url, host_override) = if current.scheme() == "http"
+                && matches!(current.host(), Some(url::Host::Domain(_)))
+            {
+                if let Some(&first_ip) = resolved_ips.first() {
+                    let authority = current.authority().to_owned();
+                    let mut pinned = current.clone();
+                    if pinned.set_ip_host(first_ip).is_ok() {
+                        (pinned, Some(authority))
+                    } else {
+                        (current.clone(), None)
+                    }
+                } else {
+                    (current.clone(), None)
+                }
+            } else {
+                (current.clone(), None)
+            };
+
             let response = match kind {
-                RequestKind::Head => self
-                    .agent
-                    .head(current.as_str())
-                    .header("Accept-Encoding", "identity")
-                    .call(),
-                RequestKind::Get { range } => self
-                    .agent
-                    .get(current.as_str())
-                    .header("Range", range)
-                    .header("Accept-Encoding", "identity")
-                    .call(),
+                RequestKind::Head => {
+                    let req = self
+                        .agent
+                        .head(request_url.as_str())
+                        .header("Accept-Encoding", "identity");
+                    let req = if let Some(ref host) = host_override {
+                        req.header("Host", host)
+                    } else {
+                        req
+                    };
+                    req.call()
+                }
+                RequestKind::Get { range } => {
+                    let req = self
+                        .agent
+                        .get(request_url.as_str())
+                        .header("Range", range)
+                        .header("Accept-Encoding", "identity");
+                    let req = if let Some(ref host) = host_override {
+                        req.header("Host", host)
+                    } else {
+                        req
+                    };
+                    req.call()
+                }
             }
             .map_err(|error| self.map_transport(error))?;
 
@@ -173,6 +313,13 @@ impl HttpRangeSource {
                     .checked_add(1)
                     .ok_or(SourceError::OffsetOverflow)?;
                 continue;
+            }
+
+            if let Ok(mut eff) = self.effective_url.lock() {
+                *eff = current.clone();
+            }
+            if matches!(status, 200 | 206) {
+                self.note_validator(&response)?;
             }
 
             log::debug!(
@@ -618,6 +765,72 @@ fn validate_redirect(base: &Url, next: &Url) -> Result<(), SourceError> {
         return Err(SourceError::RedirectRejected("missing host"));
     }
     Ok(())
+}
+
+fn is_always_forbidden_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_unicast_link_local() || v6.is_multicast(),
+    }
+}
+
+fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    if is_always_forbidden_ip(ip) {
+        return true;
+    }
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+            v4.is_loopback() || v4.is_private() || v4.is_documentation() || is_cgnat || is_benchmark
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+fn resolve_and_validate_url_ips(
+    url: &Url,
+    forbid_private: bool,
+    is_redirect_hop: bool,
+) -> Result<Vec<IpAddr>, SourceError> {
+    let port = url.port_or_known_default().unwrap_or(80);
+    let ips: Vec<IpAddr> = match url.host() {
+        Some(url::Host::Ipv4(v4)) => vec![IpAddr::V4(v4)],
+        Some(url::Host::Ipv6(v6)) => vec![IpAddr::V6(v6)],
+        Some(url::Host::Domain(domain)) => (domain, port)
+            .to_socket_addrs()
+            .map_err(|_| SourceError::Transport("host not found"))?
+            .map(|sa| sa.ip())
+            .collect(),
+        None => return Err(SourceError::InvalidUrl),
+    };
+    if ips.is_empty() {
+        return Err(SourceError::Transport("host not found"));
+    }
+    for &ip in &ips {
+        if is_always_forbidden_ip(ip) {
+            return Err(if is_redirect_hop {
+                SourceError::RedirectRejected("forbidden address")
+            } else {
+                SourceError::Transport("forbidden address")
+            });
+        }
+        if forbid_private && is_private_or_local_ip(ip) {
+            return Err(if is_redirect_hop {
+                SourceError::RedirectRejected("private address")
+            } else {
+                SourceError::Transport("private address")
+            });
+        }
+    }
+    Ok(ips)
 }
 
 pub(crate) fn build_agent(config: &HttpConfig) -> ureq::Agent {

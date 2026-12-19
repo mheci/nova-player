@@ -18,6 +18,82 @@ use symphonia::core::units::{Duration as SymDuration, Timestamp as SymTimestamp}
 /// derived from the SPS and never exceeds this.
 const MAX_REORDER: usize = 16;
 
+/// Maximum coded frame width or height accepted by the pure-Rust video decoders (8K DCI).
+pub const MAX_VIDEO_DIMENSION: u32 = 8192;
+
+/// Maximum coded luma pixel area accepted per video frame (8192 x 4320, ~53 MiB YUV420p).
+pub const MAX_VIDEO_PIXELS: u64 = 8192 * 4320;
+
+pub(crate) fn validate_video_dimensions(width: u32, height: u32) -> Result<(), MediaError> {
+    if width == 0
+        || height == 0
+        || width > MAX_VIDEO_DIMENSION
+        || height > MAX_VIDEO_DIMENSION
+        || (width as u64) * (height as u64) > MAX_VIDEO_PIXELS
+    {
+        return Err(MediaError::Unsupported(format!(
+            "video dimensions {width}x{height} exceed 8K safety cap ({MAX_VIDEO_DIMENSION} max edge, {MAX_VIDEO_PIXELS} max pixels)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_annexb_sps_dimensions(annexb: &[u8], codec: VideoCodec) -> Result<(), MediaError> {
+    let mut i = 0usize;
+    while i + 3 < annexb.len() {
+        let sc_len = if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
+            3
+        } else if i + 4 < annexb.len()
+            && annexb[i] == 0
+            && annexb[i + 1] == 0
+            && annexb[i + 2] == 0
+            && annexb[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = i + sc_len;
+        let mut end = start;
+        while end + 2 < annexb.len() {
+            if annexb[end] == 0
+                && annexb[end + 1] == 0
+                && (annexb[end + 2] == 1
+                    || (end + 3 < annexb.len() && annexb[end + 2] == 0 && annexb[end + 3] == 1))
+            {
+                break;
+            }
+            end += 1;
+        }
+        if end + 2 >= annexb.len() {
+            end = annexb.len();
+        }
+        let nal = &annexb[start..end];
+        if !nal.is_empty() {
+            match codec {
+                VideoCodec::H264 if (nal[0] & 0x1f) == 7 => {
+                    if let Some(sps) = crate::probe::parse_h264_sps(nal) {
+                        if let (Some(w), Some(h)) = (sps.width, sps.height) {
+                            validate_video_dimensions(w, h)?;
+                        }
+                    }
+                }
+                VideoCodec::H265 if nal.len() >= 2 && ((nal[0] >> 1) & 0x3f) == 33 => {
+                    if let Some(sps) = crate::probe::parse_hevc_sps(nal) {
+                        if let (Some(w), Some(h)) = (sps.width, sps.height) {
+                            validate_video_dimensions(w, h)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = end;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
@@ -161,10 +237,20 @@ impl VideoDecoder {
     ) -> Result<Self, MediaError> {
         let mut param_sets = Vec::new();
         if let Some(data) = extra_data {
+            let sps_info = match codec {
+                VideoCodec::H264 => crate::probe::parse_h264_sps_from_extra_data(data),
+                VideoCodec::H265 => crate::probe::parse_hevc_sps_from_extra_data(data),
+            };
+            if let Some(sps) = sps_info {
+                if let (Some(w), Some(h)) = (sps.width, sps.height) {
+                    validate_video_dimensions(w, h)?;
+                }
+            }
             match codec {
                 VideoCodec::H264 => param_sets = bitstream::avcc_param_sets(data)?,
                 VideoCodec::H265 => param_sets = bitstream::hvcc_param_sets(data)?,
             }
+            validate_annexb_sps_dimensions(&param_sets, codec)?;
         }
         let (h264, h265) = match codec {
             VideoCodec::H264 => (Some(rusty_h264_decoder::Decoder::new()), None),
@@ -207,6 +293,7 @@ impl VideoDecoder {
     fn decode_video_h264(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>, MediaError> {
         let annexb =
             bitstream::to_annexb_with_format(&packet.data, self.format, self.nal_syntax())?;
+        validate_annexb_sps_dimensions(&annexb, VideoCodec::H264)?;
         let mut buf = Vec::with_capacity(self.param_sets.len() + annexb.len());
         buf.extend_from_slice(&self.param_sets);
         buf.extend_from_slice(&annexb);
@@ -237,6 +324,7 @@ impl VideoDecoder {
     fn decode_video_h265(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>, MediaError> {
         let annexb =
             bitstream::to_annexb_with_format(&packet.data, self.format, self.nal_syntax())?;
+        validate_annexb_sps_dimensions(&annexb, VideoCodec::H265)?;
         let mut buf = Vec::with_capacity(self.param_sets.len() + annexb.len());
         buf.extend_from_slice(&self.param_sets);
         buf.extend_from_slice(&annexb);
