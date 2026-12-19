@@ -29,6 +29,9 @@ mod ass;
 mod bitmap;
 mod compositor;
 mod discovery;
+#[cfg(test)]
+#[path = "../../../tools/fuzz_harness.rs"]
+pub(crate) mod fuzz_harness;
 mod model;
 mod pgs;
 mod render;

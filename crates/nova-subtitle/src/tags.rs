@@ -15,6 +15,9 @@
 
 use crate::model::{Alignment, Rgba, Style};
 
+#[cfg(test)]
+use crate::fuzz_harness as harness;
+
 /// Linear movement between two script-space points (`\move`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoveEffect {
@@ -1706,6 +1709,23 @@ mod tests {
         ] {
             let parsed = parse_ass_text(text, &style(), &[]);
             assert!(!parsed.spans.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_tags_never_panic_or_grow_text() {
+        std::env::set_var("NOVA_MUTE", "1");
+        let base = style();
+        let mut named = style();
+        named.name = "Other".into();
+        for &seed in harness::SEEDS {
+            for &len in harness::LENGTHS {
+                let input = harness::text(seed, len);
+                let parsed = parse_ass_text(&input, &base, &[base.clone(), named.clone()]);
+                let emitted: usize = parsed.spans.iter().map(|span| span.text.len()).sum();
+                // Tags are consumed, never duplicated; \N/\h fit in their source bytes.
+                assert!(emitted <= input.len());
+            }
         }
     }
 }
