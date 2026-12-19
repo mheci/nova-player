@@ -14,7 +14,7 @@ use symphonia::core::formats::{
     probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo, TrackFlags,
 };
 use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTag, Tag};
 use symphonia::core::units::Time;
 
 use crate::bitstream::{self, BitstreamFormat, NalLengthSize, NalSyntax};
@@ -24,6 +24,210 @@ use crate::frame::{MediaDecoders, MediaOutput};
 use crate::packet::Packet;
 use crate::subtitle::{self, SubtitleTrack};
 use crate::track::{Track, TrackKind};
+
+/// One ISO-BMFF box header: total size and the offset where its payload begins.
+struct BoxHeader {
+    size: u64,
+    payload: u64,
+    kind: [u8; 4],
+}
+
+/// Read a box header at `pos`, supporting 32-bit, 64-bit and to-EOF sizes.
+fn box_header(file: &mut File, pos: u64, end: u64) -> Option<BoxHeader> {
+    if pos.checked_add(8).is_none_or(|min_end| min_end > end) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    let mut bytes = [0u8; 16];
+    file.read_exact(&mut bytes[..8]).ok()?;
+    let small = u32::from_be_bytes(bytes[..4].try_into().ok()?) as u64;
+    let (size, header) = if small == 1 {
+        if pos.checked_add(16).is_none_or(|min_end| min_end > end) {
+            return None;
+        }
+        file.read_exact(&mut bytes[8..]).ok()?;
+        (u64::from_be_bytes(bytes[8..].try_into().ok()?), 16u64)
+    } else if small == 0 {
+        (end.saturating_sub(pos), 8u64)
+    } else {
+        (small, 8u64)
+    };
+    let box_end = pos.checked_add(size)?;
+    if size < header || box_end > end {
+        return None;
+    }
+    Some(BoxHeader {
+        size,
+        payload: pos + header,
+        kind: bytes[4..8].try_into().ok()?,
+    })
+}
+
+/// Walk `moov` children for a `trak` box, then its `tkhd` display matrix.
+fn rotation_in_container(file: &mut File, start: u64, end: u64) -> i32 {
+    let mut pos = start;
+    while let Some(header) = box_header(file, pos, end) {
+        let box_end = pos + header.size;
+        if &header.kind == b"trak" {
+            let mut child = header.payload;
+            while let Some(tkhd) = box_header(file, child, box_end) {
+                let tkhd_end = child + tkhd.size;
+                if &tkhd.kind == b"tkhd" {
+                    if let Some(degrees) = tkhd_rotation(file, tkhd.payload, tkhd_end) {
+                        if degrees != 0 {
+                            return degrees;
+                        }
+                    }
+                    break;
+                }
+                child = tkhd_end;
+            }
+        }
+        pos = box_end;
+    }
+    0
+}
+
+/// Decode one `tkhd` payload (`payload..box_end`). Returns `None` for malformed or identity matrices.
+fn tkhd_rotation(file: &mut File, payload: u64, box_end: u64) -> Option<i32> {
+    if box_end.saturating_sub(payload) < 8 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(payload)).ok()?;
+    let mut version = [0u8; 4];
+    file.read_exact(&mut version).ok()?;
+    let matrix = payload.checked_add(if version[0] == 1 { 52 } else { 40 })?;
+    if matrix.checked_add(36).is_none_or(|m_end| m_end > box_end) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(matrix)).ok()?;
+    let mut words = [0u8; 36];
+    file.read_exact(&mut words).ok()?;
+    let word = |offset: usize| {
+        u32::from_be_bytes(words[offset..offset + 4].try_into().unwrap_or_default())
+    };
+    let (a, b, c, d, w) = (word(0), word(4), word(8), word(12), word(32));
+    if w != 0x4000_0000
+        || !matches!(a, 0 | 0x0001_0000 | 0xffff_0000)
+        || !matches!(b, 0 | 0x0001_0000 | 0xffff_0000)
+        || !matches!(c, 0 | 0x0001_0000 | 0xffff_0000)
+        || !matches!(d, 0 | 0x0001_0000 | 0xffff_0000)
+    {
+        return None;
+    }
+    let signed = |value: u32| (value as i32) as f64 / 65_536.0;
+    // Symphonia stores the raw display matrix; ffprobe negates `atan2(b, a)`.
+    Some(-(signed(b).atan2(signed(a)).to_degrees().round() as i32))
+}
+
+/// Locate `moov` by walking box headers, so a late `moov` in a large file is
+/// still found. Non-MP4 files cost one 12-byte header read.
+fn mp4_rotation(path: &Path) -> i32 {
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+    let end = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    if end < 12 {
+        return 0;
+    }
+    let mut header = [0u8; 12];
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut header).is_err() {
+        return 0;
+    }
+    if &header[4..8] != b"ftyp" && &header[4..8] != b"moov" {
+        return 0;
+    }
+    let mut pos = 0u64;
+    while let Some(box_header) = box_header(&mut file, pos, end) {
+        let box_end = pos + box_header.size;
+        if &box_header.kind == b"moov" {
+            return rotation_in_container(&mut file, box_header.payload, box_end);
+        }
+        pos = box_end;
+    }
+    0
+}
+
+/// Normalize container tags to the keys the ffprobe-shaped tag parser reads.
+/// `tag.std` covers Matroska targets such as `ALBUM@ARTIST`; the raw fallback
+/// drops the target prefix (`TRACK@ARTIST` -> `artist`).
+fn tag_key(tag: &Tag) -> String {
+    if let Some(std) = &tag.std {
+        let key = match std {
+            StandardTag::TrackTitle(_) | StandardTag::MovieTitle(_) => "title",
+            StandardTag::Artist(_) | StandardTag::Performer(_) => "artist",
+            StandardTag::Album(_) => "album",
+            StandardTag::AlbumArtist(_) => "album_artist",
+            StandardTag::Genre(_) => "genre",
+            StandardTag::Comment(_) => "comment",
+            StandardTag::Description(_) => "description",
+            StandardTag::TrackNumber(_) => "track",
+            StandardTag::DiscNumber(_) => "disc",
+            StandardTag::Encoder(_) => "encoder",
+            StandardTag::Language(_) => "language",
+            StandardTag::ReleaseDate(_)
+            | StandardTag::RecordingDate(_)
+            | StandardTag::OriginalReleaseDate(_)
+            | StandardTag::TaggingDate(_)
+            | StandardTag::ReleaseYear(_) => "date",
+            _ => tag
+                .raw
+                .key
+                .split_once('@')
+                .map_or(&*tag.raw.key, |(_, key)| key),
+        };
+        return key.to_ascii_lowercase();
+    }
+    tag.raw
+        .key
+        .split_once('@')
+        .map_or(&*tag.raw.key, |(_, key)| key)
+        .to_ascii_lowercase()
+}
+
+/// Matroska puts the segment title in `Info/Title`, which Symphonia does not
+/// surface as a tag. Read that one UTF-8 element from the file prefix.
+fn mkv_title(path: &Path) -> Option<String> {
+    let Ok(mut file) = File::open(path) else {
+        return None;
+    };
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() < 4 || bytes[..4] != [0x1a, 0x45, 0xdf, 0xa3] {
+        return None;
+    }
+    for pos in 0..bytes.len().saturating_sub(2) {
+        if bytes[pos] != 0x7b || bytes[pos + 1] != 0xa9 {
+            continue;
+        }
+        let first = *bytes.get(pos + 2)?;
+        if first == 0 {
+            continue;
+        }
+        let width = first.leading_zeros() as usize + 1;
+        if width > 8 || pos + 2 + width > bytes.len() {
+            continue;
+        }
+        let mut size = (first & (0xff >> width)) as u64;
+        for byte in &bytes[pos + 3..pos + 2 + width] {
+            size = size.checked_mul(256)?.checked_add(*byte as u64)?;
+        }
+        let start = pos + 2 + width;
+        let end = start.checked_add(size as usize)?;
+        if end > bytes.len() || size == 0 {
+            continue;
+        }
+        let title = std::str::from_utf8(&bytes[start..end]).ok()?;
+        let title = title.trim_end_matches('\0').trim();
+        if !title.is_empty() {
+            return Some(title.to_owned());
+        }
+    }
+    None
+}
 
 /// GOP preroll window for finding a keyframe before the target on video streams.
 const SEEK_PREROLL_SECONDS: f64 = 16.0;
@@ -145,6 +349,8 @@ pub struct MediaFile {
     tracks: Vec<Track>,
     chapters: Vec<MediaChapter>,
     duration_seconds: Option<f64>,
+    rotation: i32,
+    tags: Vec<(String, String)>,
     decoders: MediaDecoders,
     /// Only this track's video packets are decoded when multiple video tracks exist.
     selected_video_track: Option<u32>,
@@ -234,7 +440,7 @@ impl MediaFile {
         if let Some(ext) = hint_ext.as_deref() {
             hint.with_extension(ext);
         }
-        let format = symphonia::default::get_probe()
+        let mut format = symphonia::default::get_probe()
             .probe(
                 &hint,
                 mss,
@@ -243,6 +449,36 @@ impl MediaFile {
             )
             .map_err(|e| MediaError::Container(e.to_string()))?;
         let duration_seconds = media_duration(&*format);
+        let mut tags: Vec<(String, String)> = {
+            let mut metadata = format.metadata();
+            let _ = metadata.skip_to_latest();
+            let revision = metadata.current();
+            revision
+                .map(|revision| {
+                    revision
+                        .media
+                        .tags
+                        .iter()
+                        .chain(
+                            revision
+                                .per_track
+                                .iter()
+                                .flat_map(|track| track.metadata.tags.iter()),
+                        )
+                        .map(|tag| (tag_key(tag), tag.raw.value.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if !tags.iter().any(|(key, _)| key == "title") {
+            let fallback_title = match &origin {
+                MediaOrigin::LocalPath(path) => mkv_title(Path::new(path)),
+                _ => None,
+            };
+            if let Some(title) = fallback_title {
+                tags.push(("title".to_owned(), title));
+            }
+        }
         let mut chapters = format
             .chapters()
             .map(chapter::from_group)
@@ -312,12 +548,18 @@ impl MediaFile {
                     .find(|t| matches!(t.kind, TrackKind::Subtitle) && t.is_default)
             })
             .map(|t| t.id);
+        let rotation = match &origin {
+            MediaOrigin::LocalPath(path) => mp4_rotation(Path::new(path)),
+            _ => 0,
+        };
         Ok(Self {
             origin,
             format,
             tracks,
             chapters,
             duration_seconds,
+            rotation,
+            tags,
             decoders,
             selected_video_track,
             selected_audio_track,
@@ -552,6 +794,16 @@ impl MediaFile {
     /// Duration in seconds when the container declares one.
     pub fn duration_seconds(&self) -> Option<f64> {
         self.duration_seconds
+    }
+
+    /// Media-level tag key/value pairs, in container order. No process is run.
+    pub fn tags(&self) -> &[(String, String)] {
+        &self.tags
+    }
+
+    /// Display rotation declared by the container, in degrees.
+    pub fn rotation(&self) -> i32 {
+        self.rotation
     }
 
     /// Raw packets, unchanged from the original sequential API. After a seek
@@ -1498,4 +1750,145 @@ fn read_ebml_element(buf: &[u8], pos: usize) -> Option<(u32, Option<usize>, usiz
         usize::try_from(size).ok()
     };
     Some((id, resolved_size, payload_start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mp4_rotation, MediaFile};
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = (payload.len() as u32 + 8).to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn box64_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(&(payload.len() as u64 + 16).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn tkhd_payload(version: u8, rotated: bool) -> Vec<u8> {
+        let prefix = if version == 1 { 52 } else { 40 };
+        let mut payload = vec![0u8; prefix + 36];
+        payload[0] = version;
+        let matrix = prefix;
+        let (a, b) = if rotated {
+            (0u32, 0xffff_0000u32)
+        } else {
+            (0x0001_0000u32, 0u32)
+        };
+        payload[matrix..matrix + 4].copy_from_slice(&a.to_be_bytes());
+        payload[matrix + 4..matrix + 8].copy_from_slice(&b.to_be_bytes());
+        payload[matrix + 32..matrix + 36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+        payload
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for _ in 0..64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("nova-{name}-{pid}-{nanos:x}-{seq}.mp4"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    f.write_all(bytes).expect("write synthetic MP4");
+                    return path;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create synthetic MP4: {e}"),
+            }
+        }
+        panic!("exhausted temp_file retries");
+    }
+
+    #[test]
+    fn mp4_rotation_finds_late_large_moov_and_64bit_tkhd_with_ffprobe_sign() {
+        let ftyp = box_bytes(b"ftyp", b"isom\0\0\0\0");
+        let tkhd = box64_bytes(b"tkhd", &tkhd_payload(1, true));
+        let trak = box_bytes(b"trak", &tkhd);
+        let moov = box_bytes(b"moov", &trak);
+        let mdat = box_bytes(b"mdat", &vec![0u8; 9 * 1024 * 1024]);
+        let mut bytes = ftyp.clone();
+        bytes.extend_from_slice(&mdat);
+        bytes.extend_from_slice(&moov);
+        let late_path = temp_file("tkhd-late", &bytes);
+        let late_rot = mp4_rotation(&late_path);
+        let _ = fs::remove_file(&late_path);
+        assert_eq!(late_rot, 90, "matrix sign must match ffprobe");
+
+        let identity = box_bytes(b"tkhd", &tkhd_payload(0, false));
+        let plain = [
+            ftyp.clone(),
+            box_bytes(b"moov", &box_bytes(b"trak", &identity)),
+        ]
+        .concat();
+        let id_path = temp_file("tkhd-id", &plain);
+        let id_rot = mp4_rotation(&id_path);
+        let _ = fs::remove_file(&id_path);
+        assert_eq!(id_rot, 0);
+
+        // Truncated tkhd (8 bytes short of matrix end) must not read past box end.
+        let mut short_tkhd = box_bytes(b"tkhd", &tkhd_payload(0, true));
+        short_tkhd.truncate(short_tkhd.len() - 8);
+        let new_len = short_tkhd.len() as u32;
+        short_tkhd[..4].copy_from_slice(&new_len.to_be_bytes());
+        let mut padded_trak = short_tkhd;
+        padded_trak.extend_from_slice(&box_bytes(b"free", &[0x40, 0, 0, 0, 0, 0, 0, 0]));
+        let truncated = [ftyp, box_bytes(b"moov", &box_bytes(b"trak", &padded_trak))].concat();
+        let trunc_path = temp_file("tkhd-trunc", &truncated);
+        let trunc_rot = mp4_rotation(&trunc_path);
+        let _ = fs::remove_file(&trunc_path);
+        assert_eq!(trunc_rot, 0);
+    }
+
+    #[test]
+    fn container_tags_are_read_without_a_tool_process() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../nova-media-playback/tests/data/nova_71.mp4"
+        );
+        let media = MediaFile::open(path).expect("tagged fixture");
+        assert!(
+            media
+                .tags()
+                .iter()
+                .any(|(key, value)| key == "encoder" && value.contains("Lavf")),
+            "container tags were not read: {:?}",
+            media.tags()
+        );
+    }
+
+    #[test]
+    fn tagged_mkv_mp3_and_m4a_normalize_to_aliases() {
+        for name in ["tagged.mkv", "tagged.mp3", "tagged.m4a"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data")
+                .join(name);
+            let media = MediaFile::open(path.to_str().expect("UTF-8 fixture path"))
+                .unwrap_or_else(|error| panic!("open {name}: {error}"));
+            let tags = media.tags();
+            for (key, value) in [
+                ("title", "Rust Probe Title"),
+                ("artist", "Rust Probe Artist"),
+                ("album", "Rust Probe Album"),
+            ] {
+                assert!(
+                    tags.iter().any(|(k, v)| k == key && v == value),
+                    "{name} missing {key}={value}: {tags:?}"
+                );
+            }
+        }
+    }
 }

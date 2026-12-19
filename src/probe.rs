@@ -1,5 +1,6 @@
-//! Media inspection via ffprobe (ships with FFmpeg; native uses libavformat for the same job).
-//! Probe calls are synchronous; UI callers should offload them to a worker.
+//! Media inspection: local files go through `nova-media`/Symphonia in-process;
+//! ffprobe is reserved for the FFmpeg playback path (remote URLs and explicit
+//! opt-outs). Probe calls are synchronous; UI callers should offload them.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -11,6 +12,7 @@ use std::sync::{mpsc::sync_channel, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nova_media::{MediaFile, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use crate::{net_rtsp, net_smb, net_webdav};
@@ -56,7 +58,7 @@ pub struct TrackInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChapterInfo {
-    /// Container chapter ID, when ffprobe supplies one.
+    /// Container chapter ID, when the demuxer supplies one.
     pub id: Option<i64>,
     pub start: f64,
     pub end: f64,
@@ -146,24 +148,29 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
-/// The seam callers use to obtain ffprobe JSON. Keeping it a trait lets the
-/// library worker be tested without spawning ffprobe.
+/// The seam the library worker uses to obtain embedded-tag JSON. Keeping it a
+/// trait lets enrichment be tested without touching media files.
 pub trait Prober: Send + Sync {
     fn probe_json(&self, path: &Path, timeout: Duration) -> Result<String, ProbeError>;
 }
 
 /// Real, local-file-only prober. Remote sources are rejected so enrichment
-/// never reaches the network.
-pub struct FfprobeProber;
+/// never reaches the network, and no tool process is started.
+pub struct RustProber;
 
-impl Prober for FfprobeProber {
+impl Prober for RustProber {
     fn probe_json(&self, path: &Path, timeout: Duration) -> Result<String, ProbeError> {
         probe_json(path, timeout)
     }
 }
 
-/// Run ffprobe once for one local file and return its raw JSON, bounded by
-/// `timeout`. Metadata parsing is left to `media_tags`.
+/// Named local gap: containers Symphonia cannot demux (for example AVI, WMV
+/// and MPEG-TS) use FFmpeg when it is installed, for probing and thumbnails.
+pub const LOCAL_FFMPEG_GAP: &str =
+    "unsupported local containers (AVI/WMV/TS and other non-Symphonia demuxers)";
+
+/// Read embedded tags from one local file through `nova-media`/Symphonia and
+/// return the JSON shape the existing `media_tags` parser consumes.
 pub fn probe_json(path: &Path, timeout: Duration) -> Result<String, ProbeError> {
     let source = normalize_source(path)?;
     if source.protocol.is_remote() {
@@ -173,6 +180,26 @@ pub fn probe_json(path: &Path, timeout: Duration) -> Result<String, ProbeError> 
         ));
     }
     check_local_file(&source.path)?;
+    let media = match open_local_media(&source.path) {
+        Ok(media) => media,
+        Err(_error) if ffmpeg_available() => {
+            crate::diag::warn(format_args!("local metadata fallback: {LOCAL_FFMPEG_GAP}"));
+            return ffprobe_json_source(&source, timeout);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut tags = serde_json::Map::new();
+    for (key, value) in media.tags() {
+        tags.insert(
+            tag_alias(key).to_owned(),
+            serde_json::Value::String(value.clone()),
+        );
+    }
+    Ok(serde_json::json!({ "format": { "tags": tags }, "streams": [] }).to_string())
+}
+
+/// ffprobe JSON for the named unsupported-local-container fallback.
+fn ffprobe_json_source(source: &NormalizedSource, timeout: Duration) -> Result<String, ProbeError> {
     let description = format!("ffprobe for {}", source_display(&source.path));
     let mut command = ffprobe_command();
     command.arg(&source.path);
@@ -193,6 +220,102 @@ pub fn probe_json(path: &Path, timeout: Duration) -> Result<String, ProbeError> 
         )
     })?;
     Ok(json)
+}
+
+/// Spell container tag keys the way the ffprobe-shaped tag parser expects.
+fn tag_alias(key: &str) -> &str {
+    match key {
+        "TIT2" => "title",
+        "TPE1" | "ARTIST" => "artist",
+        "TALB" => "album",
+        "TPE2" => "album_artist",
+        "TRCK" => "track",
+        "TPOS" => "disc",
+        "TCON" | "GENRE" => "genre",
+        "COMM" => "comment",
+        "TDRC" | "TDAT" | "DATE" => "date",
+        "TCOP" => "copyright",
+        "TSSE" | "©too" => "encoder",
+        other => other,
+    }
+}
+
+fn open_local_media(path: &Path) -> Result<MediaFile, ProbeError> {
+    let text = path.to_str().ok_or_else(|| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMedia,
+            format!("media path {} is not valid UTF-8", path.display()),
+        )
+    })?;
+    MediaFile::open(text).map_err(|error| {
+        ProbeError::new(
+            ProbeErrorKind::InvalidMedia,
+            format!(
+                "Rust demuxer could not read {}: {error}",
+                source_display(path)
+            ),
+        )
+    })
+}
+
+/// In-process local inspection: no ffprobe, no subprocess, no network.
+fn probe_local_rust(source: &NormalizedSource) -> Result<MediaInfo, ProbeError> {
+    check_local_file(&source.path)?;
+    let media = open_local_media(&source.path)?;
+    let mut info = MediaInfo {
+        duration: media.duration_seconds().unwrap_or(0.0),
+        ..MediaInfo::default()
+    };
+    for track in media.tracks() {
+        let entry = TrackInfo {
+            index: track.id,
+            codec: track.codec.clone(),
+            language: None,
+            title: None,
+        };
+        match &track.kind {
+            TrackKind::Video if !info.has_video => {
+                info.has_video = true;
+                info.width = track.width.unwrap_or(0) as u32;
+                info.height = track.height.unwrap_or(0) as u32;
+                info.rotation = media.rotation();
+                // FFmpeg autorotates decoded frames; account for swapped dimensions.
+                if info.rotation.rem_euclid(180) == 90 {
+                    std::mem::swap(&mut info.width, &mut info.height);
+                }
+                info.video_codec = entry.codec.clone();
+            }
+            TrackKind::Audio => {
+                info.has_audio = true;
+                if info.audio_codec.is_empty() {
+                    info.audio_codec = entry.codec.clone();
+                }
+                info.audio_tracks.push(entry);
+            }
+            TrackKind::Subtitle => info.subtitle_tracks.push(entry),
+            _ => {}
+        }
+    }
+    info.title = media.tags().iter().find_map(|(key, value)| {
+        ["title", "©nam", "TIT2", "TITLE", "inam"]
+            .iter()
+            .any(|alias| key.eq_ignore_ascii_case(alias))
+            .then(|| value.clone())
+    });
+    info.chapters = media
+        .chapters()
+        .iter()
+        .map(|chapter| ChapterInfo {
+            id: None,
+            start: chapter.start,
+            end: chapter.end.unwrap_or(info.duration),
+            title: chapter.title.clone(),
+        })
+        .collect();
+    info.chapters
+        .sort_by(|left, right| left.start.total_cmp(&right.start));
+    validate_streams(&info, &source.path)?;
+    Ok(info)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,10 +814,24 @@ pub fn probe(path: &Path) -> MediaInfo {
 
 pub(crate) fn probe_checked(path: &Path) -> Result<MediaInfo, ProbeError> {
     let source = normalize_source(path)?;
-    probe_checked_source(&source, &[])
+    if !source.protocol.is_remote() {
+        return match probe_local_rust(&source) {
+            Ok(info) => Ok(info),
+            // Named gap: never report a silent zero duration for a container
+            // the Rust demuxer cannot read when FFmpeg is available.
+            Err(_) if ffmpeg_available() => {
+                crate::diag::warn(format_args!("local probe fallback: {LOCAL_FFMPEG_GAP}"));
+                probe_checked_ffprobe(&source, &[])
+            }
+            Err(error) => Err(error),
+        };
+    }
+    probe_checked_ffprobe(&source, &[])
 }
 
-pub(crate) fn probe_checked_source(
+/// ffprobe-backed inspection for the FFmpeg playback path only: remote URLs and
+/// explicit local opt-outs/named gaps. Local callers use `probe_checked`.
+pub(crate) fn probe_checked_ffprobe(
     source: &NormalizedSource,
     http_headers: &[(String, String)],
 ) -> Result<MediaInfo, ProbeError> {
@@ -703,7 +840,10 @@ pub(crate) fn probe_checked_source(
     if source.protocol.is_http_family() {
         validate_http_headers(http_headers)?;
     } else if !remote {
-        check_local_file(path)?;
+        check_local_file(path).map_err(|error| ProbeError {
+            kind: error.kind,
+            message: format!("ffprobe {}", error.message),
+        })?;
     }
 
     let description = format!("ffprobe for {}", source_display(path));
@@ -737,10 +877,7 @@ fn check_local_file(path: &Path) -> Result<(), ProbeError> {
     let metadata = fs::metadata(path).map_err(|error| {
         ProbeError::new(
             ProbeErrorKind::Io,
-            format!(
-                "ffprobe cannot access media file {}: {error}",
-                path.display()
-            ),
+            format!("cannot access media file {}: {error}", path.display()),
         )
     })?;
     if !metadata.is_file() {
@@ -863,7 +1000,7 @@ fn validate_streams(info: &MediaInfo, path: &Path) -> Result<(), ProbeError> {
             return Err(ProbeError::new(
                 ProbeErrorKind::VideoGeometry,
                 format!(
-                    "ffprobe did not report valid video dimensions for {} (got {}x{})",
+                    "no valid video dimensions were reported for {} (got {}x{})",
                     source_display(path),
                     info.width,
                     info.height
@@ -873,10 +1010,7 @@ fn validate_streams(info: &MediaInfo, path: &Path) -> Result<(), ProbeError> {
         if info.video_codec.is_empty() {
             return Err(ProbeError::new(
                 ProbeErrorKind::Unsupported,
-                format!(
-                    "ffprobe did not report a video codec for {}",
-                    source_display(path)
-                ),
+                format!("no video codec was reported for {}", source_display(path)),
             ));
         }
         if !matches!(info.rotation.rem_euclid(360), 0 | 90 | 180 | 270) {
@@ -893,10 +1027,7 @@ fn validate_streams(info: &MediaInfo, path: &Path) -> Result<(), ProbeError> {
     if info.has_audio && info.audio_codec.is_empty() {
         return Err(ProbeError::new(
             ProbeErrorKind::Unsupported,
-            format!(
-                "ffprobe did not report an audio codec for {}",
-                source_display(path)
-            ),
+            format!("no audio codec was reported for {}", source_display(path)),
         ));
     }
     Ok(())

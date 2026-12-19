@@ -23,7 +23,7 @@ use crate::library_db::{Item, ItemInput, LibraryDb, SourceInput, WatchState};
 use crate::library_scan;
 use crate::media_tags;
 use crate::player::path_key;
-use crate::probe::{self, FfprobeProber, ProbeErrorKind, Prober};
+use crate::probe::{self, ProbeErrorKind, Prober, RustProber};
 use crate::settings::Settings;
 
 const COMMAND_CAPACITY: usize = 16;
@@ -163,7 +163,7 @@ fn wait_for_exit(exited: &AtomicBool, timeout: Duration) -> bool {
 
 impl LibraryWorker {
     pub fn spawn(db_path: PathBuf, settings: &Settings) -> std::io::Result<Self> {
-        Self::spawn_with_prober(db_path, settings, Arc::new(FfprobeProber))
+        Self::spawn_with_prober(db_path, settings, Arc::new(RustProber))
     }
 
     /// Same worker with an injected prober, used by tests and by hosts that
@@ -2058,8 +2058,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a local FFmpeg installation"]
-    fn live_ffprobe_enrichment_of_generated_media() {
+    #[ignore = "requires FFmpeg only to generate the live fixture audio"]
+    fn live_rust_enrichment_of_generated_media() {
         let fixture = Fixture::new("enrich-live");
         let media = fixture.root.join("tone.m4a");
         let status = std::process::Command::new(crate::probe::ffmpeg_path())

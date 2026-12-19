@@ -4459,6 +4459,7 @@ dependencies = [
  "mpris-server",
  "nova-app-engine",
  "nova-engine",
+ "nova-media",
  "rfd",
  "rodio",
  "roxmltree",
