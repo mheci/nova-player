@@ -174,7 +174,13 @@ struct Shared {
 
 impl Shared {
     fn open_with_options(path: &str, options: MediaOpenOptions) -> Result<Self, MediaError> {
-        let mut media = MediaFile::open(path)?;
+        Self::from_media_with_options(MediaFile::open(path)?, options)
+    }
+
+    fn from_media_with_options(
+        mut media: MediaFile,
+        options: MediaOpenOptions,
+    ) -> Result<Self, MediaError> {
         let video_track = if options.video_enabled {
             media.selected_video_track()
         } else {
@@ -562,6 +568,22 @@ impl MediaSource {
     pub fn open_with_options(path: &str, options: MediaOpenOptions) -> Result<Self, MediaError> {
         Ok(Self {
             shared: Arc::new(Mutex::new(Shared::open_with_options(path, options)?)),
+        })
+    }
+
+    /// Wrap an already-opened [`MediaFile`] (such as a growing stream or custom
+    /// byte source) and split it into playback handles.
+    pub fn from_media(media: MediaFile) -> Result<Self, MediaError> {
+        Self::from_media_with_options(media, MediaOpenOptions::default())
+    }
+
+    /// Wrap an already-opened [`MediaFile`] with explicit audio/video toggles.
+    pub fn from_media_with_options(
+        media: MediaFile,
+        options: MediaOpenOptions,
+    ) -> Result<Self, MediaError> {
+        Ok(Self {
+            shared: Arc::new(Mutex::new(Shared::from_media_with_options(media, options)?)),
         })
     }
 
