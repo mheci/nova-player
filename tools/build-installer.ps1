@@ -141,8 +141,12 @@ try {
         Copy-Item -LiteralPath $sourceExe -Destination (Join-Path $stage 'nova-player.exe')
         Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $stage 'README.md')
         Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
+        Copy-Item -LiteralPath (Join-Path $root 'LICENSING.md') -Destination (Join-Path $stage 'LICENSING.md')
         Copy-Item -LiteralPath (Join-Path $root 'NOTICE') -Destination (Join-Path $stage 'NOTICE')
         Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY.md') -Destination (Join-Path $stage 'THIRD-PARTY.md')
+        $docsDir = Join-Path $stage 'docs'
+        New-Item -ItemType Directory -Path $docsDir -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $root 'docs\rust-engine-license-report.md') -Destination (Join-Path $docsDir 'rust-engine-license-report.md')
         $destination = Join-Path $stage 'assets'
         New-Item -ItemType Directory -Path $destination -Force | Out-Null
         Copy-Item -Path (Join-Path $root 'assets\*') -Destination $destination -Recurse -Force
