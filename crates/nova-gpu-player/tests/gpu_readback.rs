@@ -160,6 +160,18 @@ fn solid(
     (y, u, v)
 }
 
+fn harness_or_skip(name: &str) -> Option<Harness> {
+    let harness = Harness::new();
+    if harness.is_none() {
+        assert!(
+            std::env::var("NOVA_E2E_REQUIRE_GPU").as_deref() != Ok("1"),
+            "{name}: NOVA_E2E_REQUIRE_GPU=1 and no GPU adapter is available"
+        );
+        eprintln!("SKIP: {name}: no GPU adapter for readback test");
+    }
+    harness
+}
+
 fn assert_pixel(rgba: &[u8], pixel: usize, expected: [u8; 3]) {
     let base = pixel * 4;
     for (channel, want) in expected.iter().enumerate() {
@@ -174,8 +186,7 @@ fn assert_pixel(rgba: &[u8], pixel: usize, expected: [u8; 3]) {
 
 #[test]
 fn known_bt709_colors_on_the_gpu() {
-    let Some(harness) = Harness::new() else {
-        eprintln!("SKIP: no GPU adapter for readback test");
+    let Some(harness) = harness_or_skip("known_bt709_colors_on_the_gpu") else {
         return;
     };
     for (yuv, rgb) in [
@@ -195,8 +206,7 @@ fn known_bt709_colors_on_the_gpu() {
 
 #[test]
 fn texture_row_zero_is_the_top_of_the_frame() {
-    let Some(harness) = Harness::new() else {
-        eprintln!("SKIP: no GPU adapter for readback test");
+    let Some(harness) = harness_or_skip("texture_row_zero_is_the_top_of_the_frame") else {
         return;
     };
     let (width, height) = (4u32, 4u32);
@@ -211,8 +221,7 @@ fn texture_row_zero_is_the_top_of_the_frame() {
 
 #[test]
 fn odd_dimensions_and_padded_strides_upload_directly() {
-    let Some(harness) = Harness::new() else {
-        eprintln!("SKIP: no GPU adapter for readback test");
+    let Some(harness) = harness_or_skip("odd_dimensions_and_padded_strides_upload_directly") else {
         return;
     };
     let (y, u, v) = solid([235, 128, 128], 5, 3, 8, 4);
@@ -232,8 +241,9 @@ fn odd_dimensions_and_padded_strides_upload_directly() {
 
 #[test]
 fn resize_rebuilds_the_persistent_surface_only_on_source_change() {
-    let Some(harness) = Harness::new() else {
-        eprintln!("SKIP: no GPU adapter for readback test");
+    let Some(harness) =
+        harness_or_skip("resize_rebuilds_the_persistent_surface_only_on_source_change")
+    else {
         return;
     };
     let mut surface = harness.surface(2, 2);
