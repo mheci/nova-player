@@ -114,6 +114,7 @@ pub fn codec_from_name(codec_name: &str) -> Option<Codec> {
     }
 }
 
+#[cfg(windows)]
 fn codec_label(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "H.264",
