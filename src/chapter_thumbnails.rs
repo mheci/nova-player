@@ -73,7 +73,7 @@ pub struct ThumbnailPlan {
 }
 
 /// Safe, static error detail. `kind` retains the underlying category so callers
-/// can distinguish a missing ffmpeg from a timeout without parsing text.
+/// can distinguish a missing tool from a timeout without parsing text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChapterThumbnailError {
     pub kind: ThumbnailErrorKind,
@@ -110,11 +110,11 @@ impl std::error::Error for ChapterThumbnailError {}
 fn safe_error(error: &ThumbnailError) -> ChapterThumbnailError {
     let message = match error.kind {
         ThumbnailErrorKind::Dependency => {
-            "ffmpeg was not found; install FFmpeg, set NOVA_FFMPEG, or place ffmpeg beside Nova"
+            "FFmpeg was not found; install it for remote media or set NOVA_FFMPEG"
         }
         ThumbnailErrorKind::Timeout => "thumbnail extraction timed out",
         ThumbnailErrorKind::Unsupported => "this media cannot be thumbnailed",
-        ThumbnailErrorKind::Decode => "ffmpeg could not decode a thumbnail frame",
+        ThumbnailErrorKind::Decode => "a thumbnail frame could not be decoded",
         ThumbnailErrorKind::Io => "thumbnail file could not be read or written",
         ThumbnailErrorKind::Busy => "the thumbnail queue is full; retry shortly",
         ThumbnailErrorKind::Cancelled => "thumbnail request was cancelled",
