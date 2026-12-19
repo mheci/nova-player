@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nova_app_engine::AudioDsp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -497,6 +498,15 @@ impl Settings {
         self.audio_device_id.is_some()
     }
 
+    /// One validated handoff config for the native audio feeder. This is what
+    /// replaces the mpv `af=equalizer,...` options for the Rust backend.
+    pub fn audio_dsp(&self) -> AudioDsp {
+        let mut dsp = AudioDsp::default();
+        self.audio_eq.apply_to_dsp(&mut dsp);
+        self.audio_processing.apply_to_dsp(&mut dsp, self.volume);
+        dsp
+    }
+
     /// Apply everything the Rust engine supports.
     pub fn apply_to_engine(&self, e: &mut Engine) {
         e.hwdec = self.hwdec;
@@ -507,6 +517,7 @@ impl Settings {
         e.set_speed(self.speed);
         e.set_volume(self.volume);
         e.set_muted(self.muted);
+        e.set_audio_dsp(self.audio_dsp());
     }
 
     pub fn audio_disabled(&self) -> bool {

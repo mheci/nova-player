@@ -1,20 +1,13 @@
-//! Lock-free, zero-allocation real-time pure-Rust Audio DSP chain.
+//! Pure-Rust Audio DSP chains for Nova:
+//! - Lock-free, zero-allocation real-time `DspControls` parameter bank for
+//!   hardware callback output (10-band graphic/parametric EQ, ReplayGain/preamp,
+//!   soft-knee peak limiter, and slewed A/V delay line).
+//! - Native feeder `AudioDsp` chain (10-band graphic EQ at 31..16000 Hz,
+//!   preamp, bass/treble shelves, stereo balance, normalization gain,
+//!   feed-forward soft-knee compressor, and peak limiter).
 //!
-//! Processing order per audio callback (all lock-free, zero heap allocations):
-//! 1. **10-band Graphic / Parametric Biquad EQ** (ISO bands 31.25 Hz – 16 kHz,
-//!    RBJ peaking filters in `f64` Transposed Direct Form II, instant bit-exact
-//!    bypass when disabled or all bands are flat).
-//! 2. **ReplayGain / Loudness Normalization Preamp** (combined preamp +
-//!    ReplayGain dB with optional peak-headroom guard).
-//! 3. **Soft-Knee Peak Limiter** (channel-linked envelope follower with smooth
-//!    soft-knee gain curve and hard ceiling safeguard to prevent clipping under
-//!    EQ boosts or loudness gain).
-//! 4. **A/V Audio Delay Offset** (`delay_ms`, pre-allocated sample delay ring
-//!    with click-free transitions and instant bypass when 0 ms).
-//!
-//! Parameter updates from UI/control threads go through `DspControls` using
-//! atomics + a monotonic `generation` counter. The real-time `DspProcessor`
-//! observes changes on the audio thread without locks or heap allocations.
+//! Both modes share [`DspProcessor`] via [`DspInit`] so device callbacks and
+//! feeder pipelines use one unified processor type.
 
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -26,10 +19,16 @@ pub const EQ_BAND_COUNT: usize = 10;
 /// Maximum channel count supported directly by inline biquad filter state.
 pub const MAX_DSP_CHANNELS: usize = 8;
 
-/// Standard ISO 10-band center frequencies in Hz (31.25 Hz to 16 kHz).
+/// Standard ISO 10-band center frequencies in Hz (`f32`, 31.25 Hz to 16 kHz).
 pub const EQ_BAND_FREQS: [f32; EQ_BAND_COUNT] = [
     31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
+
+/// Ten octave-spaced integer center frequencies matching the app's EQ model.
+pub const EQ_BAND_FREQUENCIES_HZ: [u32; EQ_BAND_COUNT] =
+    [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+const FILTERS_PER_CHANNEL: usize = EQ_BAND_COUNT + 2; // 10-band EQ + bass + treble
 
 /// Default Q factor for octave-spaced graphic EQ bands (~sqrt(2)).
 pub const DEFAULT_EQ_Q: f32 = std::f32::consts::SQRT_2;
@@ -94,6 +93,72 @@ impl Default for LimiterConfig {
             knee_db: 3.0,
             attack_ms: 0.5,
             release_ms: 50.0,
+        }
+    }
+}
+
+/// Feed-forward compressor. Detection uses the peak across all channels so a
+/// stereo image does not shift when gain is reduced.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompressorConfig {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    /// 1 is no compression; 4 means 4 dB in above threshold becomes 1 dB out.
+    pub ratio: f32,
+    pub knee_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub makeup_db: f32,
+}
+
+impl Default for CompressorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -18.0,
+            ratio: 3.0,
+            knee_db: 6.0,
+            attack_ms: 10.0,
+            release_ms: 120.0,
+            makeup_db: 0.0,
+        }
+    }
+}
+
+/// Plain, `Copy` handoff config for the native feeder DSP chain. `nova-audio`
+/// never reads settings files; the app converts its validated EQ/processing
+/// models into this struct.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioDsp {
+    /// Gates EQ, bass/treble and balance. Gain/compressor/limiter are no-ops
+    /// at their defaults and always run, so normalization survives a flat EQ.
+    pub enabled: bool,
+    /// dB per band, indexed like [`EQ_BAND_FREQUENCIES_HZ`].
+    pub eq_bands_db: [f32; EQ_BAND_COUNT],
+    pub preamp_db: f32,
+    pub bass_db: f32,
+    pub treble_db: f32,
+    /// -1 = full left, 0 = center, 1 = full right.
+    pub balance: f32,
+    /// Normalization/boost gain applied before the limiter (dB).
+    pub gain_db: f32,
+    pub compressor: CompressorConfig,
+    /// Hard ceiling at +/-1.0 after all gains.
+    pub limiter: bool,
+}
+
+impl Default for AudioDsp {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            eq_bands_db: [0.0; EQ_BAND_COUNT],
+            preamp_db: 0.0,
+            bass_db: 0.0,
+            treble_db: 0.0,
+            balance: 0.0,
+            gain_db: 0.0,
+            compressor: CompressorConfig::default(),
+            limiter: false,
         }
     }
 }
@@ -386,7 +451,7 @@ impl Default for DspControls {
     }
 }
 
-/// Normalized biquad filter coefficients (`a0 = 1.0`) in double precision.
+///Normalized biquad filter coefficients (`a0 = 1.0`) in double precision.
 #[derive(Debug, Clone, Copy)]
 struct BiquadCoeffs {
     b0: f64,
@@ -470,17 +535,12 @@ impl BiquadState {
     }
 }
 
-/// Real-time lock-free, allocation-free audio DSP processor.
-///
-/// Pre-allocates all filter states and the A/V delay line at construction time.
-/// `process_interleaved` performs zero heap allocations and takes zero locks.
-pub struct DspProcessor {
+struct ControlsProcessor {
     controls: Arc<DspControls>,
     sample_rate: u32,
     channels: usize,
     last_generation: u64,
 
-    // Cached parameters
     bypass_all: bool,
     eq_active: bool,
     eq_coeffs: [BiquadCoeffs; EQ_BAND_COUNT],
@@ -495,7 +555,6 @@ pub struct DspProcessor {
     limiter_release_coeff: f64,
     limiter_env_gain: f64,
 
-    // Pre-allocated A/V delay line (interleaved frames)
     delay_buf: Vec<f32>,
     delay_max_frames: usize,
     delay_write_frame: usize,
@@ -503,15 +562,8 @@ pub struct DspProcessor {
     delay_target_frames: usize,
 }
 
-impl DspProcessor {
-    /// Create a processor pre-allocated for `sample_rate`, `channels`, and the
-    /// default maximum A/V delay (`DEFAULT_MAX_DELAY_MS`).
-    pub fn new(controls: Arc<DspControls>, sample_rate: u32, channels: usize) -> Self {
-        Self::with_max_delay_ms(controls, sample_rate, channels, DEFAULT_MAX_DELAY_MS)
-    }
-
-    /// Create a processor with a custom maximum A/V delay buffer capacity.
-    pub fn with_max_delay_ms(
+impl ControlsProcessor {
+    fn with_max_delay_ms(
         controls: Arc<DspControls>,
         sample_rate: u32,
         channels: usize,
@@ -520,7 +572,6 @@ impl DspProcessor {
         let sr = sample_rate.max(8_000);
         let ch = channels.clamp(1, MAX_DSP_CHANNELS);
         let max_frames = ((sr as u64 * max_delay_ms as u64) / 1000) as usize + 1;
-        // Allocate ring capacity = max_frames + 1 so read and write never alias at max delay.
         let ring_frames = max_frames + 1;
         let mut proc = Self {
             controls,
@@ -548,9 +599,7 @@ impl DspProcessor {
         proc
     }
 
-    /// Reset all stateful filter memory (biquads, limiter envelope, delay line).
-    /// Call after seeks or stream discontinuity.
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         for band in &mut self.eq_states {
             for st in band.iter_mut() {
                 st.reset();
@@ -562,20 +611,6 @@ impl DspProcessor {
         self.delay_current_frames = self.delay_target_frames as f64;
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-
-    /// Current target delay in frames applied by the delay stage.
-    pub fn delay_target_frames(&self) -> usize {
-        self.delay_target_frames
-    }
-
-    /// Lock-free parameter refresh (only runs when `DspControls::generation()` changed).
     #[inline]
     fn sync_controls(&mut self) {
         let gen = self.controls.generation();
@@ -601,8 +636,6 @@ impl DspProcessor {
             }
         }
         if !any_eq && self.eq_active {
-            // Clear filter states when transitioning to flat bypass so stale
-            // energy never leaks if EQ is re-enabled later.
             for band in &mut self.eq_states {
                 for st in band.iter_mut() {
                     st.reset();
@@ -611,7 +644,6 @@ impl DspProcessor {
         }
         self.eq_active = any_eq;
 
-        // Preamp + ReplayGain (+ optional ReplayGain peak headroom guard)
         let total_db =
             f64::from(self.controls.preamp_db()) + f64::from(self.controls.replay_gain_db());
         let mut linear = db_to_linear_f64(total_db);
@@ -622,14 +654,12 @@ impl DspProcessor {
         self.preamp_linear = linear;
         self.preamp_active = (linear - 1.0).abs() > 1e-6;
 
-        // Limiter coefficients
         let lim = self.controls.limiter();
         self.limiter = lim;
         self.limiter_ceiling_lin = db_to_linear_f64(f64::from(lim.ceiling_db)).min(1.0);
         self.limiter_attack_coeff = (-1.0 / (f64::from(lim.attack_ms) * 0.001 * sr)).exp();
         self.limiter_release_coeff = (-1.0 / (f64::from(lim.release_ms) * 0.001 * sr)).exp();
 
-        // A/V Delay target in frames (positive values only; negative is handled by video sync)
         let delay_ms = self.controls.delay_ms();
         let target_frames = if delay_ms > 0.0 {
             ((f64::from(delay_ms) * 0.001 * sr).round() as usize).min(self.delay_max_frames)
@@ -639,10 +669,7 @@ impl DspProcessor {
         self.delay_target_frames = target_frames;
     }
 
-    /// Process an interleaved `f32` audio buffer in-place.
-    ///
-    /// **Real-time safe**: zero locks, zero heap allocations, zero syscalls.
-    pub fn process_interleaved(&mut self, data: &mut [f32]) {
+    fn process_interleaved(&mut self, data: &mut [f32]) {
         self.sync_controls();
         if self.bypass_all || data.is_empty() {
             return;
@@ -653,7 +680,6 @@ impl DspProcessor {
         }
         let frames = data.len() / ch;
 
-        // 1. 10-band Biquad EQ (instant bypass when flat)
         if self.eq_active {
             for f in 0..frames {
                 let base = f * ch;
@@ -670,7 +696,6 @@ impl DspProcessor {
             }
         }
 
-        // 2. ReplayGain / Preamp
         if self.preamp_active {
             let g = self.preamp_linear as f32;
             for sample in data.iter_mut() {
@@ -678,7 +703,6 @@ impl DspProcessor {
             }
         }
 
-        // 3. Soft-Knee Peak Limiter (channel-linked)
         if self.limiter.enabled {
             let threshold_db = f64::from(self.limiter.threshold_db);
             let ceiling_db = f64::from(self.limiter.ceiling_db);
@@ -706,12 +730,9 @@ impl DspProcessor {
                         && peak_db > threshold_db - half_knee
                         && peak_db < threshold_db + half_knee
                     {
-                        // Smooth quadratic soft knee interpolating between unity
-                        // slope below (threshold - knee/2) and limiting above.
                         let x = peak_db - (threshold_db - half_knee);
                         peak_db - (x * x) / (2.0 * knee_db)
                     } else if peak_db >= threshold_db + half_knee {
-                        // Gently compress excess above threshold toward ceiling_db.
                         let excess = peak_db - threshold_db;
                         let headroom = (ceiling_db - threshold_db).max(0.0);
                         let compressed = if headroom > 1e-4 {
@@ -727,7 +748,6 @@ impl DspProcessor {
                     db_to_linear_f64(desired_out_db - peak_db).min(1.0)
                 };
 
-                // Fast attack when reducing gain, smooth release when recovering.
                 let coeff = if target_gain < self.limiter_env_gain {
                     atk
                 } else {
@@ -735,7 +755,6 @@ impl DspProcessor {
                 };
                 self.limiter_env_gain = coeff * self.limiter_env_gain + (1.0 - coeff) * target_gain;
 
-                // Instant safety guard: ensure peak * gain never exceeds ceiling.
                 let max_safe_gain = if peak > ceiling_lin {
                     ceiling_lin / peak
                 } else {
@@ -759,11 +778,9 @@ impl DspProcessor {
             }
         }
 
-        // 4. A/V Audio Delay Offset (instant bypass when delay == 0 and settled)
         let target = self.delay_target_frames as f64;
         if self.delay_target_frames > 0 || self.delay_current_frames > 0.5 {
             let ring_frames = self.delay_max_frames + 1;
-            // Slew rate limit (~1 sample per 16 frames) for click-free delay changes.
             let max_step = 0.0625_f64;
             for f in 0..frames {
                 let base = f * ch;
@@ -802,9 +819,442 @@ impl DspProcessor {
     }
 }
 
+/// Transposed direct-form II biquad for the feeder DSP chain. Coefficients are
+/// normalized by `a0`; `z1`/`z2` are f64 so low bands stay stable at high rates.
+#[derive(Debug, Clone, Copy)]
+struct FeederBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl FeederBiquad {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn retune_identity(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    /// Rebuild coefficients without touching `z1`/`z2`, so a live settings
+    /// change does not reset the delay lines (no discontinuity/click).
+    fn retune(&mut self, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let x = x as f64;
+        let y = self.b0 * x + self.z1;
+        let mut z1 = self.b1 * x - self.a1 * y + self.z2;
+        let mut z2 = self.b2 * x - self.a2 * y;
+        if z1.abs() < DENORMAL_FLOOR {
+            z1 = 0.0;
+        }
+        if z2.abs() < DENORMAL_FLOOR {
+            z2 = 0.0;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
+        y as f32
+    }
+}
+
+fn retune_peaking(f: &mut FeederBiquad, sample_rate: f32, freq: f32, q: f32, gain_db: f32) {
+    if sample_rate <= 0.0 || freq <= 0.0 || freq >= sample_rate * 0.49 {
+        f.retune_identity();
+        return;
+    }
+    let w0 = 2.0 * PI * freq as f64 / sample_rate as f64;
+    let alpha = w0.sin() / (2.0 * q as f64);
+    let a = 10.0_f64.powf(gain_db as f64 / 40.0);
+    f.retune(
+        1.0 + alpha * a,
+        -2.0 * w0.cos(),
+        1.0 - alpha * a,
+        1.0 + alpha / a,
+        -2.0 * w0.cos(),
+        1.0 - alpha / a,
+    );
+}
+
+/// RBJ shelf with slope S=1.
+fn retune_shelf(f: &mut FeederBiquad, sample_rate: f32, freq: f32, gain_db: f32, high: bool) {
+    if sample_rate <= 0.0 || freq <= 0.0 || freq >= sample_rate * 0.49 {
+        f.retune_identity();
+        return;
+    }
+    let w0 = 2.0 * PI * freq as f64 / sample_rate as f64;
+    let a = 10.0_f64.powf(gain_db as f64 / 40.0);
+    let alpha = w0.sin() / 2.0 * 2.0_f64.sqrt();
+    let cos = w0.cos();
+    let (b0, b1, b2, a0, a1, a2) = if high {
+        (
+            a * ((a + 1.0) + (a - 1.0) * cos + 2.0 * a.sqrt() * alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+            a * ((a + 1.0) + (a - 1.0) * cos - 2.0 * a.sqrt() * alpha),
+            (a + 1.0) - (a - 1.0) * cos + 2.0 * a.sqrt() * alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos),
+            (a + 1.0) - (a - 1.0) * cos - 2.0 * a.sqrt() * alpha,
+        )
+    } else {
+        (
+            a * ((a + 1.0) - (a - 1.0) * cos + 2.0 * a.sqrt() * alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+            a * ((a + 1.0) - (a - 1.0) * cos - 2.0 * a.sqrt() * alpha),
+            (a + 1.0) + (a - 1.0) * cos + 2.0 * a.sqrt() * alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+            (a + 1.0) + (a - 1.0) * cos - 2.0 * a.sqrt() * alpha,
+        )
+    };
+    f.retune(b0, b1, b2, a0, a1, a2);
+}
+
+struct FeederProcessor {
+    config: AudioDsp,
+    sample_rate: u32,
+    channels: usize,
+    filters: Vec<FeederBiquad>,
+    envelope: f32,
+    attack: f32,
+    release: f32,
+    left_gain: f32,
+    right_gain: f32,
+    preamp_gain: f32,
+}
+
+impl FeederProcessor {
+    fn new(config: AudioDsp, sample_rate: u32, channels: usize) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let channels = channels.max(1);
+        let filters = vec![FeederBiquad::identity(); channels * FILTERS_PER_CHANNEL];
+        let mut processor = Self {
+            config: AudioDsp::default(),
+            sample_rate,
+            channels,
+            filters,
+            envelope: 0.0,
+            attack: 0.0,
+            release: 0.0,
+            left_gain: 1.0,
+            right_gain: 1.0,
+            preamp_gain: 1.0,
+        };
+        processor.set_config(config, sample_rate, channels);
+        processor
+    }
+
+    fn set_config(&mut self, config: AudioDsp, sample_rate: u32, channels: usize) {
+        let sample_rate = sample_rate.max(1);
+        let channels = channels.max(1);
+        if sample_rate != self.sample_rate || channels != self.channels {
+            self.filters
+                .resize(channels * FILTERS_PER_CHANNEL, FeederBiquad::identity());
+            for filter in &mut self.filters {
+                *filter = FeederBiquad::identity();
+            }
+            self.envelope = 0.0;
+            self.sample_rate = sample_rate;
+            self.channels = channels;
+        }
+        let c = sanitize_audio_dsp(config);
+        self.config = c;
+
+        for channel in 0..channels {
+            let base = channel * FILTERS_PER_CHANNEL;
+            for (index, gain) in c.eq_bands_db.into_iter().enumerate() {
+                let hz = EQ_BAND_FREQUENCIES_HZ[index] as f32;
+                retune_peaking(
+                    &mut self.filters[base + index],
+                    sample_rate as f32,
+                    hz,
+                    1.0,
+                    gain,
+                );
+            }
+            retune_shelf(
+                &mut self.filters[base + EQ_BAND_COUNT],
+                sample_rate as f32,
+                100.0,
+                c.bass_db,
+                false,
+            );
+            retune_shelf(
+                &mut self.filters[base + EQ_BAND_COUNT + 1],
+                sample_rate as f32,
+                5000.0,
+                c.treble_db,
+                true,
+            );
+        }
+
+        let balance = c.balance;
+        self.left_gain = (1.0 - balance.max(0.0)).clamp(0.0, 1.0);
+        self.right_gain = (1.0 + balance.min(0.0)).clamp(0.0, 1.0);
+        self.preamp_gain = 10.0_f32.powf((c.preamp_db + c.gain_db) / 20.0).min(64.0);
+        let comp = c.compressor;
+        self.attack = one_pole(comp.attack_ms, sample_rate as f32);
+        self.release = one_pole(comp.release_ms, sample_rate as f32);
+    }
+
+    fn reset(&mut self) {
+        for filter in &mut self.filters {
+            filter.z1 = 0.0;
+            filter.z2 = 0.0;
+        }
+        self.envelope = 0.0;
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        let channels = self.channels;
+        let c = self.config;
+        if c == AudioDsp::default() {
+            return;
+        }
+        let gain_linear = self.preamp_gain;
+        let compressor = c.compressor.enabled;
+        for frame in samples.chunks_exact_mut(channels) {
+            if c.enabled {
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    let mut value = *sample;
+                    let base = channel * FILTERS_PER_CHANNEL;
+                    for filter in &mut self.filters[base..base + FILTERS_PER_CHANNEL] {
+                        value = filter.process(value);
+                    }
+                    if channels >= 2 {
+                        if channel == 0 {
+                            value *= self.left_gain;
+                        } else if channel == 1 {
+                            value *= self.right_gain;
+                        }
+                    }
+                    *sample = value;
+                }
+            }
+
+            let mut gain = gain_linear;
+            if compressor {
+                let mut peak = 0.0f32;
+                for &sample in frame.iter() {
+                    peak = peak.max(sample.abs());
+                }
+                let coefficient = if peak > self.envelope {
+                    self.attack
+                } else {
+                    self.release
+                };
+                self.envelope += coefficient * (peak - self.envelope);
+                gain *= 10.0_f32.powf(
+                    (gain_reduction_db(self.envelope, &c.compressor) + c.compressor.makeup_db)
+                        / 20.0,
+                );
+            }
+
+            for sample in frame.iter_mut() {
+                let mut value = *sample * gain;
+                if c.limiter {
+                    value = value.clamp(-1.0, 1.0);
+                }
+                *sample = if value.is_finite() { value } else { 0.0 };
+            }
+        }
+    }
+}
+
+fn one_pole(time_ms: f32, sample_rate: f32) -> f32 {
+    let time = (sanitize_f32(time_ms, 10.0) / 1000.0).max(0.000001);
+    (1.0 - (-1.0 / (time * sample_rate)).exp()).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn gain_reduction_db(envelope: f32, compressor: &CompressorConfig) -> f32 {
+    if envelope <= f32::EPSILON {
+        return 0.0;
+    }
+    let level = 20.0 * envelope.log10();
+    let ratio = compressor.ratio.max(1.0);
+    let knee = compressor.knee_db.max(0.001);
+    let over = level - compressor.threshold_db;
+    if over <= -knee * 0.5 {
+        0.0
+    } else if over >= knee * 0.5 {
+        -over * (1.0 - 1.0 / ratio)
+    } else {
+        -(over + knee * 0.5).powi(2) / (2.0 * knee) * (1.0 - 1.0 / ratio)
+    }
+}
+
+fn sanitize_audio_dsp(config: AudioDsp) -> AudioDsp {
+    let mut clean = config;
+    clean.eq_bands_db = std::array::from_fn(|index| {
+        sanitize_f32(config.eq_bands_db[index], 0.0).clamp(-24.0, 24.0)
+    });
+    clean.preamp_db = sanitize_f32(config.preamp_db, 0.0).clamp(-24.0, 24.0);
+    clean.bass_db = sanitize_f32(config.bass_db, 0.0).clamp(-24.0, 24.0);
+    clean.treble_db = sanitize_f32(config.treble_db, 0.0).clamp(-24.0, 24.0);
+    clean.balance = sanitize_f32(config.balance, 0.0).clamp(-1.0, 1.0);
+    clean.gain_db = sanitize_f32(config.gain_db, 0.0).clamp(-60.0, 36.0);
+    clean.compressor.threshold_db =
+        sanitize_f32(config.compressor.threshold_db, -18.0).clamp(-60.0, 0.0);
+    clean.compressor.ratio = sanitize_f32(config.compressor.ratio, 3.0).clamp(1.0, 20.0);
+    clean.compressor.knee_db = sanitize_f32(config.compressor.knee_db, 6.0).clamp(0.0, 24.0);
+    clean.compressor.makeup_db = sanitize_f32(config.compressor.makeup_db, 0.0).clamp(-24.0, 24.0);
+    clean.compressor.attack_ms = sanitize_f32(config.compressor.attack_ms, 10.0).clamp(0.1, 200.0);
+    clean.compressor.release_ms =
+        sanitize_f32(config.compressor.release_ms, 120.0).clamp(1.0, 2000.0);
+    clean
+}
+
+/// Initialization input for [`DspProcessor::new`], accepting either a shared
+/// lock-free [`DspControls`] bank or a [`AudioDsp`] handoff config.
+pub enum DspInit {
+    Controls(Arc<DspControls>),
+    Config(AudioDsp),
+}
+
+impl From<Arc<DspControls>> for DspInit {
+    fn from(controls: Arc<DspControls>) -> Self {
+        Self::Controls(controls)
+    }
+}
+
+impl From<AudioDsp> for DspInit {
+    fn from(config: AudioDsp) -> Self {
+        Self::Config(config)
+    }
+}
+
+enum DspBackend {
+    Controls(Box<ControlsProcessor>),
+    Feeder(FeederProcessor),
+}
+
+/// Unified stateful audio DSP processor supporting both lock-free callback
+/// [`DspControls`] and feeder [`AudioDsp`] chains.
+pub struct DspProcessor {
+    backend: DspBackend,
+}
+
+impl DspProcessor {
+    /// Create a processor from either `Arc<DspControls>` or `AudioDsp`.
+    pub fn new(init: impl Into<DspInit>, sample_rate: u32, channels: usize) -> Self {
+        let backend = match init.into() {
+            DspInit::Controls(controls) => {
+                DspBackend::Controls(Box::new(ControlsProcessor::with_max_delay_ms(
+                    controls,
+                    sample_rate,
+                    channels,
+                    DEFAULT_MAX_DELAY_MS,
+                )))
+            }
+            DspInit::Config(config) => {
+                DspBackend::Feeder(FeederProcessor::new(config, sample_rate, channels))
+            }
+        };
+        Self { backend }
+    }
+
+    /// Create a lock-free callback processor with a custom maximum A/V delay capacity.
+    pub fn with_max_delay_ms(
+        controls: Arc<DspControls>,
+        sample_rate: u32,
+        channels: usize,
+        max_delay_ms: u32,
+    ) -> Self {
+        Self {
+            backend: DspBackend::Controls(Box::new(ControlsProcessor::with_max_delay_ms(
+                controls,
+                sample_rate,
+                channels,
+                max_delay_ms,
+            ))),
+        }
+    }
+
+    /// Apply a new [`AudioDsp`] config. A rate/layout change resets history;
+    /// otherwise only coefficients change, keeping filter delay lines continuous.
+    pub fn set_config(&mut self, config: AudioDsp, sample_rate: u32, channels: usize) {
+        match &mut self.backend {
+            DspBackend::Feeder(proc) => proc.set_config(config, sample_rate, channels),
+            DspBackend::Controls(_) => {
+                self.backend =
+                    DspBackend::Feeder(FeederProcessor::new(config, sample_rate, channels));
+            }
+        }
+    }
+
+    /// Reset all stateful filter memory (biquads, envelopes, delay line).
+    pub fn reset(&mut self) {
+        match &mut self.backend {
+            DspBackend::Controls(proc) => proc.reset(),
+            DspBackend::Feeder(proc) => proc.reset(),
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        match &self.backend {
+            DspBackend::Controls(proc) => proc.sample_rate,
+            DspBackend::Feeder(proc) => proc.sample_rate,
+        }
+    }
+
+    pub fn channels(&self) -> usize {
+        match &self.backend {
+            DspBackend::Controls(proc) => proc.channels,
+            DspBackend::Feeder(proc) => proc.channels,
+        }
+    }
+
+    /// Current target delay in frames applied by the delay stage (0 for feeder configs).
+    pub fn delay_target_frames(&self) -> usize {
+        match &self.backend {
+            DspBackend::Controls(proc) => proc.delay_target_frames,
+            DspBackend::Feeder(_) => 0,
+        }
+    }
+
+    /// Process an interleaved `f32` audio buffer in-place.
+    pub fn process_interleaved(&mut self, data: &mut [f32]) {
+        match &mut self.backend {
+            DspBackend::Controls(proc) => proc.process_interleaved(data),
+            DspBackend::Feeder(proc) => proc.process(data),
+        }
+    }
+
+    /// Process interleaved frames in-place (trailing partial frames are untouched).
+    pub fn process(&mut self, samples: &mut [f32]) {
+        match &mut self.backend {
+            DspBackend::Feeder(proc) => proc.process(samples),
+            DspBackend::Controls(proc) => proc.process_interleaved(samples),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn rms(samples: &[f32]) -> f64 {
         if samples.is_empty() {
@@ -821,6 +1271,24 @@ mod tests {
                 (t * freq_hz * 2.0 * PI).sin() as f32 * amp
             })
             .collect()
+    }
+
+    fn config() -> AudioDsp {
+        AudioDsp {
+            enabled: true,
+            ..AudioDsp::default()
+        }
+    }
+
+    fn tone(hz: f32, seconds: f32, rate: u32) -> Vec<f32> {
+        (0..(seconds * rate as f32) as usize)
+            .map(|n| (0.5 * (2.0 * PI * hz as f64 * n as f64 / rate as f64).sin()) as f32)
+            .collect()
+    }
+
+    fn rms_over(samples: &[f32], start: usize, end: usize) -> f64 {
+        let slice = &samples[start..end.min(samples.len())];
+        (slice.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / slice.len() as f64).sqrt()
     }
 
     #[test]
@@ -848,7 +1316,6 @@ mod tests {
             enabled: false,
             ..LimiterConfig::default()
         });
-        // Band 5 is 1000 Hz -> +6 dB boost (~2.0x amplitude)
         controls.set_eq_band_gain_db(5, 6.0);
         assert!(!controls.is_eq_flat());
 
@@ -863,7 +1330,6 @@ mod tests {
             "expected ~+6 dB at 1 kHz, got {gain_db:.2} dB"
         );
 
-        // Far-off frequency (62.5 Hz) should remain nearly untouched (~0 dB).
         proc.reset();
         let mut tone_62 = sine_wave(sr, 62.5, 9600, 0.2);
         let in_62 = rms(&tone_62[2400..]);
@@ -875,7 +1341,6 @@ mod tests {
             "expected ~0 dB at 62.5 Hz, got {gain_62_db:.2} dB"
         );
 
-        // Cut at 1 kHz (-6 dB)
         controls.set_eq_band_gain_db(5, -6.0);
         proc.reset();
         let mut tone_cut = sine_wave(sr, 1000.0, 4800, 0.2);
@@ -896,7 +1361,6 @@ mod tests {
             24.0, -24.0, 24.0, -24.0, 24.0, -24.0, 24.0, -24.0, 24.0, 24.0,
         ]);
         let mut proc = DspProcessor::new(controls, 44_100, 2);
-        // 24,000 stereo frames (~544 ms) gives even a +24 dB 31.25 Hz filter time to decay.
         let mut impulse = vec![0.0f32; 24_000 * 2];
         impulse[0] = 1.0;
         impulse[1] = -1.0;
@@ -905,7 +1369,6 @@ mod tests {
             impulse.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
             "EQ + limiter must stay finite and bounded"
         );
-        // Tail decays cleanly (no filter instability / oscillation).
         let tail_peak = impulse[20_000 * 2..]
             .iter()
             .fold(0.0f32, |m, &v| m.max(v.abs()));
@@ -920,7 +1383,6 @@ mod tests {
             enabled: false,
             ..LimiterConfig::default()
         });
-        // Retune band 0 parametrically to 750 Hz with narrow Q=4.0 and +9 dB boost.
         controls.set_eq_band(0, EqBandConfig::new(750.0, 9.0, 4.0));
         assert_eq!(
             controls.eq_band(0),
@@ -949,7 +1411,6 @@ mod tests {
         });
         let mut proc = DspProcessor::new(controls.clone(), sr, 2);
 
-        // Start at 0 ms with a constant DC signal, then change to 5 ms live.
         let mut chunk1 = vec![0.5f32; 256 * 2];
         proc.process_interleaved(&mut chunk1);
         assert_eq!(chunk1, vec![0.5f32; 256 * 2]);
@@ -966,7 +1427,7 @@ mod tests {
         let controls = DspControls::new_arc();
         controls.set_preamp_db(12.0);
         controls.set_replay_gain(6.0, 0.0);
-        controls.set_eq_band_gain_db(2, 9.0); // 125 Hz boost
+        controls.set_eq_band_gain_db(2, 9.0);
         let ceiling_db = -0.2f32;
         controls.set_limiter(LimiterConfig {
             enabled: true,
@@ -992,7 +1453,6 @@ mod tests {
             peak <= max_allowed,
             "limiter failed to contain peak: {peak} > {max_allowed}"
         );
-        // Channel-linked limiting must preserve L/R balance (L = 2*R).
         let mut checked = 0usize;
         for pair in stereo[1000..].as_chunks::<2>().0 {
             if pair[0].abs() > 0.1 {
@@ -1014,8 +1474,6 @@ mod tests {
             enabled: false,
             ..LimiterConfig::default()
         });
-        // +6 dB (~2x) on a track whose peak is 0.8 -> would hit 1.6 without peak guard;
-        // peak guard clamps linear gain to 1.0 / 0.8 = 1.25.
         controls.set_replay_gain(6.0, 0.8);
         let mut proc = DspProcessor::new(controls, 48_000, 1);
         let mut buf = vec![0.8f32; 64];
@@ -1033,10 +1491,8 @@ mod tests {
             enabled: false,
             ..LimiterConfig::default()
         });
-        // 10 ms at 48 kHz = 480 frames.
         controls.set_delay_ms(10.0);
         let mut proc = DspProcessor::new(controls, sr, 2);
-        // Reset snaps delay_current_frames directly to delay_target_frames (480).
         proc.reset();
         assert_eq!(proc.delay_target_frames(), 480);
 
@@ -1045,7 +1501,6 @@ mod tests {
         buf[1] = -0.5;
         proc.process_interleaved(&mut buf);
 
-        // Impulse must appear at frame 480 (samples 960, 961).
         for f in 0..480 {
             assert_eq!(
                 buf[f * 2],
@@ -1071,5 +1526,232 @@ mod tests {
         let mut buf = original.clone();
         proc.process_interleaved(&mut buf);
         assert_eq!(buf, original);
+    }
+
+    #[test]
+    fn flat_chain_is_transparent() {
+        let input = tone(1000.0, 1.0, 48_000);
+        let mut output = input.clone();
+        DspProcessor::new(config(), 48_000, 1).process(&mut output);
+        let skip = 24_000;
+        let in_rms = rms_over(&input, skip, input.len());
+        let out_rms = rms_over(&output, skip, output.len());
+        assert!(
+            ((out_rms - in_rms) / in_rms).abs() < 0.01,
+            "in={in_rms:.5} out={out_rms:.5}"
+        );
+    }
+
+    #[test]
+    fn ten_band_known_gains_are_applied_at_each_center() {
+        let rate = 48_000;
+        for (index, &hz) in EQ_BAND_FREQUENCIES_HZ.iter().enumerate() {
+            let input = tone(hz as f32, 1.0, rate);
+            let mut flat = input.clone();
+            DspProcessor::new(config(), rate, 1).process(&mut flat);
+
+            for gain in [12.0_f32, -12.0] {
+                let mut cfg = config();
+                cfg.eq_bands_db[index] = gain;
+                let mut output = input.clone();
+                DspProcessor::new(cfg, rate, 1).process(&mut output);
+                let skip = rate as usize / 2;
+                let expected = 10.0_f64.powf(gain as f64 / 20.0);
+                let ratio =
+                    rms_over(&output, skip, output.len()) / rms_over(&flat, skip, flat.len());
+                assert!(
+                    (ratio - expected).abs() <= expected * 0.08,
+                    "band {hz} Hz {gain:+.0} dB: ratio {ratio:.3}, expected ~{expected:.3}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bass_and_treble_shelves_only_move_their_own_range() {
+        let rate = 48_000;
+        let skip = rate as usize / 2;
+        let low = tone(60.0, 1.0, rate);
+        let high = tone(6000.0, 1.0, rate);
+        let very_high = tone(12_000.0, 1.0, rate);
+
+        let mut flat_high = high.clone();
+        let mut flat_very_high = very_high.clone();
+        DspProcessor::new(config(), rate, 1).process(&mut flat_high);
+        DspProcessor::new(config(), rate, 1).process(&mut flat_very_high);
+
+        let mut bass_cfg = config();
+        bass_cfg.bass_db = 12.0;
+        let mut boosted = low.clone();
+        DspProcessor::new(bass_cfg, rate, 1).process(&mut boosted);
+        let gain = rms_over(&boosted, skip, boosted.len()) / rms_over(&low, skip, low.len());
+        assert!((gain - 4.0).abs() < 1.0, "bass gain {gain:.3}");
+
+        let mut bass_high = high.clone();
+        DspProcessor::new(bass_cfg, rate, 1).process(&mut bass_high);
+        let ratio = rms_over(&bass_high, skip, bass_high.len())
+            / rms_over(&flat_high, skip, flat_high.len());
+        assert!(
+            (ratio - 1.0).abs() < 0.2,
+            "bass leaked into highs: {ratio:.3}"
+        );
+
+        let mut treble_cfg = config();
+        treble_cfg.treble_db = 12.0;
+        let mut bright = very_high.clone();
+        DspProcessor::new(treble_cfg, rate, 1).process(&mut bright);
+        let gain = rms_over(&bright, skip, bright.len())
+            / rms_over(&flat_very_high, skip, flat_very_high.len());
+        assert!((gain - 4.0).abs() < 1.0, "treble gain {gain:.3}");
+    }
+
+    #[test]
+    fn balance_pans_a_stereo_signal() {
+        let mut stereo = vec![0.0f32; 48_000 * 2];
+        for sample in stereo.as_chunks_mut::<2>().0 {
+            sample[0] = 0.5;
+        }
+        let mut cfg = config();
+        cfg.balance = -1.0;
+        DspProcessor::new(cfg, 48_000, 2).process(&mut stereo);
+        let skip = 24_000 * 2;
+        let left = stereo[skip..]
+            .iter()
+            .step_by(2)
+            .take(1000)
+            .copied()
+            .collect::<Vec<_>>();
+        let right = stereo[skip..]
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .take(1000)
+            .copied()
+            .collect::<Vec<_>>();
+        let mean_abs = |values: &[f32]| {
+            values.iter().map(|value| value.abs()).sum::<f32>() / values.len() as f32
+        };
+        assert!(
+            (mean_abs(&left) - 0.5).abs() < 1e-3,
+            "left = {}",
+            mean_abs(&left)
+        );
+        assert!(
+            mean_abs(&right) < 1e-6,
+            "right leaked: {}",
+            mean_abs(&right)
+        );
+    }
+
+    #[test]
+    fn compressor_reduces_loud_signals() {
+        let input = tone(1000.0, 1.0, 48_000);
+        let mut cfg = config();
+        cfg.compressor.enabled = true;
+        cfg.compressor.threshold_db = -24.0;
+        cfg.compressor.ratio = 4.0;
+        cfg.compressor.knee_db = 0.001;
+        let mut compressed = input.clone();
+        DspProcessor::new(cfg, 48_000, 1).process(&mut compressed);
+        let skip = 24_000;
+        let ratio =
+            rms_over(&compressed, skip, compressed.len()) / rms_over(&input, skip, input.len());
+        assert!(
+            ratio < 0.75,
+            "compressor barely reduced the signal: {ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn limiter_prevents_clipping_after_gain() {
+        let mut cfg = config();
+        cfg.gain_db = 24.0;
+        cfg.limiter = true;
+        let mut samples = vec![0.9f32; 4096];
+        DspProcessor::new(cfg, 48_000, 2).process(&mut samples);
+        assert!(samples.iter().all(|s| s.abs() <= 1.0));
+        assert!(samples.iter().any(|s| *s > 0.99));
+    }
+
+    #[test]
+    fn non_finite_settings_are_sanitized() {
+        let mut cfg = config();
+        cfg.eq_bands_db[0] = f32::NAN;
+        cfg.gain_db = f32::INFINITY;
+        cfg.balance = f32::NEG_INFINITY;
+        cfg.compressor.enabled = true;
+        let mut samples = tone(1000.0, 0.2, 48_000);
+        DspProcessor::new(cfg, 48_000, 1).process(&mut samples);
+        assert!(samples.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn low_sample_rate_nyquist_bands_and_live_retune_stay_stable() {
+        let mut cfg = config();
+        cfg.eq_bands_db = [12.0; EQ_BAND_COUNT];
+        cfg.bass_db = 6.0;
+        cfg.treble_db = 12.0;
+        cfg.limiter = true;
+        for rate in [8_000u32, 16_000, 22_050, 32_000] {
+            let mut proc = DspProcessor::new(cfg, rate, 1);
+            let mut samples = tone(440.0, 0.5, rate);
+            proc.process(&mut samples);
+            assert!(
+                samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                "unstable IIR output at {rate} Hz"
+            );
+        }
+
+        // Verify live set_config preserves biquad delay lines instead of zeroing z1/z2.
+        let mut proc = DspProcessor::new(cfg, 48_000, 1);
+        let mut block = tone(1000.0, 0.05, 48_000);
+        proc.process(&mut block);
+        cfg.eq_bands_db[5] = 6.0;
+        proc.set_config(cfg, 48_000, 1);
+        if let DspBackend::Feeder(ref inner) = proc.backend {
+            assert!(
+                inner.filters.iter().any(|f| f.z1 != 0.0 || f.z2 != 0.0),
+                "live set_config cleared biquad delay lines"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_cost_of_a_fully_loaded_chain() {
+        let rate = 48_000;
+        let frames = rate * 10;
+        let mut cfg = config();
+        for (index, gain) in [6.0, -3.0, 2.0, -1.0, 0.0, 1.0, -2.0, 3.0, -4.0, 5.0]
+            .into_iter()
+            .enumerate()
+        {
+            cfg.eq_bands_db[index] = gain;
+        }
+        cfg.bass_db = 3.0;
+        cfg.treble_db = -2.0;
+        cfg.gain_db = -3.0;
+        cfg.compressor.enabled = true;
+        cfg.limiter = true;
+        let mut processor = DspProcessor::new(cfg, rate, 2);
+        let mono = tone(1000.0, 10.0, rate);
+        let mut stereo = vec![0.0f32; mono.len() * 2];
+        for (frame, sample) in mono.iter().enumerate() {
+            stereo[frame * 2] = *sample;
+            stereo[frame * 2 + 1] = *sample * 0.8;
+        }
+        let start = Instant::now();
+        for chunk in stereo.chunks_mut(256) {
+            processor.process(chunk);
+        }
+        let elapsed = start.elapsed();
+        let ns_per_frame = elapsed.as_nanos() as f64 / frames as f64;
+        eprintln!(
+            "DSP: {frames} stereo frames in {elapsed:?} ({ns_per_frame:.1} ns/frame, {:.1}x realtime)",
+            10.0_f64 / elapsed.as_secs_f64()
+        );
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "DSP too slow: {elapsed:?} for 10 s of audio"
+        );
     }
 }
