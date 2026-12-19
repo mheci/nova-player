@@ -1,8 +1,7 @@
 # nova-subtitle
 
-Pure-Rust subtitle parsing and rasterization spike for Nova Player. It proves
-that SRT and ASS/SSA cues can become RGBA bitmaps without libass, mpv, FFmpeg
-or any C text stack.
+Pure-Rust subtitle parsing, PGS bitmap decoding, rasterization and GPU-ready
+compositing engine for Nova Player (no libass, mpv, FFmpeg or C text stack).
 
 ## Stack
 
@@ -10,112 +9,111 @@ Versions checked against docs.rs/crates.io on 2026-12-03:
 
 | Crate | Version | Role |
 | --- | --- | --- |
-| `cosmic-text` | 0.19.0 | shaping (harfrust), line layout, font fallback |
+| `cosmic-text` | 0.19.0 | shaping (harfrust), line layout, font fallback, decoration metrics |
 | `swash` | 0.2.10 (via cosmic-text) | glyph outline rasterization to alpha masks |
 | `fontdb` | 0.23.0 (via cosmic-text) | system font discovery; `fontconfig` feature is off |
 | `png` | 0.18.1 | RGBA PNG encoding |
 
 `fontdb` is pinned to 0.23 because cosmic-text 0.19 re-exports that version;
 the direct `fs` feature enables system font scanning without the C fontconfig
-library. The newer fontdb 0.24 is not used by cosmic-text 0.19 yet.
+library.
 
 ## Covered
 
 Parsing:
 
-- SRT: BOM, LF/CRLF, optional cue indexes, `,` or `.` milliseconds, extra SRT
-  position fields, multi-line cue text, overlapping cues, parse errors with
-  line numbers. Time lookup is `start <= t < end`.
+- SRT & WebVTT: BOM, LF/CRLF, optional cue indexes, `,` or `.` milliseconds,
+  extra cue settings/position fields, multi-line cue text, overlapping cues,
+  parse errors with line numbers. Time lookup is `start <= t < end`.
 - ASS/SSA: `[Script Info]` (`ScriptType`, `PlayResX/Y`), `[V4+ Styles]` and
   `[V4 Styles]` style tables driven by their `Format:` lines, `[Events]`
   `Dialogue:` lines, layer/marked, start/end (centiseconds), style name,
   event margins, and text containing commas.
-- Style fields: font name, size, primary/secondary/outline/back colours, bold,
-  italic, underline, strikeout, outline width, shadow, numpad alignment,
-  left/right/vertical margins. ASS `AABBGGRR` colours are converted to RGBA
-  (inverted alpha). Unknown event styles fall back to `Default`.
-- Inline tags: `\b`, `\i`, `\u`, `\s`, `\c`/`\1c`, `\fs`, `\an`, `\pos`,
-  `\r` (event style or a named style's colours/weight/size), `\N`, `\n`, `\h`.
-  Unsupported tags are ignored rather than treated as text.
+- Blu-ray PGS (`.sup`): `PCS`/`WDS`/`PDS`/`ODS`/`END` RLE bitmap decoding.
+- Inline ASS override tags: `\an`, `\a`, `\pos`, `\move`, `\fn`, `\fs`, `\b`,
+  `\i`, `\u`, `\s`, `\1c`–`\4c`, `\alpha`/`\1a`–`\4a`, `\bord`/`\xbord`/`\ybord`,
+  `\shad`/`\xshad`/`\yshad`, `\blur`/`\be`, `\fad`/`\fade`, `\t(...)`,
+  `\k`/`\kf`/`\ko`, `\clip`/`\iclip`, `\p` vector drawings, `\r`, `\N`, `\n`, `\h`.
 
-Rendering:
+Rendering & GPU compositing:
 
-- System fonts only; no committed font. A style font that is not installed
-  falls back to the generic sans-serif family.
-- Word wrap within the style/event margins, alignment from style or `\an`,
-  absolute placement from `\pos`, and scaling from `PlayRes` to the requested
-  canvas size.
-- Glyph alpha masks composited into a straight-alpha RGBA canvas. Outline and
-  shadow are approximated by stamping the same mask at offsets (no path
-  stroking). Colour glyphs are copied as RGBA; `SubpixelMask` glyphs are
-  skipped.
-- Overlapping events are composited in ascending layer order.
+- System fonts only; no committed font. ASS comma-separated font lists are
+  matched Unicode case-insensitively across exact family names, PostScript
+  names and family prefixes, returning the matched face's canonical family name
+  before falling back to generic sans-serif. `cosmic-text` then falls back per
+  missing glyph.
+- Word/glyph wrap within style/event margins, alignment from style or `\an`,
+  absolute placement from `\pos`/`\move`, and scaling from `PlayRes` to the
+  target canvas. Unpositioned cues wrap long tokens and clamp/clip inside the
+  canvas; positioned cues may go offscreen as ASS specifies.
+- True dilated exterior-ring outline masks (`silhouette - body`) and soft/full
+  silhouette drop shadows composited shadow -> outline -> fill so edges never
+  double-darken and translucent primary fills never tint their interiors with
+  outline colour.
+- Underline and strikeout drawn from `cosmic-text` font decoration metrics.
+- Two GPU paths:
+  - Per-glyph `GlyphAtlas` (`Renderer::atlas_frame` / `atlas_track_at`): packs
+    body, exterior-ring outline, and shadow silhouette coverage masks into one
+    RGBA8 texture (white RGB, coverage in alpha, 1px gutters, UVs, generation
+    counter) and emits canvas-clipped `AtlasFrame::commands` (`AtlasCommand`)
+    preserving unified cross-layer glyph/decoration draw order without
+    allocating a full-canvas RGBA frame. Mid-frame overflows clear/grow up to
+    `MAX_ATLAS_SIZE` and rebuild the frame cleanly.
+  - Cue-bitmap `SubtitleCompositor` (`SubtitleAtlasFrame`): dual-subtitle
+    (primary + secondary) shelf-packed RGBA8 overlay compositor used by
+    `nova-gpu-player`.
 
-## Not covered (named gaps)
+## Remaining gaps
 
-- Karaoke (`\k`, `\kf`, `\ko`) and anything time-varying.
-- Transforms, fades and animation (`\t`, `\fad`, `\fade`, `\move`).
-- Clipping and vector graphics (`\clip`, `\iclip`, `\p`, `\org`).
-- Rotation/scale/spacing/blur/border tags (`\frz`, `\fscx`, `\fscy`, `\fsp`,
-  `\blur`, `\bord`, `\shad`, `\be`, `\alpha`).
-- Secondary/outline/back colour overrides (`\2c`, `\3c`, `\4c`), font-name
-  changes via `\rStyle` (the named style's colour/weight/size is applied, not
-  its font name), and `\q`/wrap-style quirks.
-- Underline and strikeout are parsed and passed to cosmic-text attributes, but
-  this spike's manual glyph blitter does not draw the decoration lines.
-- SRT HTML tags (`<i>`, `<b>`, `<font>`) are treated as literal text; SRT
-  position fields are ignored.
-- No true outline stroking, no font hinting configuration, no glyph cache
-  reuse across frames and no performance benchmark. Layout is rebuilt per cue
-  per frame.
-- Complex script shaping relies on cosmic-text/harfrust but is not validated
-  here; results depend on installed fonts.
+- Outline is pixel-space morphological dilation rather than vector path stroking
+  with join styles.
+- On the per-glyph `GlyphAtlas` path, `SubpixelMask` glyphs are skipped and
+  colour glyphs are reduced to alpha and tinted; `GlyphAtlas` uses
+  clear/grow-and-repack rather than LRU eviction.
+- Simultaneous cues at the same anchor overlap in layer order without automatic
+  vertical collision shifting.
+- Rotation/shear/spacing tags (`\frz`, `\frx`, `\fry`, `\fax`, `\fay`, `\fsp`)
+  and complex script reference renderings are not yet validated.
 
 ## Run the probe
 
 From the workspace root:
 
 ```text
-cargo run -p nova-subtitle --bin subtitle_probe
+cargo run -p nova-subtitle --bin subtitle_probe -- target/subtitle-probe
 ```
 
-This parses `fixtures/basic.srt` and `fixtures/advanced.ass`, prints the active
-cues at several timestamps, and writes:
+Writes:
 
 - `target/subtitle-probe/srt-1.5s.png` at 1920x1080
 - `target/subtitle-probe/ass-2.2s.png` (overlapping cues) at 1920x1080
 - `target/subtitle-probe/ass-4.8s.png` (inline tags) at 1920x1080
-
-An output directory can be passed as the first argument:
-
-```text
-cargo run -p nova-subtitle --bin subtitle_probe -- target/subtitle-probe
-```
+- `target/subtitle-probe/srt-1.5s-4k.png` at 3840x2160
+- `target/subtitle-probe/glyph-atlas.png` (packed RGBA glyph atlas)
+- `target/subtitle-probe/glyph-atlas-preview.png` (visible coverage preview)
 
 ## Library use
 
 ```rust
-use nova_subtitle::{parse_auto, RenderOptions, Renderer};
+use nova_subtitle::{parse_auto, AtlasCommand, RenderOptions, Renderer};
 
-let track = parse_auto(std::fs::read_to_string("movie.ass")?)?;
+let track = parse_auto(&std::fs::read_to_string("movie.ass")?)?;
 let mut renderer = Renderer::new();
 let bitmap = renderer
     .render_track_at(&track, 12.5, 1920, 1080, &RenderOptions::default())
     .expect("valid canvas");
 bitmap.write_png("frame.png")?;
+
+let frame = renderer
+    .atlas_track_at(&track, 12.5, 1920, 1080)
+    .expect("valid canvas");
+for cmd in &frame.commands {
+    match cmd {
+        AtlasCommand::Glyph(glyph) => {
+            let (_u0, _v0, _u1, _v1) = glyph.body.uv(renderer.atlas().size());
+        }
+        AtlasCommand::Decoration(_rect) => {}
+    }
+}
+let _pixels = renderer.atlas().rgba();
 ```
-
-## Tests
-
-```text
-cargo test -p nova-subtitle
-cargo clippy -p nova-subtitle --all-targets -- -D warnings
-```
-
-Tests cover time lookup and boundaries, overlapping events, SRT/ASS parse
-errors, style inheritance and fallback, empty style tables, inline tag parsing,
-multi-byte text around tag boundaries, canvas-size overflow, out-of-bounds
-pixel reads, bitmap dimensions, alpha coverage and content bounds, `\pos`/`\an`
-placement, colour output, translucent shadows, clipping, and malformed input
-without panics. Rendering assertions check painted-pixel counts and bounds
-rather than exact glyph shapes, because system fonts differ between machines.
