@@ -17,6 +17,28 @@ pub const MAX_HEADER_VALUE_LEN: usize = 4096;
 /// Maximum total name + value bytes after merging.
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Returns `true` when `name` carries ambient or bearer credentials that must
+/// never be forwarded across unrelated origins.
+pub(crate) fn is_credential_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-goog-po-token"
+            | "api-key"
+    ) || lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("cookie")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+}
+
 /// An ordered, case-insensitively deduplicated set of HTTP headers.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Headers(Vec<(String, String)>);
@@ -70,6 +92,19 @@ impl Headers {
         self.0.is_empty()
     }
 
+    pub(crate) fn filter_for_target(&self, allow_credentials: bool) -> Self {
+        if allow_credentials {
+            return self.clone();
+        }
+        Self(
+            self.0
+                .iter()
+                .filter(|(name, _)| !is_credential_header(name))
+                .cloned()
+                .collect(),
+        )
+    }
+
     pub(crate) fn merged(&self, overrides: &Self) -> Result<Self, YtdlpError> {
         let mut pairs: Vec<(String, String)> = self.0.clone();
         for (name, value) in &overrides.0 {
@@ -85,6 +120,46 @@ impl Headers {
         validate_set(&pairs)?;
         Ok(Self(pairs))
     }
+
+    /// Append `(name, value)` cookie pairs that are not already present in the
+    /// `Cookie` header.
+    pub(crate) fn with_cookie_pairs(
+        &self,
+        extra_cookies: &[(String, String)],
+    ) -> Result<Self, YtdlpError> {
+        if extra_cookies.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut cookie_entries: Vec<(String, String)> = Vec::new();
+        if let Some(existing) = self.get("Cookie") {
+            for part in existing.split(';') {
+                let trimmed = part.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() {
+                        cookie_entries.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+            }
+        }
+        for (name, value) in extra_cookies {
+            if !cookie_entries.iter().any(|(existing, _)| existing == name) {
+                cookie_entries.push((name.clone(), value.clone()));
+            }
+        }
+        if cookie_entries.is_empty() {
+            return Ok(self.clone());
+        }
+        let cookie_val = cookie_entries
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        validate_header("Cookie", &cookie_val)?;
+        let extra = Self::from_pairs([("Cookie", cookie_val.as_str())])?;
+        self.merged(&extra)
+    }
 }
 
 impl fmt::Debug for Headers {
@@ -94,10 +169,10 @@ impl fmt::Debug for Headers {
     }
 }
 
-fn validate_header(name: &str, value: &str) -> Result<(), YtdlpError> {
-    if name.is_empty()
-        || name.len() > MAX_HEADER_NAME_LEN
-        || !name.bytes().all(|byte| {
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_HEADER_NAME_LEN
+        && name.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(
                     byte,
@@ -117,6 +192,10 @@ fn validate_header(name: &str, value: &str) -> Result<(), YtdlpError> {
                         | b'~'
                 )
         })
+}
+
+fn validate_header(name: &str, value: &str) -> Result<(), YtdlpError> {
+    if !is_valid_header_name(name)
         || value.len() > MAX_HEADER_VALUE_LEN
         || value.chars().any(char::is_control)
     {
@@ -131,8 +210,7 @@ fn validate_set(headers: &[(String, String)]) -> Result<(), YtdlpError> {
     }
     let mut total = 0usize;
     for (name, value) in headers {
-        if name.is_empty()
-            || name.len() > MAX_HEADER_NAME_LEN
+        if !is_valid_header_name(name)
             || value.len() > MAX_HEADER_VALUE_LEN
             || value.chars().any(char::is_control)
         {
@@ -157,6 +235,7 @@ mod tests {
 
     #[test]
     fn deduplicates_case_insensitively_and_keeps_last_value() {
+        std::env::set_var("NOVA_MUTE", "1");
         let headers = Headers::from_pairs([
             ("User-Agent", "first"),
             ("user-agent", "second"),
@@ -169,6 +248,7 @@ mod tests {
 
     #[test]
     fn rejects_injection_and_oversized_values() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(Headers::from_pairs([("X-Test", "ok\r\nInjected: yes")]).is_err());
         assert!(Headers::from_pairs([("Bad Name", "value")]).is_err());
         assert!(Headers::from_pairs([("X-Test", "value"), ("X-Test-2", "v")]).is_ok());
@@ -182,6 +262,7 @@ mod tests {
 
     #[test]
     fn debug_prints_names_but_never_values() {
+        std::env::set_var("NOVA_MUTE", "1");
         let headers = Headers::from_pairs([
             ("User-Agent", "AgentValue"),
             ("Cookie", "session=SECRET"),

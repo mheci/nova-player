@@ -1,8 +1,12 @@
 //! Provider configuration: executable discovery, cookies, proxy and headers.
 
 use std::fmt;
+use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use url::Url;
 
 use crate::error::YtdlpError;
 use crate::headers::Headers;
@@ -52,7 +56,8 @@ pub struct YtdlpOptions {
     pub cookies: CookieSource,
     /// Optional proxy, including SOCKS. Credentials are never logged.
     pub proxy: Option<ProxyUrl>,
-    /// Headers added to yt-dlp's own requests, for example `Authorization`.
+    /// Headers added to yt-dlp's requests and propagated as origin-scoped
+    /// defaults onto resolved direct media tracks.
     pub request_headers: Headers,
     /// Raw `--extractor-args` values, for example `youtube:player_client=tv`.
     pub extractor_args: Vec<String>,
@@ -117,8 +122,6 @@ impl YtdlpOptions {
         for argument in &self.extractor_args {
             validate_extractor_arg(argument)?;
         }
-        // Headers are validated on construction; re-check in case a future
-        // caller gains mutable access.
         Headers::from_pairs(self.request_headers.iter())?;
         Ok(())
     }
@@ -148,7 +151,11 @@ fn validate_browser(browser: &str) -> Result<(), YtdlpError> {
 }
 
 fn validate_extractor_arg(argument: &str) -> Result<(), YtdlpError> {
-    let argument = argument.trim();
+    if argument != argument.trim() {
+        return Err(YtdlpError::InvalidOptions(
+            "extractor arguments must not contain leading or trailing whitespace",
+        ));
+    }
     let Some((extractor, args)) = argument.split_once(':') else {
         return Err(YtdlpError::InvalidOptions(
             "extractor arguments must use IE_KEY:ARGS",
@@ -171,8 +178,10 @@ fn validate_extractor_arg(argument: &str) -> Result<(), YtdlpError> {
 
 /// Discover yt-dlp without invoking it.
 ///
-/// Order: `NOVA_YTDLP`, the current executable's directory, `PATH`, then the
-/// usual Windows install locations. A `.bat`/`.cmd` script is never accepted.
+/// Order: `NOVA_YTDLP`, the current executable's directory, Nova's bundled
+/// `tools` directory, Nova's user tools directory, `PATH`, then standard
+/// Windows install locations. A `.bat`/`.cmd` script or non-executable file is
+/// never accepted.
 pub fn find_ytdlp() -> Option<PathBuf> {
     #[cfg(windows)]
     const NAME: &str = "yt-dlp.exe";
@@ -190,47 +199,233 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
             candidates.push(directory.join(NAME));
+            candidates.push(directory.join("tools").join(NAME));
         }
+    }
+    if let Some(user_tools) = nova_user_tools_dir() {
+        candidates.push(user_tools.join(NAME));
     }
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|directory| directory.join(NAME)));
     }
     #[cfg(windows)]
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(base)
-                .join("Programs")
-                .join("yt-dlp")
-                .join(NAME),
-        );
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(base);
+            candidates.push(local.join("Programs").join("yt-dlp").join(NAME));
+            candidates.push(
+                local
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(NAME),
+            );
+        }
+        if let Some(base) = std::env::var_os("APPDATA") {
+            candidates.push(PathBuf::from(base).join("yt-dlp").join(NAME));
+        }
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(base) = std::env::var_os(key) {
+                candidates.push(PathBuf::from(base).join("yt-dlp").join(NAME));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home = PathBuf::from(home);
+            candidates.push(
+                home.join("scoop")
+                    .join("apps")
+                    .join("yt-dlp")
+                    .join("current")
+                    .join(NAME),
+            );
+            candidates.push(home.join("scoop").join("shims").join(NAME));
+        }
     }
     candidates.into_iter().find(|path| is_executable(path))
 }
 
+fn nova_user_tools_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("nova-player").join("tools"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("nova-player").join("tools"));
+        }
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("nova-player")
+                .join("tools")
+        })
+    }
+}
+
 pub(crate) fn is_executable(path: &Path) -> bool {
-    path.is_file()
-        && !path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
-            })
+    if !path.is_file() {
+        return false;
+    }
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
+        })
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read domain-, path-, and Secure-scoped cookies for `media_url` from a
+/// Netscape-format cookie file (`CookieSource::File`).
+pub(crate) fn cookies_for_url_from_netscape_file(
+    cookie_file: &Path,
+    media_url: &str,
+) -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string(cookie_file) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = Url::parse(media_url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let req_path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let is_https = parsed.scheme() == "https";
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let mut matched = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            rest
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 7 {
+            continue;
+        }
+        let raw_domain = fields[0].trim();
+        let include_subdomains =
+            fields[1].trim().eq_ignore_ascii_case("true") || raw_domain.starts_with('.');
+        let cookie_domain = raw_domain
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let cookie_path = fields[2].trim();
+        let secure_only = fields[3].trim().eq_ignore_ascii_case("true");
+        let expires = fields[4].trim().parse::<u64>().ok();
+        let name = fields[5].trim();
+        let value = fields[6].trim();
+
+        if cookie_domain.is_empty()
+            || name.is_empty()
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ';' | '=' | ' '))
+            || value.chars().any(|c| c.is_control() || c == ';')
+        {
+            continue;
+        }
+        if secure_only && !is_https {
+            continue;
+        }
+        if let Some(exp) = expires {
+            if exp != 0 && exp < now_secs {
+                continue;
+            }
+        }
+        if !domain_matches(&host, &cookie_domain, include_subdomains) {
+            continue;
+        }
+        if !path_matches(req_path, cookie_path) {
+            continue;
+        }
+        matched.push((name.to_owned(), value.to_owned()));
+    }
+    matched
+}
+
+pub(crate) fn domain_matches(host: &str, cookie_domain: &str, include_subdomains: bool) -> bool {
+    if host == cookie_domain {
+        return true;
+    }
+    if !include_subdomains {
+        return false;
+    }
+    let is_ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok();
+    if is_ip || !cookie_domain.contains('.') {
+        return false;
+    }
+    host.strip_suffix(cookie_domain)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+pub(crate) fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    let cookie_path = if cookie_path.is_empty() {
+        "/"
+    } else {
+        cookie_path
+    };
+    if req_path == cookie_path {
+        return true;
+    }
+    if let Some(rest) = req_path.strip_prefix(cookie_path) {
+        return cookie_path.ends_with('/') || rest.starts_with('/');
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{find_ytdlp, CookieSource, YtdlpOptions};
+    use super::{cookies_for_url_from_netscape_file, find_ytdlp, CookieSource, YtdlpOptions};
     use crate::headers::Headers;
     use crate::urls::ProxyUrl;
+    use std::fs;
     use std::time::Duration;
 
     #[test]
     fn defaults_are_valid() {
+        std::env::set_var("NOVA_MUTE", "1");
         YtdlpOptions::default().validate().unwrap();
     }
 
     #[test]
     fn rejects_zero_and_absurd_timeouts() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(YtdlpOptions {
             timeout: Duration::ZERO,
             ..YtdlpOptions::default()
@@ -253,6 +448,7 @@ mod tests {
 
     #[test]
     fn rejects_paths_and_profiles_as_browser_identifiers() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(CookieSource::browser("firefox").is_ok());
         assert!(CookieSource::browser("chrome:Profile 1").is_err());
         assert!(CookieSource::browser("C:\\Users\\me").is_err());
@@ -260,13 +456,20 @@ mod tests {
     }
 
     #[test]
-    fn validates_extractor_arguments() {
+    fn validates_extractor_arguments_including_whitespace_rejection() {
+        std::env::set_var("NOVA_MUTE", "1");
         let valid = YtdlpOptions {
             extractor_args: vec!["youtube:player_client=tv,mweb".into()],
             ..YtdlpOptions::default()
         };
         assert!(valid.validate().is_ok());
-        for argument in ["youtube", "youtube:", "bad key:value"] {
+        for argument in [
+            "youtube",
+            "youtube:",
+            "bad key:value",
+            " youtube:player_client=tv",
+            "youtube:player_client=tv ",
+        ] {
             let options = YtdlpOptions {
                 extractor_args: vec![argument.into()],
                 ..YtdlpOptions::default()
@@ -277,6 +480,7 @@ mod tests {
 
     #[test]
     fn debug_never_prints_cookie_paths_proxy_credentials_or_header_values() {
+        std::env::set_var("NOVA_MUTE", "1");
         let options = YtdlpOptions {
             cookies: CookieSource::File("C:\\secret\\cookies.txt".into()),
             proxy: Some(ProxyUrl::parse("http://user:pass@127.0.0.1:8080").unwrap()),
@@ -291,7 +495,46 @@ mod tests {
     }
 
     #[test]
+    fn netscape_cookie_jar_scopes_by_domain_path_secure_and_expiry() {
+        std::env::set_var("NOVA_MUTE", "1");
+        let path = std::env::temp_dir().join(format!(
+            "nova-ytdlp-netscape-unit-{}.txt",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "# Netscape HTTP Cookie File\n\
+             .fixture.test\tTRUE\t/\tTRUE\t0\tsid\tALPHA\n\
+             #HttpOnly_cdn.fixture.test\tFALSE\t/v\tTRUE\t4102444800\tcdn_tok\tBETA\n\
+             .fixture.test\tTRUE\t/\tFALSE\t1\texpired\tOLD\n\
+             other.test\tFALSE\t/\tFALSE\t0\tleak\tNOPE\n",
+        )
+        .unwrap();
+
+        let https_cdn =
+            cookies_for_url_from_netscape_file(&path, "https://cdn.fixture.test/v/18.mp4?token=1");
+        assert_eq!(
+            https_cdn,
+            vec![
+                ("sid".to_owned(), "ALPHA".to_owned()),
+                ("cdn_tok".to_owned(), "BETA".to_owned()),
+            ]
+        );
+
+        let http_downgrade =
+            cookies_for_url_from_netscape_file(&path, "http://cdn.fixture.test/v/18.mp4");
+        assert!(http_downgrade.is_empty());
+
+        let unrelated =
+            cookies_for_url_from_netscape_file(&path, "https://unrelated.example/v/18.mp4");
+        assert!(unrelated.is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn discovery_is_optional_and_never_panics() {
+        std::env::set_var("NOVA_MUTE", "1");
         let _ = find_ytdlp();
     }
 }

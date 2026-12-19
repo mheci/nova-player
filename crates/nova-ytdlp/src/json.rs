@@ -1,12 +1,15 @@
 //! Parsing and validation of `yt-dlp --dump-single-json` output.
 
 use std::fmt;
+use std::path::Path;
 
 use serde_json::{Map, Value};
+use url::Url;
 
+use crate::config::{cookies_for_url_from_netscape_file, domain_matches, path_matches};
 use crate::error::YtdlpError;
 use crate::headers::Headers;
-use crate::urls::StreamUrl;
+use crate::urls::{allows_credential_forwarding, StreamUrl};
 
 const MAX_TEXT_CHARS: usize = 512;
 const MAX_FORMAT_HEIGHT: u32 = 16_384;
@@ -153,6 +156,15 @@ impl fmt::Debug for Format {
 /// they still describe a direct HTTP format; DRM/storyboard entries are
 /// retained with flags so selection can report a precise error.
 pub fn parse_metadata(json: &str) -> Result<VideoInfo, YtdlpError> {
+    parse_metadata_with_context(json, None, &Headers::default(), None)
+}
+
+pub(crate) fn parse_metadata_with_context(
+    json: &str,
+    page_url: Option<&str>,
+    configured_headers: &Headers,
+    cookie_file: Option<&Path>,
+) -> Result<VideoInfo, YtdlpError> {
     let value: Value = serde_json::from_str(json).map_err(|_| YtdlpError::InvalidJson)?;
     let object = value
         .as_object()
@@ -210,6 +222,22 @@ pub fn parse_metadata(json: &str) -> Result<VideoInfo, YtdlpError> {
         .and_then(Value::as_f64)
         .filter(|duration| duration.is_finite() && *duration >= 0.0);
     let inherited_headers = parse_headers(object.get("http_headers"), "http_headers")?;
+    let inherited_cookies = object.get("cookies").and_then(Value::as_str);
+
+    let effective_page_url = page_url.or_else(|| {
+        object
+            .get("webpage_url")
+            .and_then(Value::as_str)
+            .filter(|u| !u.trim().is_empty())
+    });
+
+    let ctx = FormatHeaderContext {
+        page_url: effective_page_url,
+        configured_headers,
+        inherited_headers: &inherited_headers,
+        inherited_cookies,
+        cookie_file,
+    };
 
     let mut formats = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -220,7 +248,7 @@ pub fn parse_metadata(json: &str) -> Result<VideoInfo, YtdlpError> {
                 let Some(object) = entry.as_object() else {
                     continue;
                 };
-                if let Some(format) = parse_format(object, &inherited_headers, None) {
+                if let Some(format) = parse_format(object, &ctx, None) {
                     if seen.insert(format.format_id.clone()) {
                         formats.push(format);
                     }
@@ -230,7 +258,7 @@ pub fn parse_metadata(json: &str) -> Result<VideoInfo, YtdlpError> {
         Some(_) => return Err(YtdlpError::InvalidMetadata("formats")),
     }
     if formats.is_empty() {
-        if let Some(format) = parse_format(object, &inherited_headers, Some("default")) {
+        if let Some(format) = parse_format(object, &ctx, Some("default")) {
             formats.push(format);
         }
     }
@@ -254,9 +282,17 @@ pub fn parse_metadata(json: &str) -> Result<VideoInfo, YtdlpError> {
     })
 }
 
+struct FormatHeaderContext<'a> {
+    page_url: Option<&'a str>,
+    configured_headers: &'a Headers,
+    inherited_headers: &'a Headers,
+    inherited_cookies: Option<&'a str>,
+    cookie_file: Option<&'a Path>,
+}
+
 fn parse_format(
     object: &Map<String, Value>,
-    inherited_headers: &Headers,
+    ctx: &FormatHeaderContext<'_>,
     fallback_id: Option<&str>,
 ) -> Option<Format> {
     if ["unavailable", "broken", "fragmented_broken"]
@@ -272,8 +308,6 @@ fn parse_format(
     {
         return None;
     }
-    // A POST body, a fragment list or a manifest cannot be fetched by the
-    // plain ranged GET path used by pure-Rust playback.
     if object
         .get("request_data")
         .is_some_and(|value| !value.is_null())
@@ -318,7 +352,49 @@ fn parse_format(
     } else {
         Headers::default()
     };
-    let headers = inherited_headers.merged(&own_headers).ok()?;
+
+    let allow_creds = ctx
+        .page_url
+        .is_none_or(|page| allows_credential_forwarding(page, url.as_str()));
+    let scoped_configured = ctx.configured_headers.filter_for_target(allow_creds);
+    let scoped_inherited = ctx.inherited_headers.filter_for_target(allow_creds);
+    // Format-level headers supplied explicitly for this direct URL are also
+    // scrubbed of credentials when the format URL downgrades to plain HTTP from
+    // an HTTPS page, or points at an unrelated host when no explicit per-format
+    // domain cookie is present.
+    let scoped_own = if ctx
+        .page_url
+        .is_some_and(|p| p.starts_with("https://") && url.scheme() != "https")
+    {
+        own_headers.filter_for_target(false)
+    } else {
+        own_headers
+    };
+
+    let mut headers = scoped_configured
+        .merged(&scoped_inherited)
+        .ok()?
+        .merged(&scoped_own)
+        .ok()?;
+
+    // Propagate domain/path/Secure-matched cookies from yt-dlp's `cookies`
+    // field and any configured Netscape `CookieSource::File`.
+    let mut extra_cookies: Vec<(String, String)> = Vec::new();
+    if let Some(format_cookies) = object.get("cookies").and_then(Value::as_str) {
+        extra_cookies.extend(parse_ytdlp_cookies_field(format_cookies, url.as_str()));
+    } else if let Some(top_cookies) = ctx.inherited_cookies {
+        extra_cookies.extend(parse_ytdlp_cookies_field(top_cookies, url.as_str()));
+    }
+    if let Some(cookie_path) = ctx.cookie_file {
+        extra_cookies.extend(cookies_for_url_from_netscape_file(
+            cookie_path,
+            url.as_str(),
+        ));
+    }
+    if !extra_cookies.is_empty() {
+        headers = headers.with_cookie_pairs(&extra_cookies).ok()?;
+    }
+
     let container = object
         .get("container")
         .and_then(Value::as_str)
@@ -357,6 +433,83 @@ fn parse_format(
         url,
         headers,
     })
+}
+
+/// Parse yt-dlp's `cookies` string (newline- or Set-Cookie-style entries with
+/// optional `Domain`, `Path`, `Secure` attributes) and return `(name, value)`
+/// pairs matching `media_url`.
+fn parse_ytdlp_cookies_field(raw: &str, media_url: &str) -> Vec<(String, String)> {
+    let Ok(parsed) = Url::parse(media_url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let req_path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let is_https = parsed.scheme() == "https";
+
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut segments = line.split(';').map(str::trim);
+        let Some(first) = segments.next() else {
+            continue;
+        };
+        let Some((name, val)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim().trim_matches('"');
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ';' | '=' | ' '))
+            || val.chars().any(|c| c.is_control() || c == ';')
+        {
+            continue;
+        }
+        let mut domain_attr: Option<String> = None;
+        let mut path_attr = "/";
+        let mut secure_only = false;
+        for attr in segments {
+            if attr.eq_ignore_ascii_case("secure") {
+                secure_only = true;
+            } else if let Some((k, v)) = attr.split_once('=') {
+                let k = k.trim();
+                let v = v.trim().trim_matches('"');
+                if k.eq_ignore_ascii_case("domain") {
+                    domain_attr = Some(
+                        v.trim_start_matches('.')
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase(),
+                    );
+                } else if k.eq_ignore_ascii_case("path") && !v.is_empty() {
+                    path_attr = v;
+                }
+            }
+        }
+        if secure_only && !is_https {
+            continue;
+        }
+        if let Some(ref dom) = domain_attr {
+            if !domain_matches(&host, dom, true) {
+                continue;
+            }
+        }
+        if !path_matches(req_path, path_attr) {
+            continue;
+        }
+        out.push((name.to_owned(), val.to_owned()));
+    }
+    out
 }
 
 fn parse_protocol(value: Option<&Value>, url: &StreamUrl) -> Option<String> {
@@ -511,8 +664,9 @@ pub fn sanitize_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_metadata, sanitize_text, VideoInfo};
+    use super::{parse_metadata, parse_metadata_with_context, sanitize_text, VideoInfo};
     use crate::error::YtdlpError;
+    use crate::headers::Headers;
 
     fn basic() -> VideoInfo {
         parse_metadata(include_str!("../tests/fixtures/basic.json")).unwrap()
@@ -520,6 +674,7 @@ mod tests {
 
     #[test]
     fn parses_title_duration_and_formats() {
+        std::env::set_var("NOVA_MUTE", "1");
         let info = basic();
         assert_eq!(info.title, "Example Video Title");
         assert_eq!(info.duration_secs, Some(125.5));
@@ -530,6 +685,7 @@ mod tests {
 
     #[test]
     fn merges_top_level_and_format_headers() {
+        std::env::set_var("NOVA_MUTE", "1");
         let info = basic();
         let combined = info
             .formats
@@ -557,7 +713,61 @@ mod tests {
     }
 
     #[test]
+    fn propagates_configured_headers_to_same_site_and_strips_credentials_cross_origin() {
+        std::env::set_var("NOVA_MUTE", "1");
+        let json = r#"{
+            "title": "Scoping Test",
+            "http_headers": { "Cookie": "top=SECRET_TOP" },
+            "formats": [
+                {
+                    "format_id": "same_site",
+                    "url": "https://cdn.fixture.test/video.mp4",
+                    "protocol": "https",
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "cookies": "cdn_auth=CDN_TOK; Domain=.fixture.test; Path=/; Secure"
+                },
+                {
+                    "format_id": "cross_origin",
+                    "url": "https://thirdparty.other.test/video.mp4",
+                    "protocol": "https",
+                    "vcodec": "h264",
+                    "acodec": "aac"
+                }
+            ]
+        }"#;
+        let configured = Headers::from_pairs([
+            ("Authorization", "Bearer PAGE_SECRET"),
+            ("Accept-Language", "en-US"),
+        ])
+        .unwrap();
+        let info = parse_metadata_with_context(
+            json,
+            Some("https://fixture.test/watch?v=1"),
+            &configured,
+            None,
+        )
+        .unwrap();
+        let same = &info.formats[0];
+        assert_eq!(
+            same.headers().get("Authorization"),
+            Some("Bearer PAGE_SECRET")
+        );
+        assert_eq!(same.headers().get("Accept-Language"), Some("en-US"));
+        assert_eq!(
+            same.headers().get("Cookie"),
+            Some("top=SECRET_TOP; cdn_auth=CDN_TOK")
+        );
+
+        let cross = &info.formats[1];
+        assert_eq!(cross.headers().get("Authorization"), None);
+        assert_eq!(cross.headers().get("Cookie"), None);
+        assert_eq!(cross.headers().get("Accept-Language"), Some("en-US"));
+    }
+
+    #[test]
     fn debug_never_leaks_format_urls_or_header_values() {
+        std::env::set_var("NOVA_MUTE", "1");
         let info = basic();
         let debug = format!("{info:?}");
         assert!(!debug.contains("SECRET"));
@@ -568,6 +778,7 @@ mod tests {
 
     #[test]
     fn rejects_playlists_upcoming_and_private_videos() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(matches!(
             parse_metadata(include_str!("../tests/fixtures/playlist.json")),
             Err(YtdlpError::PlaylistUnsupported)
@@ -584,6 +795,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_json_and_structural_fields() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(matches!(
             parse_metadata("{not json"),
             Err(YtdlpError::InvalidJson)
@@ -608,6 +820,7 @@ mod tests {
 
     #[test]
     fn skips_formats_that_need_post_fragments_or_manifests() {
+        std::env::set_var("NOVA_MUTE", "1");
         for json in [
             r#"{"formats":[{"format_id":"1","url":"https://e.test/v","protocol":"https","vcodec":"h264","acodec":"aac","request_data":{"x":"1"}}]}"#,
             r#"{"formats":[{"format_id":"1","url":"https://e.test/v","protocol":"https","vcodec":"h264","acodec":"aac","fragments":[{"url":"https://e.test/f"}]}]}"#,
@@ -619,6 +832,7 @@ mod tests {
 
     #[test]
     fn accepts_top_level_single_format() {
+        std::env::set_var("NOVA_MUTE", "1");
         let info = parse_metadata(
             r#"{"title":"One","url":"https://e.test/v","protocol":"https","vcodec":"h264","acodec":"aac","format_id":"x"}"#,
         )
@@ -630,6 +844,7 @@ mod tests {
 
     #[test]
     fn sanitizes_controls_bidi_and_whitespace() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert_eq!(
             sanitize_text("  Example\u{202e}  Video\nTitle  "),
             "Example Video Title"

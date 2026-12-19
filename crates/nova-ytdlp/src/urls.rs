@@ -5,6 +5,7 @@
 //! must not log it.
 
 use std::fmt;
+use std::net::IpAddr;
 
 use url::Url;
 
@@ -117,12 +118,57 @@ pub(crate) fn validate_http_url(raw: &str, max_len: usize) -> Result<String, Ytd
     Ok(raw.to_owned())
 }
 
+/// Returns `true` when credential-bearing headers (`Authorization`, `Cookie`,
+/// API keys) associated with `page_url` may safely be attached to `media_url`.
+///
+/// Rules:
+/// - Never downgrade from `https` to `http`.
+/// - Exact host+port match is always allowed.
+/// - Subdomains of `page_url`'s domain (e.g. `cdn.fixture.test` for
+///   `fixture.test`) are allowed when `page_url`'s host is a multi-label DNS
+///   domain rather than an IP literal or single-label intranet name.
+pub(crate) fn allows_credential_forwarding(page_url: &str, media_url: &str) -> bool {
+    let (Ok(page), Ok(media)) = (Url::parse(page_url), Url::parse(media_url)) else {
+        return false;
+    };
+    if page.scheme() == "https" && media.scheme() != "https" {
+        return false;
+    }
+    let (Some(page_host), Some(media_host)) = (page.host_str(), media.host_str()) else {
+        return false;
+    };
+    let page_host = page_host.trim_end_matches('.').to_ascii_lowercase();
+    let media_host = media_host.trim_end_matches('.').to_ascii_lowercase();
+    if page_host.is_empty() || media_host.is_empty() {
+        return false;
+    }
+    if media_host == page_host {
+        // When schemes match, enforce port match so loopback/custom-port services stay isolated.
+        if page.scheme() == media.scheme() {
+            return page.port_or_known_default() == media.port_or_known_default();
+        }
+        return true;
+    }
+    let is_ip = page_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok();
+    if is_ip || !page_host.contains('.') {
+        return false;
+    }
+    media_host
+        .strip_suffix(page_host.as_str())
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalize_input_url, ProxyUrl, StreamUrl};
+    use super::{allows_credential_forwarding, normalize_input_url, ProxyUrl, StreamUrl};
 
     #[test]
     fn accepts_http_urls_with_query_and_unicode_path() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert_eq!(
             normalize_input_url("  https://example.test/video?x=1&y=2#part ").unwrap(),
             "https://example.test/video?x=1&y=2#part"
@@ -133,6 +179,7 @@ mod tests {
 
     #[test]
     fn rejects_other_schemes_userinfo_and_control_characters() {
+        std::env::set_var("NOVA_MUTE", "1");
         for url in [
             "file:///C:/secret.mkv",
             "magnet:?xt=urn:btih:secret",
@@ -150,6 +197,7 @@ mod tests {
 
     #[test]
     fn debug_redacts_media_urls() {
+        std::env::set_var("NOVA_MUTE", "1");
         let url = StreamUrl::parse("https://cdn.example.test/private?token=SECRET").unwrap();
         let debug = format!("{url:?}");
         assert!(!debug.contains("SECRET"));
@@ -163,6 +211,7 @@ mod tests {
 
     #[test]
     fn proxy_validation_allows_credentials_but_debug_hides_them() {
+        std::env::set_var("NOVA_MUTE", "1");
         let proxy = ProxyUrl::parse("socks5://user:pass@127.0.0.1:1080").unwrap();
         let debug = format!("{proxy:?}");
         assert!(!debug.contains("pass"));
@@ -170,5 +219,34 @@ mod tests {
         assert!(debug.contains("127.0.0.1:1080"));
         assert!(ProxyUrl::parse("ftp://127.0.0.1:21").is_err());
         assert!(ProxyUrl::parse("not a url").is_err());
+    }
+
+    #[test]
+    fn credential_forwarding_enforces_host_and_https_upgrade_policy() {
+        std::env::set_var("NOVA_MUTE", "1");
+        assert!(allows_credential_forwarding(
+            "https://fixture.test/watch",
+            "https://fixture.test/media.mp4"
+        ));
+        assert!(allows_credential_forwarding(
+            "https://fixture.test/watch",
+            "https://cdn.fixture.test/media.mp4"
+        ));
+        assert!(!allows_credential_forwarding(
+            "https://fixture.test/watch",
+            "http://cdn.fixture.test/media.mp4"
+        ));
+        assert!(!allows_credential_forwarding(
+            "https://fixture.test/watch",
+            "https://other.test/media.mp4"
+        ));
+        assert!(!allows_credential_forwarding(
+            "https://fixture.test/watch",
+            "https://evilfixture.test/media.mp4"
+        ));
+        assert!(!allows_credential_forwarding(
+            "http://127.0.0.1:8080/watch",
+            "http://127.0.0.1:9090/media.mp4"
+        ));
     }
 }

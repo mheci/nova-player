@@ -165,9 +165,45 @@ pub fn select_stream(
     info: &VideoInfo,
     selection: FormatSelection,
 ) -> Result<ResolvedStream, YtdlpError> {
+    // Handle exact format-ID lookup before the global playable-formats check so
+    // callers distinguish an unknown ID (`FormatNotFound`) from a known but
+    // unplayable format (`DrmProtected` / `FormatUnavailable`).
+    if let FormatSelection::Format(format_id) = selection {
+        let format = info
+            .formats
+            .iter()
+            .find(|format| format.format_id == format_id)
+            .ok_or(YtdlpError::FormatNotFound)?;
+        if format.has_drm {
+            return Err(YtdlpError::DrmProtected);
+        }
+        if !format.is_playable() {
+            return Err(YtdlpError::FormatUnavailable);
+        }
+        if !format.has_audio() {
+            return Err(YtdlpError::FormatHasNoAudio);
+        }
+        let kind = if format.has_video() {
+            TrackKind::Video
+        } else {
+            TrackKind::Audio
+        };
+        return Ok(ResolvedStream {
+            title: info.display_title().to_owned(),
+            duration_secs: info.duration_secs,
+            is_live: info.is_live,
+            tracks: vec![Track::from_format(format, kind)],
+        });
+    }
+
     let usable: Vec<&Format> = info.playable_formats().collect();
     if usable.is_empty() {
-        return if info.formats.iter().any(|format| format.has_drm) {
+        let non_storyboard: Vec<&Format> = info
+            .formats
+            .iter()
+            .filter(|format| !format.is_storyboard && (format.has_video() || format.has_audio()))
+            .collect();
+        return if !non_storyboard.is_empty() && non_storyboard.iter().all(|format| format.has_drm) {
             Err(YtdlpError::DrmProtected)
         } else {
             Err(YtdlpError::NoPlayableFormats)
@@ -184,25 +220,7 @@ pub fn select_stream(
                 .ok_or(YtdlpError::NoAudioFormat)?;
             vec![Track::from_format(audio, TrackKind::Audio)]
         }
-        FormatSelection::Format(format_id) => {
-            let format = info
-                .formats
-                .iter()
-                .find(|format| format.format_id == format_id)
-                .ok_or(YtdlpError::FormatNotFound)?;
-            if !format.is_playable() {
-                return Err(YtdlpError::FormatUnavailable);
-            }
-            if !format.has_audio() {
-                return Err(YtdlpError::FormatHasNoAudio);
-            }
-            let kind = if format.has_video() {
-                TrackKind::Video
-            } else {
-                TrackKind::Audio
-            };
-            vec![Track::from_format(format, kind)]
-        }
+        FormatSelection::Format(_) => unreachable!("handled above"),
         FormatSelection::Best | FormatSelection::MaxHeight(_) => {
             let max_height = match selection {
                 FormatSelection::MaxHeight(height) => Some(height),
@@ -217,7 +235,7 @@ pub fn select_stream(
                 let audio = usable
                     .iter()
                     .copied()
-                    .filter(|format| format.has_audio())
+                    .filter(|format| format.has_audio() && !format.has_video())
                     .max_by(|a, b| audio_order(a, b))
                     .ok_or(YtdlpError::NoPlayableFormats)?;
                 return Ok(ResolvedStream {
@@ -229,10 +247,11 @@ pub fn select_stream(
             };
             let mut tracks = vec![Track::from_format(video, TrackKind::Video)];
             if !video.has_audio() {
+                // Only attach an audio-only companion track, never a second muxed video stream.
                 if let Some(audio) = usable
                     .iter()
                     .copied()
-                    .filter(|format| format.has_audio())
+                    .filter(|format| format.has_audio() && !format.has_video())
                     .max_by(|a, b| audio_order(a, b))
                 {
                     tracks.push(Track::from_format(audio, TrackKind::Audio));
@@ -311,6 +330,7 @@ mod tests {
 
     #[test]
     fn best_prefers_video_and_pairs_missing_audio() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(&basic(), FormatSelection::Best).unwrap();
         assert_eq!(stream.tracks.len(), 2);
         assert_eq!(stream.tracks[0].kind, TrackKind::Video);
@@ -324,7 +344,24 @@ mod tests {
     }
 
     #[test]
+    fn companion_audio_never_selects_muxed_video_format() {
+        std::env::set_var("NOVA_MUTE", "1");
+        let video_plus_muxed = info(
+            r#"{"formats":[
+                {"format_id":"137","url":"https://e.test/v1080","protocol":"https","vcodec":"h264","acodec":"none","height":1080},
+                {"format_id":"18","url":"https://e.test/v360","protocol":"https","vcodec":"h264","acodec":"aac","height":360}
+            ]}"#,
+        );
+        let stream = select_stream(&video_plus_muxed, FormatSelection::Best).unwrap();
+        assert_eq!(stream.tracks.len(), 1);
+        assert_eq!(stream.tracks[0].kind, TrackKind::Video);
+        assert_eq!(stream.tracks[0].format_id, "137");
+        assert!(stream.audio_track().is_none());
+    }
+
+    #[test]
     fn max_height_never_selects_above_the_cap() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(&basic(), FormatSelection::MaxHeight(720)).unwrap();
         assert_eq!(stream.tracks.len(), 1);
         assert_eq!(stream.tracks[0].format_id, "18");
@@ -334,6 +371,7 @@ mod tests {
 
     #[test]
     fn max_height_reports_when_nothing_fits() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(matches!(
             select_stream(&basic(), FormatSelection::MaxHeight(240)),
             Err(YtdlpError::NoFormatAtHeight)
@@ -342,6 +380,7 @@ mod tests {
 
     #[test]
     fn audio_only_requires_an_audio_only_format() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(&basic(), FormatSelection::AudioOnly).unwrap();
         assert_eq!(stream.tracks.len(), 1);
         assert_eq!(stream.tracks[0].kind, TrackKind::Audio);
@@ -357,6 +396,7 @@ mod tests {
 
     #[test]
     fn audio_only_error_when_muxed_only() {
+        std::env::set_var("NOVA_MUTE", "1");
         let only_muxed = info(
             r#"{"formats":[{"format_id":"1","url":"https://e.test/v","protocol":"https","vcodec":"h264","acodec":"aac","height":720}]}"#,
         );
@@ -367,7 +407,8 @@ mod tests {
     }
 
     #[test]
-    fn exact_format_is_honored_and_checked() {
+    fn exact_format_is_honored_even_when_no_formats_are_playable() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(&basic(), FormatSelection::Format("18".into())).unwrap();
         assert_eq!(stream.tracks.len(), 1);
         assert_eq!(stream.tracks[0].format_id, "18");
@@ -385,10 +426,21 @@ mod tests {
             select_stream(&basic(), FormatSelection::Format("missing".into())),
             Err(YtdlpError::FormatNotFound)
         ));
+
+        let hls_only = info(include_str!("../tests/fixtures/hls.json"));
+        assert!(matches!(
+            select_stream(&hls_only, FormatSelection::Format("missing".into())),
+            Err(YtdlpError::FormatNotFound)
+        ));
+        assert!(matches!(
+            select_stream(&hls_only, FormatSelection::Format("hls-720".into())),
+            Err(YtdlpError::FormatUnavailable)
+        ));
     }
 
     #[test]
     fn drm_and_hls_only_metadata_report_precise_errors() {
+        std::env::set_var("NOVA_MUTE", "1");
         assert!(matches!(
             select_stream(
                 &info(include_str!("../tests/fixtures/drm.json")),
@@ -403,10 +455,23 @@ mod tests {
             ),
             Err(YtdlpError::NoPlayableFormats)
         ));
+
+        // Mixed unplayable non-DRM (HLS) + DRM must report NoPlayableFormats rather than blaming DRM alone.
+        let mixed = info(
+            r#"{"formats":[
+                {"format_id":"hls","url":"https://e.test/m.m3u8","protocol":"m3u8_native","vcodec":"h264","acodec":"aac"},
+                {"format_id":"drm","url":"https://e.test/d.mp4","protocol":"https","vcodec":"h264","acodec":"aac","has_drm":true}
+            ]}"#,
+        );
+        assert!(matches!(
+            select_stream(&mixed, FormatSelection::Best),
+            Err(YtdlpError::NoPlayableFormats)
+        ));
     }
 
     #[test]
     fn dash_metadata_returns_two_tracks() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(
             &info(include_str!("../tests/fixtures/dash.json")),
             FormatSelection::Best,
@@ -421,6 +486,7 @@ mod tests {
 
     #[test]
     fn audio_only_metadata_falls_back_to_audio_for_best() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(
             &info(include_str!("../tests/fixtures/audio.json")),
             FormatSelection::Best,
@@ -433,6 +499,7 @@ mod tests {
 
     #[test]
     fn selection_debug_never_leaks_stream_urls() {
+        std::env::set_var("NOVA_MUTE", "1");
         let stream = select_stream(&basic(), FormatSelection::Best).unwrap();
         let debug = format!("{stream:?}");
         assert!(!debug.contains("SECRET"));

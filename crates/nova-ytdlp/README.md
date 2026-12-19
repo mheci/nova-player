@@ -84,20 +84,21 @@ remaining provider gap, not silently concatenated.
 
 `YtdlpOptions` supports:
 
-- `CookieSource::File(path)` → `--cookies PATH`;
+- `CookieSource::File(path)` → `--cookies PATH` (plus Netscape cookie-jar domain/path/`Secure`/expiry scoping onto returned media `Track::headers()`);
 - `CookieSource::Browser("firefox")` → `--cookies-from-browser=firefox`;
 - `ProxyUrl` → `--proxy=...`, including `socks5`;
-- request `Headers` → one `--add-header=Name: value` per header;
-- `extractor_args` → `--extractor-args=IE_KEY:ARGS`;
-- `socket_timeout` and an overall `timeout`.
+- request `Headers` → `--add-header=Name: value` for yt-dlp extraction, plus origin-scoped propagation into `Track::headers()` (credential-bearing headers are only attached to tracks matching the page host without HTTPS→HTTP downgrade);
+- `extractor_args` → `--extractor-args=IE_KEY:ARGS` (leading/trailing whitespace rejected);
+- `socket_timeout` (preserving fractional seconds) and an overall `timeout`.
 
 Browser identifiers are restricted to a plain token; profiles/keyring selectors
 are not accepted so the value cannot become a path. Cookie files must already
 exist.
 
-yt-dlp is always invoked with `--ignore-config --no-warnings --no-playlist
---no-progress -J -- URL`. `--ignore-config` prevents a user config file from
-injecting unexpected options; the bridge passes only validated options.
+Metadata probes write options and the target URL into a permission-restricted
+temporary config file passed via `--ignore-config --config-locations TEMP_CFG`,
+keeping proxy credentials, header values, and signed URLs out of OS process
+listings (`argv`).
 
 ## Security and redaction
 
